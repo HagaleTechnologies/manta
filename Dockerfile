@@ -31,7 +31,7 @@
 # release-publish.yml passes, so `manta --version`, `decoderVersion` and
 # `manta_build_info` name it; without the arg they report `unknown`.
 
-FROM rust:1-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS builder
+FROM rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
 
 # `git` is a BUILD-TIME requirement here, not a convenience: this repo's
 # own .cargo/config.toml sets `[net] git-fetch-with-cli = true`, and it is
@@ -63,7 +63,7 @@ ARG MANTA_GIT_SHA
 ENV MANTA_GIT_SHA=${MANTA_GIT_SHA}
 RUN cargo build --release -p manta-cli --features soapy
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # MAN-539: the binary links libSoapySDR, so it cannot start without
 # `libsoapysdr0.8`. The modules open RTL-SDR, Airspy R2/Mini and HackRF
