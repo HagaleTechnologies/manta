@@ -66,8 +66,7 @@ checked by the "Supply Chain" CI job with `cargo deny --locked check`
 (advisories, licenses, bans and sources). To run it locally, install the
 version [the workflow](.github/workflows/supply-chain.yml) pins:
 `cargo install cargo-deny --locked --version 0.20.2`. A failing advisory or
-license goes to an `ignore` or `allow` entry with a reason in `deny.toml`,
-which the code owner reviews.
+license goes to an `ignore` or `allow` entry with a reason in `deny.toml`.
 
 HPSDR needs no additional native library, and the core checks above run
 its hardware-free tests. The `hpsdr` Cargo feature remains accepted as an

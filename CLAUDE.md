@@ -86,7 +86,6 @@ the commit subject, `<type>(<scope>): <subject>`). The queue merges when:
 - four required checks pass on a branch up to date with `main`:
   `test (ubuntu-latest)`, `test (macos-latest)`, `Supply Chain`,
   `Codex review clean (gate before expensive downstream jobs)`;
-- @thagale approved, if the PR touches a `.github/CODEOWNERS` path;
 - every review thread is resolved.
 
 `auto-merge-trigger.yml` arms auto-merge on ready PRs by `thagale` or
