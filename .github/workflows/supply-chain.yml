@@ -22,7 +22,7 @@ name: Supply Chain
 # mode, and a base-vs-head manual diff is meaningfully more custom logic to get right. On
 # 2026-10-13 the only finding was RUSTSEC-2024-0449 (unsafe-libyaml, unmaintained, dev-only), now
 # ignored with a reason. If a PRE-EXISTING advisory or license blocks an unrelated future PR, add
-# an `[advisories] ignore` or `[licenses] allow` entry with a reason to deny.toml (code-owned),
+# an `[advisories] ignore` or `[licenses] allow` entry with a reason to deny.toml,
 # not a weaker workflow. See docs/DECISIONS/2026-10-13-man156-ci-regression-gates.md.
 #
 # THREAT MODEL / KNOWN LIMIT: same as widdershins' equivalent -- this defends against malicious

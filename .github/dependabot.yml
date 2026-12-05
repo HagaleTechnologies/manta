@@ -7,8 +7,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    # One weekly PR for every minor/patch crate bump instead of one per crate (each is code-owned:
-    # Cargo.lock, so each waited on Tony; 2026-12-03). Majors stay separate PRs. Grouping also
+    # One weekly PR for every minor/patch crate bump instead of one per crate (2026-12-03).
+    # Majors stay separate PRs. Grouping also
     # updates exact-pinned companions together (the serde/serde_core/serde_derive case in
     # docs/DECISIONS/2026-08-05-dependabot-cargo-single-package-unlock.md).
     groups:

@@ -678,8 +678,7 @@ tag and manifest-list digest, and Dependabot's `docker` entry opens a PR
 when either digest or tag moves (MAN-537). Such a PR never auto-merges:
 `scripts/verify-dependabot-diff-safe.py` accepts only Cargo manifests and
 the lockfile, so `dependabot-auto-merge.yml` labels it `needs-review`, as it
-does every Actions bump. `/Dockerfile` is a CODEOWNERS path, so the owner
-approves it.
+does every Actions bump, and the owner approves it.
 
 No PR job builds the image, so build it before approving:
 

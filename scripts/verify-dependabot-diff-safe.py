@@ -3,7 +3,7 @@
 
 Manta analog of widdershins' scripts/verify-dependabot-diff-safe.mjs: re-derives the actual
 dependency-version diff from Cargo.toml/Cargo.lock, independent of Dependabot's own self-reported
-update-type classification, before dependabot-auto-merge.yml uses a code-owner-identity credential
+update-type classification, before dependabot-auto-merge.yml uses a real-user credential
 to auto-approve the PR. Structurally simpler than the npm case in two ways that matter: Cargo
 requirement strings have no OR-alternatives at all (comma-separated pieces are always AND'd, never
 OR'd, per the Cargo Book's own version-requirement grammar), and Cargo.lock's [[package]] entries
