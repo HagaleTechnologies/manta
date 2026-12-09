@@ -775,7 +775,7 @@ class CiRegistrationTests(unittest.TestCase):
                 self.assertEqual(wf.field(hits[0], "if"), "runner.os != 'Windows'")
 
     def test_claude_md_pre_push_list_names_this_module(self):
-        text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         m = re.search(r"python3 -m unittest -v scripts\.tests\.test_\{([^}]*)\}", text)
         self.assertIsNotNone(m)
         self.assertIn("package_deb", re.split(r"[,\s\\]+", m.group(1)))

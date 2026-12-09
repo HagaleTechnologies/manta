@@ -989,7 +989,7 @@ class WiringTests(unittest.TestCase):
         self.assertTrue(pins and all(here < i for i in pins), "run before the setup-python pin")
 
     def test_claude_md_pre_push_list_names_this_module(self):
-        with open(os.path.join(ROOT, "CLAUDE.md"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "AGENTS.md"), encoding="utf-8") as f:
             text = f.read()
         m = re.search(r"python3 -m unittest -v scripts\.tests\.test_\{([^}]*)\}", text)
         self.assertIsNotNone(m)
