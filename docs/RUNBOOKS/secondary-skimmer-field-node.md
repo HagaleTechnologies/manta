@@ -514,7 +514,7 @@ Fill in the field report's remaining sections and open the second docs PR. In th
 - Update ROADMAP gate lines **only where the evidence meets them**: the M2 24 h soak gate needs
   a 40 m run; the M3 7-day soak gate needs 7 days of "feeding spots continuously" (the Aggregator
   connected and ≥ 1 spot every UTC day).
-- Update the `CLAUDE.md` Status paragraph to say what the run showed, and no more.
+- Update the `AGENTS.md` Status paragraph to say what the run showed, and no more.
 
 On FAIL, the report records why. Fix the cause and restart from Stage 2 with a new `start` note.
 

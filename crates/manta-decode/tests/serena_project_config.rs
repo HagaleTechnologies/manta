@@ -55,7 +55,7 @@ const FIELDS: [&str; 25] = [
 /// Keys Serena's `RENAMED_FIELDS` migrates, which triggers the same re-save.
 const LEGACY_KEYS: [&str; 2] = ["languages", "additional_workspace_folders"];
 
-/// The CLAUDE.md section `initial_prompt` sends readers to.
+/// The AGENTS.md section `initial_prompt` sends readers to.
 const DOCUMENTS_HEADING: &str = "Documents (read in this order)";
 
 fn repo_root() -> PathBuf {
@@ -442,21 +442,21 @@ fn codebase_map_memory_names_every_workspace_crate() {
 
 #[test]
 fn initial_prompt_points_at_claude_md_reading_order() {
-    // The prompt points at CLAUDE.md's list instead of copying it, so the two
+    // The prompt points at AGENTS.md's list instead of copying it, so the two
     // cannot disagree about which documents to read or in what order.
     let cfg = project_yml();
     let prompt = cfg.scalar("initial_prompt").replace('\n', " ");
     assert!(
-        prompt.contains("CLAUDE.md") && prompt.contains(&format!("\"{DOCUMENTS_HEADING}\"")),
-        "initial_prompt must send readers to CLAUDE.md's \"{DOCUMENTS_HEADING}\" section: \
+        prompt.contains("AGENTS.md") && prompt.contains(&format!("\"{DOCUMENTS_HEADING}\"")),
+        "initial_prompt must send readers to AGENTS.md's \"{DOCUMENTS_HEADING}\" section: \
          {prompt}"
     );
-    let claude_md = read(&repo_root().join("CLAUDE.md"));
+    let claude_md = read(&repo_root().join("AGENTS.md"));
     assert!(
         claude_md
             .lines()
             .any(|l| l.trim_end() == format!("## {DOCUMENTS_HEADING}")),
-        "CLAUDE.md has no `## {DOCUMENTS_HEADING}` heading; update DOCUMENTS_HEADING here \
+        "AGENTS.md has no `## {DOCUMENTS_HEADING}` heading; update DOCUMENTS_HEADING here \
          and initial_prompt in .serena/project.yml to the new heading"
     );
 }
