@@ -1709,7 +1709,7 @@ def pre_push_list(path_prefix=None):
 
 def claude_md_commands():
     """CLAUDE.md's Build and test fence, one command per entry, the brace list expanded."""
-    with open(os.path.join(ROOT, "CLAUDE.md"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "AGENTS.md"), encoding="utf-8") as f:
         build = f.read().split("\n## Build and test", 1)[1].split("\n## ", 1)[0]
     tick3 = "`" * 3  # the fence marker, spelled out so this file has no literal fence
     fence = build.split(tick3 + "sh\n", 1)[1].split(tick3, 1)[0].replace("\\\n", "")

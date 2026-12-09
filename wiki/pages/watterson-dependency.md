@@ -5,7 +5,7 @@ kind: gotcha
 status: current
 maintainer: agent
 sources:
-  - CLAUDE.md
+  - AGENTS.md
   - ARCHITECTURE.md
 verified:
   commit: d286147
@@ -22,4 +22,4 @@ Fading-impaired golden vectors (V4/V5/V8w) that decode differently than expected
 
 ## Cause and workaround
 
-Two real bugs existed in coppa's model (Doppler spread too fast vs ITU-R F.1487; per-block SNR renormalization erasing fading dynamics) — both fixed in coppa main on 2026-07-07. The specific coppa commits and the verified conventions (2σ Doppler-spread width, ensemble-only normalization, and the still-live SNR-in-2500 Hz vs 3 kHz reconciliation) are recorded in manta's CLAUDE.md "Key constraints" — read it before generating any fading vector, and pin the coppa commit you generated against. Cross-repo details live in coppa's `watterson.rs` and the SPEC-watterson audit (plain-text references; not linkable from this wiki).
+Two real bugs existed in coppa's model (Doppler spread too fast vs ITU-R F.1487; per-block SNR renormalization erasing fading dynamics) — both fixed in coppa main on 2026-07-07. The specific coppa commits and the verified conventions (2σ Doppler-spread width, ensemble-only normalization, and the still-live SNR-in-2500 Hz vs 3 kHz reconciliation) are recorded in manta's AGENTS.md "Key constraints" — read it before generating any fading vector, and pin the coppa commit you generated against. Cross-repo details live in coppa's `watterson.rs` and the SPEC-watterson audit (plain-text references; not linkable from this wiki).

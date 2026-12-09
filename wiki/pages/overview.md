@@ -8,7 +8,7 @@ sources:
   - README.md
   - ARCHITECTURE.md
   - ROADMAP.md
-  - CLAUDE.md
+  - AGENTS.md
 verified:
   commit: d286147
   date: 2026-10-13

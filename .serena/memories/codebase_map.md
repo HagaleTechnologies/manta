@@ -4,7 +4,7 @@ manta is an open-source, cross-platform, wideband multi-signal CW skimmer in
 Rust. It decodes every CW signal across an SDR passband and emits
 RBN-compatible spots. 9-crate Cargo workspace under `crates/`; the member list
 in the root `Cargo.toml` is the source of truth. Tickets are `MAN-<n>`.
-Project status and key constraints live in CLAUDE.md, not here.
+Project status and key constraints live in AGENTS.md, not here.
 
 ## Layer 0: no internal manta-* dependency
 - **manta-decode**: CW keying state machine, timing and Morse decode

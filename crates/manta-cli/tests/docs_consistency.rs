@@ -1,6 +1,6 @@
 //! The public docs must match the shipped binary. MAN-145.
 //!
-//! These assertions exist because README.md, ARCHITECTURE.md, CLAUDE.md and
+//! These assertions exist because README.md, ARCHITECTURE.md, AGENTS.md and
 //! wiki/pages/overview.md independently drifted to three different crate
 //! counts and a two-milestone-stale description of the output layer. Each
 //! test below pins one claim a first-time visitor reads.
@@ -96,7 +96,7 @@ fn architecture_lists_every_workspace_crate() {
     }
 }
 
-/// README, CLAUDE.md and the wiki overview must all state the same crate
+/// README, AGENTS.md and the wiki overview must all state the same crate
 /// count, and it must be the real one. ARCHITECTURE.md is deliberately not
 /// in the list: it states no count in words, and is covered for crate
 /// *names* by `architecture_lists_every_workspace_crate` above. Guard-
@@ -119,7 +119,7 @@ fn every_doc_states_the_real_crate_count() {
     ];
     let fresh = ["nine-crate", "9-crate"];
 
-    for file in ["README.md", "CLAUDE.md", "wiki/pages/overview.md"] {
+    for file in ["README.md", "AGENTS.md", "wiki/pages/overview.md"] {
         let text = doc(file);
         for s in stale {
             assert!(
@@ -3578,13 +3578,13 @@ fn release_runbook_lists_the_man_pages() {
     }
 }
 
-/// No `docs/DECISIONS/` path CLAUDE.md cites is glued to the word before it,
+/// No `docs/DECISIONS/` path AGENTS.md cites is glued to the word before it,
 /// and each one that is not a glob names a `.md` file that exists. MAN-133's
 /// reflow once joined `See` onto the MAN-314 record's path
 /// (`Seedocs/DECISIONS/…`).
 #[test]
 fn claude_md_decision_paths_start_a_word_and_resolve() {
-    let claude = doc("CLAUDE.md");
+    let claude = doc("AGENTS.md");
     for (at, _) in claude.match_indices("docs/DECISIONS/") {
         let line = claude[..at].matches('\n').count() + 1;
         assert!(
@@ -3592,21 +3592,21 @@ fn claude_md_decision_paths_start_a_word_and_resolve() {
                 .chars()
                 .next_back()
                 .is_some_and(char::is_alphanumeric),
-            "CLAUDE.md:{line}: a `docs/DECISIONS/` path is glued to the word before it"
+            "AGENTS.md:{line}: a `docs/DECISIONS/` path is glued to the word before it"
         );
         let token = claude[at..].split(char::is_whitespace).next().unwrap();
         let path = token
             .find(".md")
             .map(|end| &token[..end + 3])
             .unwrap_or_else(|| {
-                panic!("CLAUDE.md:{line}: `{token}` is not a whole .md path (split across lines?)")
+                panic!("AGENTS.md:{line}: `{token}` is not a whole .md path (split across lines?)")
             });
         if path.contains(['[', '*']) {
             continue;
         }
         assert!(
             repo_root().join(path).is_file(),
-            "CLAUDE.md:{line} cites {path}, which does not exist"
+            "AGENTS.md:{line} cites {path}, which does not exist"
         );
     }
 }
@@ -4002,15 +4002,15 @@ fn spec_v2_drops_the_man193_lookahead_sentence() {
 /// MAN-217 names two admission gates for the native merge queue:
 /// `auto-merge-trigger.yml`'s trusted-author check and
 /// `dependabot-auto-merge.yml`'s verified-bump check. Each arms auto-merge on
-/// its own, so CLAUDE.md's "Merge rules" must name both; MAN-238's trim named
+/// its own, so AGENTS.md's "Merge rules" must name both; MAN-238's trim named
 /// only the first and called it the only gate.
 #[test]
 fn claude_merge_rules_name_both_admission_workflows() {
-    let rules = squash_whitespace(section(&doc("CLAUDE.md"), "Merge rules"));
+    let rules = squash_whitespace(section(&doc("AGENTS.md"), "Merge rules"));
     for workflow in ["auto-merge-trigger.yml", "dependabot-auto-merge.yml"] {
         assert!(
             rules.contains(workflow),
-            "CLAUDE.md's Merge rules never name `{workflow}`, which arms auto-merge on its own"
+            "AGENTS.md's Merge rules never name `{workflow}`, which arms auto-merge on its own"
         );
     }
 }
@@ -4262,28 +4262,28 @@ fn docs_consistency_lists_refine_options() {
     assert!(doc("README.md").contains("[decode.refine]"));
 }
 
-/// MAN-547: CLAUDE.md (which AGENTS.md symlinks to) is a standing brief of at
+/// MAN-547: AGENTS.md (which CLAUDE.md imports) is a standing brief of at
 /// most 100 lines; a ticket's outcome goes in its decision record (MAN-238).
 #[test]
 fn claude_md_stays_a_short_standing_brief() {
-    let lines = doc("CLAUDE.md").lines().count();
+    let lines = doc("AGENTS.md").lines().count();
     assert!(
         lines <= 100,
-        "CLAUDE.md is {lines} lines; the standing brief stays at 100 or fewer \
+        "AGENTS.md is {lines} lines; the standing brief stays at 100 or fewer \
          (MAN-238, MAN-547): move ticket outcomes to their decision record"
     );
 }
 
-/// The fenced block under CLAUDE.md's `## Build and test`, with `\`
+/// The fenced block under AGENTS.md's `## Build and test`, with `\`
 /// continuations joined and `#` comments dropped.
 fn claude_md_pre_push_commands() -> Vec<String> {
-    let claude = doc("CLAUDE.md");
+    let claude = doc("AGENTS.md");
     let build = section(&claude, "Build and test");
     let fence = build
         .split_once("```sh\n")
         .and_then(|(_, rest)| rest.split_once("```"))
         .map(|(body, _)| body)
-        .expect("CLAUDE.md's Build and test has a ```sh block");
+        .expect("AGENTS.md's Build and test has a ```sh block");
     fence
         .replace("\\\n", "")
         .lines()
@@ -4293,7 +4293,7 @@ fn claude_md_pre_push_commands() -> Vec<String> {
         .collect()
 }
 
-/// MAN-547: every command CLAUDE.md tells a contributor to run before pushing
+/// MAN-547: every command AGENTS.md tells a contributor to run before pushing
 /// is one a `ci-full.yml` job runs. A `test-hpsdr` leg outlived the job
 /// MAN-239 deleted, because `--features hpsdr` is an empty compatibility
 /// feature and the command still passed.
@@ -4335,13 +4335,13 @@ fn claude_md_pre_push_commands_are_ci_full_commands() {
             }
             assert!(
                 ci_runs.contains(&cmd),
-                "CLAUDE.md's Build and test runs `{cmd}`, which no ci-full.yml job runs"
+                "AGENTS.md's Build and test runs `{cmd}`, which no ci-full.yml job runs"
             );
         }
     }
 }
 
-/// MAN-547: CLAUDE.md's unittest brace list names exactly the
+/// MAN-547: AGENTS.md's unittest brace list names exactly the
 /// `scripts/tests` suites that `ci-full.yml` runs, no more and no fewer. Any
 /// `scripts.tests.test_<name>` in the workflow counts, whatever flags or
 /// sibling modules share its `unittest` line.
@@ -4354,17 +4354,17 @@ fn claude_md_lists_every_ci_script_suite() {
         .collect();
     let brace =
         regex::Regex::new(r"python3 -m unittest -v scripts\.tests\.test_\{([^}]*)\}").unwrap();
-    let claude = doc("CLAUDE.md");
+    let claude = doc("AGENTS.md");
     let listed: std::collections::BTreeSet<String> = brace
         .captures(&claude)
-        .expect("CLAUDE.md names a `scripts.tests.test_{...}` brace list")[1]
+        .expect("AGENTS.md names a `scripts.tests.test_{...}` brace list")[1]
         .split([',', '\\', '\n', ' '])
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
     assert_eq!(
         listed, ci,
-        "CLAUDE.md's unittest brace list vs ci-full.yml's suites"
+        "AGENTS.md's unittest brace list vs ci-full.yml's suites"
     );
 }
 

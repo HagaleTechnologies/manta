@@ -63,7 +63,7 @@ initial_prompt: |
   Rust. It decodes every CW signal across an SDR passband and emits
   RBN-compatible spots. 9-crate Cargo workspace under crates/; scripts/ holds
   Python and shell release, CI and scoring tooling, not decode logic. Read
-  CLAUDE.md first: its "Documents (read in this order)" section lists the
+  AGENTS.md first: its "Documents (read in this order)" section lists the
   documents to read and their order, and its status and key-constraints
   sections apply to every change. manta reuses FFT, channel-impairment and
   audio I/O code from the sibling coppa repo (wiki/pages/coppa-reuse.md).

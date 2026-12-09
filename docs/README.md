@@ -47,7 +47,7 @@ Start here: [ARCHITECTURE.md](../ARCHITECTURE.md)
 
 Then:
 
-- [CLAUDE.md](../CLAUDE.md): project status, multi-agent rules and the
+- [AGENTS.md](../AGENTS.md): project status, multi-agent rules and the
   review-convergence policy.
 - [DECISIONS/README.md](DECISIONS/README.md): every dated decision record,
   newest first.

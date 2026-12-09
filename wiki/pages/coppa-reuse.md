@@ -7,7 +7,7 @@ maintainer: agent
 sources:
   - ARCHITECTURE.md
   - docs/SPEC-decode-core.md#10-deviations-from-architecturemd
-  - CLAUDE.md
+  - AGENTS.md
 verified:
   commit: d286147
   date: 2026-10-13
