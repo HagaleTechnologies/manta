@@ -31,7 +31,7 @@
 # release-publish.yml passes, so `manta --version`, `decoderVersion` and
 # `manta_build_info` name it; without the arg they report `unknown`.
 
-FROM rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
+FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
 # `git` is a BUILD-TIME requirement here, not a convenience: this repo's
 # own .cargo/config.toml sets `[net] git-fetch-with-cli = true`, and it is
