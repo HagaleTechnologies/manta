@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Telnet DX-cluster server + JSON Lines/WebSocket spot stream.
 //! ARCHITECTURE §7-§8.
 

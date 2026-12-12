@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Callsign/CQ-DE validation, cty.dat/SCP cross-check, repetition gate,
 //! dedupe. ARCHITECTURE §6. Plus operator suppression overrides
 //! (bad-call blocklist, notched frequencies -- MAN-31) orthogonal to
