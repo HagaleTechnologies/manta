@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Channel extraction and frequency estimation for manta.
 //!
 //! At M0 this crate holds the Kaiser prototype designer (SPEC §1.2 — NEW code,

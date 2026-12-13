@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! MAN-19: "operators should be able to trust manta runs unattended for a
 //! full day without crashing or leaking resources." ROADMAP.md's M2
 //! accept gate calls for a 24h soak on a live 40m CW segment via real SDR

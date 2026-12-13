@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! CW keying state machine, timing, and Morse decode (SPEC-decode-core §3–§5).
 
 pub mod beam;
