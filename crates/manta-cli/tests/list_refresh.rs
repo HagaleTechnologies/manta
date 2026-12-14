@@ -353,18 +353,21 @@ impl TlsListServer {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/list_tls");
         let cert = std::fs::read(fixtures.join("localhost.der")).unwrap();
         let key = std::fs::read(fixtures.join("localhost.key.der")).unwrap();
+        // rustls 0.23.48 deprecates the ring provider (no post-quantum key
+        // exchange). This test server stays on ring, the backend ureq 3.5
+        // uses, so the client and server here match production.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
         let config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-            )
-            .unwrap(),
+            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+                )
+                .unwrap(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = TlsListServer {
