@@ -663,11 +663,9 @@ mod tests {
         reply: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
     ) -> (HttpUrl, JoinHandle<String>) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        // rustls 0.23.48 deprecates the ring provider (no post-quantum key
-        // exchange). This test server stays on ring, the backend ureq 3.5
-        // uses, so the client and server here match production.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
+        // MAN-599: aws-lc-rs, the provider ureq's `rustls` feature uses, so the
+        // client and server here match production.
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()
