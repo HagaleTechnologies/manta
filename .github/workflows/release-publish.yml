@@ -172,7 +172,8 @@ jobs:
             os: macos-15-intel
             artifact: manta-macos-x86_64
           - target: aarch64-apple-darwin
-            os: macos-14
+            # MAN-599: GitHub no longer serves macos-14 ('macos-14-arm64-us-default' is not supported).
+            os: macos-15
             artifact: manta-macos-arm64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
