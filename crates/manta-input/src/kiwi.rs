@@ -281,6 +281,15 @@ const READ_TIMEOUT: Duration = Duration::from_millis(250);
 /// the soft stall report must precede; see `max_consecutive_timeouts`.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 40;
 
+/// MAN-600: the read timeout while the WebSocket upgrade is in flight. A
+/// timed-out read during the upgrade is fatal (`Interrupted handshake
+/// (WouldBlock)` on Unix, a `TimedOut` failure on Windows), so the upgrade
+/// cannot use [`READ_TIMEOUT`]: a receiver more than 250 ms from its reply
+/// would stop `manta run` at startup. Each upgrade read instead waits up to
+/// the same 40 x 250 ms = 10 s the `sample_rate` loop after it allows. It
+/// bounds each read, not the upgrade as a whole.
+const UPGRADE_READ_TIMEOUT: Duration = READ_TIMEOUT.saturating_mul(MAX_CONSECUTIVE_TIMEOUTS);
+
 /// How often `SET keepalive` must be resent or the server stops streaming
 /// `SND` frames (confirmed live: an initial send is not enough).
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1000);
@@ -360,7 +369,9 @@ impl KiwiIqSource {
     pub fn connect(host: &str, port: u16, center_freq_hz: f64, password: &str) -> Result<Self> {
         let entered = Instant::now();
         let tcp = resolve_and_connect(host, port, center_freq_hz)?;
-        tcp.set_read_timeout(Some(READ_TIMEOUT))
+        // MAN-600: each upgrade read waits up to 10 s; the streaming poll
+        // timeout is set once the upgrade has completed.
+        tcp.set_read_timeout(Some(UPGRADE_READ_TIMEOUT))
             .context("set TCP read timeout")?;
 
         let timestamp = SystemTime::now()
@@ -374,6 +385,10 @@ impl KiwiIqSource {
         let (mut socket, _resp) =
             tungstenite::client::client_with_config(url, tcp, Some(ws_config))
                 .context("KiwiSDR WebSocket handshake")?;
+        socket
+            .get_ref()
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .context("set TCP read timeout")?;
 
         socket
             .send(Message::Text(
@@ -1146,6 +1161,72 @@ mod tests {
         }
         server.join().unwrap();
         result
+    }
+
+    /// MAN-600: a receiver that answers the WebSocket upgrade three
+    /// streaming read timeouts late (750 ms) still connects. CI run
+    /// 49458461907 stopped `manta run` with `Interrupted handshake
+    /// (WouldBlock)` when the upgrade reply took longer than 250 ms.
+    #[test]
+    fn a_receiver_slow_to_answer_the_upgrade_still_connects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            std::thread::sleep(READ_TIMEOUT * 3);
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read(); // SET auth
+            let _ = ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()));
+            while ws.read().is_ok() {}
+        });
+        // Mapped to text before the join: an `Err` would otherwise keep
+        // the socket open and the fake would wait out its 30 s timeout.
+        let result = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "")
+            .map(|src| {
+                let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
+            })
+            .map_err(|e| format!("{e:#}"));
+        server.join().unwrap();
+        result.unwrap();
+    }
+
+    /// MAN-600: the upgrade's longer read timeout is still bounded. A
+    /// receiver that accepts the connection and never answers the upgrade
+    /// fails `connect` inside the handshake's 10 s budget.
+    #[test]
+    fn a_receiver_that_never_answers_the_upgrade_fails_within_the_handshake_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            // Read the upgrade request and never answer it, until the
+            // client hangs up (or the read timeout above passes).
+            let mut buf = [0u8; 1024];
+            while matches!(std::io::Read::read(&mut stream, &mut buf), Ok(n) if n > 0) {}
+        });
+        let started = Instant::now();
+        let result = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "")
+            .map(|src| {
+                let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
+            })
+            .map_err(|e| format!("{e:#}"));
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        let err = match result {
+            Ok(()) => panic!("a receiver that never answers the upgrade must not connect"),
+            Err(e) => e,
+        };
+        assert!(err.contains("KiwiSDR WebSocket handshake"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "connect failed after {elapsed:?}: {err}"
+        );
     }
 
     /// MAN-334: `manta calibrate` plans on these before it connects, so a

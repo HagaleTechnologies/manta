@@ -23,7 +23,7 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,25 @@ const SAMPLE_TS_TOLERANCE: i64 = 512;
 /// container, where the kernel itself dropped 10-213 datagrams at
 /// startup); a quarter of RBN's 100 Hz reporting step.
 const FREQ_TOLERANCE_HZ: f64 = 25.0;
+
+/// MAN-600: who may run a daemon in this binary right now. The held-tail
+/// test times the daemon against the wall clock (a spot inside 5 s of the
+/// fake's last send), so no other daemon in this binary may run beside it:
+/// on a 3-vCPU macOS runner the sibling tests' real-time 192 kS/s daemons
+/// starved it until it dropped its input or spotted late (CI runs
+/// 47544648885 and 49190009646). It takes [`own_runner`]; every other test
+/// takes [`share_runner`], so they still run in parallel with each other.
+static RUNNER: RwLock<()> = RwLock::new(());
+
+/// The shared side of [`RUNNER`], for a test that tolerates neighbours.
+fn share_runner() -> RwLockReadGuard<'static, ()> {
+    RUNNER.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The exclusive side of [`RUNNER`], for the one wall-clock-timed test.
+fn own_runner() -> RwLockWriteGuard<'static, ()> {
+    RUNNER.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// V1 at 192 kHz, shortened to 30 s (centre 14 MHz).
 fn v1_fixture(dir: &Path) -> PathBuf {
@@ -554,6 +573,7 @@ fn assert_same_spot(run: &LiveRun, file: &Spot) {
 ///   Then manta uses protocol 2
 #[test]
 fn protocol2_radio_at_192k_spots_w1aw_like_the_file_replay() {
+    let _runner = share_runner();
     let dir = tempfile::tempdir().unwrap();
     let wav = v1_fixture(dir.path());
     let file = file_replay_spot(&wav);
@@ -605,6 +625,7 @@ fn protocol2_radio_at_192k_spots_w1aw_like_the_file_replay() {
 /// unreported 50-datagram splice would put the spot ~11,776 samples early.
 #[test]
 fn fifty_lost_datagrams_are_counted_and_keep_the_spot_clock_true() {
+    let _runner = share_runner();
     let dir = tempfile::tempdir().unwrap();
     let wav = v1_fixture(dir.path());
     let file = file_replay_spot(&wav);
@@ -645,6 +666,7 @@ const FIRST_CONNECTION_DATAGRAMS: u32 = 807;
 /// reports (MAN-73), within the note's 0.1 s rounding.
 #[test]
 fn the_fake_radio_follows_manta_across_a_reconnect() {
+    let _runner = share_runner();
     let dir = tempfile::tempdir().unwrap();
     let wav = v1_fixture(dir.path());
     let file = file_replay_spot(&wav);
@@ -706,6 +728,7 @@ fn the_fake_radio_follows_manta_across_a_reconnect() {
 
 #[test]
 fn check_reports_a_protocol2_radio() {
+    let _runner = share_runner();
     let dir = tempfile::tempdir().unwrap();
     let wav = v1_fixture(dir.path());
     let mut samples = wav_samples(&wav);
@@ -757,6 +780,7 @@ fn check_reports_a_protocol2_radio() {
 /// MAN-305 driver opens it, exactly as with an explicit host.
 #[test]
 fn check_discovers_a_protocol2_radio_without_an_address() {
+    let _runner = share_runner();
     let dir = tempfile::tempdir().unwrap();
     let wav = v1_fixture(dir.path());
     let mut samples = wav_samples(&wav);
@@ -805,6 +829,7 @@ fn check_discovers_a_protocol2_radio_without_an_address() {
 /// and streams from it, as the one-input path above does.
 #[test]
 fn lone_protocol2_radios_in_a_multi_input_run_are_discovered_and_stream() {
+    let _runner = share_runner();
     let dir = tempfile::tempdir().unwrap();
     let wav = v1_fixture(dir.path());
     let samples = Arc::new(wav_samples(&wav));
@@ -900,14 +925,28 @@ fn lone_protocol2_radios_in_a_multi_input_run_are_discovered_and_stream() {
 
 /// MAN-489: no word follows either callsign; the source's soft stall must
 /// settle each tail while the fake refuses to send the next sample.
+///
+/// MAN-600: the 5 s bound is timed on the wall clock, so this test owns
+/// the runner inside its binary ([`own_runner`]) and its first word starts
+/// after daemon startup. Every failure names the episode and gives the
+/// daemon's input-loss counts and stderr, so a starved runner (datagrams
+/// dropped) reads differently from a release regression (none dropped, no
+/// spot).
 #[test]
 fn a_protocol2_held_tail_spots_within_five_seconds_before_same_session_resume() {
+    let _runner = own_runner();
     let mut spec = manta_testkit::vectors::v1();
     spec.fs = RATE;
-    spec.duration_s = 4.0;
     spec.signals[0].wpm = 40.0;
     spec.signals[0].loop_text = false;
-    let mut samples = Vec::new();
+    // MAN-600: 3 s of noise only before the first word, so daemon startup
+    // (the 2 s calibration fill and its processing) is over before the
+    // word whose tail is timed. Episode 0's `sampleTs` range still starts
+    // at 0.
+    spec.duration_s = 3.0;
+    spec.signals[0].text = " ".into();
+    let mut samples = manta_testkit::vectors::render(&spec).unwrap().samples;
+    spec.duration_s = 4.0;
     let mut boundaries = Vec::new();
     for text in ["DE W1AW", "DE K1ABC"] {
         spec.signals[0].text = text.into();
@@ -971,13 +1010,53 @@ fn a_protocol2_held_tail_spots_within_five_seconds_before_same_session_resume() 
     daemon.next_line_containing(&[READY_MARKER], Duration::from_secs(30));
     go.store(true, Ordering::SeqCst);
     for (episode, call) in ["W1AW", "K1ABC"].into_iter().enumerate() {
-        let last_send = pauses.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert!(spots.try_recv().is_err(), "held tail spotted before stall");
+        // MAN-600: what every failure in this episode prints. Built only
+        // on failure, so a passing run scrapes nothing extra.
+        let context = |what: &str| {
+            let metrics = scrape_metrics(daemon.ports.metrics).unwrap_or_default();
+            let count = |name: &str| {
+                metric_value(&metrics, &format!("{name}{{source=\"hpsdr\"}}"))
+                    .map_or_else(|| "?".to_string(), |v| v.to_string())
+            };
+            format!(
+                "episode {episode} ({call}): {what}\ninput loss: dropped={} gaps={}\n{}",
+                count("manta_input_dropped_packets_total"),
+                count("manta_input_gaps_detected_total"),
+                explain(&daemon.stderr_so_far(), &metrics)
+            )
+        };
+        let last_send = pauses
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| {
+                panic!("{}", context("the fake never reached the episode boundary"))
+            });
+        assert!(
+            spots.try_recv().is_err(),
+            "{}",
+            context("held tail spotted before stall")
+        );
         let (spot, received) = spots
             .recv_timeout(Duration::from_secs(5).saturating_sub(last_send.elapsed()))
-            .unwrap_or_else(|e| panic!("{e}: {}", daemon.stderr_so_far()));
-        assert_eq!(spot.0, call);
-        assert!(received.duration_since(last_send) < Duration::from_secs(5));
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}",
+                    context(&format!("no spot within 5 s of the last IQ send ({e})"))
+                )
+            });
+        assert_eq!(
+            spot.0,
+            call,
+            "{}",
+            context(&format!("spotted {spot:?}, not {call}"))
+        );
+        let latency = received.duration_since(last_send);
+        assert!(
+            latency < Duration::from_secs(5),
+            "{}",
+            context(&format!(
+                "spot {latency:?} after the last IQ send, bound 5 s"
+            ))
+        );
         let start = if episode == 0 {
             0
         } else {
@@ -986,13 +1065,24 @@ fn a_protocol2_held_tail_spots_within_five_seconds_before_same_session_resume() 
         let end = (boundaries[episode] * PER_DATAGRAM) as u64;
         assert!(
             spot.2 >= start && spot.2 < end,
-            "held word keeps its sample timestamp: {spot:?}"
+            "{}",
+            context(&format!(
+                "held word keeps its sample timestamp: {spot:?}, want [{start}, {end})"
+            ))
         );
-        assert!(spots.try_recv().is_err());
-        assert!(!daemon
-            .stderr_so_far()
-            .lines()
-            .any(|l| l.contains(" lost: ") || l.contains(" reconnected after ")));
+        assert!(
+            spots.try_recv().is_err(),
+            "{}",
+            context("a second spot followed the held tail")
+        );
+        assert!(
+            !daemon
+                .stderr_so_far()
+                .lines()
+                .any(|l| l.contains(" lost: ") || l.contains(" reconnected after ")),
+            "{}",
+            context("the source was lost or reconnected during the held tail")
+        );
         resume.send(()).unwrap();
     }
     drop(fake);

@@ -517,6 +517,10 @@ the git history and `docs/DECISIONS/`.
 
 ### Fixed
 
+- MAN-600: a KiwiSDR slower than 250 ms to answer the WebSocket upgrade no
+  longer stops `manta run` with `Interrupted handshake (WouldBlock)`. Each
+  read during the upgrade now waits up to 10 s, as the rest of the
+  handshake does.
 - MAN-538: a telnet client, RBN uplink target, skimmer relay or RBN feed
   that sends a valid multi-byte UTF-8 character split across two reads is
   no longer disconnected with `line contains invalid UTF-8`; invalid bytes
