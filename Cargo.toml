@@ -68,7 +68,9 @@ criterion = "0.8"
 rand_core = "0.10"
 rand_chacha = "0.10"
 proptest = "1.5"
-approx = "0.5"
+# approx's default `tuple_impl` feature pulls in `paste`, which is unmaintained
+# (RUSTSEC-2024-0436) and fails the Supply Chain check. Nothing here compares tuples.
+approx = { version = "0.7", default-features = false, features = ["array_impl"] }
 tempfile = "3"
 sha2 = "0.11"
 rayon = "1"
