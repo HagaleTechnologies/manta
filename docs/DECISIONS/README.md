@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-15 | MAN-604 | [MAN-604: the linux/arm/v7 image builds from vendored sources](2026-12-15-man604-armv7-image-vendored-sources.md) |
 | 2026-12-15 | MAN-600 | [MAN-600: the macOS protocol-2 held-tail and Kiwi no-usable-samples flakes](2026-12-15-man600-macos-acceptance-flakes.md) |
 | 2026-12-14 | MAN-599 | [MAN-599: rustls uses the aws-lc-rs crypto provider](2026-12-14-man599-rustls-crypto-backend.md) |
 | 2026-12-05 | — | [Drop the code-owner review gate](2026-12-05-drop-code-owner-gate.md) |
