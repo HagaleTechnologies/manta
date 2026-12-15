@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-15 | MAN-600 | [MAN-600: the macOS protocol-2 held-tail and Kiwi no-usable-samples flakes](2026-12-15-man600-macos-acceptance-flakes.md) |
+| 2026-12-14 | MAN-599 | [MAN-599: rustls uses the aws-lc-rs crypto provider](2026-12-14-man599-rustls-crypto-backend.md) |
 | 2026-12-05 | — | [Drop the code-owner review gate](2026-12-05-drop-code-owner-gate.md) |
 | 2026-11-27 | MAN-591 | [MAN-591: a stop signal within half a second of the first is the same stop request](2026-11-27-man591-duplicate-stop-signal.md) |
 | 2026-11-27 | MAN-583 | [MAN-583: a committed, OS-measured failing control for the parked-window protocol-2 test](2026-11-27-man583-parked-window-receive-queue-control.md) |

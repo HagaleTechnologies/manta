@@ -53,7 +53,8 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-# MAN-318: QRZ.com callsign lookups over HTTPS (rustls + ring, bundled webpki-roots).
+# MAN-318: QRZ.com callsign lookups over HTTPS (rustls, bundled webpki-roots).
+# MAN-599: rustls uses the aws-lc-rs provider (ureq 3.6), superseding MAN-318's ring.
 ureq = { workspace = true }
 
 # MAN-127: config_edit.rs copies the config's DACL onto the temp file it
@@ -103,4 +104,5 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 serde_yaml_ng = "0.10"
 # MAN-536: the hermetic TLS list server in list_http's tests and
 # tests/list_refresh.rs. Same rustls ureq already locks; no new package.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# MAN-599: aws-lc-rs, the provider ureq 3.6's `rustls` feature uses.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
