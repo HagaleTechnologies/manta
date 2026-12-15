@@ -4,6 +4,18 @@
 # needs them at build time), ship only the built binary + runtime ALSA
 # lib in a slim runtime image.
 #
+# MAN-604: three stages. `sources` runs on the build host's own platform
+# (`--platform=$BUILDPLATFORM`) and is the only stage that fetches: it runs
+# `cargo vendor --locked`, once for every target platform. `builder` runs
+# per target platform and builds offline from that vendored copy, so no
+# dependency resolution runs under QEMU. On the `linux/arm/v7` leg, cargo's
+# 32-bit libgit2 could not list a git dependency's pack directory under
+# emulation, and the build failed with `revspec 'f8a4d16d...' not found` for
+# coppa-dsp (docs/DECISIONS/2026-12-15-man604-armv7-image-vendored-sources.md).
+# `$BUILDPLATFORM` is set only by BuildKit, so this Dockerfile needs it:
+# `docker build` uses it by default since Docker Engine 23.0; on an older
+# engine, run `DOCKER_BUILDKIT=1 docker build ...`.
+#
 # HPSDR is included in every build (pure UDP/std, no native radio library).
 # The image also has SoapySDR (MAN-539): the builder links Debian's
 # `libsoapysdr-dev`, and the runtime installs `libsoapysdr0.8` and the
@@ -31,7 +43,7 @@
 # release-publish.yml passes, so `manta --version`, `decoderVersion` and
 # `manta_build_info` name it; without the arg they report `unknown`.
 
-FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
+FROM --platform=$BUILDPLATFORM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS sources
 
 # `git` is a BUILD-TIME requirement here, not a convenience: this repo's
 # own .cargo/config.toml sets `[net] git-fetch-with-cli = true`, and it is
@@ -42,26 +54,49 @@ FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483
 # (unlike the non-slim `rust:1-*`, which inherits one from buildpack-deps).
 # Without it the fetch fails to spawn at all: `could not execute process
 # 'git fetch ...' (never executed) / No such file or directory (os error 2)`,
-# and `cargo build` exits 101 before compiling a single crate (PR #65
-# docker-build failure, MAN-48).
+# and `cargo vendor` exits 101 before vendoring a single crate (PR #65
+# docker-build failure, MAN-48). MAN-604: this is the only stage that
+# fetches, and it runs natively, because after the fetch cargo still
+# resolves the pinned rev with libgit2, which fails under 32-bit QEMU.
+RUN apt-get update && apt-get install --no-install-recommends -y \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY . .
+# The vendored crates go to /vendor and the source-replacement config cargo
+# prints goes to /vendor.toml, both outside /build, so the builder's
+# `COPY . .` cannot collide with them and `directory = "/vendor"` resolves
+# the same way in both stages. `cargo vendor` copies every platform's
+# dependencies, so one run serves all three target platforms.
+RUN cargo vendor --locked /vendor > /vendor.toml
+
+FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
+
 # `libsoapysdr-dev` is the link-time SoapySDR library for `--features soapy`
 # (MAN-539); device modules are runtime packages, installed below.
+# No `git` (MAN-604): this stage builds offline, and with
+# `git-fetch-with-cli` set, anything here that tried to fetch would fail
+# loudly instead of reaching libgit2 under emulation.
 RUN apt-get update && apt-get install --no-install-recommends -y \
     libasound2-dev \
     pkg-config \
-    git \
     libsoapysdr-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 COPY . .
+# A copy, not a read-only bind mount: some build scripts write next to
+# their sources.
+COPY --from=sources /vendor /vendor
+COPY --from=sources /vendor.toml /vendor.toml
 # MAN-537: the release commit, from `--build-arg MANTA_GIT_SHA=<sha>`.
 # .dockerignore keeps .git out of the context, so without it
 # crates/manta-cli/build.rs reports `unknown`; an unset arg is empty, which
 # build.rs treats as no override. Only this stage sees it.
 ARG MANTA_GIT_SHA
 ENV MANTA_GIT_SHA=${MANTA_GIT_SHA}
-RUN cargo build --release -p manta-cli --features soapy
+RUN cargo build --release --locked --offline --config /vendor.toml -p manta-cli --features soapy
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 

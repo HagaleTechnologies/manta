@@ -16,8 +16,10 @@
 # Provisioned in every environment this repo builds source in:
 #   - CI / release runners: git ships on all GitHub-hosted images, and
 #     actions/checkout needs it (.github/workflows/ci-full.yml, release*.yml).
-#   - Docker image build: installed explicitly in the builder stage, since
-#     `rust:1-slim-*` ships no git (see Dockerfile's comment).
+#   - Docker image build: installed explicitly in the Dockerfile's `sources`
+#     stage, the one stage that fetches, since `rust:1-slim-*` ships no git
+#     (see Dockerfile's comment). The per-platform `builder` stage builds
+#     offline from that stage's vendored copy and has no git (MAN-604).
 #   - `cross` release targets: installed by Cross.toml's pre-build hook,
 #     because the fetch happens inside the cross-rs container.
 [net]
