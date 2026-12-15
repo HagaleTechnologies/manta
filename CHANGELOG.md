@@ -517,6 +517,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Fixed
 
+- MAN-604: the `linux/arm/v7` Docker image builds again. Its build failed
+  with `revspec 'f8a4d16d...' not found` for coppa-dsp, because cargo's
+  32-bit libgit2 could not list a git dependency's pack directory under
+  QEMU. The coppa pin is unchanged and is on coppa main. A new `sources`
+  stage vendors the dependencies on the build host's own platform, and each
+  platform's builder builds offline from them. A local `docker build` now
+  needs BuildKit: the default since Docker Engine 23.0, or
+  `DOCKER_BUILDKIT=1` on an older engine. See
+  [docs/DECISIONS/2026-12-15-man604-armv7-image-vendored-sources.md](docs/DECISIONS/2026-12-15-man604-armv7-image-vendored-sources.md).
 - MAN-600: a KiwiSDR slower than 250 ms to answer the WebSocket upgrade no
   longer stops `manta run` with `Interrupted handshake (WouldBlock)`. Each
   read during the upgrade now waits up to 10 s, as the rest of the

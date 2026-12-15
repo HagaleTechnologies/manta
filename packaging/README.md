@@ -389,6 +389,10 @@ That image reports its commit as `unknown`, because the build context
 leaves out `.git`. To have it name the checkout's commit, pass it in:
 `docker build --build-arg MANTA_GIT_SHA="$(git rev-parse HEAD)" -t manta:local .`
 
+The Dockerfile needs BuildKit, which `docker build` uses by default since
+Docker Engine 23.0. On an older engine, such as Debian bookworm's
+`docker.io` 20.10, run `DOCKER_BUILDKIT=1 docker build -t manta:local .`.
+
 Then change the `image:` line in `docker-compose.yml` to
 `image: manta:local`.
 

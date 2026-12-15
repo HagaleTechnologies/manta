@@ -89,21 +89,32 @@ fn final_stage() -> Vec<Directive> {
     all[last_from + 1..].to_vec()
 }
 
-/// The instructions between the Dockerfile's first and second `FROM`: the
-/// builder stage.
-fn builder_stage() -> Vec<Directive> {
+/// The `FROM` that opens stage `name`, the one whose arguments end in
+/// `AS <name>` (case-insensitive), and the instructions after it up to the
+/// next `FROM`.
+fn named_stage(name: &str) -> (Directive, Vec<Directive>) {
     let all = directives(&doc(DOCKERFILE));
-    let froms: Vec<usize> = all
+    let suffix = format!(" as {}", name.to_ascii_lowercase());
+    let start = all
         .iter()
-        .enumerate()
-        .filter(|(_, d)| d.keyword == "FROM")
-        .map(|(i, _)| i)
-        .collect();
-    assert!(
-        froms.len() >= 2,
-        "the Dockerfile has a builder and a runtime stage"
-    );
-    all[froms[0] + 1..froms[1]].to_vec()
+        .position(|d| d.keyword == "FROM" && d.args.to_ascii_lowercase().ends_with(&suffix))
+        .unwrap_or_else(|| panic!("the Dockerfile has no `FROM ... AS {name}` stage"));
+    let end = all[start + 1..]
+        .iter()
+        .position(|d| d.keyword == "FROM")
+        .map_or(all.len(), |i| start + 1 + i);
+    (all[start].clone(), all[start + 1..end].to_vec())
+}
+
+/// The instructions of stage `name`, without its `FROM`.
+fn stage(name: &str) -> Vec<Directive> {
+    named_stage(name).1
+}
+
+/// The stage that compiles the binary, found by name: since MAN-604 it is
+/// no longer the first stage.
+fn builder_stage() -> Vec<Directive> {
+    stage("builder")
 }
 
 /// The package names an `apt-get install` in `stage` installs: the words
@@ -376,20 +387,121 @@ fn dockerfile_header_no_longer_excludes_soapy() {
 
 /// MAN-537: both base images are pinned by tag and index digest. The tag is
 /// what Dependabot tracks and a person reads; the digest is what Docker pulls.
+/// MAN-604: the `sources` stage runs on the build host's platform, and it
+/// and `builder` name the same pinned image, so both resolve one toolchain.
 #[test]
 fn dockerfile_base_images_are_pinned_by_tag_and_digest() {
-    let pinned =
-        regex::Regex::new(r"^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}( (?i:as) [a-z]+)?$")
-            .unwrap();
+    let pinned = regex::Regex::new(
+        r"^(?:--platform=\$BUILDPLATFORM )?([a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64})( (?i:as) [a-z]+)?$",
+    )
+    .unwrap();
     let froms: Vec<Directive> = directives(&doc(DOCKERFILE))
         .into_iter()
         .filter(|d| d.keyword == "FROM")
         .collect();
-    assert_eq!(froms.len(), 2, "a builder and a runtime stage: {froms:?}");
+    assert_eq!(
+        froms.len(),
+        3,
+        "a sources, a builder and a runtime stage: {froms:?}"
+    );
     for from in &froms {
         assert!(
             pinned.is_match(&from.args),
             "`FROM {}` must name a tag and an @sha256: index digest",
+            from.args
+        );
+    }
+    let image = |name: &str| {
+        let from = named_stage(name).0;
+        pinned
+            .captures(&from.args)
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| panic!("`FROM {}` is not pinned", from.args))
+    };
+    assert_eq!(
+        image("sources"),
+        image("builder"),
+        "the sources and builder stages must name the same image"
+    );
+}
+
+/// MAN-604: under 32-bit QEMU (the `linux/arm/v7` leg), cargo's libgit2
+/// cannot list the pack directory of a git dependency it has just fetched,
+/// so `cargo build` failed with `revspec 'f8a4d16d...' not found` for
+/// coppa-dsp. Only the `sources` stage, which runs on the build host's own
+/// platform, resolves and vendors dependencies; each per-platform `builder`
+/// builds offline from that copy and needs no `git`. See
+/// docs/DECISIONS/2026-12-15-man604-armv7-image-vendored-sources.md.
+#[test]
+fn dockerfile_resolves_sources_natively_and_builds_offline() {
+    let (sources_from, sources) = named_stage("sources");
+    assert!(
+        sources_from.args.starts_with("--platform=$BUILDPLATFORM "),
+        "the sources stage must run on the build host's platform: `FROM {}`",
+        sources_from.args
+    );
+    let source_packages = apt_packages(&sources);
+    assert!(
+        source_packages.iter().any(|p| p == "git"),
+        "the sources stage must install git (`git-fetch-with-cli`): {source_packages:?}"
+    );
+    let vendors: Vec<&Directive> = sources
+        .iter()
+        .filter(|d| d.keyword == "RUN" && d.args.contains("cargo vendor"))
+        .collect();
+    assert_eq!(vendors.len(), 1, "one cargo vendor: {vendors:?}");
+    assert_eq!(
+        vendors[0].args, "cargo vendor --locked /vendor > /vendor.toml",
+        "the sources stage vendors the locked graph to /vendor and its config to /vendor.toml"
+    );
+
+    let (builder_from, builder) = named_stage("builder");
+    let build_packages = apt_packages(&builder);
+    assert!(
+        !build_packages.iter().any(|p| p == "git"),
+        "the builder stage must not install git, so nothing there can fetch: {build_packages:?}"
+    );
+    let copied: Vec<&str> = builder
+        .iter()
+        .filter(|d| d.keyword == "COPY" && d.args.starts_with("--from=sources "))
+        .map(|d| d.args.as_str())
+        .collect();
+    assert_eq!(
+        copied,
+        [
+            "--from=sources /vendor /vendor",
+            "--from=sources /vendor.toml /vendor.toml"
+        ],
+        "the builder stage must copy the vendored sources and their config"
+    );
+    let builds: Vec<&Directive> = builder
+        .iter()
+        .filter(|d| d.keyword == "RUN" && d.args.contains("cargo build"))
+        .collect();
+    assert_eq!(builds.len(), 1, "one cargo build: {builds:?}");
+    let words: Vec<&str> = builds[0].args.split_whitespace().collect();
+    for flag in ["--locked", "--offline"] {
+        assert!(
+            words.contains(&flag),
+            "the builder's cargo build must pass {flag}: {}",
+            builds[0].args
+        );
+    }
+    assert!(
+        words.windows(2).any(|w| w == ["--config", "/vendor.toml"]),
+        "the builder's cargo build must read the vendor config: {}",
+        builds[0].args
+    );
+
+    let all = directives(&doc(DOCKERFILE));
+    let runtime_from = all
+        .iter()
+        .rfind(|d| d.keyword == "FROM")
+        .expect("the Dockerfile has a FROM");
+    for (what, from) in [("builder", &builder_from), ("runtime", runtime_from)] {
+        assert!(
+            !from.args.contains("--platform"),
+            "the {what} stage must build for the target platform: `FROM {}`",
             from.args
         );
     }
