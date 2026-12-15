@@ -22,6 +22,7 @@ built executables. The evidence keeps those runs in `repeatResults`, apart from 
 import argparse
 import collections
 import concurrent.futures
+import functools
 import importlib.util
 import io
 import json
@@ -30,6 +31,7 @@ import re
 from pathlib import Path, PureWindowsPath
 import subprocess
 import shutil
+import signal
 import sys
 import tarfile
 import tempfile
@@ -39,6 +41,11 @@ PLAN_NAME = 'shard-plan.json'
 INVENTORY_FIELDS = ('key', 'package', 'kind', 'name', 'executable', 'tests', 'ignored')
 TRIPWIRE_TOOLS = ('cargo', 'rustc', 'rustup')
 TRIPWIRE_EXIT = 97
+# MAN-600: the longest one test executable (or one repeat run) may take before it and every
+# process it started are killed, so a hung test fails by name instead of using up the job.
+# The heaviest executable's Ubuntu baseline is 425 s (ci-test-weights.json, manta_engine);
+# the job itself keeps `timeout-minutes: 90`, which MAN-523's ten socket-test repeats need.
+EXECUTABLE_TIMEOUT_SECONDS = 30 * 60
 
 
 def parse_artifacts(raw):
@@ -272,34 +279,117 @@ def run_env(item, tripwire):
     return env
 
 
-def run_item(item, cwd, env):
+def kill_tree(proc):
+    """Kill `proc` and the processes it started (its session on POSIX, its tree on Windows)."""
+    if sys.platform == 'win32':
+        try:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            # Gone already; macOS answers EPERM for a group left with only zombies.
+            pass
+
+
+def timeout_message(key, limit):
+    return f'{key} ran longer than {limit} s and was killed'
+
+
+def still_running(text):
+    """Tests libtest reported as running for over 60 seconds and never reported a result for."""
+    slow = re.findall(r'^test (.+?) has been running for over 60 seconds\s*$', text, re.M)
+    done = set(re.findall(r'^test (.+?) \.\.\. (?:ok|FAILED|ignored)\b', text, re.M))
+    return [name for name in dict.fromkeys(slow) if name not in done]
+
+
+def run_item(item, cwd, env, limit=EXECUTABLE_TIMEOUT_SECONDS):
     command = [item['executable']]
     print(f"Running {item['key']} from {cwd}", flush=True)
     started = time.monotonic()
+    timed_out = False
     with tempfile.TemporaryDirectory(prefix='man551-', ignore_cleanup_errors=True) as tmp:
         path = Path(tmp)/'output.log'
         with path.open('wb') as log, path.open('rb') as reader:
-            proc = subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
-            while True:
-                chunk = reader.read()
-                if chunk:
-                    sys.stdout.flush()
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                if proc.poll() is not None:
+            # Its own session, so a timeout can kill everything it started (Windows ignores this).
+            proc = subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            try:
+                while True:
                     chunk = reader.read()
                     if chunk:
+                        sys.stdout.flush()
                         sys.stdout.buffer.write(chunk)
                         sys.stdout.buffer.flush()
-                    break
-                time.sleep(0.2)
-            result = dict(key=item['key'], command=command, cwd=str(cwd), seconds=time.monotonic()-started, exitCode=proc.returncode)
-            if proc.returncode:
+                    if proc.poll() is None and time.monotonic() - started > limit:
+                        kill_tree(proc)
+                        proc.wait()
+                        # An executable that exited cleanly just before the kill still passed.
+                        timed_out = proc.returncode != 0
+                    if proc.poll() is not None:
+                        chunk = reader.read()
+                        if chunk:
+                            sys.stdout.buffer.write(chunk)
+                            sys.stdout.buffer.flush()
+                        break
+                    time.sleep(0.2)
+            except BaseException:
+                if proc.poll() is None:
+                    kill_tree(proc)
+                    proc.wait()
+                raise
+            exit_code = (proc.returncode or 1) if timed_out else proc.returncode
+            result = dict(key=item['key'], command=command, cwd=str(cwd), seconds=time.monotonic()-started,
+                          exitCode=exit_code, timedOut=timed_out, timeoutSeconds=limit)
+            if exit_code:
+                text = path.read_text(encoding='utf-8', errors='replace')
+                if timed_out:
+                    message = timeout_message(item['key'], limit)
+                    print(f'::error title=Test executable timed out::{message}', flush=True)
+                    result['stillRunning'] = still_running(text)
+                    running = ', '.join(result['stillRunning']) or 'none reported'
+                    text += f'\n{message}; tests running over 60 s: {running}\n'
                 try:
-                    result.update(parse_libtest_failures(path.read_text(encoding='utf-8', errors='replace')))
+                    result.update(parse_libtest_failures(text))
                 except Exception as exc:
                     result['parseError'] = str(exc)
             return result
+
+
+def bounded_run(command, *, limit, **popen_kwargs):
+    """`subprocess.run` for repeat runs, killing the run and what it started after `limit` seconds.
+
+    Returns a `CompletedProcess` whose `returncode` is nonzero on a timeout and whose `stdout`
+    then ends with a line naming the limit.
+    """
+    proc = subprocess.Popen(command, start_new_session=True, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            stdout = stderr = None
+            proc.wait()
+        message = f'\n{timeout_message(command[0], limit)}\n'
+        binary = not (popen_kwargs.get('text') or popen_kwargs.get('encoding') or popen_kwargs.get('universal_newlines'))
+        stdout = (stdout or (b'' if binary else '')) + (message.encode() if binary else message)
+        print(f'::error title=Test executable timed out::{timeout_message(" ".join(map(str, command)), limit)}',
+              flush=True)
+        return subprocess.CompletedProcess(command, proc.returncode or 1, stdout, stderr)
+    except BaseException:
+        kill_tree(proc)
+        proc.wait()
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def bounded_excerpt(lines, limit=40, chars=4000):
@@ -447,7 +537,8 @@ def run_repeats(args, record, root, runs):
     for entry in repeat_plan['selected']:
         item, cwd, env = by_key[entry['key']]
         print(f"Repeating {entry['test']} ({entry['reason']})", flush=True)
-        record['repeatResults'].append(repeater.repeat(item, entry['test'], cwd, env))
+        record['repeatResults'].append(repeater.repeat(
+            item, entry['test'], cwd, env, runner=functools.partial(bounded_run, limit=EXECUTABLE_TIMEOUT_SECONDS)))
     repeater.audit_repeats(repeat_plan, record['repeatResults'])
     return 0
 

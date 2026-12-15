@@ -1,5 +1,6 @@
 """Whole-binary CI scheduling contracts (stdlib, including a real Cargo fixture)."""
 import importlib.util
+import functools
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -473,3 +475,87 @@ class LibtestFailureParseTests(unittest.TestCase):
             result = s.run_item({'key': 'fixture::test::pass', 'executable': sys.executable}, directory, os.environ)
             self.assertEqual(result['exitCode'], 0)
             self.assertNotIn('failedTests', result)
+
+
+def gone_or_zombie(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return state == '' or state.startswith('Z')
+
+
+@unittest.skipIf(sys.platform == 'win32', 'POSIX process groups; Windows kills the tree with taskkill')
+class ExecutableTimeoutTests(unittest.TestCase):
+    """MAN-600: a hung test executable fails by name after its limit instead of using up the job."""
+
+    def test_limit_is_thirty_minutes_inside_the_ninety_minute_job(self):
+        self.assertEqual(s.EXECUTABLE_TIMEOUT_SECONDS, 30 * 60)
+        workflow = (ROOT/'.github/workflows/ci-full.yml').read_text(encoding='utf-8')
+        self.assertIn('timeout-minutes: 90', workflow)
+
+    def test_a_hung_executable_and_its_children_are_killed_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pidfile = Path(directory)/'child.pid'
+            script = Path(directory)/'hung.sh'
+            script.write_text('#!/bin/sh\n'
+                              'echo "test slow::one has been running for over 60 seconds"\n'
+                              'echo "test fast::two ... ok"\n'
+                              f'sleep 120 &\necho $! > "{pidfile}"\nsleep 120\n')
+            script.chmod(0o755)
+            started = time.monotonic()
+            out = io.StringIO()
+            with mock.patch.object(sys, 'stdout', mock.Mock(wraps=out, buffer=io.BytesIO())):
+                result = s.run_item({'key': 'fixture::test::hung', 'executable': str(script)}, directory,
+                                    os.environ, limit=1)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertTrue(result['timedOut'])
+            self.assertEqual(result['timeoutSeconds'], 1)
+            self.assertNotEqual(result['exitCode'], 0)
+            self.assertEqual(result['stillRunning'], ['slow::one'])
+            self.assertIn('fixture::test::hung ran longer than 1 s and was killed', result['outputTail'])
+            self.assertIn('::error title=Test executable timed out::fixture::test::hung ran longer than 1 s '
+                          'and was killed', out.getvalue())
+            child = int(pidfile.read_text().strip())
+            deadline = time.monotonic() + 5
+            while not gone_or_zombie(child) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(gone_or_zombie(child), f'background child {child} survived the kill')
+
+    def test_an_executable_inside_its_limit_is_not_timed_out(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = s.run_item({'key': 'fixture::test::pass', 'executable': sys.executable}, directory,
+                                os.environ, limit=60)
+            self.assertEqual(result['exitCode'], 0)
+            self.assertFalse(result['timedOut'])
+            self.assertNotIn('stillRunning', result)
+
+    def test_bounded_run_kills_a_run_past_its_limit(self):
+        started = time.monotonic()
+        with mock.patch.object(sys, 'stdout', io.StringIO()):
+            proc = s.bounded_run(['sleep', '120'], limit=1, text=True, encoding='utf-8',
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('ran longer than 1 s and was killed', proc.stdout)
+
+    def test_bounded_run_passes_a_quick_run_through(self):
+        proc = s.bounded_run([sys.executable, '-c', 'print("hi")'], limit=60, text=True, encoding='utf-8',
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual((proc.returncode, proc.stdout), (0, 'hi\n'))
+
+    def test_a_timed_out_repeat_run_fails_the_repeat(self):
+        repeater = s.load_repeater()
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory)/'hung.sh'
+            script.write_text('#!/bin/sh\nsleep 120\n')
+            script.chmod(0o755)
+            item = {'key': 'fixture::test::hung', 'executable': str(script)}
+            started = time.monotonic()
+            with mock.patch.object(sys, 'stdout', io.StringIO()), mock.patch.object(repeater, 'REPEAT_COUNT', 1):
+                result = repeater.repeat(item, 'hung', directory, os.environ, count=1,
+                                         runner=functools.partial(s.bounded_run, limit=1))
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertFalse(result['ok'])
+        self.assertIn('ran longer than 1 s and was killed', result['runs'][0]['excerpt'])
