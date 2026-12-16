@@ -146,6 +146,7 @@ pub fn basis_label(b: Basis) -> &'static str {
         Basis::AfterDe => "afterDe",
         Basis::AfterCq => "afterCq",
         Basis::AfterTest => "afterTest",
+        Basis::BeforeTest => "beforeTest",
         Basis::BeaconPreamble => "beaconPreamble",
         Basis::BeforeUp => "beforeUp",
         Basis::AfterSignOff => "afterSignOff",

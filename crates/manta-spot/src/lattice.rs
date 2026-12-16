@@ -147,6 +147,8 @@ enum Cand {
 pub struct EvidenceLattice {
     window_samples: u64,
     time_gap_samples: u64,
+    /// MAN-609: `RepetitionCount::word_gap`.
+    word_gap: u64,
     episodes: BTreeMap<(u32, u64), Episode>,
     next_id: u64,
     counts: LatticeCounts,
@@ -157,10 +159,17 @@ impl EvidenceLattice {
         Self {
             window_samples: (WINDOW_SECONDS * fs) as u64,
             time_gap_samples: (MIN_MESSAGE_TIME_GAP_SECONDS * fs) as u64,
+            word_gap: crate::gate::MIN_MESSAGE_WORD_GAP,
             episodes: BTreeMap::new(),
             next_id: 0,
             counts: LatticeCounts::default(),
         }
+    }
+
+    /// MAN-609: count copies per `count`.
+    pub fn with_repetition_count(mut self, count: crate::gate::RepetitionCount) -> Self {
+        self.word_gap = count.word_gap();
+        self
     }
 
     /// Stores `copy` in its episode (D6, D7) and freezes its
@@ -253,6 +262,7 @@ impl EvidenceLattice {
             }
         };
         let time_gap_samples = self.time_gap_samples;
+        let word_gap = self.word_gap;
         let ep = self
             .episodes
             .get_mut(&(input, id))
@@ -268,6 +278,7 @@ impl EvidenceLattice {
             span.1,
             copy.track_id,
             time_gap_samples,
+            word_gap,
             &is_track_active,
         );
         ep.last_seen_by_track

@@ -563,12 +563,20 @@ mod tests {
     fn bare_test_between_two_different_calls_is_ambiguous() {
         // MAN-104: the run exchange "TU <mycall> TEST <caller>" puts the
         // NEXT caller's call right after TEST. Without the guard, K1ABC
-        // spotted as Cq end-to-end.
-        assert_eq!(parse_types("TU W5AU TEST K1ABC K1ABC"), vec![]);
-        // The same call either side is a CQ loop, not an exchange...
+        // spotted as Cq end-to-end. MAN-607: the runner's own
+        // "<mycall> TEST" is its CQ, so W5AU spots; K1ABC still does not.
+        assert_eq!(
+            parse_types("TU W5AU TEST K1ABC K1ABC"),
+            vec![("W5AU".to_string(), SpotType::Cq)]
+        );
+        // The same call either side is a CQ loop, not an exchange; both
+        // copies are the CQer's (MAN-607 reads the first as `<call> TEST`)...
         assert_eq!(
             parse_types("W5AU TEST W5AU"),
-            vec![("W5AU".to_string(), SpotType::Cq)]
+            vec![
+                ("W5AU".to_string(), SpotType::Cq),
+                ("W5AU".to_string(), SpotType::Cq)
+            ]
         );
         // ...and a preceding word grammar rejects (here "04") is no call at all.
         assert_eq!(
@@ -630,7 +638,6 @@ mod tests {
         // own "TEST DE") promotes nothing: the caller stays De.
         for text in [
             "TU TEST DE K1ABC",
-            "TU W5AU TEST DE K1ABC",
             "TU TEST TEST DE K1ABC",
             "TEST TU TEST DE K1ABC",
         ] {
@@ -640,6 +647,15 @@ mod tests {
                 "{text}"
             );
         }
+        // MAN-607: the runner's own "<mycall> TEST" is its CQ; the caller
+        // after it stays De.
+        assert_eq!(
+            parse_types("TU W5AU TEST DE K1ABC"),
+            vec![
+                ("W5AU".to_string(), SpotType::Cq),
+                ("K1ABC".to_string(), SpotType::De)
+            ]
+        );
         // MAN-201: every sending occurrence is reported, not only the first.
         assert_eq!(
             parse_types("TEST W5AU W5AU DE K1ABC"),
@@ -657,10 +673,18 @@ mod tests {
             ]
         );
         // A TEST the guard accepts still promotes, as does a bare CQ after
-        // a rejected TEST.
-        for text in ["W5AU TEST DE W5AU", "TU TEST CQ DE K1ABC"] {
-            let call = text.rsplit(' ').next().unwrap().to_string();
-            assert_eq!(parse_types(text), vec![(call, SpotType::Cq)], "{text}");
-        }
+        // a rejected TEST. MAN-607: the first W5AU of "W5AU TEST DE W5AU" is
+        // `<call> TEST`, a CQ too.
+        assert_eq!(
+            parse_types("W5AU TEST DE W5AU"),
+            vec![
+                ("W5AU".to_string(), SpotType::Cq),
+                ("W5AU".to_string(), SpotType::Cq)
+            ]
+        );
+        assert_eq!(
+            parse_types("TU TEST CQ DE K1ABC"),
+            vec![("K1ABC".to_string(), SpotType::Cq)]
+        );
     }
 }

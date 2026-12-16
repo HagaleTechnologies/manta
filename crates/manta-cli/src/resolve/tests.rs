@@ -6,6 +6,20 @@ use crate::test_support::*;
 use manta_decode::decoder::Engine;
 use manta_server::spot_message::geography_is_unresolved;
 
+/// MAN-607, MAN-609: both keys reach the pipeline config.
+#[test]
+fn resegment_and_repetition_count_reach_the_pipeline_config() {
+    let spot = config::SpotFile {
+        resegment: true,
+        repetition_count: manta_spot::RepetitionCount::EveryCopy,
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &spot);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert!(cfg.resegment);
+    assert_eq!(cfg.repetition_count, manta_spot::RepetitionCount::EveryCopy);
+}
+
 #[test]
 fn repetition_fusion_reaches_the_pipeline_config() {
     for on in [false, true] {

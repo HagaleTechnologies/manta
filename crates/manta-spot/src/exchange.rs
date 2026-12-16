@@ -125,6 +125,8 @@ pub enum Basis {
     AfterDe,
     AfterCq,
     AfterTest,
+    /// MAN-607 (experimental): `<call> TEST`, a running station's ID.
+    BeforeTest,
     BeaconPreamble,
     BeforeUp,
     AfterSignOff,
@@ -233,6 +235,34 @@ fn classify(word: &str) -> Tok {
         return Tok::Call;
     }
     Tok::Other
+}
+
+/// MAN-607: the coarse class of one word, for re-segmentation. `Keyword`
+/// covers every class the exchange grammar gives meaning to (turn ends,
+/// `CQ`, `DE`, reports, Q-codes, corrections and the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokClass {
+    /// A call-shaped word.
+    Call,
+    /// A word no rule classifies.
+    Other,
+    /// 1 to 4 of `[0-9TN]` with a digit.
+    Serial,
+    /// A lone `T`.
+    T,
+    /// Any other class.
+    Keyword,
+}
+
+/// MAN-607: `word`'s coarse class (see [`TokClass`]).
+pub fn tok_class(word: &str) -> TokClass {
+    match classify(word) {
+        Tok::Call => TokClass::Call,
+        Tok::Other => TokClass::Other,
+        Tok::Serial => TokClass::Serial,
+        Tok::T => TokClass::T,
+        _ => TokClass::Keyword,
+    }
 }
 
 /// MAN-490: whether `word` reads as a call-shaped word and no keyword,
@@ -545,6 +575,12 @@ pub(crate) fn interpret_with_damage(
             for i in a..=b {
                 push(i, Role::SelfId, Some(frame), basis, end);
             }
+        // 3b. MAN-607: `<call> TEST` (`TU K1ABC TEST`) is the
+        // running station identifying before its next CQ.
+        } else if fwd == Some(Tok::Test) {
+            for i in a..=b {
+                push(i, Role::SelfId, Some(Frame::Cq), Basis::BeforeTest, fwd_end);
+            }
         // 4. `TU TEST <call>`: the next caller, or a CQer.
         } else if back == Back::TestSignOff {
             for i in a..=b {
@@ -701,8 +737,10 @@ mod tests {
                 vec![r("W1AW", Addressee, None), r("K1ABC", SelfId, DE)],
             ),
             (
+                // MAN-607: the runner's `<call> TEST` is its CQ; the next
+                // caller after TEST stays uncertain (MAN-104).
                 "TU W5AU TEST K1ABC",
-                vec![r("W5AU", SelfId, None), r("K1ABC", Uncertain, None)],
+                vec![r("W5AU", SelfId, CQ), r("K1ABC", Uncertain, None)],
             ),
             (
                 "DE W1AX EEEEE W1AW K",
@@ -733,12 +771,12 @@ mod tests {
             ("TU TEST DE K1ABC", vec![r("K1ABC", SelfId, DE)]),
             (
                 "TU W5AU TEST DE K1ABC",
-                vec![r("W5AU", SelfId, None), r("K1ABC", SelfId, DE)],
+                vec![r("W5AU", SelfId, CQ), r("K1ABC", SelfId, DE)],
             ),
             ("TEST DE W5AU", vec![r("W5AU", SelfId, CQ)]),
             (
                 "W5AU TEST DE W5AU",
-                vec![r("W5AU", Uncertain, None), r("W5AU", SelfId, CQ)],
+                vec![r("W5AU", SelfId, CQ), r("W5AU", SelfId, CQ)],
             ),
             ("K1ABC ?", vec![r("K1ABC", Addressee, None)]),
             (

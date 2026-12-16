@@ -75,6 +75,7 @@ pub struct DetectorConfigToml {
     pub rtty_dwell_ms: Option<f64>,
     pub non_cw_filter: Option<bool>,
     pub digital_window_filter: Option<bool>,
+    pub neighbour_mask: Option<bool>,
     pub unkeyed_close_ms: Option<f64>,
     /// MAN-108 (SPEC §2.4): DORMANT window after `hang_ms`; 0 disables it.
     pub reacquire_ms: Option<f64>,
@@ -118,6 +119,7 @@ impl DetectorConfigToml {
             digital_window_filter: self
                 .digital_window_filter
                 .unwrap_or(d.digital_window_filter),
+            neighbour_mask: self.neighbour_mask.unwrap_or(d.neighbour_mask),
             unkeyed_close_hops: unkeyed_close(self.unkeyed_close_ms, d.unkeyed_close_hops)?,
             reacquire_hops: hops("reacquire_ms", self.reacquire_ms, d.reacquire_hops, false)?,
             // MAN-273: source-derived (`IqSource::analytic_guard_hz`), not

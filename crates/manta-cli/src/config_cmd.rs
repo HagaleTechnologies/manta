@@ -654,6 +654,16 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.repetition_fusion { "on" } else { "off" },
     ));
 
+    // MAN-607, MAN-609: shown only when set, so existing summaries hold.
+    if let Some(line) = lines.last_mut() {
+        if spot.resegment {
+            line.push_str(" resegment=on");
+        }
+        if spot.repetition_count == manta_spot::RepetitionCount::EveryCopy {
+            line.push_str(" repetition_count=every_copy");
+        }
+    }
+
     if let Some(path) = &spot.calls_heard_path {
         if let Some(line) = lines.last_mut() {
             line.push_str(&format!(" calls_heard_path={}", path.display()));

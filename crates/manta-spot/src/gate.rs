@@ -27,6 +27,28 @@ pub(crate) const WINDOW_SECONDS: f64 = 90.0;
 /// must independently support the candidate", so 3 is what ships.
 pub const MIN_MESSAGE_WORD_GAP: u64 = 3;
 
+/// MAN-609: how separate copies are counted (`[spot] repetition_count`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepetitionCount {
+    /// Copies must be a full message apart (`MIN_MESSAGE_WORD_GAP`): a
+    /// doubled call in one message counts once.
+    #[default]
+    Strict,
+    /// Every separate copy counts, including a doubled call in one
+    /// message, as CW Skimmer counts.
+    EveryCopy,
+}
+
+impl RepetitionCount {
+    /// The word gap two copies need to count as separate.
+    pub fn word_gap(self) -> u64 {
+        match self {
+            Self::Strict => MIN_MESSAGE_WORD_GAP,
+            Self::EveryCopy => 1,
+        }
+    }
+}
+
 /// Width, in seconds of `sample_ts` (never real wall clock), beyond which
 /// two occurrences of the same text cannot plausibly belong to one
 /// transmission, regardless of their word_seq gap (MAN-100 remediation
@@ -104,6 +126,7 @@ pub const MIN_MESSAGE_TIME_GAP_SECONDS: f64 = 60.0;
 pub(crate) fn message_distinct_indices(
     occurrences: &[(u64, u64, u32)],
     time_gap_samples: u64,
+    word_gap: u64,
     is_track_active: &impl Fn(u32) -> bool,
 ) -> Vec<usize> {
     let mut counted = Vec::new();
@@ -116,7 +139,7 @@ pub(crate) fn message_distinct_indices(
                 if tid != prev_tid {
                     !is_track_active(prev_tid) || gap >= time_gap_samples
                 } else {
-                    seq >= prev_seq + MIN_MESSAGE_WORD_GAP || gap >= time_gap_samples
+                    seq >= prev_seq + word_gap || gap >= time_gap_samples
                 }
             }
         };
@@ -190,6 +213,7 @@ pub(crate) fn message_distinct_indices(
 ///    message-distinct occurrence overall, same/cross-track rule based on
 ///    its track_id -- a legitimate new real-time comparison, unaffected
 ///    by round 6's constraint since it's evaluated fresh, once, right now.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_new_occurrence(
     accepted: &[(u64, u64, u32, bool, u64)],
     own_last_seen: Option<(u64, u64, u64)>,
@@ -197,6 +221,7 @@ pub(crate) fn classify_new_occurrence(
     ts: u64,
     tid: u32,
     time_gap_samples: u64,
+    word_gap: u64,
     is_track_active: &impl Fn(u32) -> bool,
 ) -> (bool, u64) {
     // MAN-201: this track's newest touch, once it is a full message behind
@@ -212,7 +237,7 @@ pub(crate) fn classify_new_occurrence(
         .map(|&(t_ts, t_seq, ..)| (t_ts, t_seq))
         .or(own_last_seen.map(|(t_ts, t_seq, _)| (t_ts, t_seq)));
     let past_own_touch = |prev_ts: u64| {
-        own_last.is_some_and(|(t_ts, t_seq)| prev_ts <= t_ts && seq >= t_seq + MIN_MESSAGE_WORD_GAP)
+        own_last.is_some_and(|(t_ts, t_seq)| prev_ts <= t_ts && seq >= t_seq + word_gap)
     };
     let own_anchor = accepted
         .iter()
@@ -220,19 +245,19 @@ pub(crate) fn classify_new_occurrence(
         .find(|&&(_, _, t, counted, _)| t == tid && counted);
     if let Some(&(a_ts, a_seq, _, _, _)) = own_anchor {
         let gap = ts.saturating_sub(a_ts);
-        if seq < a_seq + MIN_MESSAGE_WORD_GAP && gap < time_gap_samples {
+        if seq < a_seq + word_gap && gap < time_gap_samples {
             return (false, a_ts);
         }
     } else if let Some(&(l_ts, l_seq, _, _, l_anchor)) =
         accepted.iter().rev().find(|&&(_, _, t, ..)| t == tid)
     {
         let gap = ts.saturating_sub(l_ts);
-        if seq < l_seq + MIN_MESSAGE_WORD_GAP && gap < time_gap_samples {
+        if seq < l_seq + word_gap && gap < time_gap_samples {
             return (false, l_anchor);
         }
     } else if let Some((l_ts, l_seq, l_anchor)) = own_last_seen {
         let gap = ts.saturating_sub(l_ts);
-        if seq < l_seq + MIN_MESSAGE_WORD_GAP && gap < time_gap_samples {
+        if seq < l_seq + word_gap && gap < time_gap_samples {
             return (false, l_anchor);
         }
     }
@@ -245,7 +270,7 @@ pub(crate) fn classify_new_occurrence(
             let distinct = if tid != prev_tid {
                 !is_track_active(prev_tid) || gap >= time_gap_samples || past_own_touch(prev_ts)
             } else {
-                seq >= prev_seq + MIN_MESSAGE_WORD_GAP || gap >= time_gap_samples
+                seq >= prev_seq + word_gap || gap >= time_gap_samples
             };
             if distinct {
                 (true, ts)
@@ -500,6 +525,8 @@ pub struct RepetitionGate {
     min_occurrence_gap_samples: u64,
     /// MAN-100 remediation C2: `MIN_MESSAGE_TIME_GAP_SECONDS` in samples.
     time_gap_samples: u64,
+    /// MAN-609: `RepetitionCount::word_gap`.
+    word_gap: u64,
     /// Keyed by a frequency bucket (not `track_id`, MAN-166): a real
     /// signal's `track_id` changes every time its track closes and
     /// reopens (e.g. `CloseReason::HangExpired`'s 5s silence timer), so
@@ -571,11 +598,18 @@ impl RepetitionGate {
             window_samples: (WINDOW_SECONDS * fs) as u64,
             min_occurrence_gap_samples: (MIN_OCCURRENCE_GAP_SECONDS * fs) as u64,
             time_gap_samples: (MIN_MESSAGE_TIME_GAP_SECONDS * fs) as u64,
+            word_gap: MIN_MESSAGE_WORD_GAP,
             seen: BTreeMap::new(),
             records_total: 0,
             repetitions: RepetitionCounts::default(),
             lost_moves: 0,
         }
+    }
+
+    /// MAN-609: count copies per `count`.
+    pub fn with_repetition_count(mut self, count: RepetitionCount) -> Self {
+        self.word_gap = count.word_gap();
+        self
     }
 
     /// Records one decode of `callsign` by `track_id` at `freq_hz` at
@@ -985,6 +1019,7 @@ impl RepetitionGate {
             sample_ts,
             track_id,
             self.time_gap_samples,
+            self.word_gap,
             &is_track_active,
         );
         // Codex review, PR #152, round 13: never regress a track's own
@@ -1185,7 +1220,7 @@ impl RepetitionGate {
         // touches are one message does not depend on arrival order.
         let shares_a_message = |o: &(u64, u64, u32, bool, u64)| {
             if o.2 == track_id {
-                found.1.abs_diff(o.1) < MIN_MESSAGE_WORD_GAP
+                found.1.abs_diff(o.1) < self.word_gap
                     && found.0.abs_diff(o.0) < self.time_gap_samples
             } else {
                 is_track_active(o.2) && found.0.abs_diff(o.0) < self.time_gap_samples

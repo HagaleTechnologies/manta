@@ -461,6 +461,16 @@ station_callsign = "N0CALL"
 # gates pass. Changes need a restart.
 #repetition_fusion = false
 
+# Repair word spacing around callsigns: split fused words (CQCQDEWB5NHH,
+# IO0AIO0ATEST) and join split calls (NZ 0 T) that MASTER.SCP knows. Off by
+# default. Changes need a restart.
+#resegment = false
+
+# How separate copies count toward the repetition requirement: "strict"
+# (copies a full message apart) or "every_copy" (every copy, as CW Skimmer
+# counts; more spots, slightly lower precision). Changes need a restart.
+#repetition_count = "strict"
+
 # Callsign-pattern list used in place of the copy built into manta (derived
 # from MASTER.SCP). One pattern per line, a leading + marks a common one, `#`
 # starts a comment: "+K5@@@". Relative to this file's directory. Unset: the
@@ -486,6 +496,11 @@ station_callsign = "N0CALL"
 # Skip the common HF FT8, FT4, WSPR and JS8 windows when starting CW tracks.
 # Set false to include these windows. Restart required.
 #digital_window_filter = true
+
+# Cap a weak track's decoder input while a neighbour at least 15 dB stronger
+# within about 190 Hz keys, so its keying splatter is not read as marks.
+# Adds 16 ms of decoder latency. Restart required.
+#neighbour_mask = false
 
 #on_snr_db = 11.5                    # dB over floor both disjoint power windows must average (0 to 100)
 #integrator_hops = [38, 38]          # window lengths in hops; two full disjoint windows per length
