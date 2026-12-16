@@ -2724,6 +2724,17 @@ impl Validator {
         // List case: no framing words at all), unless a power-step
         // candidate already names that word. An `addressee` or
         // `relayed_mention` occurrence is never a candidate.
+        // `[spot] signoff_self_id_copies`: each word's turn start (the
+        // first word after the previous turn-ending word), so every
+        // sign-off in one transmission shares a span start and counts once.
+        let mut turn_start = Vec::with_capacity(track.words.len());
+        let mut start = 0usize;
+        for (i, w) in track.words.iter().enumerate() {
+            turn_start.push(start);
+            if w.ends_turn {
+                start = i + 1;
+            }
+        }
         for (index, entry) in roles.iter().enumerate() {
             let Some((role, frame, involved)) = *entry else {
                 continue;
@@ -2737,7 +2748,11 @@ impl Validator {
             if role == Role::SelfId && frame == Some(Frame::SignOff) {
                 if let Some(memory) = self.signoff.as_mut() {
                     let freq_hz = track.freq_hz * self.freq_calibration;
-                    let span = (word.start_ts.min(word.end_ts), word.end_ts);
+                    // From its turn's start to this word's end: repeats
+                    // of the call in one turn overlap (Codex review, PR
+                    // #675).
+                    let first = &track.words[turn_start[index]];
+                    let span = (first.start_ts.min(word.end_ts), word.end_ts);
                     memory.record(&word.text, freq_hz, track_id, span);
                     signoff_cq = memory.turns(&word.text, freq_hz, word.end_ts)
                         >= self.signoff_copies as usize;
@@ -7979,6 +7994,15 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
         assert!(runner(&mut v, 2, 14_030_020.0, 0).is_empty());
         assert!(runner(&mut v, 3, 14_030_000.0, 100).is_empty());
+    }
+
+    #[test]
+    fn a_call_repeated_in_one_sign_off_counts_once() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        let words = ["5NN", "TU", "QQ9ZZZ", "QQ9ZZZ", "QQ9ZZZ", "EE"];
+        assert!(sign_off(&mut v, 1, 14_030_000.0, 0, &words).is_empty());
+        let words = ["5NN", "TU", "QQ9ZZZ", "QQ9ZZZ", "EE"];
+        assert!(sign_off(&mut v, 1, 14_030_000.0, 100, &words).is_empty());
     }
 
     #[test]
