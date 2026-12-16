@@ -27,6 +27,20 @@ pub(crate) const WINDOW_SECONDS: f64 = 90.0;
 /// must independently support the candidate", so 3 is what ships.
 pub const MIN_MESSAGE_WORD_GAP: u64 = 3;
 
+/// MAN-609 (experimental): the word gap in force. `MIN_MESSAGE_WORD_GAP`,
+/// or 1 with `MANTA_EXPERIMENT_SKIMMER_COUNT=1`, which counts every separate
+/// copy -- including a doubled call in one message -- as CW Skimmer does.
+pub(crate) fn min_message_word_gap() -> u64 {
+    static GAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        if std::env::var("MANTA_EXPERIMENT_SKIMMER_COUNT").is_ok_and(|v| v == "1") {
+            1
+        } else {
+            MIN_MESSAGE_WORD_GAP
+        }
+    })
+}
+
 /// Width, in seconds of `sample_ts` (never real wall clock), beyond which
 /// two occurrences of the same text cannot plausibly belong to one
 /// transmission, regardless of their word_seq gap (MAN-100 remediation
@@ -116,7 +130,7 @@ pub(crate) fn message_distinct_indices(
                 if tid != prev_tid {
                     !is_track_active(prev_tid) || gap >= time_gap_samples
                 } else {
-                    seq >= prev_seq + MIN_MESSAGE_WORD_GAP || gap >= time_gap_samples
+                    seq >= prev_seq + min_message_word_gap() || gap >= time_gap_samples
                 }
             }
         };
@@ -212,7 +226,8 @@ pub(crate) fn classify_new_occurrence(
         .map(|&(t_ts, t_seq, ..)| (t_ts, t_seq))
         .or(own_last_seen.map(|(t_ts, t_seq, _)| (t_ts, t_seq)));
     let past_own_touch = |prev_ts: u64| {
-        own_last.is_some_and(|(t_ts, t_seq)| prev_ts <= t_ts && seq >= t_seq + MIN_MESSAGE_WORD_GAP)
+        own_last
+            .is_some_and(|(t_ts, t_seq)| prev_ts <= t_ts && seq >= t_seq + min_message_word_gap())
     };
     let own_anchor = accepted
         .iter()
@@ -220,19 +235,19 @@ pub(crate) fn classify_new_occurrence(
         .find(|&&(_, _, t, counted, _)| t == tid && counted);
     if let Some(&(a_ts, a_seq, _, _, _)) = own_anchor {
         let gap = ts.saturating_sub(a_ts);
-        if seq < a_seq + MIN_MESSAGE_WORD_GAP && gap < time_gap_samples {
+        if seq < a_seq + min_message_word_gap() && gap < time_gap_samples {
             return (false, a_ts);
         }
     } else if let Some(&(l_ts, l_seq, _, _, l_anchor)) =
         accepted.iter().rev().find(|&&(_, _, t, ..)| t == tid)
     {
         let gap = ts.saturating_sub(l_ts);
-        if seq < l_seq + MIN_MESSAGE_WORD_GAP && gap < time_gap_samples {
+        if seq < l_seq + min_message_word_gap() && gap < time_gap_samples {
             return (false, l_anchor);
         }
     } else if let Some((l_ts, l_seq, l_anchor)) = own_last_seen {
         let gap = ts.saturating_sub(l_ts);
-        if seq < l_seq + MIN_MESSAGE_WORD_GAP && gap < time_gap_samples {
+        if seq < l_seq + min_message_word_gap() && gap < time_gap_samples {
             return (false, l_anchor);
         }
     }
@@ -245,7 +260,7 @@ pub(crate) fn classify_new_occurrence(
             let distinct = if tid != prev_tid {
                 !is_track_active(prev_tid) || gap >= time_gap_samples || past_own_touch(prev_ts)
             } else {
-                seq >= prev_seq + MIN_MESSAGE_WORD_GAP || gap >= time_gap_samples
+                seq >= prev_seq + min_message_word_gap() || gap >= time_gap_samples
             };
             if distinct {
                 (true, ts)
@@ -1185,7 +1200,7 @@ impl RepetitionGate {
         // touches are one message does not depend on arrival order.
         let shares_a_message = |o: &(u64, u64, u32, bool, u64)| {
             if o.2 == track_id {
-                found.1.abs_diff(o.1) < MIN_MESSAGE_WORD_GAP
+                found.1.abs_diff(o.1) < min_message_word_gap()
                     && found.0.abs_diff(o.0) < self.time_gap_samples
             } else {
                 is_track_active(o.2) && found.0.abs_diff(o.0) < self.time_gap_samples
