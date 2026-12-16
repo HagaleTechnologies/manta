@@ -20,6 +20,22 @@ fn resegment_and_repetition_count_reach_the_pipeline_config() {
     assert_eq!(cfg.repetition_count, manta_spot::RepetitionCount::EveryCopy);
 }
 
+/// Station memory and bust suppression reach the pipeline config.
+#[test]
+fn station_memory_and_bust_suppression_reach_the_pipeline_config() {
+    let spot = config::SpotFile {
+        station_memory_s: 600,
+        station_memory_unlisted_copies: 3,
+        bust_suppression: true,
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &spot);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert_eq!(cfg.station_memory_s, 600);
+    assert_eq!(cfg.station_memory_unlisted_copies, 3);
+    assert!(cfg.bust_suppression);
+}
+
 #[test]
 fn repetition_fusion_reaches_the_pipeline_config() {
     for on in [false, true] {

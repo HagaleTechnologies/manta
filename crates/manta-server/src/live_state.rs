@@ -649,6 +649,7 @@ mod tests {
                 "withheld",
                 "lookupNotFound",
             ),
+            (Verdict::Withheld, Reason::Bust, "withheld", "bust"),
         ];
         for (verdict, reason, decision_s, reason_s) in cases {
             let line = serde_json::to_string(&CandidateDecisionRecord::new(

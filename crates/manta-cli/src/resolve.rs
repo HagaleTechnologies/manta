@@ -175,6 +175,12 @@ pub(crate) struct SpotResolved {
     pub(crate) resegment: bool,
     /// MAN-609: `[spot] repetition_count`.
     pub(crate) repetition_count: manta_spot::RepetitionCount,
+    /// `[spot] station_memory_s`.
+    pub(crate) station_memory_s: u32,
+    /// `[spot] station_memory_unlisted_copies`.
+    pub(crate) station_memory_unlisted_copies: u32,
+    /// `[spot] bust_suppression`.
+    pub(crate) bust_suppression: bool,
 }
 
 /// MAN-316: `--cty-sha256`/`--scp-sha256`, the only list flags beyond
@@ -245,6 +251,9 @@ pub(crate) fn resolve_spot_pinned(
         repetition_fusion: spot.repetition_fusion,
         resegment: spot.resegment,
         repetition_count: spot.repetition_count,
+        station_memory_s: spot.station_memory_s,
+        station_memory_unlisted_copies: spot.station_memory_unlisted_copies,
+        bust_suppression: spot.bust_suppression,
     }
 }
 

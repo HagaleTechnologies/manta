@@ -16,6 +16,7 @@ pub mod gate;
 pub mod grammar;
 pub mod lattice;
 pub mod lookup;
+pub mod memory;
 pub mod message;
 pub mod notch;
 pub mod observation;

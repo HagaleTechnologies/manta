@@ -2440,6 +2440,12 @@ repetition_fusion = false
 resegment = false
 # MAN-609: "strict" (copies a full message apart) or "every_copy".
 repetition_count = "strict"
+# Cross-track self-ID memory in seconds; 0 = off. Unlisted calls need
+# station_memory_unlisted_copies distinct tracks (0 = MASTER.SCP calls only).
+station_memory_s = 0
+station_memory_unlisted_copies = 0
+# Withhold one-edit busts of a call spotted within 100 Hz / 300 s (opt-in).
+bust_suppression = false
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.
