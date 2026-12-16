@@ -154,8 +154,9 @@ pub fn split_fused(word: &str, ok_call: impl Fn(&str) -> bool) -> Option<Vec<Ran
 }
 
 /// Words a fused contest or QSO exchange is made of (`decompose`).
-const KEYWORDS: [&str; 11] = [
-    "CQ", "DE", "TU", "TEST", "QRZ", "5NN", "TNX", "UP", "K", "R", "73",
+const KEYWORDS: [&str; 15] = [
+    "CQ", "DE", "TU", "TEST", "CONTEST", "WPX", "WW", "DX", "QRZ", "5NN", "TNX", "UP", "K", "R",
+    "73",
 ];
 
 /// Keywords that are also the start of a call when a digit follows them
@@ -280,6 +281,13 @@ pub fn decompose(
                 if (i == 0 && j == n) || !ok_call(text) {
                     continue;
                 }
+                // No call starts with `CQ`, `DE` or `TU` and then a letter.
+                if DIGIT_PREFIXED.iter().any(|p| {
+                    text.starts_with(p)
+                        && text.as_bytes().get(2).is_some_and(|b| !b.is_ascii_digit())
+                }) {
+                    continue;
+                }
                 if last_kind == Some(Kind::Call) {
                     let prev = last_text.unwrap_or("");
                     if prev != text && !(known(prev) && known(text)) {
@@ -310,10 +318,20 @@ pub fn decompose(
     }
     pieces.reverse();
     kinds.reverse();
-    if !kinds.contains(&Kind::Call) {
+    // Keywords alone (`CQTEST`) are a decomposition too; otherwise it needs
+    // a call.
+    let calls: Vec<&str> = pieces
+        .iter()
+        .zip(&kinds)
+        .filter(|(_, k)| **k == Kind::Call)
+        .map(|(r, _)| &word[r.clone()])
+        .collect();
+    if calls.is_empty() && kinds.iter().any(|k| *k != Kind::Key) {
         return None;
     }
-    if ok_call(word) {
+    // One call sent twice (`OT2AOT2A`) is its own evidence.
+    let doubled = calls.len() >= 2 && calls.iter().all(|c| *c == calls[0]);
+    if ok_call(word) && !doubled {
         let strong = pieces
             .iter()
             .zip(&kinds)
@@ -425,6 +443,12 @@ mod tests {
         assert_eq!(dec("EI7MTEST"), Some(vec!["EI7M", "TEST"]));
         assert_eq!(dec("TUEI7M"), Some(vec!["TU", "EI7M"]));
         assert_eq!(dec("5NN14TUEF6T"), Some(vec!["5NN", "14", "TU", "EF6T"]));
+        assert_eq!(
+            dec("CQWWDXDEKL7NL"),
+            Some(vec!["CQ", "WW", "DX", "DE", "KL7NL"])
+        );
+        assert_eq!(dec("CQTEST"), Some(vec!["CQ", "TEST"]));
+        assert_eq!(dec("OT2AOT2A"), Some(vec!["OT2A", "OT2A"]));
     }
 
     #[test]
