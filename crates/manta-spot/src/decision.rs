@@ -63,6 +63,9 @@ pub enum Reason {
     LookupPending,
     /// The callsign lookup service does not list the call (MAN-318).
     LookupNotFound,
+    /// One edit from a different call spotted within 100 Hz in the previous
+    /// 300 s (`[spot] bust_suppression`).
+    Bust,
 }
 
 impl Reason {
@@ -88,11 +91,12 @@ impl Reason {
             Reason::NoEvidence => "noEvidence",
             Reason::LookupPending => "lookupPending",
             Reason::LookupNotFound => "lookupNotFound",
+            Reason::Bust => "bust",
         }
     }
 
     /// Every reason, in declaration order (MAN-207's counters index by it).
-    pub const ALL: [Reason; 16] = [
+    pub const ALL: [Reason; 17] = [
         Reason::Blocklist,
         Reason::Notch,
         Reason::Grammar,
@@ -109,6 +113,7 @@ impl Reason {
         Reason::NoEvidence,
         Reason::LookupPending,
         Reason::LookupNotFound,
+        Reason::Bust,
     ];
 
     /// The verdict a decision with this reason carries: `Deferred` while a
@@ -142,6 +147,7 @@ impl Reason {
             Reason::NoEvidence => 13,
             Reason::LookupPending => 14,
             Reason::LookupNotFound => 15,
+            Reason::Bust => 16,
         }
     }
 }
@@ -164,6 +170,9 @@ pub enum Confirmation {
     /// `[spot] repetition_fusion` combined damaged copies of one station's
     /// self-ID into the call (`lattice::EvidenceLattice`).
     Fused,
+    /// `[spot] station_memory_s` confirmed the call from its self-ID on
+    /// another track nearby.
+    StationMemory,
 }
 
 impl Confirmation {
@@ -172,6 +181,7 @@ impl Confirmation {
         match self {
             Self::ExactRepeat => "exactRepeat",
             Self::Fused => "fused",
+            Self::StationMemory => "stationMemory",
         }
     }
 }
@@ -297,6 +307,7 @@ mod tests {
             (Reason::NoEvidence, "noEvidence"),
             (Reason::LookupPending, "lookupPending"),
             (Reason::LookupNotFound, "lookupNotFound"),
+            (Reason::Bust, "bust"),
         ];
         for (r, label) in all {
             assert_eq!(r.label(), label);

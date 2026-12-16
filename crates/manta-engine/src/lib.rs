@@ -202,6 +202,18 @@ pub struct PipelineConfig {
     /// MAN-609: how separate copies are counted (`[spot]
     /// repetition_count`, default strict).
     pub repetition_count: manta_spot::RepetitionCount,
+    /// `[spot] station_memory_s`: confirm a self-ID from the same call's
+    /// self-ID on another track nearby within this many seconds; 0 (the
+    /// default) is off. See
+    /// docs/DECISIONS/2026-12-16-station-memory-and-bust-suppression.md.
+    pub station_memory_s: u32,
+    /// `[spot] station_memory_unlisted_copies`: distinct tracks an
+    /// unlisted call needs for station memory; 0 (the default) keeps it to
+    /// MASTER.SCP calls.
+    pub station_memory_unlisted_copies: u32,
+    /// `[spot] bust_suppression`: withhold one-edit busts of a call
+    /// spotted nearby (default off).
+    pub bust_suppression: bool,
 }
 
 impl PipelineConfig {
@@ -237,7 +249,10 @@ impl PipelineConfig {
                 .with_validation_level(self.validation_level)
                 .with_repetition_count(self.repetition_count)
                 .with_repetition_fusion(self.repetition_fusion)
-                .with_resegment(self.resegment);
+                .with_resegment(self.resegment)
+                .with_station_memory(self.station_memory_s)
+                .with_station_memory_unlisted_copies(self.station_memory_unlisted_copies)
+                .with_bust_suppression(self.bust_suppression);
         for call in &self.allowlist {
             validator.allowlist(call);
         }
@@ -266,6 +281,9 @@ impl Default for PipelineConfig {
             repetition_fusion: false,
             resegment: false,
             repetition_count: manta_spot::RepetitionCount::Strict,
+            station_memory_s: 0,
+            station_memory_unlisted_copies: 0,
+            bust_suppression: false,
         }
     }
 }

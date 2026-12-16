@@ -394,6 +394,14 @@ pub(crate) struct SpotFile {
     /// MAN-609: how separate copies are counted. Restart-only, default
     /// `strict`.
     pub repetition_count: manta_spot::RepetitionCount,
+    /// Station memory window in seconds; 0 (default) is off. Restart-only.
+    pub station_memory_s: u32,
+    /// Distinct tracks an unlisted call needs for station memory; 0
+    /// (default) keeps station memory to MASTER.SCP calls. Restart-only.
+    pub station_memory_unlisted_copies: u32,
+    /// Withhold one-edit busts of a call spotted nearby. Restart-only,
+    /// default off.
+    pub bust_suppression: bool,
 }
 
 impl SpotFile {
@@ -431,6 +439,9 @@ struct SpotToml {
     resegment: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_repetition_count")]
     repetition_count: manta_spot::RepetitionCount,
+    station_memory_s: Option<u32>,
+    station_memory_unlisted_copies: Option<u32>,
+    bust_suppression: Option<bool>,
 }
 
 fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(
@@ -1252,6 +1263,9 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         repetition_fusion: spot_toml.repetition_fusion.unwrap_or(false),
         resegment: spot_toml.resegment.unwrap_or(false),
         repetition_count: spot_toml.repetition_count,
+        station_memory_s: spot_toml.station_memory_s.unwrap_or(0),
+        station_memory_unlisted_copies: spot_toml.station_memory_unlisted_copies.unwrap_or(0),
+        bust_suppression: spot_toml.bust_suppression.unwrap_or(false),
     };
     let inputs = match doc.get("input") {
         Some(toml::Value::Array(entries)) if !entries.is_empty() => take_input_array(
@@ -2787,6 +2801,23 @@ mod tests {
                 .spot
                 .repetition_fusion
         );
+    }
+
+    /// Station memory and bust suppression default off and read their values.
+    #[test]
+    fn station_memory_and_bust_suppression_load() {
+        let d = load_file("[spot]\n").unwrap().spot;
+        assert_eq!(d.station_memory_s, 0);
+        assert_eq!(d.station_memory_unlisted_copies, 0);
+        assert!(!d.bust_suppression);
+        let s = load_file(
+            "[spot]\nstation_memory_s = 600\nstation_memory_unlisted_copies = 3\nbust_suppression = true\n",
+        )
+        .unwrap()
+        .spot;
+        assert_eq!(s.station_memory_s, 600);
+        assert_eq!(s.station_memory_unlisted_copies, 3);
+        assert!(s.bust_suppression);
     }
 
     /// MAN-607, MAN-609: both keys default off/strict and read their values.
