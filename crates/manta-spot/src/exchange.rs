@@ -235,6 +235,34 @@ fn classify(word: &str) -> Tok {
     Tok::Other
 }
 
+/// MAN-607: the coarse class of one word, for re-segmentation. `Keyword`
+/// covers every class the exchange grammar gives meaning to (turn ends,
+/// `CQ`, `DE`, reports, Q-codes, corrections and the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokClass {
+    /// A call-shaped word.
+    Call,
+    /// A word no rule classifies.
+    Other,
+    /// 1 to 4 of `[0-9TN]` with a digit.
+    Serial,
+    /// A lone `T`.
+    T,
+    /// Any other class.
+    Keyword,
+}
+
+/// MAN-607: `word`'s coarse class (see [`TokClass`]).
+pub fn tok_class(word: &str) -> TokClass {
+    match classify(word) {
+        Tok::Call => TokClass::Call,
+        Tok::Other => TokClass::Other,
+        Tok::Serial => TokClass::Serial,
+        Tok::T => TokClass::T,
+        _ => TokClass::Keyword,
+    }
+}
+
 /// MAN-490: whether `word` reads as a call-shaped word and no keyword,
 /// report, serial, Q-code or correction: the only kind of word whose
 /// embedded `AR`/`SK` glyph the `Validator` may keep as damage. A stripped

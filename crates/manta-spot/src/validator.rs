@@ -324,6 +324,102 @@ impl Word {
 /// 19-dit `0` plus its 3-dit letter gap, about 4.35 s; rounded out. A turn
 /// end bounds every frame lookup in `exchange` and settles the call before
 /// it.
+/// MAN-607: split a completed word with `resegment::split_fused`, giving
+/// each piece its characters' confidences and alternatives and a share of
+/// the word's sample span in proportion to its characters. The last piece
+/// keeps the word's turn end; damage only applies to an unsplit word.
+fn split_word(word: Word, ok_call: &impl Fn(&str) -> bool) -> Vec<Word> {
+    let Some(ranges) = crate::resegment::split_fused(&word.text, ok_call) else {
+        return vec![word];
+    };
+    let n = word.text.len().max(1) as u64;
+    let (s0, e0) = (word.start_ts, word.end_ts.max(word.start_ts));
+    let at = |c: usize| s0 + (e0 - s0) * c as u64 / n;
+    let last = ranges.len() - 1;
+    ranges
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| Word {
+            text: word.text[r.clone()].to_string(),
+            confidences: word
+                .confidences
+                .get(r.clone())
+                .map_or_else(Vec::new, <[f32]>::to_vec),
+            char_alternatives: word
+                .char_alternatives
+                .get(r.clone())
+                .map_or_else(Vec::new, <[_]>::to_vec),
+            alternatives: word
+                .alternatives
+                .get(r.clone())
+                .map_or_else(Vec::new, <[_]>::to_vec),
+            start_ts: at(r.start),
+            end_ts: if i == last { e0 } else { at(r.end) },
+            freq_lo_hz: word.freq_lo_hz,
+            freq_hi_hz: word.freq_hi_hz,
+            ends_turn: i == last && word.ends_turn,
+            ..Word::default()
+        })
+        .collect()
+}
+
+/// MAN-607: join the newest words of `track` when they spell one call
+/// (`resegment::join_len`). Only words in the newest word's turn that are
+/// uncorrected, undamaged and were never offered as a candidate may join;
+/// the joined word takes a fresh `seq`.
+fn join_tail(
+    track: &mut TrackState,
+    ok_call: &impl Fn(&str) -> bool,
+    known: &impl Fn(&str) -> bool,
+) {
+    let mut eligible = 0;
+    for (age, w) in track.words.iter().rev().enumerate() {
+        if eligible == crate::resegment::MAX_JOIN
+            || w.corrected
+            || w.damage_at.is_some()
+            || w.attempted
+            || w.last_spot_type.is_some()
+            || (age > 0 && w.ends_turn)
+        {
+            break;
+        }
+        eligible += 1;
+    }
+    if eligible < 2 {
+        return;
+    }
+    let n = track.words.len();
+    let texts: Vec<&str> = track
+        .words
+        .range(n - eligible..)
+        .map(|w| w.text.as_str())
+        .collect();
+    let Some(k) = crate::resegment::join_len(&texts, ok_call, known) else {
+        return;
+    };
+    let parts: Vec<Word> = track.words.drain(n - k..).collect();
+    let mut merged = Word {
+        start_ts: parts[0].start_ts,
+        end_ts: parts[k - 1].end_ts,
+        ends_turn: parts[k - 1].ends_turn,
+        episode: parts[0].episode,
+        decoded_wpm: parts[k - 1].decoded_wpm,
+        ..Word::default()
+    };
+    for p in parts {
+        merged.text.push_str(&p.text);
+        merged.confidences.extend(p.confidences);
+        merged.char_alternatives.extend(p.char_alternatives);
+        merged.alternatives.extend(p.alternatives);
+        for f in [p.freq_lo_hz, p.freq_hi_hz].into_iter().flatten() {
+            merged.note_freq(f);
+        }
+    }
+    merged.seq = track.next_word_seq;
+    track.next_word_seq += 1;
+    track.words.push_back(merged);
+}
+
 const TURN_SILENCE_SECONDS: f64 = 5.0;
 
 /// One candidate from `Validator::candidates`: the call, its spot type, the
@@ -666,6 +762,10 @@ pub struct Validator {
     /// MAN-200: the opt-in evidence lattice (`with_repetition_fusion`).
     /// `None`, the default, allocates nothing.
     lattice: Option<EvidenceLattice>,
+    /// MAN-607 (experimental): re-segment completed words that split or
+    /// fuse a callsign (`resegment`). Off by default; the environment
+    /// variable `MANTA_EXPERIMENT_RESEGMENT=1` turns it on for the bench.
+    resegment: bool,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -881,6 +981,7 @@ impl Validator {
             lookup: None,
             held: BTreeMap::new(),
             lattice: None,
+            resegment: std::env::var("MANTA_EXPERIMENT_RESEGMENT").is_ok_and(|v| v == "1"),
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -894,6 +995,12 @@ impl Validator {
     /// changes nothing and allocates nothing.
     pub fn with_repetition_fusion(mut self, on: bool) -> Self {
         self.lattice = on.then(|| EvidenceLattice::new(self.fs));
+        self
+    }
+
+    /// MAN-607 (experimental): turn callsign re-segmentation on or off.
+    pub fn with_resegment(mut self, on: bool) -> Self {
+        self.resegment = on;
         self
     }
 
@@ -1961,7 +2068,7 @@ impl Validator {
             } => {
                 self.advance_clock(*sample_ts);
                 let track = self.tracks.entry(*track_id).or_default();
-                let mut newly_completed: Option<(String, u64, u64, f32)> = None;
+                let mut newly_completed: Vec<(String, u64, u64, f32)> = Vec::new();
                 if !track.current.text.is_empty() {
                     let mut word = std::mem::take(&mut track.current);
                     // MAN-272: scan the word that just completed, so "most
@@ -1988,32 +2095,51 @@ impl Validator {
                             word.ends_turn = true;
                         }
                     }
-                    word.seq = track.next_word_seq;
+                    let resegment = self.resegment;
+                    let (cty, blocklist, scp) = (&self.cty, &self.blocklist, &self.scp);
+                    let ok_call = |c: &str| {
+                        grammar::is_plausible(c) && cty.is_allocated(c) && !blocklist.contains(c)
+                    };
+                    let known = |c: &str| scp.as_ref().is_some_and(|s| s.contains(c));
                     word.end_ts = *sample_ts;
-                    word.decoded_wpm = track.wpm;
-                    // MAN-207 D6: the previous word's `ends_turn` is final
-                    // once a later word is pushed.
-                    word.episode = track
-                        .words
-                        .back()
-                        .map_or(0, |prev| prev.episode + u32::from(prev.ends_turn));
-                    track.next_word_seq += 1;
-                    newly_completed = Some((
-                        word.text.clone(),
-                        word.seq,
-                        word.start_ts.min(*sample_ts),
-                        confidence::geo_mean(&word.confidences),
-                    ));
-                    track.words.push_back(word);
-                    if track.words.len() > WORD_WINDOW {
-                        track.words.pop_front();
+                    // MAN-607: a fused word becomes several, oldest first.
+                    let pieces = if resegment {
+                        split_word(word, &ok_call)
+                    } else {
+                        vec![word]
+                    };
+                    for mut piece in pieces {
+                        piece.seq = track.next_word_seq;
+                        piece.decoded_wpm = track.wpm;
+                        // MAN-207 D6: the previous word's `ends_turn` is final
+                        // once a later word is pushed.
+                        piece.episode = track
+                            .words
+                            .back()
+                            .map_or(0, |prev| prev.episode + u32::from(prev.ends_turn));
+                        track.next_word_seq += 1;
+                        track.words.push_back(piece);
+                        // MAN-607: a call split across words is joined.
+                        if resegment {
+                            join_tail(track, &ok_call, &known);
+                        }
+                        if track.words.len() > WORD_WINDOW {
+                            track.words.pop_front();
+                        }
+                        let back = track.words.back().expect("just pushed");
+                        newly_completed.push((
+                            back.text.clone(),
+                            back.seq,
+                            back.start_ts.min(back.end_ts),
+                            confidence::geo_mean(&back.confidences),
+                        ));
                     }
                 }
                 track.last_sample_ts = *sample_ts;
                 // MAN-100/MAN-531: only grammar/cty-plausible, unblocked
                 // words may supply variant support. A blocked reading
                 // must not veto an eligible call.
-                if let Some((text, seq, start_ts, geo)) = newly_completed {
+                for (text, seq, start_ts, geo) in newly_completed {
                     if grammar::is_plausible(&text)
                         && self.cty.is_allocated(&text)
                         && !self.blocklist.contains(&text)

@@ -22,6 +22,7 @@ pub mod observation;
 pub mod pattern;
 pub mod prior;
 pub mod reference;
+pub mod resegment;
 pub mod scp;
 pub mod support;
 pub mod validator;
