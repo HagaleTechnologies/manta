@@ -67,6 +67,28 @@ pub enum EmissionState {
     Tentative,
 }
 
+/// Admission level for a decoded call. Ordered from a first clean copy to
+/// the repetition and validation bar used by external spot networks.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SpotPolicy {
+    Permissive,
+    #[default]
+    Canonical,
+}
+
 /// The mode a spot was decoded in (MAN-322). Every spot the validator
 /// builds today is `Cw`; `Rtty` is set by the RTTY decode path the MAN-321
 /// follow-up adds. Outputs read it to pick the mode label and the speed
@@ -3814,13 +3836,14 @@ impl Validator {
                         return None;
                     }
                 }
-                let outcome = self.dedupe.assess(
+                let outcome = self.dedupe.assess_at(
                     &pb.candidate,
                     pb.freq_hz,
                     pb.snr_db,
                     SpotType::Beacon,
                     pb.sample_ts,
                     input,
+                    SpotPolicy::Canonical,
                 );
                 if outcome != DedupeOutcome::Emit {
                     self.count_cross_input_dedupe(outcome, input);
