@@ -15,7 +15,7 @@ use crate::gate::{
 use crate::grammar;
 use crate::lattice::{self, EvidenceLattice, LatticeCounts};
 use crate::lookup::{CallsignLookup, Existence, LookupStatus};
-use crate::memory::{BustLedger, StationMemory};
+use crate::memory::{BustLedger, SignOffMemory, StationMemory, SIGNOFF_WINDOW_SECONDS};
 use crate::message;
 use crate::notch::NotchList;
 use crate::observation::{
@@ -787,6 +787,12 @@ pub struct Validator {
     station_memory_unlisted_copies: u32,
     /// `[spot] bust_suppression`: recent spots, `None` when off.
     bust: Option<BustLedger>,
+    /// `[spot] signoff_self_id_copies`: recent `TU <call>` self-IDs, `None`
+    /// when off.
+    signoff: Option<SignOffMemory>,
+    /// `[spot] signoff_self_id_copies`: distinct sign-off transmissions a
+    /// call needs before it spots as a CQ.
+    signoff_copies: u32,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -1007,6 +1013,8 @@ impl Validator {
             station_memory: None,
             station_memory_unlisted_copies: 0,
             bust: None,
+            signoff: None,
+            signoff_copies: 0,
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -1056,6 +1064,24 @@ impl Validator {
     pub fn with_bust_suppression(mut self, on: bool) -> Self {
         self.bust = on.then(|| BustLedger::new(self.fs));
         self
+    }
+
+    /// `[spot] signoff_self_id_copies`: a call seen after a sign-off
+    /// (`TU <call>`) in at least `copies` distinct transmissions within
+    /// 100 Hz and [`SIGNOFF_WINDOW_SECONDS`] spots as a CQ, as a contest or
+    /// CWT runner signs every QSO. 0 (the default) turns it off.
+    pub fn with_signoff_self_id_copies(mut self, copies: u32) -> Self {
+        self.signoff_copies = copies;
+        self.signoff = (copies > 0).then(|| SignOffMemory::new(self.fs, SIGNOFF_WINDOW_SECONDS));
+        self
+    }
+
+    /// Whether `call`'s sign-offs near `freq_hz` reach the configured
+    /// number of transmissions by `end`. `false` when the rule is off.
+    fn signoff_confirms(&self, call: &str, freq_hz: f64, end: u64) -> bool {
+        self.signoff
+            .as_ref()
+            .is_some_and(|m| m.turns(call, freq_hz, end) >= self.signoff_copies as usize)
     }
 
     /// Records a CQ/DE self-ID in station memory and says whether the
@@ -2020,6 +2046,9 @@ impl Validator {
             if let Some(bust) = self.bust.as_mut() {
                 bust.sweep(self.now_ts);
             }
+            if let Some(signoff) = self.signoff.as_mut() {
+                signoff.sweep(self.now_ts);
+            }
             self.observations.sweep(self.now_ts);
             self.dedupe.sweep(self.dedupe_floor());
             // `merged_into` bounded the same way, on the same cadence, as
@@ -2695,13 +2724,43 @@ impl Validator {
         // List case: no framing words at all), unless a power-step
         // candidate already names that word. An `addressee` or
         // `relayed_mention` occurrence is never a candidate.
+        // `[spot] signoff_self_id_copies`: each word's turn start (the
+        // first word after the previous turn-ending word), so every
+        // sign-off in one transmission shares a span start and counts once.
+        let mut turn_start = Vec::with_capacity(track.words.len());
+        let mut start = 0usize;
+        for (i, w) in track.words.iter().enumerate() {
+            turn_start.push(start);
+            if w.ends_turn {
+                start = i + 1;
+            }
+        }
         for (index, entry) in roles.iter().enumerate() {
             let Some((role, frame, involved)) = *entry else {
                 continue;
             };
             let word = &track.words[index];
+            // `[spot] signoff_self_id_copies`: every settled `TU <call>`
+            // self-ID is remembered; one whose call has reached the
+            // configured number of sign-off transmissions by its own end
+            // is offered as a CQ.
+            let mut signoff_cq = false;
+            if role == Role::SelfId && frame == Some(Frame::SignOff) {
+                if let Some(memory) = self.signoff.as_mut() {
+                    let freq_hz = track.freq_hz * self.freq_calibration;
+                    // From its turn's start to this word's end: repeats
+                    // of the call in one turn overlap (Codex review, PR
+                    // #675).
+                    let first = &track.words[turn_start[index]];
+                    let span = (first.start_ts.min(word.end_ts), word.end_ts);
+                    memory.record(&word.text, freq_hz, track_id, span);
+                    signoff_cq = memory.turns(&word.text, freq_hz, word.end_ts)
+                        >= self.signoff_copies as usize;
+                }
+            }
             let spot_type = match (role, frame.and_then(Frame::spot_type)) {
                 (Role::SelfId, Some(ty)) => ty,
+                (Role::SelfId, None) if signoff_cq => SpotType::Cq,
                 (Role::SelfId | Role::Uncertain, _)
                     if self.allowlist.contains(&word.text)
                         && !power_step_seqs.contains(&word.seq) =>
@@ -3327,6 +3386,9 @@ impl Validator {
                 track_id,
                 (start_ts, sample_ts),
             );
+        let signoff_ok = !is_allowlisted
+            && spot_type == SpotType::Cq
+            && self.signoff_confirms(&candidate, freq_hz, sample_ts);
         let tier = self.patterns.tier(&candidate);
         let mut confidence = confidence::c_call(&char_confidences, reps);
         if let Some(scp) = &self.scp {
@@ -3334,7 +3396,7 @@ impl Validator {
         }
         let at = at.with_call_confidence(confidence);
         let repeated = reps >= self.level.required_reps(tier);
-        let emission_state = if repeated || memory_ok {
+        let emission_state = if repeated || memory_ok || signoff_ok {
             EmissionState::Confirmed
         } else {
             EmissionState::Tentative
@@ -3345,7 +3407,12 @@ impl Validator {
         // here for an ALLOWLISTED Beacon candidate -- non-allowlisted
         // ones never reach this function body at all (see the early
         // dispatch above).
-        if !is_allowlisted && spot_type != SpotType::Beacon && !repeated && !memory_ok {
+        if !is_allowlisted
+            && spot_type != SpotType::Beacon
+            && !repeated
+            && !memory_ok
+            && !signoff_ok
+        {
             // MAN-200 D10: a fused winner that is this candidate's own text
             // replaces its `Repetition` decision; any other winner is
             // decided after it.
@@ -3460,8 +3527,10 @@ impl Validator {
         };
         let how = if repeated || is_allowlisted || spot_type == SpotType::Beacon {
             Confirmation::ExactRepeat
-        } else {
+        } else if memory_ok {
             Confirmation::StationMemory
+        } else {
+            Confirmation::SignOff
         };
         self.admit(spot, reps, is_allowlisted, how, at)
     }
@@ -7867,6 +7936,90 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
                 .any(|d| d.confirmation == Some(Confirmation::StationMemory)),
             "{spots:?}"
         );
+    }
+
+    /// One `<words…> TU <call>` transmission on `track_id` at `freq_hz`,
+    /// starting `at_s` seconds in.
+    fn sign_off(
+        v: &mut Validator,
+        track_id: u32,
+        freq_hz: f64,
+        at_s: u64,
+        words: &[&str],
+    ) -> Vec<Spot> {
+        let ts = at_s * FS as u64;
+        memory_meta(v, track_id, freq_hz, ts);
+        run(&transmission_events(track_id, words, ts + 1), v)
+    }
+
+    /// The runner's sign-off at `t` seconds, as `5NN TU QQ9ZZZ` then an
+    /// unrelated next word, so the sign-off settles.
+    fn runner(v: &mut Validator, track_id: u32, freq_hz: f64, at_s: u64) -> Vec<Spot> {
+        sign_off(v, track_id, freq_hz, at_s, &["5NN", "TU", "QQ9ZZZ", "EE"])
+    }
+
+    #[test]
+    fn a_call_signing_off_in_three_transmissions_spots_as_a_cq() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_010.0, 100).is_empty());
+        let spots = runner(&mut v, 3, 14_030_000.0, 200);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "QQ9ZZZ");
+        assert_eq!(spots[0].spot_type, SpotType::Cq);
+        let log = v.take_decisions();
+        assert!(log.iter().any(
+            |d| d.verdict == Verdict::Spotted && d.confirmation == Some(Confirmation::SignOff)
+        ));
+    }
+
+    #[test]
+    fn two_sign_off_transmissions_do_not_meet_three() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_000.0, 100).is_empty());
+    }
+
+    #[test]
+    fn sign_offs_are_ignored_when_the_rule_is_off() {
+        let mut v = memory_validator(false);
+        for (track, at) in [(1, 0), (2, 100), (3, 200), (4, 300)] {
+            assert!(runner(&mut v, track, 14_030_000.0, at).is_empty());
+        }
+    }
+
+    #[test]
+    fn simultaneous_copies_of_one_sign_off_count_once() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_020.0, 0).is_empty());
+        assert!(runner(&mut v, 3, 14_030_000.0, 100).is_empty());
+    }
+
+    #[test]
+    fn a_call_repeated_in_one_sign_off_counts_once() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        let words = ["5NN", "TU", "QQ9ZZZ", "QQ9ZZZ", "QQ9ZZZ", "EE"];
+        assert!(sign_off(&mut v, 1, 14_030_000.0, 0, &words).is_empty());
+        let words = ["5NN", "TU", "QQ9ZZZ", "QQ9ZZZ", "EE"];
+        assert!(sign_off(&mut v, 1, 14_030_000.0, 100, &words).is_empty());
+    }
+
+    #[test]
+    fn sign_offs_more_than_100_hz_apart_do_not_combine() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_200.0, 100).is_empty());
+        assert!(runner(&mut v, 3, 14_030_400.0, 200).is_empty());
+    }
+
+    #[test]
+    fn sign_offs_to_different_callers_each_once_do_not_spot() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        for (track, at, call) in [(1, 0, "QQ9AAA"), (2, 100, "QQ9BBB"), (3, 200, "QQ9CCC")] {
+            let spots = sign_off(&mut v, track, 14_030_000.0, at, &["5NN", "TU", call, "EE"]);
+            assert!(spots.is_empty(), "{spots:?}");
+        }
     }
 
     #[test]

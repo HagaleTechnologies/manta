@@ -214,6 +214,11 @@ pub struct PipelineConfig {
     /// `[spot] bust_suppression`: withhold one-edit busts of a call
     /// spotted nearby (default off).
     pub bust_suppression: bool,
+    /// `[spot] signoff_self_id_copies`: distinct `TU <call>` sign-off
+    /// transmissions within 600 s and 100 Hz before a call spots as a CQ; 0
+    /// (the default) is off. See
+    /// docs/DECISIONS/2026-12-16-signoff-self-id-spots.md.
+    pub signoff_self_id_copies: u32,
 }
 
 impl PipelineConfig {
@@ -252,7 +257,8 @@ impl PipelineConfig {
                 .with_resegment(self.resegment)
                 .with_station_memory(self.station_memory_s)
                 .with_station_memory_unlisted_copies(self.station_memory_unlisted_copies)
-                .with_bust_suppression(self.bust_suppression);
+                .with_bust_suppression(self.bust_suppression)
+                .with_signoff_self_id_copies(self.signoff_self_id_copies);
         for call in &self.allowlist {
             validator.allowlist(call);
         }
@@ -284,6 +290,7 @@ impl Default for PipelineConfig {
             station_memory_s: 0,
             station_memory_unlisted_copies: 0,
             bust_suppression: false,
+            signoff_self_id_copies: 0,
         }
     }
 }

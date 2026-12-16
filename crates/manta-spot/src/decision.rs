@@ -173,6 +173,9 @@ pub enum Confirmation {
     /// `[spot] station_memory_s` confirmed the call from its self-ID on
     /// another track nearby.
     StationMemory,
+    /// `[spot] signoff_self_id_copies`: the call signed off (`TU <call>`) in
+    /// enough separate transmissions.
+    SignOff,
 }
 
 impl Confirmation {
@@ -182,6 +185,7 @@ impl Confirmation {
             Self::ExactRepeat => "exactRepeat",
             Self::Fused => "fused",
             Self::StationMemory => "stationMemory",
+            Self::SignOff => "signOff",
         }
     }
 }

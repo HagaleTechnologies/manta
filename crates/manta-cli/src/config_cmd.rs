@@ -674,6 +674,12 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.bust_suppression {
             line.push_str(" bust_suppression=on");
         }
+        if spot.signoff_self_id_copies > 0 {
+            line.push_str(&format!(
+                " signoff_self_id_copies={}",
+                spot.signoff_self_id_copies
+            ));
+        }
     }
 
     if let Some(path) = &spot.calls_heard_path {

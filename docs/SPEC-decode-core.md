@@ -2446,6 +2446,8 @@ station_memory_s = 0
 station_memory_unlisted_copies = 0
 # Withhold one-edit busts of a call spotted within 100 Hz / 300 s (opt-in).
 bust_suppression = false
+# Distinct TU <call> sign-off transmissions (600 s, 100 Hz) to spot as CQ; 0 = off.
+signoff_self_id_copies = 0
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.
