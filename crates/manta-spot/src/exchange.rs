@@ -214,10 +214,15 @@ fn classify(word: &str) -> Tok {
     if message::is_rst_word(w) {
         return Tok::Report;
     }
+    // A cut-number serial (`T` = 0, `N` = 9), unless it reads as a call:
+    // `N6NT`, `N5TT` and `N4NT` are made only of digits, `T` and `N`, and
+    // were never candidates while this test came first (2026-12-16 20 m:
+    // CWT runner N6NT, RBN's most-spotted call in the hour, never spotted).
     if (1..=4).contains(&w.len())
         && w.bytes()
             .all(|b| b.is_ascii_digit() || b == b'T' || b == b'N')
         && w.bytes().any(|b| b.is_ascii_digit())
+        && !grammar::is_plausible(w)
     {
         return Tok::Serial;
     }
@@ -823,6 +828,22 @@ mod tests {
             roles("CQ DX W1AW", true),
             vec![("W1AW".into(), SelfId, CQ, true)]
         );
+    }
+
+    #[test]
+    fn calls_made_only_of_digits_t_and_n_are_calls_not_serials() {
+        assert_eq!(classify("N6NT"), Tok::Call);
+        assert_eq!(classify("N5TT"), Tok::Call);
+        assert_eq!(roles3("QRL? TEST N6NT"), vec![r("N6NT", SelfId, CQ)]);
+        assert_eq!(
+            roles3("CQ N4NT N4NT K"),
+            vec![r("N4NT", SelfId, CQ), r("N4NT", SelfId, CQ)]
+        );
+        // Cut-number serials that are no call stay serials.
+        for w in ["5NN", "TT1", "1T9", "NT5", "599", "9", "T"] {
+            assert_ne!(classify(w), Tok::Call, "{w}");
+        }
+        assert_eq!(classify("TT1"), Tok::Serial);
     }
 
     #[test]
