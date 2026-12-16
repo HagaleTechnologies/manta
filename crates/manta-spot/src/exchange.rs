@@ -784,10 +784,7 @@ mod tests {
                 vec![r("W1AW", Addressee, None), r("K1ABC", SelfId, DE)],
             ),
             ("W1AW CQ", vec![r("W1AW", Uncertain, None)]),
-            (
-                "CQ POTA W1AW",
-                vec![r("POTA", SelfId, CQ), r("W1AW", Uncertain, None)],
-            ),
+            ("CQ POTA W1AW", vec![r("W1AW", SelfId, CQ)]),
             // MAN-48 glued forms: a framing word glued inside one decoded
             // word frames nothing.
             (
