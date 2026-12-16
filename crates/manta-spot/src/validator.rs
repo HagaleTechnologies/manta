@@ -766,6 +766,9 @@ pub struct Validator {
     /// fuse a callsign (`resegment`). Off by default; the environment
     /// variable `MANTA_EXPERIMENT_RESEGMENT=1` turns it on for the bench.
     resegment: bool,
+    /// MAN-607 (experimental, `MANTA_EXPERIMENT_RESEGMENT=2`): a join must
+    /// spell a call the reference list knows.
+    resegment_joins_need_scp: bool,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -981,7 +984,10 @@ impl Validator {
             lookup: None,
             held: BTreeMap::new(),
             lattice: None,
-            resegment: std::env::var("MANTA_EXPERIMENT_RESEGMENT").is_ok_and(|v| v == "1"),
+            resegment: std::env::var("MANTA_EXPERIMENT_RESEGMENT")
+                .is_ok_and(|v| v == "1" || v == "2"),
+            resegment_joins_need_scp: std::env::var("MANTA_EXPERIMENT_RESEGMENT")
+                .is_ok_and(|v| v == "2"),
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -2101,6 +2107,8 @@ impl Validator {
                         grammar::is_plausible(c) && cty.is_allocated(c) && !blocklist.contains(c)
                     };
                     let known = |c: &str| scp.as_ref().is_some_and(|s| s.contains(c));
+                    let joins_need_scp = self.resegment_joins_need_scp;
+                    let ok_join = |c: &str| ok_call(c) && (!joins_need_scp || known(c));
                     word.end_ts = *sample_ts;
                     // MAN-607: a fused word becomes several, oldest first.
                     let pieces = if resegment {
@@ -2121,7 +2129,7 @@ impl Validator {
                         track.words.push_back(piece);
                         // MAN-607: a call split across words is joined.
                         if resegment {
-                            join_tail(track, &ok_call, &known);
+                            join_tail(track, &ok_join, &known);
                         }
                         if track.words.len() > WORD_WINDOW {
                             track.words.pop_front();
