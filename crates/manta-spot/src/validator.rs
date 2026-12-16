@@ -328,8 +328,14 @@ impl Word {
 /// each piece its characters' confidences and alternatives and a share of
 /// the word's sample span in proportion to its characters. The last piece
 /// keeps the word's turn end; damage only applies to an unsplit word.
-fn split_word(word: Word, ok_call: &impl Fn(&str) -> bool) -> Vec<Word> {
-    let Some(ranges) = crate::resegment::split_fused(&word.text, ok_call) else {
+fn split_word(
+    word: Word,
+    ok_call: &impl Fn(&str) -> bool,
+    known: &impl Fn(&str) -> bool,
+) -> Vec<Word> {
+    let Some(ranges) = crate::resegment::split_fused(&word.text, ok_call)
+        .or_else(|| crate::resegment::decompose(&word.text, ok_call, known))
+    else {
         return vec![word];
     };
     let n = word.text.len().max(1) as u64;
@@ -2112,7 +2118,7 @@ impl Validator {
                     word.end_ts = *sample_ts;
                     // MAN-607: a fused word becomes several, oldest first.
                     let pieces = if resegment {
-                        split_word(word, &ok_call)
+                        split_word(word, &ok_call, &known)
                     } else {
                         vec![word]
                     };

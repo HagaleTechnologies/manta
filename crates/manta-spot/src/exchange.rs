@@ -125,6 +125,8 @@ pub enum Basis {
     AfterDe,
     AfterCq,
     AfterTest,
+    /// MAN-607 (experimental): `<call> TEST`, a running station's ID.
+    BeforeTest,
     BeaconPreamble,
     BeforeUp,
     AfterSignOff,
@@ -233,6 +235,13 @@ fn classify(word: &str) -> Tok {
         return Tok::Call;
     }
     Tok::Other
+}
+
+/// MAN-607 (experimental): whether rule 3b (`<call> TEST`) applies, from
+/// `MANTA_EXPERIMENT_TEST_FRAME=1`. Read once.
+fn test_frame_experiment() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MANTA_EXPERIMENT_TEST_FRAME").is_ok_and(|v| v == "1"))
 }
 
 /// MAN-607: the coarse class of one word, for re-segmentation. `Keyword`
@@ -572,6 +581,12 @@ pub(crate) fn interpret_with_damage(
             let end = if fwd == Some(Tok::Cq) { fwd_end } else { b + 1 };
             for i in a..=b {
                 push(i, Role::SelfId, Some(frame), basis, end);
+            }
+        // 3b. MAN-607 (experimental): `<call> TEST` (`TU K1ABC TEST`) is the
+        // running station identifying before its next CQ.
+        } else if fwd == Some(Tok::Test) && test_frame_experiment() {
+            for i in a..=b {
+                push(i, Role::SelfId, Some(Frame::Cq), Basis::BeforeTest, fwd_end);
             }
         // 4. `TU TEST <call>`: the next caller, or a CQer.
         } else if back == Back::TestSignOff {

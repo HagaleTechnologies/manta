@@ -153,6 +153,178 @@ pub fn split_fused(word: &str, ok_call: impl Fn(&str) -> bool) -> Option<Vec<Ran
     Some(pieces)
 }
 
+/// Words a fused contest or QSO exchange is made of (`decompose`).
+const KEYWORDS: [&str; 11] = [
+    "CQ", "DE", "TU", "TEST", "QRZ", "5NN", "TNX", "UP", "K", "R", "73",
+];
+
+/// Keywords that are also the start of a call when a digit follows them
+/// (`CQ7`, `DE1`, `TU2`): they split only before a letter or the end.
+const DIGIT_PREFIXED: [&str; 3] = ["CQ", "DE", "TU"];
+
+/// MAN-607: split a word that fuses a whole exchange (`IO0AIO0ATEST`,
+/// `TUEI7M`, `S59LS59LTEST`, `5NN14TUEF6T`) into keywords, accepted calls
+/// and, right after `5NN`, a 1-4 digit serial: the decomposition with the
+/// most calls `known` holds, then the fewest pieces. `None` when there is
+/// none, it has no call, or two different decompositions tie. Two
+/// different calls may sit side by side only when both are `known`; a word
+/// that is already an accepted call splits only into a call `known` holds
+/// and it does not.
+pub fn decompose(
+    word: &str,
+    ok_call: impl Fn(&str) -> bool,
+    known: impl Fn(&str) -> bool,
+) -> Option<Vec<Range<usize>>> {
+    let n = word.len();
+    if n < 5
+        || !word
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'/')
+    {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Kind {
+        Key,
+        Serial,
+        Call,
+    }
+    // A state is the last piece: (its start, its end, its kind). Whether a
+    // call may follow depends on that piece, so it is part of the state.
+    type State = (usize, usize, Kind);
+    #[derive(Clone)]
+    struct Cell {
+        cost: (i32, usize), // (-known calls, pieces)
+        ways: u32,
+        prev: Option<State>,
+    }
+    let mut cells: std::collections::HashMap<State, Cell> = std::collections::HashMap::new();
+    let mut frontier: Vec<Vec<State>> = vec![Vec::new(); n + 1];
+    let relax = |cells: &mut std::collections::HashMap<State, Cell>,
+                 frontier: &mut Vec<Vec<State>>,
+                 from: Option<&State>,
+                 to: State| {
+        let (base, ways) = match from {
+            None => ((0, 0), 1),
+            Some(f) => {
+                let c = &cells[f];
+                (c.cost, c.ways)
+            }
+        };
+        let k = i32::from(to.2 == Kind::Call && known(&word[to.0..to.1]));
+        let cost = (base.0 - k, base.1 + 1);
+        match cells.get_mut(&to) {
+            Some(c) if c.cost < cost => {}
+            Some(c) if c.cost == cost => c.ways += ways,
+            Some(c) => {
+                *c = Cell {
+                    cost,
+                    ways,
+                    prev: from.copied(),
+                }
+            }
+            None => {
+                cells.insert(
+                    to,
+                    Cell {
+                        cost,
+                        ways,
+                        prev: from.copied(),
+                    },
+                );
+                frontier[to.1].push(to);
+            }
+        }
+    };
+    for i in 0..n {
+        let froms: Vec<Option<State>> = if i == 0 {
+            vec![None]
+        } else {
+            frontier[i].iter().copied().map(Some).collect()
+        };
+        for from in froms {
+            let (last_kind, last_text) = match from {
+                None => (None, None),
+                Some((p, q, k)) => (Some(k), Some(&word[p..q])),
+            };
+            for kw in KEYWORDS {
+                if word[i..].starts_with(kw) {
+                    let j = i + kw.len();
+                    let digit_next = word[j..].bytes().next().is_some_and(|b| b.is_ascii_digit());
+                    if !(DIGIT_PREFIXED.contains(&kw) && digit_next) {
+                        relax(&mut cells, &mut frontier, from.as_ref(), (i, j, Kind::Key));
+                    }
+                }
+            }
+            if last_text == Some("5NN") {
+                for len in 1..=4 {
+                    let j = i + len;
+                    if j <= n && word[i..j].bytes().all(|b| b.is_ascii_digit()) {
+                        relax(
+                            &mut cells,
+                            &mut frontier,
+                            from.as_ref(),
+                            (i, j, Kind::Serial),
+                        );
+                    }
+                }
+            }
+            for len in 3..=10 {
+                let j = i + len;
+                if j > n {
+                    break;
+                }
+                let text = &word[i..j];
+                // Leaving the word whole is not a decomposition; the rule for a
+                // word that is already a call decides that case below.
+                if (i == 0 && j == n) || !ok_call(text) {
+                    continue;
+                }
+                if last_kind == Some(Kind::Call) {
+                    let prev = last_text.unwrap_or("");
+                    if prev != text && !(known(prev) && known(text)) {
+                        continue;
+                    }
+                }
+                relax(&mut cells, &mut frontier, from.as_ref(), (i, j, Kind::Call));
+            }
+        }
+    }
+    // The best end state; a tie between different end states is ambiguous.
+    let ends: Vec<&State> = frontier[n].iter().collect();
+    let best_cost = ends.iter().map(|s| cells[*s].cost).min()?;
+    let winners: Vec<&State> = ends
+        .into_iter()
+        .filter(|s| cells[*s].cost == best_cost)
+        .collect();
+    if winners.len() != 1 || cells[winners[0]].ways != 1 || best_cost.1 < 2 {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let mut kinds = Vec::new();
+    let mut at = Some(*winners[0]);
+    while let Some(st) = at {
+        pieces.push(st.0..st.1);
+        kinds.push(st.2);
+        at = cells[&st].prev;
+    }
+    pieces.reverse();
+    kinds.reverse();
+    if !kinds.contains(&Kind::Call) {
+        return None;
+    }
+    if ok_call(word) {
+        let strong = pieces
+            .iter()
+            .zip(&kinds)
+            .any(|(r, k)| *k == Kind::Call && known(&word[r.clone()]));
+        if !strong || known(word) {
+            return None;
+        }
+    }
+    Some(pieces)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +409,30 @@ mod tests {
         ] {
             assert_eq!(join(words), None, "{words:?}");
         }
+    }
+
+    fn dec(w: &str) -> Option<Vec<&str>> {
+        decompose(w, ok, |c| {
+            matches!(c, "IO0A" | "EI7M" | "S59L" | "EF6T" | "K1BX")
+        })
+        .map(|v| v.into_iter().map(|r| &w[r]).collect())
+    }
+
+    #[test]
+    fn contest_exchanges_decompose() {
+        assert_eq!(dec("IO0AIO0ATEST"), Some(vec!["IO0A", "IO0A", "TEST"]));
+        assert_eq!(dec("S59LS59LTEST"), Some(vec!["S59L", "S59L", "TEST"]));
+        assert_eq!(dec("EI7MTEST"), Some(vec!["EI7M", "TEST"]));
+        assert_eq!(dec("TUEI7M"), Some(vec!["TU", "EI7M"]));
+        assert_eq!(dec("5NN14TUEF6T"), Some(vec!["5NN", "14", "TU", "EF6T"]));
+    }
+
+    #[test]
+    fn ordinary_words_do_not_decompose() {
+        assert_eq!(dec("TESTE"), None);
+        assert_eq!(dec("SHELL"), None);
+        assert_eq!(dec("KNOB"), None);
+        assert_eq!(dec("EI7M"), None);
+        assert_eq!(dec("CQ7ABC"), None);
     }
 }
