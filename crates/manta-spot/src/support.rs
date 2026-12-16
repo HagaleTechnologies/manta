@@ -53,6 +53,8 @@ impl Support {
 pub struct SupportLedger {
     window_samples: u64,
     time_gap_samples: u64,
+    /// MAN-609: `RepetitionCount::word_gap`.
+    word_gap: u64,
     seen: BTreeMap<(u32, String), Vec<Obs>>,
 }
 
@@ -61,8 +63,15 @@ impl SupportLedger {
         Self {
             window_samples: (WINDOW_SECONDS * fs) as u64,
             time_gap_samples: (MIN_MESSAGE_TIME_GAP_SECONDS * fs) as u64,
+            word_gap: gate::MIN_MESSAGE_WORD_GAP,
             seen: BTreeMap::new(),
         }
+    }
+
+    /// MAN-609: count copies per `count`.
+    pub fn with_repetition_count(mut self, count: gate::RepetitionCount) -> Self {
+        self.word_gap = count.word_gap();
+        self
     }
 
     /// Records one decode of a plausible-shaped word (`grammar::is_plausible`
@@ -213,6 +222,7 @@ impl SupportLedger {
         now: u64,
         window_samples: u64,
         time_gap_samples: u64,
+        word_gap: u64,
     ) -> Support {
         let cutoff = now.saturating_sub(window_samples);
         let windowed: Vec<&Obs> = obs.iter().filter(|o| o.sample_ts >= cutoff).collect();
@@ -226,7 +236,8 @@ impl SupportLedger {
             .iter()
             .map(|o| (o.word_seq, o.sample_ts, track_id))
             .collect();
-        let counted = gate::message_distinct_indices(&occurrences, time_gap_samples, &|_| false);
+        let counted =
+            gate::message_distinct_indices(&occurrences, time_gap_samples, word_gap, &|_| false);
         let reps = counted.len() as u32;
         let conf_sum = counted.iter().map(|&i| windowed[i].geo_conf).sum();
         Support { reps, conf_sum }
@@ -243,6 +254,7 @@ impl SupportLedger {
                 now,
                 self.window_samples,
                 self.time_gap_samples,
+                self.word_gap,
             ),
             None => Support::default(),
         }
@@ -299,8 +311,14 @@ impl SupportLedger {
             let Some(rel) = variant::relation(candidate, text) else {
                 continue;
             };
-            let s =
-                Self::support_in_window(*tid, obs, now, self.window_samples, self.time_gap_samples);
+            let s = Self::support_in_window(
+                *tid,
+                obs,
+                now,
+                self.window_samples,
+                self.time_gap_samples,
+                self.word_gap,
+            );
             if s.reps == 0 {
                 continue;
             }
@@ -383,6 +401,7 @@ impl SupportLedger {
                     now,
                     self.window_samples,
                     self.time_gap_samples,
+                    self.word_gap,
                 );
                 (text.clone(), s)
             })

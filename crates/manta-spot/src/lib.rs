@@ -31,7 +31,7 @@ pub mod variant;
 pub use blocklist::Blocklist;
 pub use context::SpotType;
 pub use decision::{CandidateSupport, Confirmation, Decision, Reason, Rival, Verdict};
-pub use gate::{RepetitionCounts, REPETITION_BUCKETS};
+pub use gate::{RepetitionCount, RepetitionCounts, REPETITION_BUCKETS};
 pub use lookup::{CallsignLookup, Existence, LookupStatus};
 pub use notch::{FreqRange, NotchList};
 pub use observation::{Detail, Observation, ObservationId, ObservationLog, ObservationPolicy};

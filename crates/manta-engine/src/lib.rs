@@ -195,6 +195,13 @@ pub struct PipelineConfig {
     /// off). See `manta_spot::lattice` and
     /// docs/DECISIONS/2026-11-03-man200-repetition-evidence-fusion.md.
     pub repetition_fusion: bool,
+    /// MAN-607: re-segment words that split or fuse a callsign (`[spot]
+    /// resegment`, default off). See
+    /// docs/DECISIONS/2026-12-16-man607-resegmentation-and-spot-yield.md.
+    pub resegment: bool,
+    /// MAN-609: how separate copies are counted (`[spot]
+    /// repetition_count`, default strict).
+    pub repetition_count: manta_spot::RepetitionCount,
 }
 
 impl PipelineConfig {
@@ -228,7 +235,9 @@ impl PipelineConfig {
                 .with_notch(self.notch.clone())
                 .with_patterns(self.pattern_table())
                 .with_validation_level(self.validation_level)
-                .with_repetition_fusion(self.repetition_fusion);
+                .with_repetition_count(self.repetition_count)
+                .with_repetition_fusion(self.repetition_fusion)
+                .with_resegment(self.resegment);
         for call in &self.allowlist {
             validator.allowlist(call);
         }
@@ -255,6 +264,8 @@ impl Default for PipelineConfig {
             validation_level: manta_spot::ValidationLevel::default(),
             conditioning: ConditioningConfig::default(),
             repetition_fusion: false,
+            resegment: false,
+            repetition_count: manta_spot::RepetitionCount::Strict,
         }
     }
 }

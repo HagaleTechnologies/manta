@@ -9,7 +9,8 @@ use crate::decision::{CandidateSupport, Confirmation, Decision, Reason, Rival};
 use crate::dedupe::{Dedupe, DedupeOutcome};
 use crate::exchange::{self, Basis, ExchangeWord, Frame, Role};
 use crate::gate::{
-    GateOccurrence, RepetitionCounts, RepetitionGate, WINDOW_SECONDS as GATE_WINDOW_SECONDS,
+    GateOccurrence, RepetitionCount, RepetitionCounts, RepetitionGate,
+    WINDOW_SECONDS as GATE_WINDOW_SECONDS,
 };
 use crate::grammar;
 use crate::lattice::{self, EvidenceLattice, LatticeCounts};
@@ -768,13 +769,13 @@ pub struct Validator {
     /// MAN-200: the opt-in evidence lattice (`with_repetition_fusion`).
     /// `None`, the default, allocates nothing.
     lattice: Option<EvidenceLattice>,
-    /// MAN-607 (experimental): re-segment completed words that split or
-    /// fuse a callsign (`resegment`). Off by default; the environment
-    /// variable `MANTA_EXPERIMENT_RESEGMENT=1` turns it on for the bench.
+    /// MAN-607: re-segment completed words that split or fuse a callsign
+    /// (`[spot] resegment`, `with_resegment`). A join must spell a call the
+    /// reference list knows. Off by default.
     resegment: bool,
-    /// MAN-607 (experimental, `MANTA_EXPERIMENT_RESEGMENT=2`): a join must
-    /// spell a call the reference list knows.
-    resegment_joins_need_scp: bool,
+    /// MAN-609: how separate copies are counted (`[spot]
+    /// repetition_count`, `with_repetition_count`).
+    repetition_count: RepetitionCount,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -990,10 +991,8 @@ impl Validator {
             lookup: None,
             held: BTreeMap::new(),
             lattice: None,
-            resegment: std::env::var("MANTA_EXPERIMENT_RESEGMENT")
-                .is_ok_and(|v| v == "1" || v == "2"),
-            resegment_joins_need_scp: std::env::var("MANTA_EXPERIMENT_RESEGMENT")
-                .is_ok_and(|v| v == "2"),
+            resegment: false,
+            repetition_count: RepetitionCount::Strict,
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -1006,13 +1005,28 @@ impl Validator {
     /// checks and spots with `Confirmation::Fused`. Off (the default)
     /// changes nothing and allocates nothing.
     pub fn with_repetition_fusion(mut self, on: bool) -> Self {
-        self.lattice = on.then(|| EvidenceLattice::new(self.fs));
+        self.lattice =
+            on.then(|| EvidenceLattice::new(self.fs).with_repetition_count(self.repetition_count));
         self
     }
 
-    /// MAN-607 (experimental): turn callsign re-segmentation on or off.
+    /// MAN-607: turn callsign re-segmentation on or off (`[spot]
+    /// resegment`).
     pub fn with_resegment(mut self, on: bool) -> Self {
         self.resegment = on;
+        self
+    }
+
+    /// MAN-609: count separate copies per `count` (`[spot]
+    /// repetition_count`). Applies to the gate, the support ledger and the
+    /// fusion lattice whichever order the builders run in.
+    pub fn with_repetition_count(mut self, count: RepetitionCount) -> Self {
+        self.repetition_count = count;
+        self.gate = std::mem::replace(&mut self.gate, RepetitionGate::new(self.fs))
+            .with_repetition_count(count);
+        self.ledger = std::mem::replace(&mut self.ledger, SupportLedger::new(self.fs))
+            .with_repetition_count(count);
+        self.lattice = self.lattice.take().map(|l| l.with_repetition_count(count));
         self
     }
 
@@ -2113,8 +2127,7 @@ impl Validator {
                         grammar::is_plausible(c) && cty.is_allocated(c) && !blocklist.contains(c)
                     };
                     let known = |c: &str| scp.as_ref().is_some_and(|s| s.contains(c));
-                    let joins_need_scp = self.resegment_joins_need_scp;
-                    let ok_join = |c: &str| ok_call(c) && (!joins_need_scp || known(c));
+                    let ok_join = |c: &str| ok_call(c) && known(c);
                     word.end_ts = *sample_ts;
                     // MAN-607: a fused word becomes several, oldest first.
                     let pieces = if resegment {

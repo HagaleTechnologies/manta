@@ -171,6 +171,10 @@ pub(crate) struct SpotResolved {
     /// MAN-200: `[spot] repetition_fusion`; no flag, so straight from the
     /// file/env layer.
     pub(crate) repetition_fusion: bool,
+    /// MAN-607: `[spot] resegment`.
+    pub(crate) resegment: bool,
+    /// MAN-609: `[spot] repetition_count`.
+    pub(crate) repetition_count: manta_spot::RepetitionCount,
 }
 
 /// MAN-316: `--cty-sha256`/`--scp-sha256`, the only list flags beyond
@@ -239,6 +243,8 @@ pub(crate) fn resolve_spot_pinned(
         patterns: cli_patterns.or_else(|| spot.pattern_path.clone()),
         validation_level: spot.validation_level,
         repetition_fusion: spot.repetition_fusion,
+        resegment: spot.resegment,
+        repetition_count: spot.repetition_count,
     }
 }
 

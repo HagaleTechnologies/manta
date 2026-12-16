@@ -237,13 +237,6 @@ fn classify(word: &str) -> Tok {
     Tok::Other
 }
 
-/// MAN-607 (experimental): whether rule 3b (`<call> TEST`) applies, from
-/// `MANTA_EXPERIMENT_TEST_FRAME=1`. Read once.
-fn test_frame_experiment() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MANTA_EXPERIMENT_TEST_FRAME").is_ok_and(|v| v == "1"))
-}
-
 /// MAN-607: the coarse class of one word, for re-segmentation. `Keyword`
 /// covers every class the exchange grammar gives meaning to (turn ends,
 /// `CQ`, `DE`, reports, Q-codes, corrections and the rest).
@@ -582,9 +575,9 @@ pub(crate) fn interpret_with_damage(
             for i in a..=b {
                 push(i, Role::SelfId, Some(frame), basis, end);
             }
-        // 3b. MAN-607 (experimental): `<call> TEST` (`TU K1ABC TEST`) is the
+        // 3b. MAN-607: `<call> TEST` (`TU K1ABC TEST`) is the
         // running station identifying before its next CQ.
-        } else if fwd == Some(Tok::Test) && test_frame_experiment() {
+        } else if fwd == Some(Tok::Test) {
             for i in a..=b {
                 push(i, Role::SelfId, Some(Frame::Cq), Basis::BeforeTest, fwd_end);
             }
@@ -744,8 +737,10 @@ mod tests {
                 vec![r("W1AW", Addressee, None), r("K1ABC", SelfId, DE)],
             ),
             (
+                // MAN-607: the runner's `<call> TEST` is its CQ; the next
+                // caller after TEST stays uncertain (MAN-104).
                 "TU W5AU TEST K1ABC",
-                vec![r("W5AU", SelfId, None), r("K1ABC", Uncertain, None)],
+                vec![r("W5AU", SelfId, CQ), r("K1ABC", Uncertain, None)],
             ),
             (
                 "DE W1AX EEEEE W1AW K",
@@ -776,12 +771,12 @@ mod tests {
             ("TU TEST DE K1ABC", vec![r("K1ABC", SelfId, DE)]),
             (
                 "TU W5AU TEST DE K1ABC",
-                vec![r("W5AU", SelfId, None), r("K1ABC", SelfId, DE)],
+                vec![r("W5AU", SelfId, CQ), r("K1ABC", SelfId, DE)],
             ),
             ("TEST DE W5AU", vec![r("W5AU", SelfId, CQ)]),
             (
                 "W5AU TEST DE W5AU",
-                vec![r("W5AU", Uncertain, None), r("W5AU", SelfId, CQ)],
+                vec![r("W5AU", SelfId, CQ), r("W5AU", SelfId, CQ)],
             ),
             ("K1ABC ?", vec![r("K1ABC", Addressee, None)]),
             (

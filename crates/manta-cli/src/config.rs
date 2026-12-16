@@ -388,6 +388,12 @@ pub(crate) struct SpotFile {
     /// MAN-200: let damaged copies of one station's self-ID count toward
     /// its repetition requirement. Restart-only, default off.
     pub repetition_fusion: bool,
+    /// MAN-607: re-segment words that split or fuse a callsign.
+    /// Restart-only, default off.
+    pub resegment: bool,
+    /// MAN-609: how separate copies are counted. Restart-only, default
+    /// `strict`.
+    pub repetition_count: manta_spot::RepetitionCount,
 }
 
 impl SpotFile {
@@ -422,6 +428,23 @@ struct SpotToml {
     #[serde(default, deserialize_with = "deserialize_validation_level")]
     validation_level: manta_spot::ValidationLevel,
     repetition_fusion: Option<bool>,
+    resegment: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_repetition_count")]
+    repetition_count: manta_spot::RepetitionCount,
+}
+
+fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<manta_spot::RepetitionCount, D::Error> {
+    let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+    match value.as_str() {
+        "strict" => Ok(manta_spot::RepetitionCount::Strict),
+        "every_copy" => Ok(manta_spot::RepetitionCount::EveryCopy),
+        _ => Err(serde::de::Error::unknown_variant(
+            &value,
+            &["strict", "every_copy"],
+        )),
+    }
 }
 
 fn deserialize_validation_level<'de, D: serde::Deserializer<'de>>(
@@ -1227,6 +1250,8 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
             .map(|p| resolve_path("spot", "pattern_path", p)),
         validation_level: spot_toml.validation_level,
         repetition_fusion: spot_toml.repetition_fusion.unwrap_or(false),
+        resegment: spot_toml.resegment.unwrap_or(false),
+        repetition_count: spot_toml.repetition_count,
     };
     let inputs = match doc.get("input") {
         Some(toml::Value::Array(entries)) if !entries.is_empty() => take_input_array(
@@ -2762,6 +2787,21 @@ mod tests {
                 .spot
                 .repetition_fusion
         );
+    }
+
+    /// MAN-607, MAN-609: both keys default off/strict and read their values.
+    #[test]
+    fn resegment_and_repetition_count_load() {
+        let d = load_file("[spot]\n").unwrap().spot;
+        assert!(!d.resegment);
+        assert_eq!(d.repetition_count, manta_spot::RepetitionCount::Strict);
+        let s = load_file("[spot]\nresegment = true\nrepetition_count = \"every_copy\"\n")
+            .unwrap()
+            .spot;
+        assert!(s.resegment);
+        assert_eq!(s.repetition_count, manta_spot::RepetitionCount::EveryCopy);
+        let err = err_of("[spot]\nrepetition_count = \"skimmer\"\n");
+        assert!(err.contains("every_copy"), "{err}");
     }
 
     #[test]

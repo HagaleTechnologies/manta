@@ -1366,6 +1366,7 @@ fn spec_detector_values_equal_the_code_defaults() {
         "rtty_dwell_ms",
         "non_cw_filter",
         "digital_window_filter",
+        "neighbour_mask",
         "unkeyed_close_ms",
         "reacquire_ms",
     ] {
@@ -1473,6 +1474,8 @@ fn spec_documents_every_input_and_spot_key() {
                 "pattern_url",
                 "validation_level",
                 "repetition_fusion",
+                "resegment",
+                "repetition_count",
             ],
         ),
     ];

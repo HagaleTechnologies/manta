@@ -2236,7 +2236,9 @@ the common HF FT8, FT4, WSPR and JS8 exclusions, including 60 m. For each
 receiver, `TrackManager::new` builds a channel mask from
 `center_freq_hz + wrapped_channel_offset(k, n) * fs / n`. A channel is
 excluded when its raw RF center lies in any half-open `[dial_hz, dial_hz +
-3000)` window. Overlaps form a union. Both spawn arbitration slots consult
+3000)` window, except that a WSPR window is `[dial_hz + 1400, dial_hz +
+1600)` and the 80 m and 40 m FT4 windows are omitted (MAN-611). Overlaps
+form a union. Both spawn arbitration slots consult
 the mask before choosing a birth channel. Existing tracks are not closed at
 an edge; leakage can reach an adjacent allowed channel. The normal grid is
 93.75 Hz. Downstream frequency correction does not move the mask.
@@ -2252,6 +2254,9 @@ format changes. See the [decision record](DECISIONS/2026-10-19-man311-digital-wi
 # MAN-311: common HF digital-mode windows; false includes them for CW.
 # Restart required. Uses raw channel RF centers before frequency correction.
 digital_window_filter = true
+# MAN-613: cap a weak track's input while a >= 15 dB stronger neighbour within
+# two channels keys (adds 16 ms decoder latency).
+neighbour_mask = false
 # Bounds: 0 <= off_snr_db <= on_snr_db <= 100; every *_ms in [0, 3600000],
 # converted with ms_to_hops (§1.1); confirm_ms/hang_ms/gc_ms must round to
 # >= 1 hop; track_cap >= 1.
@@ -2431,6 +2436,10 @@ allowlist = []
 validation_level = "normal"
 # MAN-200: damaged self-ID copies may jointly confirm a call (opt-in).
 repetition_fusion = false
+# MAN-607: re-split or re-join words that split or fuse a callsign (opt-in).
+resegment = false
+# MAN-609: "strict" (copies a full message apart) or "every_copy".
+repetition_count = "strict"
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.

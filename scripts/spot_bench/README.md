@@ -18,6 +18,15 @@ To be ported to manta-testkit; until then they run from here with `python3 -I`.
   not, the phase that lost it (no track, not decoded, garbled, segmentation,
   or the observation record's verdict).
 
-Experiment switches read by `manta decode` (prototype only):
-`MANTA_EXPERIMENT_RESEGMENT=1|2`, `MANTA_EXPERIMENT_TEST_FRAME=1`,
-`MANTA_EXPERIMENT_SKIMMER_COUNT=1`.
+Profiles measured in the decision record, as config files:
+
+```toml
+# canonical
+[spot]
+repetition_fusion = true
+resegment = true
+[detector]
+neighbour_mask = true
+```
+
+Permissive adds `repetition_count = "every_copy"` under `[spot]`.

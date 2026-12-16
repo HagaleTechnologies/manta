@@ -1190,6 +1190,8 @@ fn build_pipeline_config(
         allowlist: spot.allowlist.clone(),
         validation_level: spot.validation_level,
         repetition_fusion: spot.repetition_fusion,
+        resegment: spot.resegment,
+        repetition_count: spot.repetition_count,
         detector,
         ..Default::default()
     };
