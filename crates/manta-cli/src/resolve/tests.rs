@@ -36,6 +36,18 @@ fn station_memory_and_bust_suppression_reach_the_pipeline_config() {
     assert!(cfg.bust_suppression);
 }
 
+/// `signoff_self_id_copies` reaches the pipeline config.
+#[test]
+fn signoff_self_id_copies_reaches_the_pipeline_config() {
+    let spot = config::SpotFile {
+        signoff_self_id_copies: 3,
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &spot);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert_eq!(cfg.signoff_self_id_copies, 3);
+}
+
 #[test]
 fn repetition_fusion_reaches_the_pipeline_config() {
     for on in [false, true] {

@@ -27,6 +27,9 @@ use crate::variant::levenshtein;
 pub const MEMORY_MAX_HZ: f64 = 100.0;
 /// How far apart a bust and the call it busts may be.
 pub const BUST_MAX_HZ: f64 = 100.0;
+/// How long `TU <call>` sign-offs are remembered (`[spot]
+/// signoff_self_id_copies`).
+pub const SIGNOFF_WINDOW_SECONDS: u32 = 600;
 /// How long an emitted spot can bust a later one.
 pub const BUST_WINDOW_SECONDS: f64 = 300.0;
 
@@ -96,7 +99,7 @@ impl StationMemory {
             return 0;
         };
         let (start, end) = span;
-        let mut prior: Vec<(u64, u64)> = list
+        let prior: Vec<(u64, u64)> = list
             .iter()
             .filter(|e| {
                 e.track_id != track_id
@@ -106,18 +109,7 @@ impl StationMemory {
             })
             .map(|e| e.span)
             .collect();
-        // Greedy interval scheduling by end: the most mutually disjoint
-        // spans, so simultaneous copies of one transmission count once.
-        prior.sort_unstable_by_key(|&(s, e)| (e, s));
-        let mut count = 0;
-        let mut last_end: Option<u64> = None;
-        for (s, e) in prior {
-            if last_end.is_none_or(|l| s > l) {
-                count += 1;
-                last_end = Some(e);
-            }
-        }
-        count
+        disjoint_count(prior)
     }
 
     /// Forget self-IDs that ended more than the window before `now_ts`.
@@ -138,6 +130,93 @@ impl StationMemory {
     pub fn is_empty(&self) -> bool {
         self.by_call.is_empty()
     }
+}
+
+/// Recent `TU <call>` sign-off self-IDs by call (`[spot]
+/// signoff_self_id_copies`). A contest or CWT runner signs every QSO with
+/// `TU <call>` and rarely sends a CQ/DE frame, so its call is only ever
+/// seen after a sign-off. Counted in distinct transmissions (turns): copies
+/// whose spans overlap, on any tracks, are one transmission.
+#[derive(Debug, Clone)]
+pub struct SignOffMemory {
+    window_samples: u64,
+    by_call: BTreeMap<String, Vec<SelfId>>,
+}
+
+impl SignOffMemory {
+    /// A memory spanning `window_s` seconds at sample rate `fs`.
+    pub fn new(fs: f64, window_s: u32) -> Self {
+        Self {
+            window_samples: (f64::from(window_s) * fs) as u64,
+            by_call: BTreeMap::new(),
+        }
+    }
+
+    /// Note a sign-off self-ID of `call` on `track_id` spanning `span`.
+    pub fn record(&mut self, call: &str, freq_hz: f64, track_id: u32, span: (u64, u64)) {
+        let entry = SelfId {
+            span,
+            freq_hz,
+            track_id,
+        };
+        let list = self.by_call.entry(call.to_string()).or_default();
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+
+    /// Distinct sign-off transmissions of `call` within [`MEMORY_MAX_HZ`]
+    /// of `freq_hz` that ended at or before `end` and no more than the
+    /// window before it. Overlapping copies count once.
+    pub fn turns(&self, call: &str, freq_hz: f64, end: u64) -> usize {
+        let Some(list) = self.by_call.get(call) else {
+            return 0;
+        };
+        let spans: Vec<(u64, u64)> = list
+            .iter()
+            .filter(|e| {
+                (e.freq_hz - freq_hz).abs() <= MEMORY_MAX_HZ
+                    && e.span.1 <= end
+                    && end - e.span.1 <= self.window_samples
+            })
+            .map(|e| e.span)
+            .collect();
+        disjoint_count(spans)
+    }
+
+    /// Forget sign-offs that ended more than the window before `now_ts`.
+    pub fn sweep(&mut self, now_ts: u64) {
+        let floor = now_ts.saturating_sub(self.window_samples);
+        self.by_call.retain(|_, list| {
+            list.retain(|e| e.span.1 >= floor);
+            !list.is_empty()
+        });
+    }
+
+    /// Sign-offs currently held.
+    pub fn len(&self) -> usize {
+        self.by_call.values().map(Vec::len).sum()
+    }
+
+    /// No sign-offs held.
+    pub fn is_empty(&self) -> bool {
+        self.by_call.is_empty()
+    }
+}
+
+/// The most mutually disjoint spans (greedy by end), so simultaneous copies
+/// of one transmission count once.
+fn disjoint_count(mut spans: Vec<(u64, u64)>) -> usize {
+    spans.sort_unstable_by_key(|&(s, e)| (e, s));
+    let mut count = 0;
+    let mut last_end: Option<u64> = None;
+    for (s, e) in spans {
+        if last_end.is_none_or(|l| s > l) {
+            count += 1;
+            last_end = Some(e);
+        }
+    }
+    count
 }
 
 /// Closed-interval overlap, as `gate::overlaps`.
@@ -300,6 +379,42 @@ mod tests {
         m.sweep(700_000);
         assert_eq!(m.len(), 1);
         assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 3, at(701)), 0);
+    }
+
+    #[test]
+    fn sign_off_turns_count_distinct_transmissions_on_any_track() {
+        let mut m = SignOffMemory::new(FS, 600);
+        m.record("K3WW", 14_030_000.0, 1, at(30));
+        m.record("K3WW", 14_030_010.0, 2, at(60));
+        m.record("K3WW", 14_030_000.0, 1, at(90));
+        assert_eq!(m.turns("K3WW", 14_030_000.0, at(90).1), 3);
+        assert_eq!(m.turns("K3WW", 14_030_000.0, at(60).1), 2);
+    }
+
+    #[test]
+    fn overlapping_sign_off_copies_are_one_turn() {
+        let mut m = SignOffMemory::new(FS, 600);
+        m.record("K3WW", 14_030_000.0, 1, (10_000, 12_000));
+        m.record("K3WW", 14_030_020.0, 2, (10_400, 12_200));
+        assert_eq!(m.turns("K3WW", 14_030_000.0, 12_200), 1);
+    }
+
+    #[test]
+    fn sign_offs_more_than_100_hz_apart_do_not_combine() {
+        let mut m = SignOffMemory::new(FS, 600);
+        m.record("K3WW", 14_030_000.0, 1, at(30));
+        m.record("K3WW", 14_030_150.0, 2, at(60));
+        assert_eq!(m.turns("K3WW", 14_030_150.0, at(60).1), 1);
+    }
+
+    #[test]
+    fn sign_offs_outside_the_window_are_forgotten() {
+        let mut m = SignOffMemory::new(FS, 600);
+        m.record("K3WW", 14_030_000.0, 1, at(30));
+        m.record("K3WW", 14_030_000.0, 1, at(700));
+        assert_eq!(m.turns("K3WW", 14_030_000.0, at(700).1), 1);
+        m.sweep(at(700).1);
+        assert_eq!(m.len(), 1);
     }
 
     #[test]

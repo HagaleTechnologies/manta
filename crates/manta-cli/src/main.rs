@@ -1195,6 +1195,7 @@ fn build_pipeline_config(
         station_memory_s: spot.station_memory_s,
         station_memory_unlisted_copies: spot.station_memory_unlisted_copies,
         bust_suppression: spot.bust_suppression,
+        signoff_self_id_copies: spot.signoff_self_id_copies,
         detector,
         ..Default::default()
     };

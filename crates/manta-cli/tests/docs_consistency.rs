@@ -1479,6 +1479,7 @@ fn spec_documents_every_input_and_spot_key() {
                 "station_memory_s",
                 "station_memory_unlisted_copies",
                 "bust_suppression",
+                "signoff_self_id_copies",
             ],
         ),
     ];

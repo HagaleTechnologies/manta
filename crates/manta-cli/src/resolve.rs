@@ -181,6 +181,8 @@ pub(crate) struct SpotResolved {
     pub(crate) station_memory_unlisted_copies: u32,
     /// `[spot] bust_suppression`.
     pub(crate) bust_suppression: bool,
+    /// `[spot] signoff_self_id_copies`.
+    pub(crate) signoff_self_id_copies: u32,
 }
 
 /// MAN-316: `--cty-sha256`/`--scp-sha256`, the only list flags beyond
@@ -254,6 +256,7 @@ pub(crate) fn resolve_spot_pinned(
         station_memory_s: spot.station_memory_s,
         station_memory_unlisted_copies: spot.station_memory_unlisted_copies,
         bust_suppression: spot.bust_suppression,
+        signoff_self_id_copies: spot.signoff_self_id_copies,
     }
 }
 

@@ -482,6 +482,12 @@
 # Changes need a restart.
 #bust_suppression = false
 
+# Spot a contest or CWT runner that only signs with "TU <call>": once the
+# call follows a sign-off in this many separate transmissions within 100 Hz
+# and 10 minutes, it spots as a CQ. 0 is off (the default). Changes need a
+# restart.
+#signoff_self_id_copies = 0
+
 # Callsign-pattern list used in place of the copy built into manta (derived
 # from MASTER.SCP). One pattern per line, a leading + marks a common one, `#`
 # starts a comment: "+K5@@@". Relative to this file's directory. Unset: the
