@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-16 | MAN-607 | [MAN-607: callsigns lost to word spacing are recovered by re-segmentation; with MAN-611 and MAN-613, spot yield more than doubles at the same precision](2026-12-16-man607-resegmentation-and-spot-yield.md) |
 | 2026-12-15 | MAN-606 | [MAN-606: manta reads a Red Pitaya's spectrum mirror-image; protocol 1 is not yet verified on hardware](2026-12-15-man606-red-pitaya-iq-mirrored.md) |
 | 2026-12-15 | MAN-604 | [MAN-604: the linux/arm/v7 image builds from vendored sources](2026-12-15-man604-armv7-image-vendored-sources.md) |
 | 2026-12-15 | MAN-600 | [MAN-600: the macOS protocol-2 held-tail and Kiwi no-usable-samples flakes](2026-12-15-man600-macos-acceptance-flakes.md) |
