@@ -2,7 +2,7 @@
 # Usage: python3 -I score.py TRUTH.jsonl LISTEN_STDERR OBSERVATIONS.jsonl [--by-fist]
 # Phase 2: character error rate, spaces ignored.  Phase 3: word-boundary
 # precision/recall on aligned characters.  Phase 5: spot recall/precision.
-import collections, difflib, json, re, sys
+import collections, difflib, json, os, re, sys
 
 truth_path, listen_err, obs_path = sys.argv[1:4]
 by_fist = "--by-fist" in sys.argv
@@ -63,6 +63,13 @@ for l in open(obs_path):
     if o.get("kind") == "observation" and o["decision"] == "spotted":
         spotted.add(o["call"])
 senders = {r["sender"] for r in truth}
+# Interferers (synth.py --qrm) are real stations: spotting one is not false,
+# but they stay out of the recall denominator.
+qrm_path = truth_path[: -len(".truth.jsonl")] + ".qrm.jsonl" if truth_path.endswith(".truth.jsonl") else None
+qrm_senders = set()
+if qrm_path and os.path.exists(qrm_path):
+    qrm_senders = {json.loads(l)["sender"] for l in open(qrm_path) if l.strip()}
+false_spots = spotted - senders - qrm_senders
 
 def agg(rs):
     n = sum(r["n"] for r in rs) or 1
@@ -72,7 +79,7 @@ def agg(rs):
 cer, bp, br = agg(rows)
 print("CER %.3f | word-boundary precision %.3f recall %.3f | spots: recall %d/%d = %.2f, false %d %s" % (
     cer, bp, br, len(spotted & senders), len(senders), len(spotted & senders) / len(senders),
-    len(spotted - senders), sorted(spotted - senders)))
+    len(false_spots), sorted(false_spots)))
 print("missed:", sorted(senders - spotted))
 if by_fist:
     groups = collections.defaultdict(list)

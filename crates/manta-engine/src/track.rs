@@ -901,11 +901,13 @@ pub(crate) struct Track {
     /// front entry is the value from before the lift crossed the threshold:
     /// the one `queue_input` substitutes for every held crash entry.
     clean_hist: VecDeque<(f32, f32)>,
-    /// MAN-613: the decoder-input delay line (entry, masked), entries
-    /// still to mask after the last neighbour edge, and the last unmasked
-    /// `(amplitude, raw_power)`.
-    nh_ring: VecDeque<(DecoderInputEntry, bool)>,
-    nh_ahead: u64,
+    /// MAN-613: the decoder-input delay line, the sample timestamps of
+    /// recent neighbour edges, the newest marked hop's timestamp, the hop
+    /// size in samples, and the last unmasked `(amplitude, raw_power)`.
+    nh_ring: VecDeque<DecoderInputEntry>,
+    nh_edges: VecDeque<u64>,
+    nh_now_ts: u64,
+    nh_hop_samples: u64,
     nh_last_clean: Option<(f32, f32)>,
     /// MAN-118: how much of this track's `TrackDecoder::garble_count` has
     /// already been added to the decode-quality observer, so each drain
@@ -1679,7 +1681,9 @@ impl Track {
             refiner_backlog: VecDeque::new(),
             clean_hist: VecDeque::new(),
             nh_ring: VecDeque::new(),
-            nh_ahead: 0,
+            nh_edges: VecDeque::new(),
+            nh_now_ts: 0,
+            nh_hop_samples: 0,
             nh_last_clean: None,
             garbles_published: 0,
             keying: None,
@@ -1933,33 +1937,52 @@ impl Track {
     /// `queue_input` and the MAN-199 lead-in so `clean_hist` runs on from
     /// the lead-in into the promotion hop. A held hop takes the oldest
     /// clean `(amplitude, raw_power)`; a clean hop is remembered.
-    /// MAN-613: note whether a stronger neighbour keyed this hop. An edge
-    /// masks the last `NEIGHBOUR_MASK_BACK_HOPS` entries still in the delay
-    /// line (a falling edge's splatter reaches this channel before the
-    /// neighbour's own channel power drops) and the next `TAIL` entries.
-    fn nh_mark(&mut self, edge: bool) {
+    /// MAN-613: note this hop's neighbour edge, if any, by its sample
+    /// timestamp. Entries are masked by their own timestamps, so a decoder
+    /// input delayed by the refiner or steered frontend still meets the
+    /// edge from its own RF time.
+    fn nh_mark(&mut self, edge: bool, sample_ts: u64) {
+        self.nh_now_ts = sample_ts;
         if edge {
-            let back = NEIGHBOUR_MASK_BACK_HOPS as usize;
-            let len = self.nh_ring.len();
-            for entry in self.nh_ring.iter_mut().skip(len.saturating_sub(back)) {
-                entry.1 = true;
-            }
-            self.nh_ahead = NEIGHBOUR_HOLD_TAIL_HOPS;
+            self.nh_edges.push_back(sample_ts);
         }
     }
 
-    /// MAN-613: delay one decoder input entry by `NEIGHBOUR_MASK_BACK_HOPS`
-    /// so a later neighbour edge can still mask it, releasing the oldest.
-    fn nh_push(&mut self, e: DecoderInputEntry) {
-        let masked = self.nh_ahead > 0;
-        self.nh_ahead = self.nh_ahead.saturating_sub(1);
-        self.nh_ring.push_back((e, masked));
-        let back = NEIGHBOUR_MASK_BACK_HOPS as usize;
-        while self.nh_ring.len() > back {
-            if let Some((e, masked)) = self.nh_ring.pop_front() {
+    /// MAN-613: whether an edge falls within the mask window of an entry
+    /// at `ts`: up to `BACK` hops after it (a falling edge's splatter
+    /// reaches this channel before the neighbour's own channel power
+    /// drops), or up to `TAIL` hops before it.
+    fn nh_masked(&self, ts: u64, hop_samples: u64) -> bool {
+        let lo = ts.saturating_sub(NEIGHBOUR_HOLD_TAIL_HOPS * hop_samples);
+        let hi = ts + NEIGHBOUR_MASK_BACK_HOPS * hop_samples;
+        self.nh_edges
+            .iter()
+            .any(|&e| (e > ts && e <= hi) || (e >= lo && e < ts))
+    }
+
+    /// MAN-613: queue one decoder input entry behind the delay line and
+    /// release every entry no later edge can still mask: one whose
+    /// timestamp is `BACK` hops or more behind the newest marked hop.
+    fn nh_push(&mut self, e: DecoderInputEntry, hop_samples: u64) {
+        self.nh_ring.push_back(e);
+        let horizon = NEIGHBOUR_MASK_BACK_HOPS * hop_samples;
+        while self
+            .nh_ring
+            .front()
+            .is_some_and(|f| f.3 + horizon <= self.nh_now_ts)
+        {
+            if let Some(e) = self.nh_ring.pop_front() {
+                let masked = self.nh_masked(e.3, hop_samples);
                 self.nh_release(e, masked);
             }
         }
+        // Edges older than every remaining entry's window are spent.
+        let oldest = self.nh_ring.front().map_or(self.nh_now_ts, |f| f.3);
+        let keep_from = oldest.saturating_sub(NEIGHBOUR_HOLD_TAIL_HOPS * hop_samples);
+        while self.nh_edges.front().is_some_and(|&e| e < keep_from) {
+            self.nh_edges.pop_front();
+        }
+        self.nh_hop_samples = hop_samples;
     }
 
     /// MAN-613: a masked entry is capped at the last unmasked entry's
@@ -1981,11 +2004,14 @@ impl Track {
         self.queue_input(e);
     }
 
-    /// MAN-613: release the whole delay line, in order.
+    /// MAN-613: release the whole delay line, in order, masked by the
+    /// edges known so far.
     fn nh_flush(&mut self) {
-        while let Some((e, masked)) = self.nh_ring.pop_front() {
+        while let Some(e) = self.nh_ring.pop_front() {
+            let masked = self.nh_masked(e.3, self.nh_hop_samples);
             self.nh_release(e, masked);
         }
+        self.nh_edges.clear();
     }
 
     fn hold_crash(&mut self, amp: f32, raw_power: f32, crash: bool) -> (f32, f32) {
@@ -3397,6 +3423,7 @@ impl TrackManager {
         let hold = crash_hop.hold_decoder() && self.cfg.crash_filter == CrashFilter::Full;
         // MAN-613: this hop's neighbour keying edges.
         let neighbour_hold = self.cfg.neighbour_mask;
+        let hop_samples = (self.cw_fs * manta_decode::HOP_MS / 1000.0).round() as u64;
         if neighbour_hold {
             neighbour_edge_peaks(&power_db_vals, &self.edge_past_db, &mut self.edge_peaks);
             if self.edge_past_db.len() == NEIGHBOUR_EDGE_LOOKBACK {
@@ -3772,9 +3799,9 @@ impl TrackManager {
                         hold,
                     );
                     if neighbour_hold {
-                        track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec));
+                        track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec), sample_ts);
                         for e in burst {
-                            track.nh_push(e);
+                            track.nh_push(e, hop_samples);
                         }
                     } else {
                         for e in burst {
@@ -3844,9 +3871,9 @@ impl TrackManager {
                             hold,
                         );
                         if neighbour_hold {
-                            track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec));
+                            track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec), sample_ts);
                             for e in burst {
-                                track.nh_push(e);
+                                track.nh_push(e, hop_samples);
                             }
                         } else {
                             for e in burst {
