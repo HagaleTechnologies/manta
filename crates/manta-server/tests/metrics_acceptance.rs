@@ -33,6 +33,7 @@ fn sample_spot() -> Spot {
         spot_type: SpotType::Cq,
         confidence: 0.9,
         emission_state: manta_spot::EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         track_id: 1,
         sample_ts: 0,
         rst: None,
@@ -538,4 +539,21 @@ async fn healthz_returns_200_ok_with_a_warn_line() {
     assert!(status.starts_with("HTTP/1.1 200"), "status: {status:?}");
     assert!(body.contains("\"rbn_compare\""), "body: {body}");
     assert!(body.contains("\"median_ppm\": 2.995"), "body: {body}");
+}
+
+/// MAN-610: the JSON stream's policy-suppression counter renders from
+/// startup and counts what it is given.
+#[test]
+fn json_policy_suppression_counter_renders() {
+    let metrics = Metrics::new();
+    let text = metrics.render_prometheus_text();
+    assert!(
+        text.contains("# TYPE manta_json_stream_spots_suppressed_by_policy_total counter"),
+        "{text}"
+    );
+    assert!(text.contains("manta_json_stream_spots_suppressed_by_policy_total 0\n"));
+    metrics.record_json_policy_suppressed(2);
+    assert!(metrics
+        .render_prometheus_text()
+        .contains("manta_json_stream_spots_suppressed_by_policy_total 2\n"));
 }

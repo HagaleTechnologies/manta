@@ -186,7 +186,7 @@ fn multi_input_daemon_serves_one_stream() {
         dir.path(),
         "daemon.toml",
         &format!(
-            "[server]\nstation_callsign = \"K5TR\"\nbind_addr = \"127.0.0.1\"\n\
+            "[server]\nstation_callsign = \"K5TR\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\n\
              metrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\n\
              metrics_port = 0\n\n\
              [[input]]\nname = \"a\"\ntype = \"file\"\npath = \"{}\"\niq = true\n\n\
@@ -253,7 +253,7 @@ fn single_input_banner_and_metrics_labels_are_unchanged() {
         dir.path(),
         "single.toml",
         &format!(
-            "[server]\nstation_callsign = \"K5TR\"\nbind_addr = \"127.0.0.1\"\n\
+            "[server]\nstation_callsign = \"K5TR\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\n\
              metrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\n\
              metrics_port = 0\n\n[input]\ntype = \"file\"\npath = \"{}\"\niq = true\n",
             toml_path(a)
@@ -322,7 +322,7 @@ fn multi_input_daemon_publishes_each_inputs_hearing() {
         dir.path(),
         "hearing.toml",
         &format!(
-            "[server]\nstation_callsign = \"K5TR\"\nbind_addr = \"127.0.0.1\"\n\
+            "[server]\nstation_callsign = \"K5TR\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\n\
              metrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\n\
              json_port = 0\nmetrics_port = 0\n\
              status_interval_secs = 1\n\n\

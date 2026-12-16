@@ -61,14 +61,26 @@ fn run_spots(stdout: &[u8]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Asserts a `run --json` exited 0 with exactly one spot, and returns that
-/// spot's `frequency`.
+/// Asserts a `run --json` exited 0 with exactly one canonical spot, and
+/// returns that spot's `frequency`. MAN-610: with `[server]`'s default
+/// permissive JSON policy the same call's first copy is also printed, at
+/// `permissive`, before it.
 fn single_spot_freq(out: &Output) -> f64 {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     let spots = run_spots(&out.stdout);
-    assert_eq!(spots.len(), 1, "spots: {spots:?}; stderr: {stderr}");
-    spots[0]["frequency"].as_f64().unwrap()
+    let canonical: Vec<&serde_json::Value> = spots
+        .iter()
+        .filter(|s| s["policyLevel"] == "canonical")
+        .collect();
+    assert_eq!(canonical.len(), 1, "spots: {spots:?}; stderr: {stderr}");
+    assert!(
+        spots
+            .iter()
+            .all(|s| s["policyLevel"] == "canonical" || s["dxCall"] == canonical[0]["dxCall"]),
+        "a permissive spot is the canonical call's first copy: {spots:?}"
+    );
+    canonical[0]["frequency"].as_f64().unwrap()
 }
 
 /// Asserts `freq_hz == base * (1 + ppm * 1e-6)` to within 1 mHz.

@@ -1085,6 +1085,28 @@ blocklist_path = \"bl.txt\"
         );
     }
 
+    /// MAN-610: the per-output spot policies need a restart.
+    #[test]
+    fn restart_only_changes_reports_spot_policies() {
+        let old = table(
+            "[server]
+station_callsign = \"W1AW\"\n[[rbn_uplink]]\ndry_run = true\n",
+        );
+        let new = table(
+            "[server]\nstation_callsign = \"W1AW\"\ntelnet_spot_policy = \"permissive\"\n\
+             json_spot_policy = \"canonical\"\n[[rbn_uplink]]\ndry_run = true\n\
+             spot_policy = \"canonical\"\n",
+        );
+        assert_eq!(
+            restart_only_changes(&old, &new),
+            vec![
+                "rbn_uplink[0].spot_policy",
+                "server.json_spot_policy",
+                "server.telnet_spot_policy"
+            ]
+        );
+    }
+
     /// MAN-301: every `[rbn_compare]` key needs a restart; a SIGHUP that
     /// changes one names it and still applies the lists.
     #[test]

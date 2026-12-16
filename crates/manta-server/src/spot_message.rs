@@ -229,6 +229,10 @@ pub struct SpotMessage {
     /// The spot's track decoded `QRL?`. MAN-272; manta-originated, not yet in dispensa.
     pub qrl_query: bool,
     pub decode_confidence: Option<f32>,
+    /// MAN-610: the admission level the spot reached (`canonical` or
+    /// `permissive`); `null` on FT8/FT4 spots, which carry no repetition
+    /// evidence. manta-originated, not yet in dispensa.
+    pub policy_level: Option<manta_spot::SpotPolicy>,
     pub decoder_version: Option<String>,
     pub channelizer_resolution_hz: Option<f64>,
     pub seq: u64,
@@ -374,6 +378,7 @@ impl SpotMessage {
             rst: spot.rst.clone(),
             qrl_query: spot.qrl_query,
             decode_confidence: Some(spot.confidence),
+            policy_level: Some(spot.policy_level),
             decoder_version: Some(decoder_version.to_string()),
             channelizer_resolution_hz: None,
             seq,
@@ -427,6 +432,7 @@ impl SpotMessage {
             rst: None,
             qrl_query: false,
             decode_confidence: None,
+            policy_level: None,
             decoder_version: Some(decoder_version.to_string()),
             channelizer_resolution_hz: None,
             seq,
@@ -541,6 +547,7 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
             spot_type: SpotType::Cq,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 7,
             sample_ts: 12_345,
             rst: None,

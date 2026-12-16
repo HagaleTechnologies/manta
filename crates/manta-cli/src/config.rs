@@ -87,6 +87,9 @@ const STRING_TYPED_ENV_KEYS: &[(&str, &str)] = &[
     ("server", "operator_name"),
     ("server", "operator_qth"),
     ("server", "operator_grid"),
+    // MAN-610: the per-output spot policies.
+    ("server", "telnet_spot_policy"),
+    ("server", "json_spot_policy"),
     ("rbn_compare", "feed_host"),
     ("rbn_compare", "login_callsign"),
     // MAN-318: a numeric user name or password stays a string.
@@ -2790,6 +2793,51 @@ mod tests {
     }
 
     /// MAN-607, MAN-609: both keys default off/strict and read their values.
+    #[test]
+    fn server_spot_policies_default_and_parse() {
+        // MAN-610 scenario "Telnet defaults to canonical": a server table
+        // with no policy settings.
+        let server = load_file("[server]\nstation_callsign = \"W1AW\"\n")
+            .unwrap()
+            .server
+            .unwrap();
+        assert_eq!(server.telnet_spot_policy, manta_spot::SpotPolicy::Canonical);
+        assert_eq!(server.json_spot_policy, manta_spot::SpotPolicy::Permissive);
+        assert!(crate::spot_server::wants_permissive(&server));
+        let server = load_file(
+            "[server]\nstation_callsign = \"W1AW\"\ntelnet_spot_policy = \"permissive\"\n\
+             json_spot_policy = \"canonical\"\n",
+        )
+        .unwrap()
+        .server
+        .unwrap();
+        assert_eq!(
+            server.telnet_spot_policy,
+            manta_spot::SpotPolicy::Permissive
+        );
+        assert_eq!(server.json_spot_policy, manta_spot::SpotPolicy::Canonical);
+        let canonical =
+            load_file("[server]\nstation_callsign = \"W1AW\"\njson_spot_policy = \"canonical\"\n")
+                .unwrap()
+                .server
+                .unwrap();
+        assert!(
+            !crate::spot_server::wants_permissive(&canonical),
+            "every output canonical: the decoder publishes the canonical set only"
+        );
+        let err = err_of("[server]\nstation_callsign = \"W1AW\"\njson_spot_policy = \"all\"\n");
+        assert!(err.contains("permissive"), "{err}");
+        // The RBN uplink cannot be set to permissive.
+        let err = err_of(
+            "[server]\nstation_callsign = \"W1AW\"\n[[rbn_uplink]]\nenabled = true\n\
+             target_host = \"example.invalid\"\ntarget_port = 7000\nspot_policy = \"permissive\"\n",
+        );
+        assert!(
+            err.contains(manta_server::config::RBN_UPLINK_PERMISSIVE_ERROR),
+            "{err}"
+        );
+    }
+
     #[test]
     fn resegment_and_repetition_count_load() {
         let d = load_file("[spot]\n").unwrap().spot;

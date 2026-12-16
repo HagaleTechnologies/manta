@@ -72,6 +72,7 @@ async fn spawn_server(
             manta_server::tasks::CLIENT_DRAIN_DEADLINE,
             manta_server::rbn::LineFormat::Rbn,
             manta_spot::SpotMode::Cw,
+            manta_spot::SpotPolicy::Canonical,
         )
         .await;
     });
@@ -88,6 +89,7 @@ fn sample_spot() -> Spot {
         spot_type: SpotType::Cq,
         confidence: 0.9,
         emission_state: manta_spot::EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         track_id: 1,
         sample_ts: 0,
         rst: None,

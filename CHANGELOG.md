@@ -24,6 +24,19 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-610: each output applies a named spot policy. `canonical` is the set
+  manta published before (repetition met, or an allowlisted call or a
+  beacon); `permissive` adds a plausible call's first clean copy, and the
+  call is published once more, `canonical`, when it meets its repetition
+  requirement. Telnet serves canonical by default
+  (`[server].telnet_spot_policy`), the JSON stream permissive
+  (`[server].json_spot_policy`, a new `policyLevel` field on every spot,
+  `null` on FT8/FT4, and `manta_json_stream_spots_suppressed_by_policy_total`).
+  The RBN uplink and PSKReporter take canonical spots only:
+  `[[rbn_uplink]] spot_policy = "permissive"` fails config load, and
+  PSKReporter counts dropped permissive spots under reason `policy`. RBN
+  comparison grades canonical spots only. See
+  [docs/DECISIONS/2026-12-16-man610-per-output-spot-policies.md](docs/DECISIONS/2026-12-16-man610-per-output-spot-policies.md).
 - MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
   `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
   `/usr/bin/manta`, the systemd service (enabled, not started) and
@@ -76,6 +89,12 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-610: every CLI JSON spot carries `policyLevel` (`canonical` or
+  `permissive`). `manta run` with a `[server]` table whose telnet or JSON
+  policy is `permissive` (the JSON default) also publishes, and prints,
+  each plausible call's first clean copy below its repetition requirement
+  at `permissive`, then the call again at `canonical`. `decode`, and `run`
+  without `[server]`, publish the same spots as before.
 - MAN-208: bounded replay revisits ambiguous observations on the single-input
   and multi-input listen paths and in offline `manta decode`. Support moves
   between callsigns (in the repetition gate and the rival ledger) without adding

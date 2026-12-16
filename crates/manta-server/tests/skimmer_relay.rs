@@ -299,6 +299,7 @@ async fn a_second_skimmers_spot_reaches_the_collector_under_its_own_call() {
         dry_run: false,
         spot_types: UplinkSpotTypes::default(),
         max_spots_per_minute: 600,
+        spot_policy: manta_spot::SpotPolicy::Canonical,
     };
     let bus2 = bus.clone();
     tokio::spawn(async move {

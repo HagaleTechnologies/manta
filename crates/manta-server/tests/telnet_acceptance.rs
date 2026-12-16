@@ -151,6 +151,32 @@ async fn spawn_listener_on(
     line_format: rbn::LineFormat,
     mode: SpotMode,
 ) -> std::net::SocketAddr {
+    spawn_listener_with_policy(
+        bus,
+        metrics,
+        shutdown_rx,
+        tasks,
+        drain_deadline,
+        line_format,
+        mode,
+        manta_spot::SpotPolicy::Canonical,
+    )
+    .await
+}
+
+/// `spawn_listener_on` with an explicit `[server].telnet_spot_policy`
+/// (MAN-610); `spawn_listener_on` serves the canonical default.
+#[allow(clippy::too_many_arguments)]
+async fn spawn_listener_with_policy(
+    bus: Arc<SpotBus>,
+    metrics: Arc<Metrics>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    tasks: manta_server::tasks::ClientTasks,
+    drain_deadline: Duration,
+    line_format: rbn::LineFormat,
+    mode: SpotMode,
+    spot_policy: manta_spot::SpotPolicy,
+) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let limiter =
@@ -191,6 +217,7 @@ async fn spawn_listener_on(
             drain_deadline,
             line_format,
             mode,
+            spot_policy,
         )
         .await;
     });
@@ -206,6 +233,7 @@ fn sample_spot() -> Spot {
         spot_type: SpotType::Cq,
         confidence: 0.9,
         emission_state: manta_spot::EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         track_id: 1,
         sample_ts: 0,
         rst: None,
@@ -2677,4 +2705,71 @@ async fn aggregator_session_survives_banner_to_bye_on_one_connection() {
             .unwrap(),
         0
     );
+}
+
+// ---------------------------------------------------------------------------
+// MAN-610: telnet serves canonical spots by default.
+// ---------------------------------------------------------------------------
+
+fn permissive_spot_on(callsign: &str, freq_hz: f64) -> Spot {
+    let mut spot = spot_on(callsign, freq_hz);
+    spot.policy_level = manta_spot::SpotPolicy::Permissive;
+    spot.emission_state = manta_spot::EmissionState::Tentative;
+    spot
+}
+
+#[tokio::test]
+async fn telnet_default_omits_permissive_spots_live_and_in_sh_dx() {
+    // MAN-610 scenario "Telnet defaults to canonical": no policy settings,
+    // so the listener serves `canonical`. A permissive first copy reaches
+    // neither the live stream nor `sh/dx`; the canonical spot after it does.
+    let (addr, bus, metrics, _shutdown_tx, _tasks) = spawn_server().await;
+    let (mut reader, mut wr) = connect_and_login(addr).await;
+    let permissive = permissive_spot_on("K1ABC", 14_025_100.0);
+    let canonical = spot_on("JA1ABC", 14_027_100.0);
+    bus.publish(permissive);
+    bus.publish(canonical.clone());
+    let live = read_lines_until(&mut reader, "the canonical JA1ABC spot", |l| {
+        l.contains("JA1ABC")
+    })
+    .await;
+    assert!(
+        live.iter().all(|l| !l.contains("K1ABC")),
+        "a permissive spot reached a canonical telnet listener: {live:?}"
+    );
+    assert_eq!(
+        metric(&metrics, "manta_spots_suppressed_by_filter_total"),
+        1
+    );
+    let rows = rows_for(&mut reader, &mut wr, "sh/dx").await;
+    assert_eq!(rows, vec![rbn_row(&bus, &canonical)]);
+}
+
+#[tokio::test]
+async fn permissive_telnet_serves_first_copy() {
+    // MAN-610: `telnet_spot_policy = "permissive"` serves the first copy too,
+    // live and in `sh/dx`.
+    let bus = Arc::new(SpotBus::new(SAMPLE_RATE_HZ, fixed_epoch(), 0));
+    let metrics = Arc::new(Metrics::new());
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_listener_with_policy(
+        bus.clone(),
+        metrics,
+        shutdown_rx,
+        manta_server::tasks::new_client_tasks(),
+        manta_server::tasks::CLIENT_DRAIN_DEADLINE,
+        rbn::LineFormat::Rbn,
+        SpotMode::Cw,
+        manta_spot::SpotPolicy::Permissive,
+    )
+    .await;
+    let (mut reader, mut wr) = connect_and_login(addr).await;
+    let permissive = permissive_spot_on("K1ABC", 14_025_100.0);
+    bus.publish(permissive.clone());
+    read_lines_until(&mut reader, "the permissive K1ABC spot", |l| {
+        l.contains("K1ABC")
+    })
+    .await;
+    let rows = rows_for(&mut reader, &mut wr, "sh/dx").await;
+    assert_eq!(rows, vec![rbn_row(&bus, &permissive)]);
 }

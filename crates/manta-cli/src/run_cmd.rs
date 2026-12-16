@@ -466,6 +466,17 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         pipeline: cfg,
         lists_in_use,
     } = prepare_live(cli, config, engine, false, None)?;
+    // MAN-610: first clean copies are published (at `permissive`) only when
+    // a spot server output takes them; each output filters by its own
+    // policy. `run` alone starts the spot servers, so soak, doctor and
+    // decode keep publishing the canonical set.
+    let cfg = manta_engine::PipelineConfig {
+        publish_permissive: loaded
+            .server
+            .as_ref()
+            .is_some_and(crate::spot_server::wants_permissive),
+        ..cfg
+    };
     // MAN-309: headerless IQ is described on the command line.
     apply_raw_iq(&mut resolved, iq_format, sample_rate_hz)?;
     // MAN-309: one recording per input; `--record-iq` names one.

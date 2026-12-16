@@ -165,7 +165,7 @@ fn run_against_fake(skip: std::ops::Range<usize>) -> FakeRun {
     let cfg = dir.path().join("manta.toml");
     std::fs::write(
         &cfg,
-        "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n",
+        "[server]\nstation_callsign = \"W1AW\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n",
     )
     .unwrap();
     let mut cmd = manta();

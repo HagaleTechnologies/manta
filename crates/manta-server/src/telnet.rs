@@ -17,7 +17,7 @@ use crate::metrics::Metrics;
 use crate::rate_limit::IpRateLimiter;
 use crate::rbn;
 use crate::tasks::{ClientTasks, ConnectionLimiter, IpQuota};
-use manta_spot::SpotMode;
+use manta_spot::{SpotMode, SpotPolicy};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -296,6 +296,7 @@ pub async fn serve(
     drain_deadline: Duration,
     line_format: rbn::LineFormat,
     mode: SpotMode,
+    spot_policy: SpotPolicy,
 ) {
     let quota_reject_log_limiter =
         IpRateLimiter::new(QUOTA_REJECT_LOG_MAX_PER_WINDOW, QUOTA_REJECT_LOG_WINDOW);
@@ -376,6 +377,7 @@ pub async fn serve(
                 drain_deadline,
                 line_format,
                 mode,
+                spot_policy,
             )
             .await;
             // MAN-59 review: a socket error mid-session (e.g. a
@@ -418,7 +420,8 @@ pub async fn serve(
         log_enabled,
         rejection_log_limiter,
         line_format,
-        mode
+        mode,
+        spot_policy
     ),
     fields(peer = %peer)
 )]
@@ -437,6 +440,7 @@ async fn handle_client(
     drain_deadline: Duration,
     line_format: rbn::LineFormat,
     mode: SpotMode,
+    spot_policy: SpotPolicy,
 ) -> Result<(), ClientError> {
     if log_enabled {
         tracing::info!("telnet: client connected");
@@ -638,7 +642,9 @@ async fn handle_client(
                     Ok(bus_spot) => {
                         // MAN-322 D5 mode check, then this client's own
                         // filters (MAN-546); see `admits_live`.
-                        if !filters.admits_live(&bus_spot, mode, &metrics) {
+                        if !policy_admits(spot_policy, &bus_spot, mode, &metrics)
+                            || !filters.admits_live(&bus_spot, mode, &metrics)
+                        {
                             continue;
                         }
                         if write_spot_line(&mut wr, &bus, &profile.call, &bus_spot.spot, line_format)
@@ -804,8 +810,15 @@ async fn handle_client(
                         // AFTER count selection, without backfilling, as
                         // before MAN-92.
                         let mut history =
-                            select_history_at(&bus, &query, unix_now_secs(), mode, &filters.spot)
-                                .into_iter();
+                            select_history_for(
+                                &bus,
+                                &query,
+                                unix_now_secs(),
+                                mode,
+                                &filters.spot,
+                                spot_policy,
+                            )
+                            .into_iter();
                         loop {
                             // MAN-45 remediate (round-16 P1, finding 2):
                             // checked BEFORE pulling the next history
@@ -1068,7 +1081,9 @@ async fn handle_client(
                             // this client's filters only, as the live arm
                             // does (MAN-322 D5, MAN-546). A filtered spot
                             // costs no budget.
-                            if !filters.admits_live(&bus_spot, mode, &metrics) {
+                            if !policy_admits(spot_policy, &bus_spot, mode, &metrics)
+                                || !filters.admits_live(&bus_spot, mode, &metrics)
+                            {
                                 continue;
                             }
                             // Checked BEFORE the write, not around it: this
@@ -1149,12 +1164,34 @@ const DEFAULT_SHOW_DX_COUNT: usize = 10;
 /// mode selectors before count truncation, so `sh/dx 3` means three
 /// matching rows. `unique` still runs afterwards, in the replay loop, and
 /// rows the filter keeps out are outside the result, not counted.
+#[cfg(test)]
 fn select_history_at(
     bus: &SpotBus,
     query: &ShowDxQuery,
     now_unix_secs: i64,
     listener_mode: SpotMode,
     spot_filter: &SpotFilter,
+) -> Vec<BusSpot> {
+    select_history_for(
+        bus,
+        query,
+        now_unix_secs,
+        listener_mode,
+        spot_filter,
+        SpotPolicy::Permissive,
+    )
+}
+
+/// `select_history_at` for a listener serving `spot_policy` (MAN-610): a
+/// spot the policy excludes is outside the selection, like another mode's,
+/// so `sh/dx N` still means N rows the client may see.
+fn select_history_for(
+    bus: &SpotBus,
+    query: &ShowDxQuery,
+    now_unix_secs: i64,
+    listener_mode: SpotMode,
+    spot_filter: &SpotFilter,
+    spot_policy: SpotPolicy,
 ) -> Vec<BusSpot> {
     // MAN-322 D5: a mode word intersects with the listener's own mode, so
     // naming the other mode selects nothing. It still never filters the
@@ -1171,6 +1208,7 @@ fn select_history_at(
     // is safe inside `select_recent`'s `keep`.
     let wanted = |entry: &BusSpot| {
         entry.spot.mode == listener_mode
+            && spot_policy.admits(entry.spot.policy_level)
             && query
                 .band
                 .is_none_or(|band| crate::band::band_for_freq_hz(entry.spot.freq_hz) == band)
@@ -1191,6 +1229,23 @@ fn select_history_at(
             )
         }
     }
+}
+
+/// MAN-610: whether this listener's spot policy admits `bus_spot`. Another
+/// mode's spot is left to `ConnectionFilters::admits_live` (skipped there,
+/// uncounted); a spot the policy excludes counts once in
+/// `manta_spots_suppressed_by_filter_total`, as a client filter's does.
+fn policy_admits(
+    spot_policy: SpotPolicy,
+    bus_spot: &BusSpot,
+    mode: SpotMode,
+    metrics: &Metrics,
+) -> bool {
+    if bus_spot.spot.mode != mode || spot_policy.admits(bus_spot.spot.policy_level) {
+        return true;
+    }
+    metrics.record_filter_suppressed(1);
+    false
 }
 
 /// One connection's persistent filters. A local of `handle_client`, so no
@@ -1407,6 +1462,7 @@ mod tests {
             spot_type: SpotType::Cq,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: secs_after_epoch,
             rst: None,

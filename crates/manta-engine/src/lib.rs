@@ -195,6 +195,10 @@ pub struct PipelineConfig {
     /// off). See `manta_spot::lattice` and
     /// docs/DECISIONS/2026-11-03-man200-repetition-evidence-fusion.md.
     pub repetition_fusion: bool,
+    /// MAN-610: publish first clean copies below their repetition
+    /// requirement at `SpotPolicy::Permissive` (default off). `run` turns it
+    /// on when a `[server]` output takes permissive spots.
+    pub publish_permissive: bool,
     /// MAN-607: re-segment words that split or fuse a callsign (`[spot]
     /// resegment`, default off). See
     /// docs/DECISIONS/2026-12-16-man607-resegmentation-and-spot-yield.md.
@@ -237,7 +241,8 @@ impl PipelineConfig {
                 .with_validation_level(self.validation_level)
                 .with_repetition_count(self.repetition_count)
                 .with_repetition_fusion(self.repetition_fusion)
-                .with_resegment(self.resegment);
+                .with_resegment(self.resegment)
+                .with_permissive(self.publish_permissive);
         for call in &self.allowlist {
             validator.allowlist(call);
         }
@@ -265,6 +270,7 @@ impl Default for PipelineConfig {
             conditioning: ConditioningConfig::default(),
             repetition_fusion: false,
             resegment: false,
+            publish_permissive: false,
             repetition_count: manta_spot::RepetitionCount::Strict,
         }
     }

@@ -814,9 +814,16 @@ the live-state stream only if it sets `[server].live_port`.
   own connection, for example `set/dx/filter cq band 40m,20m snr 10`; the
   SNR is the figure the row shows. See
   [MAN-546](docs/DECISIONS/2026-11-10-man546-telnet-client-filters.md).
+  It serves canonical spots (a call that met its repetition requirement)
+  unless `[server].telnet_spot_policy = "permissive"`.
 - **JSON Lines / WebSocket stream** (`:7301`) — one full-fidelity spot
   object per line; a raw TCP client and a WebSocket client share the
-  port. This is the [cqdx](https://cqdx.app) ingest surface.
+  port. This is the [cqdx](https://cqdx.app) ingest surface. By default
+  it shows a plausible call at its first clean copy, marked
+  `policyLevel: "permissive"`, and again, marked `"canonical"`, when the
+  call meets its repetition requirement; `[server].json_spot_policy =
+  "canonical"` sends canonical spots only. See
+  [MAN-610](docs/DECISIONS/2026-12-16-man610-per-output-spot-policies.md).
 - **Live-state stream** (optional, on `live_port`, for example `:7303`) —
   for dashboards: each band's noise floor and activity every second, each
   track's decoded text and candidate calls, and why each candidate was or
@@ -831,7 +838,7 @@ the live-state stream only if it sets `[server].live_port`.
   record on the `:7301` stream and a per-band count on `/metrics`;
   `manta grade` replays a recorded spot log against RBN's daily archive.
   manta only reads the feed: it sends its login callsign and nothing else.
-- **Outbound RBN uplink (experimental)** — forwards validated spots to an
+- **Outbound RBN uplink (experimental)** — forwards canonical spots to an
   upstream collector as `DX de` lines, with reconnect and multiple
   simultaneous targets. Tested only against manta's own mock collector: RBN
   publishes nothing about what its ingest accepts, so the login and line
@@ -849,7 +856,7 @@ the live-state stream only if it sets `[server].live_port`.
   source-health counters. Some gauges are still placeholders;
   ARCHITECTURE §8 says which.
 
-`run` (alias `listen`) prints a `SPOT:` line on stdout for each confirmed
+`run` (alias `listen`) prints a `SPOT:` line on stdout for each published
 spot, and decoded text on stderr, one line per track labelled with its track
 number, frequency and speed. A `SPOT:` line ends with ` rst=599` when its
 track decoded a signal report and ` QRL?` when the station asked whether the

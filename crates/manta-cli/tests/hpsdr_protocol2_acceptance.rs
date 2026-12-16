@@ -469,7 +469,7 @@ fn live_run(
     let cfg = dir.join("manta.toml");
     std::fs::write(
         &cfg,
-        "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n",
+        "[server]\nstation_callsign = \"W1AW\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n",
     )
     .unwrap();
     let mut cmd = manta();
@@ -854,7 +854,7 @@ fn lone_protocol2_radios_in_a_multi_input_run_are_discovered_and_stream() {
     // MAN-570: port 0 on every listener; the ports the daemon really
     // bound come from its `listening:` banner (here the `inputs=` shape,
     // which still names telnet=, json= and metrics=).
-    let mut text = "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n".to_string();
+    let mut text = "[server]\nstation_callsign = \"W1AW\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n".to_string();
     for (name, radio) in ["a", "b"].iter().zip(&radios) {
         text += &format!(
             "\n[[input]]\nname = \"{name}\"\ntype = \"hpsdr\"\nhost = \"127.0.0.1\"\nport = {}\nfreq_hz = 14000000.0\nrate_hz = 192000.0\n",
@@ -981,7 +981,7 @@ fn a_protocol2_held_tail_spots_within_five_seconds_before_same_session_resume() 
     // MAN-570: port 0 on every listener; the ports the daemon really
     // bound come from its `listening:` banner.
     let cfg = dir.path().join("manta.toml");
-    std::fs::write(&cfg, "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n[spot]\nallowlist = [\"W1AW\", \"K1ABC\"]\n").unwrap();
+    std::fs::write(&cfg, "[server]\nstation_callsign = \"W1AW\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n[spot]\nallowlist = [\"W1AW\", \"K1ABC\"]\n").unwrap();
     let mut cmd = manta();
     cmd.args(["run", "--hpsdr-host", "127.0.0.1", "--hpsdr-port"])
         .arg(fake.base.to_string())

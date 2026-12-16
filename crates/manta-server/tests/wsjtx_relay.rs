@@ -449,6 +449,7 @@ async fn a_wsjtx_decode_reaches_the_collector_as_a_digital_spot() {
         dry_run: false,
         spot_types: UplinkSpotTypes::default(),
         max_spots_per_minute: 600,
+        spot_policy: manta_spot::SpotPolicy::Canonical,
     };
     let (_uplink_shutdown, uplink_rx) = watch::channel(false);
     tokio::spawn(manta_server::uplink::serve(

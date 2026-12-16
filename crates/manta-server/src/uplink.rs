@@ -576,15 +576,21 @@ fn count_unsuppressed_backlog(
     rx: &mut Feeds,
     spot_types: UplinkSpotTypes,
 ) -> u64 {
-    drain_backlog(target, &mut rx.own, spot_types, |s| s.spot.spot_type)
-        + drain_backlog(target, &mut rx.relay, spot_types, |s| s.spot_type)
+    drain_backlog(target, &mut rx.own, |s| {
+        forwards_policy(&s.spot) && spot_types.forwards(s.spot.spot_type)
+    }) + drain_backlog(target, &mut rx.relay, |s| spot_types.forwards(s.spot_type))
+}
+
+/// MAN-610: whether the uplink's spot policy (always canonical) admits one
+/// of manta's own spots. Relayed spots are not policy-gated.
+fn forwards_policy(spot: &manta_spot::Spot) -> bool {
+    manta_spot::SpotPolicy::Canonical.admits(spot.policy_level)
 }
 
 fn drain_backlog<T: Clone>(
     target: &UplinkTarget,
     rx: &mut broadcast::Receiver<T>,
-    spot_types: UplinkSpotTypes,
-    spot_type: impl Fn(&T) -> manta_spot::SpotType,
+    forwards: impl Fn(&T) -> bool,
 ) -> u64 {
     let mut remaining = rx.len() as u64;
     let mut unsuppressed = 0;
@@ -592,7 +598,7 @@ fn drain_backlog<T: Clone>(
         match rx.try_recv() {
             Ok(item) => {
                 remaining -= 1;
-                if spot_types.forwards(spot_type(&item)) {
+                if forwards(&item) {
                     unsuppressed += 1;
                 } else {
                     target.record_suppressed();
@@ -710,6 +716,15 @@ async fn forward_loop(
             recv = rx.own.recv() => {
                 match recv {
                     Ok(bus_spot) => {
+                        // MAN-610: the uplink forwards canonical spots only
+                        // (`[[rbn_uplink]].spot_policy` accepts nothing
+                        // else). A permissive first copy is counted
+                        // suppressed; its canonical promotion, a later bus
+                        // spot, goes through the gates below.
+                        if !forwards_policy(&bus_spot.spot) {
+                            target.record_suppressed();
+                            continue;
+                        }
                         let unix_ts = bus.unix_ts_for(bus_spot.spot.sample_ts);
                         // MAN-88 Decision 1: the uplink always emits the RBN
                         // relay layout, independent of [server].line_format
@@ -835,6 +850,7 @@ mod tests {
             spot_type: manta_spot::SpotType::Cq,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,
@@ -1043,6 +1059,7 @@ mod tests {
             dry_run: false,
             spot_types: crate::config::UplinkSpotTypes::default(),
             max_spots_per_minute: 600,
+            spot_policy: manta_spot::SpotPolicy::Canonical,
         };
         assert_eq!(cfg.effective_login_callsign("W3XYZ"), "W3XYZ");
     }
@@ -1185,6 +1202,7 @@ mod tests {
             dry_run: false,
             spot_types: crate::config::UplinkSpotTypes::default(),
             max_spots_per_minute: 600,
+            spot_policy: manta_spot::SpotPolicy::Canonical,
         }
     }
 

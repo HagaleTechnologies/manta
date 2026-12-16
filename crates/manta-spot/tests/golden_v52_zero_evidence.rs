@@ -195,6 +195,9 @@ fn v52_single_repetition_allowlisted_spot_is_tentative() {
         .collect();
     assert_eq!(spots.len(), 1, "allowlisted spots on one decode: {spots:?}");
     assert_eq!(spots[0].emission_state, EmissionState::Tentative);
+    // MAN-610: an exempt single copy is in the canonical set (tentative,
+    // but admitted), so canonical outputs such as the RBN uplink keep it.
+    assert_eq!(spots[0].policy_level, manta_spot::SpotPolicy::Canonical);
 }
 
 #[test]
@@ -207,6 +210,7 @@ fn v52_emission_state_serializes_camel_case_and_documented_labels() {
         spot_type: SpotType::Cq,
         confidence: 0.71,
         emission_state: EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         track_id: 7,
         sample_ts: 4_123_456,
         rst: None,
@@ -221,10 +225,19 @@ fn v52_emission_state_serializes_camel_case_and_documented_labels() {
     );
     let tentative = Spot {
         emission_state: EmissionState::Tentative,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         ..base
     };
     let json = serde_json::to_string(&tentative).unwrap();
     assert!(json.contains(r#""emissionState":"tentative""#), "{json}");
+    // MAN-610: the admission level serializes as `policyLevel`.
+    assert!(json.contains(r#""policyLevel":"canonical""#), "{json}");
+    let permissive = Spot {
+        policy_level: manta_spot::SpotPolicy::Permissive,
+        ..tentative
+    };
+    let json = serde_json::to_string(&permissive).unwrap();
+    assert!(json.contains(r#""policyLevel":"permissive""#), "{json}");
 }
 
 #[test]

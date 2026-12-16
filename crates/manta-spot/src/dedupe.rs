@@ -31,6 +31,7 @@
 //! candidate can fall inside their suppression window.
 
 use crate::context::SpotType;
+use crate::validator::SpotPolicy;
 use std::collections::BTreeMap;
 
 /// MAN-13 (D6): furthest, in Hz, a different input's report may sit from a
@@ -50,6 +51,9 @@ struct LastSpot {
     input: u32,
     /// MAN-13: the stored spot's frequency, for the cross-bucket match.
     freq_hz: f64,
+    /// MAN-610: the highest admission level published for this identity
+    /// inside the window.
+    policy: SpotPolicy,
 }
 
 /// MAN-14: what `Dedupe::assess` decided for one candidate spot.
@@ -180,6 +184,34 @@ impl Dedupe {
         sample_ts: u64,
         input: u32,
     ) -> DedupeOutcome {
+        self.assess_at(
+            callsign,
+            freq_hz,
+            snr_db,
+            spot_type,
+            sample_ts,
+            input,
+            SpotPolicy::Canonical,
+        )
+    }
+
+    /// `assess` for a candidate at admission level `policy` (MAN-610): a
+    /// candidate at a strictly higher level than every in-window spot
+    /// stored for its identity (this bucket from any input, or this
+    /// station across the edge) is a promotion, so it is `Emit` before the
+    /// cross-input and repeat rules run. Same-level and lower-level
+    /// candidates follow those rules unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assess_at(
+        &mut self,
+        callsign: &str,
+        freq_hz: f64,
+        snr_db: f32,
+        spot_type: SpotType,
+        sample_ts: u64,
+        input: u32,
+        policy: SpotPolicy,
+    ) -> DedupeOutcome {
         let bucket = Self::bucket(freq_hz);
         let key = (callsign.to_string(), bucket);
         let window = self.suppression_window_samples;
@@ -197,7 +229,15 @@ impl Dedupe {
             .get(&(callsign.to_string(), neighbour))
             .filter(|prev| (freq_hz - prev.freq_hz).abs() < CROSS_INPUT_MAX_HZ && in_window(prev));
         let own = self.last.get(&key);
-        let outcome = if joined.is_some_and(|prev| prev.input != input)
+        let stored_level = own
+            .filter(|prev| in_window(prev))
+            .into_iter()
+            .chain(joined)
+            .map(|prev| prev.policy)
+            .max();
+        let outcome = if stored_level.is_some_and(|level| policy > level) {
+            DedupeOutcome::Emit
+        } else if joined.is_some_and(|prev| prev.input != input)
             || own.is_some_and(|prev| prev.input != input && in_window(prev))
         {
             DedupeOutcome::WithheldCrossInput
@@ -225,11 +265,23 @@ impl Dedupe {
                 DedupeOutcome::WithheldRepeat
             }
         };
+        // MAN-610: a lower-level report than an in-window spot already
+        // published for this identity adds nothing (every output that takes
+        // the lower level takes the higher one too), so the SNR and type
+        // overrides never let it emit or overwrite the higher-level entry.
+        // An `Emit` here means every in-window entry is this input's own.
+        let outcome =
+            if outcome == DedupeOutcome::Emit && stored_level.is_some_and(|level| policy < level) {
+                DedupeOutcome::WithheldRepeat
+            } else {
+                outcome
+            };
         if outcome == DedupeOutcome::Emit {
             let stored_ts = self
                 .last
                 .get(&key)
                 .map_or(sample_ts, |prev| prev.sample_ts.max(sample_ts));
+            let stored_policy = stored_level.map_or(policy, |level| level.max(policy));
             self.last.insert(
                 key,
                 LastSpot {
@@ -238,6 +290,7 @@ impl Dedupe {
                     spot_type,
                     input,
                     freq_hz,
+                    policy: stored_policy,
                 },
             );
         }
@@ -250,6 +303,95 @@ mod tests {
     use super::*;
 
     const FS: f64 = 96_000.0;
+
+    const P: SpotPolicy = SpotPolicy::Permissive;
+    const C: SpotPolicy = SpotPolicy::Canonical;
+
+    /// MAN-610: a canonical report over this input's permissive spot inside
+    /// the window is a promotion, not a repeat; the canonical spot then
+    /// stands, so a later canonical copy is a repeat again.
+    #[test]
+    fn level_promotion_emits_over_a_repeat() {
+        let mut d = Dedupe::new(FS);
+        let f = 14_025_100.0;
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 0, 0, P),
+            DedupeOutcome::Emit
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 1_000, 0, P),
+            DedupeOutcome::WithheldRepeat
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 2_000, 0, C),
+            DedupeOutcome::Emit
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 3_000, 0, C),
+            DedupeOutcome::WithheldRepeat
+        );
+        // A permissive report after the canonical spot is a repeat too,
+        // even with the SNR gain or type change that would re-emit a
+        // same-level spot, and it leaves the canonical entry as it was.
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 4_000, 0, P),
+            DedupeOutcome::WithheldRepeat
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 27.0, SpotType::De, 5_000, 0, P),
+            DedupeOutcome::WithheldRepeat
+        );
+        assert_eq!(d.last_sample_ts("K1ABC", f, 0), Some(2_000));
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::De, 6_000, 0, C),
+            DedupeOutcome::Emit,
+            "a canonical type change still re-emits"
+        );
+    }
+
+    /// MAN-610: another input's canonical report over a permissive spot is a
+    /// promotion, so it emits where a same-level report is a cross-input
+    /// duplicate.
+    #[test]
+    fn level_promotion_emits_over_a_cross_input_duplicate() {
+        let mut d = Dedupe::new(FS);
+        let f = 14_025_100.0;
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 0, 0, P),
+            DedupeOutcome::Emit
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 1_000, 1, P),
+            DedupeOutcome::WithheldCrossInput
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 2_000, 1, C),
+            DedupeOutcome::Emit
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 3_000, 0, C),
+            DedupeOutcome::WithheldCrossInput
+        );
+    }
+
+    /// MAN-610: `assess` (canonical) on canonical spots is unchanged.
+    #[test]
+    fn same_level_repeat_is_still_withheld() {
+        let mut d = Dedupe::new(FS);
+        let f = 14_025_100.0;
+        assert_eq!(
+            d.assess("K1ABC", f, 20.0, SpotType::Cq, 0, 0),
+            DedupeOutcome::Emit
+        );
+        assert_eq!(
+            d.assess("K1ABC", f, 20.0, SpotType::Cq, 1_000, 0),
+            DedupeOutcome::WithheldRepeat
+        );
+        assert_eq!(
+            d.assess_at("K1ABC", f, 20.0, SpotType::Cq, 2_000, 0, C),
+            DedupeOutcome::WithheldRepeat
+        );
+    }
 
     /// Review finding: the cross-edge match must not depend on this
     /// bucket being empty. Input 0's own bucket holds an expired spot;

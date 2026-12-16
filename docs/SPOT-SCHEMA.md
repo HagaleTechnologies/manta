@@ -90,7 +90,7 @@ This line was captured from `manta run --config` replaying the output of
 `null`:
 
 ```json
-{"id":"W1AW:12534119743695398054:1:2006272:W1AW","source":"skimmer","timestamp":1700000020,"ingestedAt":1700000020,"frequency":14012362,"band":"20m","mode":"CW","dxCall":"W1AW","dxGrid":null,"dxLat":37.6,"dxLon":-91.87,"dxDxcc":291,"dxContinent":"NA","dxCqZone":5,"deCall":"W1AW","deGrid":null,"deLat":null,"deLon":null,"deDxcc":291,"deContinent":"NA","snr":21,"snrRefHz":2500,"wpm":20,"baud":null,"rst":null,"qrlQuery":false,"decodeConfidence":0.5541629,"decoderVersion":"manta-0.1.0+d3bfa7c0c47a","channelizerResolutionHz":null,"seq":1}
+{"id":"W1AW:12534119743695398054:1:2006272:W1AW","source":"skimmer","timestamp":1700000020,"ingestedAt":1700000020,"frequency":14012362,"band":"20m","mode":"CW","dxCall":"W1AW","dxGrid":null,"dxLat":37.6,"dxLon":-91.87,"dxDxcc":291,"dxContinent":"NA","dxCqZone":5,"deCall":"W1AW","deGrid":null,"deLat":null,"deLon":null,"deDxcc":291,"deContinent":"NA","snr":21,"snrRefHz":2500,"wpm":20,"baud":null,"rst":null,"qrlQuery":false,"decodeConfidence":0.5541629,"policyLevel":"canonical","decoderVersion":"manta-0.1.0+d3bfa7c0c47a","channelizerResolutionHz":null,"seq":1}
 ```
 
 An FT8 spot (MAN-323) has the same shape. This line is what
@@ -99,7 +99,7 @@ An FT8 spot (MAN-323) has the same shape. This line is what
 `station_callsign` `W3XYZ` and no station location configured:
 
 ```json
-{"id":"W3XYZ:1730462400123456789:FT8:1730462415:W1AW","source":"skimmer","timestamp":1730462415,"ingestedAt":1730462415,"frequency":14075234,"band":"20m","mode":"FT8","dxCall":"W1AW","dxGrid":"FN31","dxLat":37.6,"dxLon":-91.87,"dxDxcc":291,"dxContinent":"NA","dxCqZone":5,"deCall":"W3XYZ","deGrid":null,"deLat":null,"deLon":null,"deDxcc":291,"deContinent":"NA","snr":-10,"snrRefHz":2500,"wpm":null,"baud":null,"rst":null,"qrlQuery":false,"decodeConfidence":null,"decoderVersion":"manta-0.1.0+d144e36b1789","channelizerResolutionHz":null,"seq":42}
+{"id":"W3XYZ:1730462400123456789:FT8:1730462415:W1AW","source":"skimmer","timestamp":1730462415,"ingestedAt":1730462415,"frequency":14075234,"band":"20m","mode":"FT8","dxCall":"W1AW","dxGrid":"FN31","dxLat":37.6,"dxLon":-91.87,"dxDxcc":291,"dxContinent":"NA","dxCqZone":5,"deCall":"W3XYZ","deGrid":null,"deLat":null,"deLon":null,"deDxcc":291,"deContinent":"NA","snr":-10,"snrRefHz":2500,"wpm":null,"baud":null,"rst":null,"qrlQuery":false,"decodeConfidence":null,"policyLevel":null,"decoderVersion":"manta-0.1.0+d144e36b1789","channelizerResolutionHz":null,"seq":42}
 ```
 
 ## Fields
@@ -160,9 +160,10 @@ callsign, mode and band.
 | `rst` | string or null | when none decoded | The most recent RST signal report the spot's track decoded before the spot was sent, as three digits. The cut number `N` is read as `9`, so `5NN` is sent as `"599"`. `null` when the track decoded none. A three-digit contest serial without a `0` (`199`) reads as a report. A report decoded by a track that later merged into this one is not carried (MAN-272). Not yet in the dispensa contract. |
 | `qrlQuery` | boolean | never | `true` when the spot's track decoded `QRL?` ("is this frequency in use?") before the spot was sent. A bare `QRL` without the question mark does not count. Not yet in the dispensa contract (MAN-272). |
 | `decodeConfidence` | number or null | on FT8/FT4 spots | `null` on FT8/FT4 spots: a decode that passed the FT8 CRC has no comparable score. CW: callsign confidence from 0 to 1 (SPEC-decode-core §4.6): the geometric mean of the per-character confidences times a repetition factor `1 - 0.5^r`, multiplied by 1.15 and capped at 1 when the call is in `master.scp`. |
+| `policyLevel` | string or null | on FT8/FT4 spots | The admission level the spot reached (MAN-610): `"canonical"` (the pattern tier's repetition requirement met, or waived for an allowlisted call or a beacon; what telnet and the RBN uplink carry) or `"permissive"` (a first clean copy below that requirement that passed every other check). A call first sent `permissive` is sent once more, `canonical`, when it meets its requirement. The stream sends permissive spots unless `[server].json_spot_policy = "canonical"`. CLI JSON's `emissionState` maps onto it: every permissive spot is `tentative`; a canonical spot is `confirmed`, or `tentative` when its requirement was waived. `null` on FT8/FT4 spots. Not yet in the dispensa contract. |
 | `decoderVersion` | string | not today | Build identity, `manta-<version>+<commit>`, for example `manta-0.1.0+d3bfa7c0c47a`. The part after `+` is the commit as 12 lowercase hex digits, `unknown` (no `.git`), or a build-time `MANTA_GIT_SHA` override: any SemVer build-metadata string (dot-separated `[0-9A-Za-z-]` identifiers, at most 64 characters) kept verbatim, except that a full 40- or 64-hex commit is shortened to 12 digits. So it can be, for example, `20261010123045` or `release.1`; don't validate it as a SHA. Compare the part before `+` across releases; the whole string names the exact binary. It is not decoder output (MAN-83). |
 | `channelizerResolutionHz` | null | always | Reserved by the contract; manta does not fill it. |
-| `seq` | integer | never | This record's position in the session named by `hello`: 1 for the first spot or `spotGrade`, +1 per record in send order. See [Transport](#transport). Optional in dispensa's `spots.v1`; manta always sends it. |
+| `seq` | integer | never | This record's position in the session named by `hello`: 1 for the first spot or `spotGrade`, +1 per record in send order. With `[server].json_spot_policy = "canonical"`, a client is not sent permissive spots, so its `seq` skips their numbers; a gap is not a loss there (MAN-610). See [Transport](#transport). Optional in dispensa's `spots.v1`; manta always sends it. |
 
 There is no `deCqZone` field. The contract has none, and manta does not send
 one.

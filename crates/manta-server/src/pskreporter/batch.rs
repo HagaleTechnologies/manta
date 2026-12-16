@@ -132,6 +132,12 @@ impl Batcher {
     /// Offers one validated spot heard at `unix_ts`. `now` and
     /// `export_time` date the datagram returned in [`Offer::Full`].
     pub fn offer(&mut self, spot: &Spot, unix_ts: i64, now: Instant, export_time: u32) -> Offer {
+        // MAN-610: PSKReporter takes canonical spots only. Checked first, so
+        // a permissive first copy never claims the call's rate-gate slot
+        // ahead of its canonical promotion.
+        if !manta_spot::SpotPolicy::Canonical.admits(spot.policy_level) {
+            return Offer::Dropped(PskDrop::Policy);
+        }
         if !self.spot_types.forwards(spot.spot_type) {
             return Offer::Dropped(PskDrop::SpotType);
         }
@@ -261,6 +267,7 @@ mod tests {
             spot_type,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,
@@ -279,6 +286,26 @@ mod tests {
     fn templated(d: &Datagram) -> bool {
         // The first set after the header is the options template set (3).
         u16::from_be_bytes([d.bytes[16], d.bytes[17]]) == 3
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permissive_spots_are_dropped_for_policy() {
+        // MAN-610: PSKReporter is sent canonical spots only. A permissive
+        // first copy is dropped with reason `policy` and does not take the
+        // call's rate-gate slot, so its canonical promotion is reported.
+        let mut b = batcher();
+        let now = Instant::now();
+        let first = Spot {
+            policy_level: manta_spot::SpotPolicy::Permissive,
+            emission_state: manta_spot::EmissionState::Tentative,
+            ..spot("W1AW", 14_012_340.0, SpotType::Cq)
+        };
+        assert_eq!(b.offer(&first, T, now, 0), Offer::Dropped(PskDrop::Policy));
+        assert_eq!(b.pending(), 0);
+        let promoted = spot("W1AW", 14_012_340.0, SpotType::Cq);
+        assert_eq!(b.offer(&promoted, T + 10, now, 0), Offer::Admitted);
+        assert_eq!(b.pending(), 1);
+        assert_eq!(PskDrop::Policy.label(), "policy");
     }
 
     #[tokio::test(start_paused = true)]

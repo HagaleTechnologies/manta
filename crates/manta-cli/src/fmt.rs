@@ -307,6 +307,7 @@ mod tests {
             wpm: 19.9,
             confidence: 0.794,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             spot_type: SpotType::Cq,
             track_id: 1,
             sample_ts: 0,
@@ -331,7 +332,7 @@ mod tests {
         // MAN-139: the JSON spot stream's names, in declaration order.
         assert_eq!(
             serde_json::to_string(&annotated).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":"599","qrlQuery":true,"mode":"CW","baud":null}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":"599","qrlQuery":true,"mode":"CW","baud":null,"policyLevel":"canonical"}"#
         );
         // The live-state `spotType` and `/metrics` `type` labels.
         for (value, human, json) in [
@@ -358,6 +359,7 @@ mod tests {
             wpm: 0.0,
             confidence: 0.71,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             spot_type: SpotType::Cq,
             track_id: 12,
             sample_ts: 2_737_440,
@@ -380,7 +382,7 @@ mod tests {
         );
         assert_eq!(
             spot_json(&rtty),
-            r#"{"spot":{"dxCall":"W1AW","frequency":14080170.0,"snr":20.0,"wpm":null,"spotType":"cq","decodeConfidence":0.71,"emissionState":"confirmed","trackId":12,"sampleTs":2737440,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}}"#
+            r#"{"spot":{"dxCall":"W1AW","frequency":14080170.0,"snr":20.0,"wpm":null,"spotType":"cq","decodeConfidence":0.71,"emissionState":"confirmed","trackId":12,"sampleTs":2737440,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45,"policyLevel":"canonical"}}"#
         );
     }
 
@@ -395,6 +397,7 @@ mod tests {
             wpm: 19.565_216,
             confidence: 0.551_824_33,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             spot_type: SpotType::Cq,
             track_id: 1,
             sample_ts: 2_006_272,

@@ -79,6 +79,7 @@ fn sample_spot() -> Spot {
         spot_type: SpotType::Cq,
         confidence: 0.9,
         emission_state: manta_spot::EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         track_id: 1,
         sample_ts: 0,
         rst: None,
@@ -97,6 +98,7 @@ fn uplink_config(target_port: u16, dry_run: bool) -> RbnUplinkConfig {
         dry_run,
         spot_types: UplinkSpotTypes::default(),
         max_spots_per_minute: 600,
+        spot_policy: manta_spot::SpotPolicy::Canonical,
     }
 }
 
@@ -1434,6 +1436,55 @@ async fn dry_run_withholds_an_rtty_spot_too() {
     );
     assert_eq!(harness.metrics.uplink_sent_total(), 0);
     assert_eq!(harness.metrics.uplink_suppressed_total(), 1);
+
+    let _ = harness.shutdown_tx.send(true);
+}
+
+/// MAN-610 scenarios "The RBN uplink receives only canonical spots" and "A
+/// permissive spot is promoted": a CQ call's permissive first copy is not
+/// written and is counted suppressed; its canonical promotion is the first
+/// line the target sees, written once.
+#[tokio::test]
+async fn permissive_spots_are_not_forwarded_until_promotion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let harness = spawn_uplink(addr.port(), false);
+
+    let (_login_line, mut reader, _wr) = mock_rbn_accept_and_login(&listener).await;
+
+    let first_copy = Spot {
+        callsign: "K1ABC".to_string(),
+        spot_type: SpotType::Cq,
+        emission_state: manta_spot::EmissionState::Tentative,
+        policy_level: manta_spot::SpotPolicy::Permissive,
+        ..sample_spot()
+    };
+    let promotion = Spot {
+        emission_state: manta_spot::EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
+        sample_ts: first_copy.sample_ts + 96_000,
+        ..first_copy.clone()
+    };
+    let expected = rbn::format_line(
+        &promotion,
+        STATION_CALL,
+        harness.bus.unix_ts_for(promotion.sample_ts),
+        rbn::LineFormat::Rbn,
+    );
+    harness.bus.publish(first_copy);
+    harness.bus.publish(promotion);
+
+    let line = read_forwarded_line(&mut reader).await;
+    assert_eq!(
+        line, expected,
+        "the canonical promotion is the first line the uplink sends"
+    );
+    assert_eq!(harness.metrics.uplink_sent_total(), 1);
+    assert_eq!(
+        harness.metrics.uplink_suppressed_total(),
+        1,
+        "the permissive first copy is counted suppressed, never written"
+    );
 
     let _ = harness.shutdown_tx.send(true);
 }

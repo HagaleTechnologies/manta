@@ -249,11 +249,26 @@ struct ClientCtx {
     shutdown: watch::Receiver<bool>,
     drain_deadline: Duration,
     stream: StreamKind,
+    spot_policy: manta_spot::SpotPolicy,
     start_seq: Option<u64>,
     resume_limiter: IpRateLimiter,
 }
 
 impl ClientCtx {
+    /// MAN-610: whether this client is sent `item` under the stream's spot
+    /// policy. Only a CW/RTTY spot the policy excludes is withheld (and
+    /// counted); FT8/FT4 spots, grades and live-state records always pass.
+    fn admits(&self, item: &JsonItem) -> bool {
+        let JsonItem::Spot { spot, .. } = item else {
+            return true;
+        };
+        if self.stream == StreamKind::Live || self.spot_policy.admits(spot.spot.policy_level) {
+            return true;
+        }
+        self.metrics.record_json_policy_suppressed(1);
+        false
+    }
+
     // MAN-324: client gauges and loss counters go to the spot families
     // for `:7301` and to the live families for the live-state listener,
     // so `manta_spots_dropped_*` still counts only spots.
@@ -398,6 +413,9 @@ pub struct JsonStreamConfig {
     pub drain_deadline: Duration,
     /// MAN-324: the spot stream or the live-state stream.
     pub stream: StreamKind,
+    /// MAN-610: `[server].json_spot_policy`, the spots the stream sends,
+    /// live and on resume. `StreamKind::Live` ignores it.
+    pub spot_policy: manta_spot::SpotPolicy,
 }
 
 /// MAN-59 review round 2: same rationale as `telnet::QUOTA_REJECT_LOG_MAX_PER_WINDOW`
@@ -447,6 +465,7 @@ pub async fn serve(
         shutdown: config.shutdown,
         drain_deadline: config.drain_deadline,
         stream: config.stream,
+        spot_policy: config.spot_policy,
         start_seq: None,
         resume_limiter: IpRateLimiter::new(MAX_RESUMES_PER_IP, RESUME_RATE_WINDOW),
     };
@@ -709,6 +728,9 @@ async fn handle_tcp_client(
             spot = rx.recv(), if !ctx.shutdown.has_changed().unwrap_or(true) => {
                 match spot {
                     Ok(bus_spot) => {
+                        if !ctx.admits(&bus_spot) {
+                            continue;
+                        }
                         let line = ctx.render(&bus_spot);
                         let write_result = tokio::time::timeout(WRITE_TIMEOUT, async {
                             socket.write_all(line.as_bytes()).await?;
@@ -806,6 +828,11 @@ async fn handle_tcp_client(
                 loop {
                     match rx.try_recv() {
                         Ok(bus_spot) => {
+                            // MAN-610: the drain honours the spot policy,
+                            // as the live arm does.
+                            if !ctx.admits(&bus_spot) {
+                                continue;
+                            }
                             let line = ctx.render(&bus_spot);
                             // Checked BEFORE the write, not around it --
                             // see telnet's identical comment for why.
@@ -1022,6 +1049,9 @@ async fn handle_ws_client(
                 ctx.metrics.record_json_stream_replay_abandoned(remaining);
                 break; // Leave the watch change unseen so the live backlog drains below.
             }
+            if !ctx.admits(item) {
+                continue;
+            }
             let text = ctx.render(item);
             if !matches!(
                 tokio::time::timeout(WRITE_TIMEOUT, ws.send(Message::Text(text.into()))).await,
@@ -1042,6 +1072,9 @@ async fn handle_ws_client(
             spot = rx.recv(), if !ctx.shutdown.has_changed().unwrap_or(true) => {
                 match spot {
                     Ok(bus_spot) => {
+                        if !ctx.admits(&bus_spot) {
+                            continue;
+                        }
                         let text = ctx.render(&bus_spot);
                         let write_result =
                             tokio::time::timeout(WRITE_TIMEOUT, ws.send(Message::Text(text.into())))
@@ -1225,6 +1258,11 @@ async fn handle_ws_client(
                 loop {
                     match rx.try_recv() {
                         Ok(bus_spot) => {
+                            // MAN-610: the drain honours the spot policy,
+                            // as the live arm does.
+                            if !ctx.admits(&bus_spot) {
+                                continue;
+                            }
                             let text = ctx.render(&bus_spot);
                             // Checked BEFORE the write, not around it --
                             // see telnet's identical comment for why.
@@ -1424,6 +1462,7 @@ mod tests {
             shutdown,
             drain_deadline: Duration::from_secs(1),
             stream: StreamKind::Spots,
+            spot_policy: manta_spot::SpotPolicy::Permissive,
             start_seq: None,
             resume_limiter: IpRateLimiter::new(MAX_RESUMES_PER_IP, RESUME_RATE_WINDOW),
         };
@@ -1438,6 +1477,7 @@ mod tests {
                     spot_type: SpotType::Cq,
                     confidence: 0.9,
                     emission_state: manta_spot::EmissionState::Confirmed,
+                    policy_level: manta_spot::SpotPolicy::Canonical,
                     track_id: 1,
                     sample_ts: 0,
                     rst: None,

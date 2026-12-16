@@ -157,14 +157,16 @@ impl LiveRun {
         let data_port = free_udp_port();
         let mut fake = FakeRadiod::status_only(group, channel_status(group, data_port, false));
         // MAN-570: port 0 on every listener; the ports the daemon really
-        // bound come from its `listening:` banner.
+        // bound come from its `listening:` banner. MAN-610: both outputs
+        // canonical, so the lookup counts below see one spot per call, not
+        // a permissive first copy plus its canonical promotion.
         let cfg = dir.join("manta.toml");
         std::fs::write(
             &cfg,
             format!(
                 "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\n\
                  metrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\n\
-                 json_port = 0\nmetrics_port = 0\n\n{}",
+                 json_port = 0\nmetrics_port = 0\njson_spot_policy = \"canonical\"\n\n{}",
                 lookup_table(mock)
             ),
         )

@@ -67,6 +67,57 @@ pub enum EmissionState {
     Tentative,
 }
 
+/// MAN-610: the admission level a published spot reached, which each output
+/// filters on. `Canonical` is the set the pipeline published before
+/// MAN-610: the pattern tier's repetition requirement met, or waived for an
+/// allowlisted call or a beacon, on top of the grammar, cty, no-evidence,
+/// rival and dedupe checks. `Permissive` is a first clean copy below the
+/// repetition requirement that passed every other check; a later copy that
+/// meets the requirement publishes the call again at `Canonical`
+/// (the promotion). Ordered `Permissive < Canonical`.
+///
+/// Mapping to [`EmissionState`]: every permissive spot is `tentative`; a
+/// canonical spot is `confirmed` when its repetition requirement is met and
+/// `tentative` when it was waived (an allowlisted or beacon single copy).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SpotPolicy {
+    /// A first clean copy below its repetition requirement.
+    Permissive,
+    /// Today's admission set (the default).
+    #[default]
+    Canonical,
+}
+
+impl SpotPolicy {
+    /// The wire and config label: `"canonical"` or `"permissive"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            SpotPolicy::Canonical => "canonical",
+            SpotPolicy::Permissive => "permissive",
+        }
+    }
+
+    /// Whether an output set to this policy receives a spot published at
+    /// `level`: a canonical output takes canonical spots only, a permissive
+    /// output takes both.
+    pub fn admits(self, level: SpotPolicy) -> bool {
+        level >= self
+    }
+}
+
 /// The mode a spot was decoded in (MAN-322). Every spot the validator
 /// builds today is `Cw`; `Rtty` is set by the RTTY decode path the MAN-321
 /// follow-up adds. Outputs read it to pick the mode label and the speed
@@ -130,6 +181,9 @@ pub struct Spot {
     /// RTTY symbol rate in baud (`45.45` for standard amateur RTTY), or
     /// `None` on a CW spot (MAN-322).
     pub baud: Option<f32>,
+    /// MAN-610: the admission level this spot reached; each output filters
+    /// on it (`policyLevel` in JSON).
+    pub policy_level: SpotPolicy,
 }
 
 /// The CLI JSON shape of a [`Spot`] (MAN-139, docs/CLI-JSON.md): `wpm` is
@@ -154,6 +208,7 @@ struct SpotJson {
     qrl_query: bool,
     mode: SpotMode,
     baud: Option<f32>,
+    policy_level: SpotPolicy,
 }
 
 impl From<Spot> for SpotJson {
@@ -174,6 +229,7 @@ impl From<Spot> for SpotJson {
             qrl_query,
             mode,
             baud,
+            policy_level,
         } = spot;
         Self {
             callsign,
@@ -189,6 +245,7 @@ impl From<Spot> for SpotJson {
             qrl_query,
             mode,
             baud,
+            policy_level,
         }
     }
 }
@@ -776,6 +833,10 @@ pub struct Validator {
     /// MAN-609: how separate copies are counted (`[spot]
     /// repetition_count`, `with_repetition_count`).
     repetition_count: RepetitionCount,
+    /// MAN-610: publish first clean copies below their repetition
+    /// requirement at `SpotPolicy::Permissive` (`with_permissive`). Off,
+    /// the default, withholds them as `Reason::Repetition`, as before.
+    permissive: bool,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -993,6 +1054,7 @@ impl Validator {
             lattice: None,
             resegment: false,
             repetition_count: RepetitionCount::Strict,
+            permissive: false,
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -1014,6 +1076,16 @@ impl Validator {
     /// resegment`).
     pub fn with_resegment(mut self, on: bool) -> Self {
         self.resegment = on;
+        self
+    }
+
+    /// MAN-610: publish a candidate below its repetition requirement that
+    /// passes every other check at [`SpotPolicy::Permissive`] instead of
+    /// withholding it; the copy that later meets the requirement publishes
+    /// the call again at [`SpotPolicy::Canonical`]. Off (the default)
+    /// publishes exactly the canonical set.
+    pub fn with_permissive(mut self, on: bool) -> Self {
+        self.permissive = on;
         self
     }
 
@@ -1658,16 +1730,27 @@ impl Validator {
         } else {
             EmissionState::Tentative
         };
-        if !is_allowlisted && spot_type != SpotType::Beacon && reps < self.level.required_reps(tier)
-        {
-            self.decide(at, Some(Reason::Repetition), || {
-                withheld(Reason::Repetition)
-            });
+        let meets_bar = is_allowlisted
+            || spot_type == SpotType::Beacon
+            || reps >= self.level.required_reps(tier);
+        if !meets_bar {
             // MAN-208: the refined reading is still below its repetition
             // requirement, so the episode stays a refinement candidate.
             self.note_refine_hint(track_id, word_seq, None);
-            return Vec::new();
+            // MAN-610: with permissive publication on, it falls through the
+            // remaining checks and publishes at `SpotPolicy::Permissive`.
+            if !self.permissive {
+                self.decide(at, Some(Reason::Repetition), || {
+                    withheld(Reason::Repetition)
+                });
+                return Vec::new();
+            }
         }
+        let policy_level = if meets_bar {
+            SpotPolicy::Canonical
+        } else {
+            SpotPolicy::Permissive
+        };
         let scp_exempt = self.scp.as_ref().is_some_and(|s| s.contains(&candidate));
         let rival = if !is_allowlisted && !scp_exempt && spot_type != SpotType::Beacon {
             self.ledger
@@ -1700,9 +1783,15 @@ impl Validator {
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
             return Vec::new();
         }
-        let outcome = self
-            .dedupe
-            .assess(&candidate, freq_hz, snr_db, spot_type, sample_ts, input);
+        let outcome = self.dedupe.assess_at(
+            &candidate,
+            freq_hz,
+            snr_db,
+            spot_type,
+            sample_ts,
+            input,
+            policy_level,
+        );
         if outcome != DedupeOutcome::Emit {
             self.count_cross_input_dedupe(outcome, input);
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
@@ -1723,6 +1812,7 @@ impl Validator {
             qrl_query,
             mode: SpotMode::Cw,
             baud: None,
+            policy_level,
         };
         match self.admit(spot, reps, is_allowlisted, Confirmation::ExactRepeat, at) {
             Some(spot) => vec![spot],
@@ -3199,21 +3289,36 @@ impl Validator {
         // here for an ALLOWLISTED Beacon candidate -- non-allowlisted
         // ones never reach this function body at all (see the early
         // dispatch above).
-        if !is_allowlisted && spot_type != SpotType::Beacon && reps < self.level.required_reps(tier)
-        {
+        let meets_bar = is_allowlisted
+            || spot_type == SpotType::Beacon
+            || reps >= self.level.required_reps(tier);
+        if !meets_bar {
             // MAN-200 D10: a fused winner that is this candidate's own text
             // replaces its `Repetition` decision; any other winner is
             // decided after it.
             let fused = self.fused_winner(&fused_site);
-            if fused.as_ref().is_none_or(|f| f.call != candidate) {
-                let reason = Reason::Repetition;
-                self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
-                // MAN-208: a candidate below its repetition requirement is
-                // the refinement scheduler's ambiguity signal.
-                self.note_refine_hint(track_id, resolved_word_seq, None);
+            // MAN-610: with permissive publication on and no fused winner
+            // to decide in this event, the candidate falls through the
+            // rival, stale and dedupe checks below and publishes at
+            // `SpotPolicy::Permissive`. A fused winner keeps the
+            // pre-MAN-610 order, so one event never publishes a call twice.
+            if !self.permissive || fused.is_some() {
+                if fused.as_ref().is_none_or(|f| f.call != candidate) {
+                    let reason = Reason::Repetition;
+                    self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
+                    // MAN-208: a candidate below its repetition requirement
+                    // is the refinement scheduler's ambiguity signal.
+                    self.note_refine_hint(track_id, resolved_word_seq, None);
+                }
+                return self.try_fused(&fused_site, fused);
             }
-            return self.try_fused(&fused_site, fused);
+            self.note_refine_hint(track_id, resolved_word_seq, None);
         }
+        let policy_level = if meets_bar {
+            SpotPolicy::Canonical
+        } else {
+            SpotPolicy::Permissive
+        };
 
         // MAN-100 step 4b: cross-candidate arbitration. Allowlisted calls
         // are exempt (the Watch List already bypasses grammar/cty and the
@@ -3278,9 +3383,15 @@ impl Validator {
             self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
             return None;
         }
-        let outcome = self
-            .dedupe
-            .assess(&candidate, freq_hz, snr_db, spot_type, sample_ts, input);
+        let outcome = self.dedupe.assess_at(
+            &candidate,
+            freq_hz,
+            snr_db,
+            spot_type,
+            sample_ts,
+            input,
+            policy_level,
+        );
         if outcome != DedupeOutcome::Emit {
             self.count_cross_input_dedupe(outcome, input);
             let reason = Reason::Dedupe;
@@ -3303,6 +3414,7 @@ impl Validator {
             qrl_query,
             mode: SpotMode::Cw,
             baud: None,
+            policy_level,
         };
         self.admit(spot, reps, is_allowlisted, Confirmation::ExactRepeat, at)
     }
@@ -3444,6 +3556,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -3844,6 +3957,7 @@ impl Validator {
                     qrl_query,
                     mode: SpotMode::Cw,
                     baud: None,
+                    policy_level: SpotPolicy::Canonical,
                 };
                 self.admit(spot, reps, false, Confirmation::ExactRepeat, at)
             })
@@ -5580,6 +5694,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             spot_type: SpotType::Cq,
             confidence: 0.794,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,
@@ -5589,7 +5704,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&cw).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null,"policyLevel":"canonical"}"#
         );
         let rtty = Spot {
             wpm: 0.0,
@@ -5599,7 +5714,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&rtty).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45,"policyLevel":"canonical"}"#
         );
     }
 

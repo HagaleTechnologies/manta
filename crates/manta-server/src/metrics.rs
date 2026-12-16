@@ -854,7 +854,7 @@ impl DropReason {
 pub struct PskReporterStats {
     reports: AtomicU64,
     datagrams: AtomicU64,
-    dropped: [AtomicU64; 5],
+    dropped: [AtomicU64; PskDrop::ALL.len()],
 }
 
 impl PskReporterStats {
@@ -1062,6 +1062,8 @@ pub struct Metrics {
     spots_total: AtomicU64,
     spots_dropped_lagged_total: AtomicU64,
     spots_suppressed_by_filter_total: AtomicU64,
+    /// MAN-610: spots a `json_spot_policy = "canonical"` stream withheld.
+    json_stream_spots_suppressed_by_policy_total: AtomicU64,
     spots_dropped_write_failed_total: AtomicU64,
     /// MAN-45 remediate (code-review round 18, finding 2): a client's
     /// subscribed backlog abandoned because the daemon shut down while
@@ -1950,6 +1952,13 @@ impl Metrics {
     /// instead of silent.
     pub fn record_lagged(&self, n: u64) {
         self.spots_dropped_lagged_total
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// MAN-610: one spot the JSON stream's spot policy withheld from one
+    /// client, live or on resume.
+    pub fn record_json_policy_suppressed(&self, n: u64) {
+        self.json_stream_spots_suppressed_by_policy_total
             .fetch_add(n, Ordering::Relaxed);
     }
 
@@ -2912,6 +2921,16 @@ impl Metrics {
         out.push_str(&format!(
             "manta_spots_suppressed_by_filter_total {}\n",
             self.spots_suppressed_by_filter_total
+                .load(Ordering::Relaxed)
+        ));
+
+        out.push_str(
+            "# HELP manta_json_stream_spots_suppressed_by_policy_total Spots the JSON stream's spot policy withheld from a client, live or on resume (MAN-610).\n",
+        );
+        out.push_str("# TYPE manta_json_stream_spots_suppressed_by_policy_total counter\n");
+        out.push_str(&format!(
+            "manta_json_stream_spots_suppressed_by_policy_total {}\n",
+            self.json_stream_spots_suppressed_by_policy_total
                 .load(Ordering::Relaxed)
         ));
 
@@ -3894,6 +3913,7 @@ mod tests {
             spot_type,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,

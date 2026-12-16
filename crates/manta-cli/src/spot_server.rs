@@ -165,6 +165,14 @@ pub(crate) struct SpotServerParams<'a> {
 /// spot-`id`-uniqueness-only value -- pass a fixed one (e.g.
 /// `session_nonce_for_replay_path`) when replaying a file, or two runs of
 /// the same fixture emit colliding spot `id`s.
+/// MAN-610: whether a `[server]` output takes permissive spots, so `run`'s
+/// validator publishes first clean copies (`PipelineConfig::
+/// publish_permissive`). With every output canonical the pipeline publishes
+/// exactly the canonical set, as before MAN-610.
+pub(crate) fn wants_permissive(cfg: &manta_server::config::ServerConfig) -> bool {
+    [cfg.telnet_spot_policy, cfg.json_spot_policy].contains(&manta_spot::SpotPolicy::Permissive)
+}
+
 pub(crate) fn start_spot_server(
     params: SpotServerParams<'_>,
 ) -> Result<(tokio::runtime::Runtime, SpotServer)> {
@@ -452,6 +460,7 @@ pub(crate) fn start_spot_server(
                         manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                         cfg.line_format,
                         manta_spot::SpotMode::Rtty,
+                        cfg.telnet_spot_policy,
                     ),
                 );
             }
@@ -476,6 +485,7 @@ pub(crate) fn start_spot_server(
                     manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                     cfg.line_format,
                     manta_spot::SpotMode::Cw,
+                    cfg.telnet_spot_policy,
                 ),
             );
             let json_ip_ping_limiter = manta_server::rate_limit::IpRateLimiter::new_with_override(
@@ -510,6 +520,8 @@ pub(crate) fn start_spot_server(
                             shutdown: shutdown_rx.clone(),
                             drain_deadline: manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                             stream: manta_server::json_stream::StreamKind::Live,
+                            // MAN-610: the live-state stream carries no spots.
+                            spot_policy: manta_spot::SpotPolicy::Permissive,
                         },
                         tasks.clone(),
                         manta_server::tasks::new_connection_limiter(
@@ -541,6 +553,7 @@ pub(crate) fn start_spot_server(
                         shutdown: shutdown_rx.clone(),
                         drain_deadline: manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                         stream: manta_server::json_stream::StreamKind::Spots,
+                        spot_policy: cfg.json_spot_policy,
                     },
                     tasks.clone(),
                     manta_server::tasks::new_connection_limiter(

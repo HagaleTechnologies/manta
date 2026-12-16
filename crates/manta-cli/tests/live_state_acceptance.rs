@@ -70,7 +70,7 @@ fn server_toml(dir: &Path, live: bool) -> PathBuf {
     std::fs::write(
         &path,
         format!(
-            "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\n\
+            "[server]\nstation_callsign = \"W1AW\"\njson_spot_policy = \"canonical\"\nbind_addr = \"127.0.0.1\"\n\
              telnet_port = 0\njson_port = 0\nmetrics_port = 0\nstatus_interval_secs = 0\n\
              {live_line}"
         ),

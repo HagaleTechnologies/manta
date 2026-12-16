@@ -76,7 +76,7 @@ With several `[[input]]` entries the records are the same.
 
 ```json
 {"event":"TrackClosed","trackId":1,"closure":"signalEnded","survivorTrackId":null}
-{"spot":{"dxCall":"W1AW","frequency":14012341.017764632,"snr":20.995895,"wpm":19.565216,"spotType":"cq","decodeConfidence":0.55182433,"emissionState":"confirmed","trackId":1,"sampleTs":2006272,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}}
+{"spot":{"dxCall":"W1AW","frequency":14012341.017764632,"snr":20.995895,"wpm":19.565216,"spotType":"cq","decodeConfidence":0.55182433,"emissionState":"confirmed","trackId":1,"sampleTs":2006272,"rst":null,"qrlQuery":false,"mode":"CW","baud":null,"policyLevel":"canonical"}}
 ```
 
 ## Events
@@ -192,6 +192,7 @@ object of a `run --json` spot line.
 | `qrlQuery` | boolean | never | `true` when the track decoded `QRL?` before the spot. |
 | `mode` | string | never | `"CW"` or `"RTTY"`: the mode the spot was decoded in (MAN-322). Every spot is `"CW"` until the RTTY decode path emits spots. |
 | `baud` | number or null | unless RTTY | RTTY symbol rate in baud, for example `45.45`. `null` on a CW spot. |
+| `policyLevel` | string | never | `canonical` or `permissive` (MAN-610), as the stream's `policyLevel`. `decode` and `run` without a `[server]` table, or with both server policies `canonical`, print only canonical spots. Mapping to `emissionState`: every permissive spot is `tentative`; a canonical spot is `confirmed`, or `tentative` when its repetition requirement was waived (an allowlisted call or a beacon). |
 
 ## `timing`
 

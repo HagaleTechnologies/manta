@@ -165,6 +165,14 @@ impl OccurrenceTracker {
         self.counts.insert(key, (1, touch));
         1
     }
+
+    /// MAN-610: `callsign`'s current count in `mode` without recording an
+    /// occurrence (a permissive spot's view). Unknown calls read 0.
+    fn peek(&self, callsign: &str, mode: SpotMode) -> u32 {
+        self.counts
+            .get(&(callsign.to_string(), mode))
+            .map_or(0, |entry| entry.0)
+    }
 }
 
 impl JsonItem {
@@ -355,7 +363,14 @@ impl SpotBus {
                 .occurrence_counts
                 .lock()
                 .expect("occurrence_counts lock poisoned");
-            counts.touch(&spot.callsign, spot.mode)
+            // MAN-610: a permissive first copy reads the count without
+            // adding to it; its canonical promotion is the occurrence
+            // `set dx filter unique > n` counts.
+            if spot.policy_level == manta_spot::SpotPolicy::Permissive {
+                counts.peek(&spot.callsign, spot.mode)
+            } else {
+                counts.touch(&spot.callsign, spot.mode)
+            }
         };
         let bus_spot = BusSpot {
             spot,
@@ -908,6 +923,7 @@ mod tests {
             spot_type: SpotType::De,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts,
             rst: None,

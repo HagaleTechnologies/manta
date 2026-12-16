@@ -2101,7 +2101,8 @@ in `crates/manta-spot/tests/golden_v53_v57_roles.rs`; V58 in
 (repetition evidence, MAN-200) in
 `crates/manta-spot/tests/golden_v59_v65_repetition_evidence.rs`. V60-V65
 run with `repetition_fusion` on and repeat with it off, where the off run
-gives today's spots.
+gives today's spots. V66 (permissive publication, MAN-610) is in
+`crates/manta-spot/tests/permissive_publication.rs`.
 
 | # | Name | Scenario | Pass criteria |
 |---|---|---|---|
@@ -2154,6 +2155,7 @@ gives today's spots.
 | V63 | only-self-ids-fuse (MAN-200) | `W1AV DE K1ABC K`, `W1AQ DE K1ABC K` with V60's alternatives; `DE K1ABC OP W1AV K` then `CQ W1AQ K` | K1ABC spots `De` (exact); no decision names W1AW in either |
 | V64 | same-samples-one-observation (MAN-200) | Tracks 1 and 2 decode one transmission as `CQ W1AV K` and `CQ W1AQ K` with overlapping spans (V60 alternatives), at the same frequency and 60 Hz apart; a third track 300 Hz away with its own W1AQ; a same-track overlapping replay | No W1AW in any case |
 | V65 | tier-bar-and-spotted-copy (MAN-200) | Unlisted AB2KLK: 3 exact + AB2KLX, then 4 exact + AB2KLX; K1AV twice 70 s apart spots, then `CQ W1AW K` at 140 s and `CQ W1AV K` at 141 s | No spot at 3 + 1; AB2KLK spotted `Fused` reps 5 at AB2KLX's boundary at 4 + 1. The majority reads W1AV but K1AV, a disagreeing copy, already spotted on this channel: no W1AV and no W1AW spot |
+| V66 | permissive-first-copy-then-canonical (MAN-610) | `CQ CQ DE W1AW W1AW K` three times, 100 000 samples apart, with permissive publication on; then once with zero confidence; then a single `W1AX` copy after two W1AW copies | The first copy spots W1AW `permissive`, `tentative`, decode confidence above 0, decision reps 1; the second spots W1AW again `canonical`, `confirmed`, inside the dedupe window; the third spots nothing. Zero confidence spots nothing (`noEvidence`); W1AX is withheld as `variant`. With permissive publication off, the first copy spots nothing and the second spots `canonical` |
 
 ### 7.2 Static-crash vectors (VC1–VC3, MAN-312)
 

@@ -17,6 +17,32 @@ fn default_metrics_port() -> u16 {
     7302
 }
 
+/// MAN-610: the JSON stream is a local screen, so it shows first copies.
+fn default_json_spot_policy() -> manta_spot::SpotPolicy {
+    manta_spot::SpotPolicy::Permissive
+}
+
+/// MAN-610: the error an `[[rbn_uplink]]` `spot_policy = "permissive"`
+/// fails config load with.
+pub const RBN_UPLINK_PERMISSIVE_ERROR: &str = "[rbn_uplink]: spot_policy = \"permissive\" is not \
+     allowed: the RBN uplink forwards only canonical spots (MAN-610). Remove the key or set \
+     spot_policy = \"canonical\".";
+
+/// MAN-610: `[[rbn_uplink]]`'s `spot_policy` accepts only `canonical`.
+fn deserialize_rbn_uplink_spot_policy<'de, D>(
+    deserializer: D,
+) -> Result<manta_spot::SpotPolicy, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match manta_spot::SpotPolicy::deserialize(deserializer)? {
+        manta_spot::SpotPolicy::Canonical => Ok(manta_spot::SpotPolicy::Canonical),
+        manta_spot::SpotPolicy::Permissive => {
+            Err(serde::de::Error::custom(RBN_UPLINK_PERMISSIVE_ERROR))
+        }
+    }
+}
+
 fn default_bind_addr() -> String {
     "0.0.0.0".to_string()
 }
@@ -436,6 +462,17 @@ pub struct ServerConfig {
     /// see `metrics_bind_addr`.
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
+    /// MAN-610: which spots the telnet listeners (CW and RTTY) serve, live
+    /// and in `sh/dx` replay. `canonical` (the default) is the set clusters
+    /// and the wider network expect; `permissive` adds first clean copies.
+    #[serde(default)]
+    pub telnet_spot_policy: manta_spot::SpotPolicy,
+    /// MAN-610: which spots the JSON/WebSocket stream sends, live and on
+    /// `?since=` resume. `permissive` (the default) shows a call at its
+    /// first clean copy, marked `policyLevel`; `canonical` sends only what
+    /// telnet and the RBN uplink carry.
+    #[serde(default = "default_json_spot_policy")]
+    pub json_spot_policy: manta_spot::SpotPolicy,
     /// Address the metrics listener (`GET /metrics`, `GET /healthz`) binds
     /// (MAN-132). Defaults to `127.0.0.1`: the endpoint has no
     /// authentication and is operational tooling, not an RBN-facing
@@ -800,6 +837,12 @@ pub struct RbnUplinkConfig {
     /// up. Restart-only: SIGHUP reloads only `dry_run`.
     #[serde(default = "default_max_spots_per_minute")]
     pub max_spots_per_minute: u32,
+    /// MAN-610: the spot policy this target forwards. Only `canonical` (the
+    /// default) is accepted; `permissive` fails config load
+    /// (`RBN_UPLINK_PERMISSIVE_ERROR`). Relayed spots (`[[skimmer_re]]`,
+    /// `[[wsjtx_relay]]`) carry no local evidence and are not policy-gated.
+    #[serde(default, deserialize_with = "deserialize_rbn_uplink_spot_policy")]
+    pub spot_policy: manta_spot::SpotPolicy,
 }
 
 /// MAN-248: 600/min = 10 spots/s, roughly twice a dense-contest
@@ -2331,6 +2374,73 @@ mod tests {
 
     /// A typo must fail loudly rather than fall back to the default -- same
     /// reasoning as `line_format`.
+    fn parse_uplink_spot_policy(value: &str) -> Result<DaemonConfigFile, toml::de::Error> {
+        toml::from_str(&format!(
+            r#"
+            [server]
+            station_callsign = "W3XYZ"
+            [[rbn_uplink]]
+            enabled = true
+            target_host = "example.invalid"
+            target_port = 7300
+            {value}
+            "#
+        ))
+    }
+
+    /// MAN-610 scenario "Telnet defaults to canonical": the RBN uplink
+    /// cannot be set to permissive.
+    #[test]
+    fn rbn_uplink_refuses_a_permissive_spot_policy() {
+        let err = parse_uplink_spot_policy("spot_policy = \"permissive\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(RBN_UPLINK_PERMISSIVE_ERROR),
+            "error was: {err}"
+        );
+        assert!(
+            RBN_UPLINK_PERMISSIVE_ERROR.starts_with(
+                "[rbn_uplink]: spot_policy = \"permissive\" is not allowed: the RBN uplink \
+                 forwards only canonical spots (MAN-610)."
+            ),
+            "{RBN_UPLINK_PERMISSIVE_ERROR}"
+        );
+        let file = parse_uplink_spot_policy("spot_policy = \"canonical\"").unwrap();
+        assert_eq!(
+            file.rbn_uplink[0].spot_policy,
+            manta_spot::SpotPolicy::Canonical
+        );
+        let file = parse_uplink_spot_policy("").unwrap();
+        assert_eq!(
+            file.rbn_uplink[0].spot_policy,
+            manta_spot::SpotPolicy::Canonical
+        );
+        assert!(parse_uplink_spot_policy("spot_policy = \"loose\"").is_err());
+    }
+
+    /// MAN-610: with no policy keys, telnet serves canonical and the JSON
+    /// stream permissive; both keys parse either value.
+    #[test]
+    fn server_spot_policies_default_and_parse() {
+        let cfg = server_with("");
+        assert_eq!(cfg.telnet_spot_policy, manta_spot::SpotPolicy::Canonical);
+        assert_eq!(cfg.json_spot_policy, manta_spot::SpotPolicy::Permissive);
+        let cfg =
+            server_with("telnet_spot_policy = \"permissive\"\njson_spot_policy = \"canonical\"");
+        assert_eq!(cfg.telnet_spot_policy, manta_spot::SpotPolicy::Permissive);
+        assert_eq!(cfg.json_spot_policy, manta_spot::SpotPolicy::Canonical);
+        let err = toml::from_str::<ServerConfig>(
+            "station_callsign = \"W1AW\"\ntelnet_spot_policy = \"loose\"",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("canonical") && err.contains("permissive"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn uplink_spot_types_rejects_an_unknown_value() {
         let err = parse_spot_types("de").unwrap_err().to_string();
@@ -2481,6 +2591,7 @@ mod tests {
             dry_run: false,
             spot_types: UplinkSpotTypes::default(),
             max_spots_per_minute: 600,
+            spot_policy: manta_spot::SpotPolicy::Canonical,
         };
         assert_eq!(uplink.effective_login_callsign("W3XYZ"), "W3XYZ");
 

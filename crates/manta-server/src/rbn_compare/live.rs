@@ -168,6 +168,14 @@ async fn run_spots(
                     if bus_spot.spot.mode != SpotMode::Cw {
                         continue;
                     }
+                    // MAN-610: the comparator grades the canonical set, so
+                    // its precision stays the canonical bar's measure until
+                    // grades carry a per-policy label. A permissive first
+                    // copy is neither graded nor counted ungraded; its
+                    // canonical promotion is graded.
+                    if bus_spot.spot.policy_level != manta_spot::SpotPolicy::Canonical {
+                        continue;
+                    }
                     let input = GradeInput::from_bus_spot(&bus_spot.spot, &bus, &station_callsign);
                     let (outcome, pending) = {
                         let mut g = lock(&grader);

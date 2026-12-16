@@ -100,6 +100,28 @@ async fn spawn_server_with_bus(
     Arc<Metrics>,
     tokio::sync::watch::Sender<bool>,
 ) {
+    spawn_server_with_policy(
+        drain_deadline,
+        station_location,
+        bus,
+        manta_spot::SpotPolicy::Permissive,
+    )
+    .await
+}
+
+/// MAN-610: a server whose `[server].json_spot_policy` is `spot_policy`
+/// (the other helpers serve the permissive default).
+async fn spawn_server_with_policy(
+    drain_deadline: Duration,
+    station_location: Option<StationLocation>,
+    bus: Arc<SpotBus>,
+    spot_policy: manta_spot::SpotPolicy,
+) -> (
+    std::net::SocketAddr,
+    Arc<SpotBus>,
+    Arc<Metrics>,
+    tokio::sync::watch::Sender<bool>,
+) {
     let metrics = Arc::new(Metrics::new());
     let lists = fixture_lists();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -125,6 +147,7 @@ async fn spawn_server_with_bus(
                 shutdown: shutdown_rx,
                 drain_deadline,
                 stream: manta_server::json_stream::StreamKind::Spots,
+                spot_policy,
             },
             tasks,
             limiter,
@@ -198,6 +221,7 @@ fn sample_spot() -> Spot {
         spot_type: SpotType::Cq,
         confidence: 0.9,
         emission_state: manta_spot::EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         track_id: 1,
         sample_ts: 0,
         rst: None,
@@ -689,13 +713,13 @@ async fn an_rtty_spot_carries_mode_rtty_and_baud_not_wpm() {
         assert_eq!(rtty["mode"], "RTTY", "{rtty}");
         assert!(rtty.get("wpm").is_some_and(|w| w.is_null()), "{rtty}");
         assert_eq!(rtty["baud"], 45.45, "{rtty}");
-        assert_eq!(rtty.as_object().unwrap().len(), 30, "{rtty}");
+        assert_eq!(rtty.as_object().unwrap().len(), 31, "{rtty}");
 
         assert_eq!(cw["dxCall"], "JA1ABC", "{cw}");
         assert_eq!(cw["mode"], "CW", "{cw}");
         assert_eq!(cw["wpm"], 28, "{cw}");
         assert!(cw.get("baud").is_some_and(|b| b.is_null()), "{cw}");
-        assert_eq!(cw.as_object().unwrap().len(), 30, "{cw}");
+        assert_eq!(cw.as_object().unwrap().len(), 31, "{cw}");
     }
 
     let _ = ws.close(None).await;
@@ -771,7 +795,8 @@ async fn an_ft8_spot_reaches_the_json_stream_labelled_ft8() {
         assert!(value["wpm"].is_null(), "{value}");
         assert!(value["baud"].is_null(), "{value}");
         assert!(value["decodeConfidence"].is_null(), "{value}");
-        assert_eq!(value.as_object().unwrap().len(), 30, "{value}");
+        assert!(value["policyLevel"].is_null(), "{value}");
+        assert_eq!(value.as_object().unwrap().len(), 31, "{value}");
     }
     assert!(matches!(
         telnet_channel.try_recv(),
@@ -807,6 +832,7 @@ async fn websocket_client_receives_spot_as_json_message() {
                 shutdown: shutdown_rx,
                 drain_deadline: manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                 stream: manta_server::json_stream::StreamKind::Spots,
+                spot_policy: manta_spot::SpotPolicy::Permissive,
             },
             tasks,
             limiter,
@@ -908,6 +934,7 @@ async fn websocket_client_sending_an_oversized_message_is_disconnected() {
                 shutdown: shutdown_rx,
                 drain_deadline: manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                 stream: manta_server::json_stream::StreamKind::Spots,
+                spot_policy: manta_spot::SpotPolicy::Permissive,
             },
             tasks,
             limiter,
@@ -975,6 +1002,7 @@ async fn websocket_client_sending_an_unsolicited_pong_is_disconnected() {
                 shutdown: shutdown_rx,
                 drain_deadline: manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                 stream: manta_server::json_stream::StreamKind::Spots,
+                spot_policy: manta_spot::SpotPolicy::Permissive,
             },
             tasks,
             limiter,
@@ -1048,6 +1076,7 @@ async fn websocket_client_sending_a_structurally_malformed_frame_is_disconnected
                 shutdown: shutdown_rx,
                 drain_deadline: manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                 stream: manta_server::json_stream::StreamKind::Spots,
+                spot_policy: manta_spot::SpotPolicy::Permissive,
             },
             tasks,
             limiter,
@@ -1176,6 +1205,7 @@ async fn websocket_client_flooding_pings_past_the_budget_is_disconnected() {
                 shutdown: shutdown_rx,
                 drain_deadline: manta_server::tasks::CLIENT_DRAIN_DEADLINE,
                 stream: manta_server::json_stream::StreamKind::Spots,
+                spot_policy: manta_spot::SpotPolicy::Permissive,
             },
             tasks,
             limiter,
@@ -1755,4 +1785,114 @@ async fn raw_tcp_connections_never_replay() {
     assert_eq!(hello["resumed"], false);
     bus.publish(sample_spot());
     assert_eq!(next_tcp(&mut tcp).await["seq"], 4);
+}
+
+// ---------------------------------------------------------------------------
+// MAN-610: per-output spot policies on the JSON stream.
+// ---------------------------------------------------------------------------
+
+fn policy_spot(call: &str, policy: manta_spot::SpotPolicy, confidence: f32) -> Spot {
+    Spot {
+        callsign: call.to_string(),
+        confidence,
+        emission_state: match policy {
+            manta_spot::SpotPolicy::Canonical => manta_spot::EmissionState::Confirmed,
+            manta_spot::SpotPolicy::Permissive => manta_spot::EmissionState::Tentative,
+        },
+        policy_level: policy,
+        ..sample_spot()
+    }
+}
+
+/// MAN-610 scenarios "The JSON stream shows a call at first clean copy,
+/// marked permissive" and "A permissive spot is promoted": the default
+/// (permissive) stream sends the first copy with its level and confidence,
+/// then the promotion once more, marked canonical.
+#[tokio::test]
+async fn permissive_default_publishes_first_copy_with_policy_level() {
+    let (addr, bus, metrics, _shutdown) = spawn_server().await;
+    let (mut tcp, _hello) = connect_tcp(addr).await;
+    bus.publish(policy_spot(
+        "K1ABC",
+        manta_spot::SpotPolicy::Permissive,
+        0.9,
+    ));
+    bus.publish(policy_spot(
+        "K1ABC",
+        manta_spot::SpotPolicy::Canonical,
+        0.95,
+    ));
+    let first = next_tcp(&mut tcp).await;
+    assert_eq!(first["dxCall"], "K1ABC");
+    assert_eq!(first["policyLevel"], "permissive");
+    assert!((first["decodeConfidence"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+    let second = next_tcp(&mut tcp).await;
+    assert_eq!(second["dxCall"], "K1ABC");
+    assert_eq!(second["policyLevel"], "canonical");
+    assert!(second["decodeConfidence"].is_number());
+    assert_eq!(
+        scraped(
+            &metrics,
+            "manta_json_stream_spots_suppressed_by_policy_total"
+        ),
+        0
+    );
+}
+
+/// MAN-610: `json_spot_policy = "canonical"` sends canonical spots only,
+/// on `?since=` resume and live, over WebSocket and raw TCP alike, and
+/// counts each withheld spot.
+#[tokio::test]
+async fn canonical_json_policy_skips_permissive_live_and_on_resume() {
+    let bus = Arc::new(SpotBus::new(SAMPLE_RATE_HZ, SystemTime::now(), 7));
+    bus.publish(policy_spot(
+        "K1ABC",
+        manta_spot::SpotPolicy::Permissive,
+        0.9,
+    ));
+    bus.publish(policy_spot(
+        "JA1ABC",
+        manta_spot::SpotPolicy::Canonical,
+        0.9,
+    ));
+    let (addr, bus, metrics, _shutdown) = spawn_server_with_policy(
+        Duration::from_secs(5),
+        None,
+        bus,
+        manta_spot::SpotPolicy::Canonical,
+    )
+    .await;
+    let (mut ws, hello) = connect_ws(format!("ws://{addr}/?session=7&since=0"))
+        .await
+        .unwrap();
+    assert_eq!(hello["seq"], 2);
+    let replayed = next_ws(&mut ws).await;
+    assert_eq!(
+        replayed["dxCall"], "JA1ABC",
+        "resume skips the permissive spot"
+    );
+    assert_eq!(replayed["policyLevel"], "canonical");
+    assert_eq!(replayed["seq"], 2);
+
+    let (mut tcp, _hello) = connect_tcp(addr).await;
+    bus.publish(policy_spot(
+        "W2XYZ",
+        manta_spot::SpotPolicy::Permissive,
+        0.9,
+    ));
+    bus.publish(policy_spot("W2XYZ", manta_spot::SpotPolicy::Canonical, 0.9));
+    let live_ws = next_ws(&mut ws).await;
+    assert_eq!(live_ws["dxCall"], "W2XYZ");
+    assert_eq!(live_ws["policyLevel"], "canonical");
+    let live_tcp = next_tcp(&mut tcp).await;
+    assert_eq!(live_tcp["dxCall"], "W2XYZ");
+    assert_eq!(live_tcp["policyLevel"], "canonical");
+    assert_eq!(
+        scraped(
+            &metrics,
+            "manta_json_stream_spots_suppressed_by_policy_total"
+        ),
+        3,
+        "one on resume, one live per client"
+    );
 }

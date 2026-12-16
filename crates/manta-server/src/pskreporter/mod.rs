@@ -23,16 +23,20 @@ pub enum PskDrop {
     ResolveError,
     /// The datagram's `send_to` failed.
     SendError,
+    /// MAN-610: a permissive spot; PSKReporter is an external aggregation
+    /// network, so it is sent canonical spots only.
+    Policy,
 }
 
 impl PskDrop {
     /// Every reason, in render order.
-    pub const ALL: [PskDrop; 5] = [
+    pub const ALL: [PskDrop; 6] = [
         PskDrop::SpotType,
         PskDrop::RateGate,
         PskDrop::Lagged,
         PskDrop::ResolveError,
         PskDrop::SendError,
+        PskDrop::Policy,
     ];
 
     /// The `reason` label value.
@@ -43,6 +47,7 @@ impl PskDrop {
             PskDrop::Lagged => "lagged",
             PskDrop::ResolveError => "resolve_error",
             PskDrop::SendError => "send_error",
+            PskDrop::Policy => "policy",
         }
     }
 }
@@ -288,6 +293,7 @@ mod tests {
             spot_type,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: at_s * RATE as u64,
             rst: None,
