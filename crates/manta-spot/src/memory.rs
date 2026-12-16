@@ -30,9 +30,10 @@ pub const BUST_MAX_HZ: f64 = 100.0;
 /// How long an emitted spot can bust a later one.
 pub const BUST_WINDOW_SECONDS: f64 = 300.0;
 
+/// One self-ID occurrence: its RF span `(start, end)` in samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SelfId {
-    sample_ts: u64,
+    span: (u64, u64),
     freq_hz: f64,
     track_id: u32,
 }
@@ -53,10 +54,10 @@ impl StationMemory {
         }
     }
 
-    /// Note a self-ID of `call` on `track_id`.
-    pub fn record(&mut self, call: &str, freq_hz: f64, track_id: u32, sample_ts: u64) {
+    /// Note a self-ID of `call` on `track_id` spanning `span` (samples).
+    pub fn record(&mut self, call: &str, freq_hz: f64, track_id: u32, span: (u64, u64)) {
         let entry = SelfId {
-            sample_ts,
+            span,
             freq_hz,
             track_id,
         };
@@ -66,33 +67,64 @@ impl StationMemory {
         }
     }
 
-    /// Distinct tracks other than `track_id` that self-identified `call`
-    /// within [`MEMORY_MAX_HZ`] of `freq_hz`, strictly before `sample_ts`
-    /// and no more than the window before it.
-    pub fn prior_tracks(&self, call: &str, freq_hz: f64, track_id: u32, sample_ts: u64) -> usize {
+    /// Forget `call`'s occurrences on `track_id` that overlap `span`: the
+    /// reading was refined to another call, so it no longer self-identifies
+    /// `call`.
+    pub fn forget(&mut self, call: &str, track_id: u32, span: (u64, u64)) {
+        if let Some(list) = self.by_call.get_mut(call) {
+            list.retain(|e| !(e.track_id == track_id && overlaps(e.span, span)));
+            if list.is_empty() {
+                self.by_call.remove(call);
+            }
+        }
+    }
+
+    /// Independent earlier transmissions of `call` that confirm an
+    /// occurrence on `track_id` spanning `span`: self-IDs on other tracks
+    /// within [`MEMORY_MAX_HZ`] of `freq_hz` that end before `span` starts
+    /// (so a second track on the same transmission never counts) and no
+    /// more than the window before `span` ends. Overlapping earlier
+    /// occurrences (one transmission on two tracks) count once.
+    pub fn prior_occurrences(
+        &self,
+        call: &str,
+        freq_hz: f64,
+        track_id: u32,
+        span: (u64, u64),
+    ) -> usize {
         let Some(list) = self.by_call.get(call) else {
             return 0;
         };
-        let mut tracks: Vec<u32> = list
+        let (start, end) = span;
+        let mut prior: Vec<(u64, u64)> = list
             .iter()
             .filter(|e| {
                 e.track_id != track_id
                     && (e.freq_hz - freq_hz).abs() <= MEMORY_MAX_HZ
-                    && e.sample_ts < sample_ts
-                    && sample_ts - e.sample_ts <= self.window_samples
+                    && e.span.1 < start
+                    && end - e.span.1 <= self.window_samples
             })
-            .map(|e| e.track_id)
+            .map(|e| e.span)
             .collect();
-        tracks.sort_unstable();
-        tracks.dedup();
-        tracks.len()
+        // Greedy interval scheduling by end: the most mutually disjoint
+        // spans, so simultaneous copies of one transmission count once.
+        prior.sort_unstable_by_key(|&(s, e)| (e, s));
+        let mut count = 0;
+        let mut last_end: Option<u64> = None;
+        for (s, e) in prior {
+            if last_end.is_none_or(|l| s > l) {
+                count += 1;
+                last_end = Some(e);
+            }
+        }
+        count
     }
 
-    /// Forget self-IDs older than the window before `now_ts`.
+    /// Forget self-IDs that ended more than the window before `now_ts`.
     pub fn sweep(&mut self, now_ts: u64) {
         let floor = now_ts.saturating_sub(self.window_samples);
         self.by_call.retain(|_, list| {
-            list.retain(|e| e.sample_ts >= floor);
+            list.retain(|e| e.span.1 >= floor);
             !list.is_empty()
         });
     }
@@ -106,6 +138,11 @@ impl StationMemory {
     pub fn is_empty(&self) -> bool {
         self.by_call.is_empty()
     }
+}
+
+/// Closed-interval overlap, as `gate::overlaps`.
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,59 +216,90 @@ mod tests {
 
     const FS: f64 = 1000.0;
 
+    /// A 2 s self-ID ending at `end_s` seconds.
+    fn at(end_s: u64) -> (u64, u64) {
+        let end = end_s * FS as u64;
+        (end - 2_000, end)
+    }
+
     #[test]
     fn another_tracks_earlier_self_id_nearby_counts() {
         let mut m = StationMemory::new(FS, 600);
-        m.record("KJ9X", 14_054_500.0, 1, 60_000);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_560.0, 2, 300_000), 1);
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_560.0, 2, at(300)), 1);
     }
 
     #[test]
     fn the_same_track_does_not_confirm_itself() {
         let mut m = StationMemory::new(FS, 600);
-        m.record("KJ9X", 14_054_500.0, 1, 60_000);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_500.0, 1, 300_000), 0);
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 1, at(300)), 0);
+    }
+
+    #[test]
+    fn a_second_track_on_the_same_transmission_does_not_count() {
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, (10_000, 12_000));
+        assert_eq!(
+            m.prior_occurrences("KJ9X", 14_054_510.0, 2, (10_500, 12_100)),
+            0
+        );
+    }
+
+    #[test]
+    fn overlapping_earlier_copies_count_as_one_occurrence() {
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, (10_000, 12_000));
+        m.record("KJ9X", 14_054_510.0, 3, (10_500, 12_100));
+        m.record("KJ9X", 14_054_500.0, 4, (50_000, 52_000));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 5, at(100)), 2);
     }
 
     #[test]
     fn a_self_id_more_than_100_hz_away_does_not_count() {
         let mut m = StationMemory::new(FS, 600);
-        m.record("KJ9X", 14_054_500.0, 1, 60_000);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_601.0, 2, 300_000), 0);
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_601.0, 2, at(300)), 0);
     }
 
     #[test]
     fn a_self_id_outside_the_window_does_not_count() {
         let mut m = StationMemory::new(FS, 600);
-        m.record("KJ9X", 14_054_500.0, 1, 60_000);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_500.0, 2, 660_001), 0);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_500.0, 2, 660_000), 1);
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        assert_eq!(
+            m.prior_occurrences("KJ9X", 14_054_500.0, 2, (659_000, 660_001)),
+            0
+        );
+        assert_eq!(
+            m.prior_occurrences("KJ9X", 14_054_500.0, 2, (659_000, 660_000)),
+            1
+        );
     }
 
     #[test]
     fn a_later_self_id_does_not_confirm_an_earlier_one() {
         let mut m = StationMemory::new(FS, 600);
-        m.record("KJ9X", 14_054_500.0, 1, 300_000);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_500.0, 2, 60_000), 0);
+        m.record("KJ9X", 14_054_500.0, 1, at(300));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 2, at(60)), 0);
     }
 
     #[test]
-    fn prior_tracks_counts_distinct_tracks() {
+    fn a_refined_away_reading_is_forgotten() {
         let mut m = StationMemory::new(FS, 600);
-        m.record("KJ9X", 14_054_500.0, 1, 10_000);
-        m.record("KJ9X", 14_054_500.0, 1, 20_000);
-        m.record("KJ9X", 14_054_510.0, 3, 30_000);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_500.0, 4, 40_000), 2);
+        m.record("KJ9X", 14_054_500.0, 1, (10_000, 12_000));
+        m.forget("KJ9X", 1, (11_000, 12_000));
+        assert!(m.is_empty());
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 2, at(100)), 0);
     }
 
     #[test]
     fn sweep_forgets_old_self_ids() {
         let mut m = StationMemory::new(FS, 600);
-        m.record("KJ9X", 14_054_500.0, 1, 10_000);
-        m.record("W3VD", 14_054_500.0, 2, 700_000);
+        m.record("KJ9X", 14_054_500.0, 1, at(10));
+        m.record("W3VD", 14_054_500.0, 2, at(700));
         m.sweep(700_000);
         assert_eq!(m.len(), 1);
-        assert_eq!(m.prior_tracks("KJ9X", 14_054_500.0, 3, 700_001), 0);
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 3, at(701)), 0);
     }
 
     #[test]

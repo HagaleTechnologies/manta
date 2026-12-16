@@ -1042,9 +1042,10 @@ impl Validator {
     }
 
     /// `[spot] station_memory_unlisted_copies`: with station memory on, a
-    /// call missing from MASTER.SCP spots once at least `copies` distinct
-    /// tracks (this one included) self-identified it within 100 Hz and the
-    /// memory window. 0 (the default) keeps station memory SCP-only.
+    /// call missing from MASTER.SCP spots once it self-identified in at
+    /// least `copies` separate transmissions on different tracks (this one
+    /// included) within 100 Hz and the memory window. 0 (the default) keeps
+    /// station memory SCP-only.
     pub fn with_station_memory_unlisted_copies(mut self, copies: u32) -> Self {
         self.station_memory_unlisted_copies = copies;
         self
@@ -1066,7 +1067,7 @@ impl Validator {
         spot_type: SpotType,
         freq_hz: f64,
         track_id: u32,
-        sample_ts: u64,
+        span: (u64, u64),
     ) -> bool {
         if !matches!(spot_type, SpotType::Cq | SpotType::De) {
             return false;
@@ -1074,8 +1075,8 @@ impl Validator {
         let Some(memory) = self.station_memory.as_mut() else {
             return false;
         };
-        let prior = memory.prior_tracks(call, freq_hz, track_id, sample_ts);
-        memory.record(call, freq_hz, track_id, sample_ts);
+        let prior = memory.prior_occurrences(call, freq_hz, track_id, span);
+        memory.record(call, freq_hz, track_id, span);
         if self.scp.as_ref().is_some_and(|s| s.contains(call)) {
             prior >= 1
         } else {
@@ -1234,12 +1235,26 @@ impl Validator {
             {
                 let at = At::new(id.track_id, id.word_seq, Cause::Settled)
                     .with_call_confidence(spot.confidence);
+                let allowlisted = self.allowlist.contains(&spot.callsign);
                 if let Some(reason) = self.held_operator_suppressed(&spot) {
                     self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
-                } else if existence == Existence::NotFound
-                    && !self.allowlist.contains(&spot.callsign)
-                {
+                } else if existence == Existence::NotFound && !allowlisted {
                     let reason = Reason::LookupNotFound;
+                    self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
+                } else if self
+                    .bust_rival(
+                        &spot.callsign,
+                        spot.freq_hz,
+                        spot.sample_ts,
+                        allowlisted,
+                        spot.spot_type,
+                    )
+                    .is_some()
+                {
+                    // A rival released or spotted while this spot waited on
+                    // its lookup now makes it a bust (Codex review, PR #671).
+                    self.suppression_counts.bust += 1;
+                    let reason = Reason::Bust;
                     self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
                 } else {
                     self.decide(at, None, || {
@@ -1617,6 +1632,11 @@ impl Validator {
             let plausible = grammar::is_plausible(&refined.call)
                 && self.cty.is_allocated(&refined.call)
                 && !self.blocklist.contains(&refined.call);
+            // Station memory holds the old reading as a self-ID of
+            // `old_call`: it no longer is one (Codex review, PR #671).
+            if let Some(memory) = self.station_memory.as_mut() {
+                memory.forget(&old_call, track_id, span);
+            }
             self.ledger.revise_occurrence(
                 track_id,
                 word_seq,
@@ -1744,7 +1764,7 @@ impl Validator {
             return Vec::new();
         }
         let memory_ok = !is_allowlisted
-            && self.station_memory_confirms(&candidate, spot_type, freq_hz, track_id, end_ts);
+            && self.station_memory_confirms(&candidate, spot_type, freq_hz, track_id, span);
         let tier = self.patterns.tier(&candidate);
         let mut confidence = confidence::c_call(&refined.confidences, reps);
         if let Some(scp) = &self.scp {
@@ -3300,7 +3320,13 @@ impl Validator {
             return None;
         }
         let memory_ok = !is_allowlisted
-            && self.station_memory_confirms(&candidate, spot_type, freq_hz, track_id, sample_ts);
+            && self.station_memory_confirms(
+                &candidate,
+                spot_type,
+                freq_hz,
+                track_id,
+                (start_ts, sample_ts),
+            );
         let tier = self.patterns.tier(&candidate);
         let mut confidence = confidence::c_call(&char_confidences, reps);
         if let Some(scp) = &self.scp {
@@ -7803,6 +7829,44 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         let mut v = memory_validator(false);
         assert_eq!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").len(), 1);
         assert_eq!(spot_twice(&mut v, 2, 14_020_010.0, 60, "QQ9ZZY").len(), 1);
+    }
+
+    #[test]
+    fn a_held_spot_released_after_its_rival_is_withheld_as_a_bust() {
+        let lookup = Arc::new(ScriptedLookup::default());
+        let mut v = memory_validator(false).with_bust_suppression(true);
+        v.set_callsign_lookup(lookup.clone());
+        assert!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").is_empty());
+        assert!(spot_twice(&mut v, 2, 14_020_010.0, 60, "QQ9ZZY").is_empty());
+        lookup.settle("QQ9ZZZ", Existence::Exists);
+        lookup.settle("QQ9ZZY", Existence::Exists);
+        v.take_decisions();
+        let released = v.poll_lookups();
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0].callsign, "QQ9ZZZ");
+        let log = v.take_decisions();
+        assert!(
+            log.iter()
+                .any(|d| d.call == "QQ9ZZY" && d.reason == Some(Reason::Bust)),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_track_on_the_same_transmission_does_not_confirm_by_memory() {
+        let mut v = memory_validator(true).with_station_memory(600);
+        let ts = 0;
+        memory_meta(&mut v, 1, 14_054_500.0, ts);
+        memory_meta(&mut v, 2, 14_054_520.0, ts);
+        let words = ["DE", "QQ9ZZZ", "K"];
+        let mut spots = run(&transmission_events(1, &words, ts + 1), &mut v);
+        spots.extend(run(&transmission_events(2, &words, ts + 1), &mut v));
+        assert!(
+            !v.take_decisions()
+                .iter()
+                .any(|d| d.confirmation == Some(Confirmation::StationMemory)),
+            "{spots:?}"
+        );
     }
 
     #[test]

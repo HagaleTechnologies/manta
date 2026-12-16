@@ -29,21 +29,24 @@ them. The observation records showed two causes.
 
 - **Station memory** (`station_memory_s`, profile value 600). A CQ/DE
   self-ID that is withheld only for repetition still spots when the same
-  call self-identified on a *different* track within 100 Hz in the last
-  `station_memory_s` seconds, and MASTER.SCP lists the call. The decision
+  call self-identified in an *earlier, non-overlapping* transmission on a
+  *different* track within 100 Hz in the last `station_memory_s` seconds,
+  and MASTER.SCP lists the call. A second track on the same transmission
+  never counts, and a reading later refined to another call is forgotten. The decision
   carries `"confirmation": "stationMemory"`. A different track is required
   so that one track's repeated garble cannot confirm itself.
 - **Unlisted calls** (`station_memory_unlisted_copies`, default 0 = off).
   The 20 m POTA calls above are not on MASTER.SCP, so the listed arm alone
-  does not help them. With this set to N, an unlisted call spots once N
-  distinct tracks (the current one included) self-identified it within
-  100 Hz and the window. Its value will be tuned against live-RBN grades of
+  does not help them. With this set to N, an unlisted call spots once it
+  self-identified in N separate transmissions on different tracks (the
+  current one included) within 100 Hz and the window. Its value will be tuned against live-RBN grades of
   the 2026-12-16 20 m recording.
 - **Bust suppression** (`bust_suppression`). A spot is withheld, reason
   `bust`, when its call is one edit (Levenshtein) from a different call
   already emitted within 100 Hz in the previous 300 s. Only earlier spots
   suppress later ones, so nothing already published is retracted.
-  Allowlisted calls and beacons are exempt.
+  Allowlisted calls and beacons are exempt. A spot held for a callsign
+  lookup is checked again when it is released.
 
 ## Measurements
 
