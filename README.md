@@ -816,7 +816,8 @@ the live-state stream only if it sets `[server].live_port`.
   [MAN-546](docs/DECISIONS/2026-11-10-man546-telnet-client-filters.md).
 - **JSON Lines / WebSocket stream** (`:7301`) — one full-fidelity spot
   object per line; a raw TCP client and a WebSocket client share the
-  port. This is the [cqdx](https://cqdx.app) ingest surface.
+  port. [cqdx](https://cqdx.app) reads it through its node program; see
+  [Delivery to cqdx](docs/SPOT-SCHEMA.md#delivery-to-cqdx).
 - **Live-state stream** (optional, on `live_port`, for example `:7303`) —
   for dashboards: each band's noise floor and activity every second, each
   track's decoded text and candidate calls, and why each candidate was or

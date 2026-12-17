@@ -298,7 +298,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:0d45bcca25677418392576fa157b13f9679cb949334b4432205d98fa3e0189e8",
+      "hash": "sha256:bebc37de41508ee73df2f727e5cc252fb1eca65a8585ea43100761863ef4436b",
       "id": "spot-output-contract",
       "kind": "interface",
       "links": [

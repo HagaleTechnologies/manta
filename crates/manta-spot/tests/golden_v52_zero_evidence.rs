@@ -93,6 +93,39 @@ fn cq_words() -> [&'static str; 6] {
     ["CQ", "CQ", "DE", "W1AW", "W1AW", "K"]
 }
 
+/// MAN-631: the canonical-only rule docs/SPOT-SCHEMA.md "Delivery to cqdx"
+/// states. A first copy below the repetition bar never publishes, so it never
+/// reaches the :7301 stream; the copy that meets the bar publishes canonical.
+#[test]
+fn man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonical() {
+    let mut v = Validator::new(FS, CTY_FIXTURE, None);
+    v.record_decisions(true);
+    seed_meta(&mut v, 1);
+    let first: Vec<Spot> = transmission_events_at(1, &cq_words(), 0, 0.95)
+        .iter()
+        .flat_map(|e| v.ingest(e))
+        .collect();
+    assert!(
+        first.is_empty(),
+        "below-bar first copy published: {first:?}"
+    );
+    let decisions = v.take_decisions();
+    assert!(
+        decisions.iter().any(|d| d.call == "W1AW"
+            && d.verdict == Verdict::Withheld
+            && d.reason == Some(Reason::Repetition)),
+        "{decisions:?}"
+    );
+    let second: Vec<Spot> = transmission_events_at(1, &cq_words(), 100_000, 0.95)
+        .iter()
+        .flat_map(|e| v.ingest(e))
+        .collect();
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(second[0].callsign, "W1AW");
+    assert_eq!(second[0].emission_state, EmissionState::Confirmed);
+    assert_eq!(second[0].policy_level, SpotPolicy::Canonical);
+}
+
 #[test]
 fn v52_zero_evidence_cq_never_emits_and_records_no_evidence() {
     for scp in [None, Some("W1AW\n")] {
