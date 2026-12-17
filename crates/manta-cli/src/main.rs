@@ -1453,6 +1453,18 @@ fn validate_decode_config(
             cfg.demod.tau_lo_ms
         );
     }
+    // MAN-619: an unset key is fine (the symmetric rail); a set one must be
+    // a usable time constant. `alpha_from_tau_ms` divides by it, so 0 (or
+    // NaN) would poison every `E_hi` update with a 0/NaN alpha.
+    if let Some(tau) = cfg.demod.tau_hi_decay_ms {
+        if !tau.is_finite() || tau <= 0.0 {
+            bail!(
+                "[decode] tau_hi_decay_ms must be a finite, positive number of milliseconds \
+                 in {} (got {tau}; unset keeps the symmetric rail)",
+                origin
+            );
+        }
+    }
     // Codex review, PR #161 rounds 3 and 5: `timing_sigma = 0` (or NaN)
     // reaches beam::log_likelihood's `2 * sigma * sigma` denominator,
     // producing infinite/NaN confidence scores instead of a load-time

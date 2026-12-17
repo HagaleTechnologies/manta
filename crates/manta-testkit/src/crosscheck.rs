@@ -718,7 +718,10 @@ fn run(full: bool) -> Result<CrossCheckReport> {
         )?;
     }
     let qsb = SignalSpec {
-        qsb: Some(QsbSine { rate_hz: 0.2 }),
+        qsb: Some(QsbSine {
+            rate_hz: 0.2,
+            depth_db: 20.0,
+        }),
         ..tone_at(9_100.0)
     };
     check_route(

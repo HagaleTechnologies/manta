@@ -24,6 +24,17 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-619: `[decode] tau_hi_decay_ms` (default unset, live: legacy only):
+  `E_hi` rail's downward time constant. Unset keeps the symmetric rail and
+  a bit-identical decode; setting it makes the keying threshold fall
+  slowly after strong keying so adjacent-keying leakage into a key-up
+  track stays below the key-down bound (92 -> 0 unkeyed noise characters
+  at +150 Hz spacing in the MAN-619 scenes, no measured cost on faded
+  copy). The one-channel (93.75 Hz) leak is not cleared and is filed as
+  MAN-627. Also adds `scripts/noise-runs.py`, the per-track noise-run
+  character counter over `manta decode --json` reports. The shipped
+  default stays unset: neither candidate is promoted. See
+  [docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md](docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md).
 - MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
   `canonical` or `permissive`: the admission level the spot was published
   at. Every spot is `canonical` for now, an exempt single-copy `tentative`

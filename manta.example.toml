@@ -571,6 +571,7 @@ station_callsign = "N0CALL"
 #hyst_frac = 0.15                    # keying threshold hysteresis, fraction of keying depth
 #tau_lo_ms = 500.0                   # noise-level tracking time constant, ms
 #tau_hi_bounds_ms = [100.0, 400.0]   # signal-level tracking time constant, [low, high] ms
+#tau_hi_decay_ms = 10000.0           # E_hi rail's slow decay after strong keying, ms; unset = symmetric
 #flush_gap_dits = 7.0                # silence, in dot lengths, that ends a word
 
 # Evidence and noise front end, edge-legacy and hsmm engines

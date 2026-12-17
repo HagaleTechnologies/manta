@@ -74,6 +74,16 @@ pub struct SceneJitter {
 pub struct SceneQsb {
     #[serde(with = "exact_f32")]
     pub rate_hz: f32,
+    /// MAN-619: peak-to-trough power depth, dB. `#[serde(default)]` 20.0
+    /// (the SPEC §7 V6 shape) so a committed repro JSON written before the
+    /// knob exists still renders its original bytes; `GENERATOR_REVISION`
+    /// stays 1 for the same reason.
+    #[serde(default = "default_qsb_depth_db", with = "exact_f32")]
+    pub depth_db: f32,
+}
+
+fn default_qsb_depth_db() -> f32 {
+    20.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,7 +139,10 @@ impl SceneSignal {
                 sigma: j.sigma,
                 seed: j.seed,
             }),
-            qsb: s.qsb.map(|q| SceneQsb { rate_hz: q.rate_hz }),
+            qsb: s.qsb.map(|q| SceneQsb {
+                rate_hz: q.rate_hz,
+                depth_db: q.depth_db,
+            }),
             watterson: s.watterson.map(|w| SceneFade {
                 preset: match w.preset {
                     WattersonPreset::Good => FadePreset::Good,
@@ -160,7 +173,10 @@ impl SceneSignal {
                 sigma: j.sigma,
                 seed: j.seed,
             }),
-            qsb: self.qsb.as_ref().map(|q| QsbSine { rate_hz: q.rate_hz }),
+            qsb: self.qsb.as_ref().map(|q| QsbSine {
+                rate_hz: q.rate_hz,
+                depth_db: q.depth_db,
+            }),
             watterson: self.watterson.as_ref().map(|w| WattersonFade {
                 preset: match w.preset {
                     FadePreset::Good => WattersonPreset::Good,
@@ -382,6 +398,10 @@ mod tests {
                 g.qsb
                     .as_ref()
                     .map(|q| q.rate_hz.to_bits() as u64)
+                    .unwrap_or(u64::MAX),
+                g.qsb
+                    .as_ref()
+                    .map(|q| q.depth_db.to_bits() as u64)
                     .unwrap_or(u64::MAX),
             ]);
         }

@@ -137,6 +137,13 @@ fn default_tau_hi_bounds_ms() -> [f64; 2] {
     let (lo, hi) = DemodConfig::default().tau_hi_bounds_ms;
     [lo, hi]
 }
+/// MAN-619: `E_hi`'s downward time constant, ms. `None` (unset) is the
+/// documented default: the symmetric rail, bit-identical decode. A `f64`
+/// with no `default = ...` fn parses `Option<f64>` as `None` when the key
+/// is absent, exactly `#[serde(default)]`'s behaviour.
+fn default_tau_hi_decay_ms() -> Option<f64> {
+    DemodConfig::default().tau_hi_decay_ms
+}
 fn default_flush_gap_dits() -> f32 {
     DecodeConfig::default().flush_gap_dits
 }
@@ -211,6 +218,10 @@ pub struct DecodeConfigToml {
     pub tau_lo_ms: f64,
     #[serde(default = "default_tau_hi_bounds_ms")]
     pub tau_hi_bounds_ms: [f64; 2],
+    /// MAN-619: `E_hi`'s downward time constant, ms; above 0. Unset keeps
+    /// the symmetric rail (bit-identical decode). Live: legacy only.
+    #[serde(default = "default_tau_hi_decay_ms")]
+    pub tau_hi_decay_ms: Option<f64>,
     #[serde(default = "default_flush_gap_dits")]
     pub flush_gap_dits: f32,
     /// MAN-208: the `[decode.refine]` sub-table (delayed refinement of
@@ -276,6 +287,7 @@ impl Default for DecodeConfigToml {
             hyst_frac: default_hyst_frac(),
             tau_lo_ms: default_tau_lo_ms(),
             tau_hi_bounds_ms: default_tau_hi_bounds_ms(),
+            tau_hi_decay_ms: default_tau_hi_decay_ms(),
             flush_gap_dits: default_flush_gap_dits(),
             refine: RefineConfigToml::default(),
         }
@@ -303,6 +315,7 @@ impl DecodeConfigToml {
                 debounce_ms: self.debounce_ms,
                 tau_lo_ms: self.tau_lo_ms,
                 tau_hi_bounds_ms: (self.tau_hi_bounds_ms[0], self.tau_hi_bounds_ms[1]),
+                tau_hi_decay_ms: self.tau_hi_decay_ms,
                 ..DemodConfig::default()
             },
             beam: BeamConfig {
@@ -563,6 +576,32 @@ mod tests {
         assert_eq!(cfg.demod.tau_lo_ms, 450.0);
         assert_eq!(cfg.demod.tau_hi_bounds_ms, (120.0, 380.0));
         assert_eq!(cfg.flush_gap_dits, 9.0);
+    }
+
+    /// MAN-619: the key parses, stays `None` by default (bit-identical
+    /// decode), and flows into `DemodConfig` when set.
+    #[test]
+    fn tau_hi_decay_ms_parses_defaults_to_none_and_flows_through() {
+        let absent: DecodeConfigFile = toml::from_str("").unwrap();
+        assert_eq!(absent.decode.tau_hi_decay_ms, None);
+        assert_eq!(
+            absent
+                .decode
+                .clone()
+                .into_decode_config()
+                .demod
+                .tau_hi_decay_ms,
+            None
+        );
+        let set: DecodeConfigFile = toml::from_str("[decode]\ntau_hi_decay_ms = 3000.0\n").unwrap();
+        assert_eq!(set.decode.tau_hi_decay_ms, Some(3000.0));
+        let cfg = set.decode.into_decode_config();
+        assert_eq!(cfg.demod.tau_hi_decay_ms, Some(3000.0));
+        // An explicit `tau_hi_decay_ms` in an otherwise-default table does
+        // not disturb the neighbouring demod keys.
+        let default = DecodeConfig::default();
+        assert_eq!(cfg.demod.tau_hi_bounds_ms, default.demod.tau_hi_bounds_ms);
+        assert_eq!(cfg.demod.tau_lo_ms, default.demod.tau_lo_ms);
     }
 
     #[test]

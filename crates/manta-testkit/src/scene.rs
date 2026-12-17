@@ -54,9 +54,28 @@ pub struct SignalSpec {
 
 /// Sinusoidal QSB envelope multiplier applied on top of the keyed envelope.
 /// SPEC §7 V6: `0.55 + 0.45 * sin(2*pi*rate_hz*t)`.
+///
+/// MAN-619: `depth_db` is the peak-to-trough *power* depth in dB (the
+/// multiplier's max/min amplitude ratio is `10^(depth_db/20)`). The SPEC V6
+/// shape is exactly `depth_db = 20.0`: amplitude swings `1.0 .. 0.1`, i.e.
+/// a 20 dB power depth, and the mid/half computed below reproduce the
+/// literals `0.55`/`0.45` bit-for-bit, so every existing golden digest is
+/// unchanged. The ticket's "10 dB of slow fading" is `depth_db = 10.0`.
 #[derive(Debug, Clone, Copy)]
 pub struct QsbSine {
     pub rate_hz: f32,
+    /// Peak-to-trough power depth, dB; 20.0 = SPEC §7 V6 exactly.
+    pub depth_db: f32,
+}
+
+impl QsbSine {
+    /// The multiplier's midpoint and half-swing: max is pinned at 1.0, min
+    /// at `1/10^(depth_db/20)`. At `depth_db = 20.0` both are exactly the
+    /// V6 literals 0.55 and 0.45 (in f64), so rendered bytes are unchanged.
+    fn mid_half(&self) -> (f64, f64) {
+        let inv = 10f64.powf(-(self.depth_db as f64) / 20.0);
+        (0.5 * (1.0 + inv), 0.5 * (1.0 - inv))
+    }
 }
 
 /// Watterson HF fading applied to this signal only, via coppa's real,
@@ -197,7 +216,8 @@ pub fn render_signal_with_route(
         let mut e = env.get(i).copied().unwrap_or(0.0) * amp;
         if let Some(q) = sig.qsb {
             let t = i as f64 / fs;
-            let mul = 0.55 + 0.45 * (std::f64::consts::TAU * q.rate_hz as f64 * t).sin();
+            let (mid, half) = q.mid_half();
+            let mul = mid + half * (std::f64::consts::TAU * q.rate_hz as f64 * t).sin();
             e *= mul as f32;
         }
         if e != 0.0 {
@@ -496,7 +516,10 @@ mod tests {
             offset_hz: 1_000.0,
             snr_2500_db: 30.0,
             jitter: None,
-            qsb: Some(QsbSine { rate_hz: 0.2 }),
+            qsb: Some(QsbSine {
+                rate_hz: 0.2,
+                depth_db: 20.0,
+            }),
             watterson: None,
             char_wpm: None,
             weight: 3.0,
@@ -527,6 +550,56 @@ mod tests {
             min_bin_peak < global_peak * 0.5,
             "expected some 0.3s bin's peak envelope well below the global peak (QSB trough): \
              global_peak={global_peak} min_bin_peak={min_bin_peak}"
+        );
+    }
+
+    /// MAN-619: `depth_db = 20.0` must reproduce the pre-knob SPEC §7 V6
+    /// constants bit-for-bit (the V6 golden digest in
+    /// `render_scene_split_keeps_direct_route_bytes` pins the rendered
+    /// bytes), and a smaller power depth must leave a shallower trough
+    /// (10 dB bottoms at amplitude 1/sqrt(10) ~ 0.316, not 0.1).
+    #[test]
+    fn qsb_depth_pin_matches_v6_constants_and_scales_the_trough() {
+        let v6 = QsbSine {
+            rate_hz: 0.2,
+            depth_db: 20.0,
+        };
+        assert_eq!(v6.mid_half(), (0.55, 0.45));
+
+        let fs = 96_000.0;
+        let mk = |depth_db: f32| SignalSpec {
+            dit_units: 1.0,
+            element_gap_units: 1.0,
+            text: "EEEEEEEEEE".into(),
+            loop_text: true,
+            wpm: 20.0,
+            offset_hz: 1_000.0,
+            snr_2500_db: 30.0,
+            jitter: None,
+            qsb: Some(QsbSine {
+                rate_hz: 0.2,
+                depth_db,
+            }),
+            watterson: None,
+            char_wpm: None,
+            weight: 3.0,
+            char_gap_units: 3.0,
+            word_gap_units: 7.0,
+            rise_ms: 5.0,
+        };
+        let (deep, _) = render_scene(std::slice::from_ref(&mk(20.0)), fs, 5.0, None).unwrap();
+        let (shallow, _) = render_scene(std::slice::from_ref(&mk(10.0)), fs, 5.0, None).unwrap();
+        let bin = (0.3 * fs) as usize;
+        let min_bin_peak = |x: &[Complex32]| {
+            x.chunks(bin)
+                .map(|c| c.iter().map(|s| s.norm()).fold(0.0f32, f32::max))
+                .fold(f32::MAX, f32::min)
+        };
+        assert!(
+            min_bin_peak(&shallow) > min_bin_peak(&deep) * 2.0,
+            "10 dB depth trough {} should sit far above the 20 dB trough {}",
+            min_bin_peak(&shallow),
+            min_bin_peak(&deep)
         );
     }
 }

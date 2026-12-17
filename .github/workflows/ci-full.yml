@@ -346,6 +346,10 @@ jobs:
         run: python3 -m unittest scripts.tests.test_corpus -v
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_score_transcript -v
+      # MAN-619: the per-track noise-run counter over `manta decode --json` reports.
+      # Pure Python against hand-written event-stream fixtures.
+      - if: runner.os != 'Windows'
+        run: python3 -m unittest scripts.tests.test_noise_run_stats -v
       # MAN-205: the engine-overlap (oracle gap) tool. Pure Python against hand-built and
       # small committed reports.
       - if: runner.os != 'Windows'
@@ -930,6 +934,10 @@ jobs:
         run: python3 -m unittest scripts.tests.test_corpus -v
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_score_transcript -v
+      # MAN-619: the per-track noise-run counter over `manta decode --json` reports.
+      # Pure Python against hand-written event-stream fixtures.
+      - if: runner.os != 'Windows'
+        run: python3 -m unittest scripts.tests.test_noise_run_stats -v
       # MAN-205: the engine-overlap (oracle gap) tool. Pure Python against hand-built and
       # small committed reports.
       - if: runner.os != 'Windows'
@@ -1517,6 +1525,10 @@ jobs:
         run: python3 -m unittest scripts.tests.test_corpus -v
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_score_transcript -v
+      # MAN-619: the per-track noise-run counter over `manta decode --json` reports.
+      # Pure Python against hand-written event-stream fixtures.
+      - if: runner.os != 'Windows'
+        run: python3 -m unittest scripts.tests.test_noise_run_stats -v
       # MAN-205: the engine-overlap (oracle gap) tool. Pure Python against hand-built and
       # small committed reports.
       - if: runner.os != 'Windows'
