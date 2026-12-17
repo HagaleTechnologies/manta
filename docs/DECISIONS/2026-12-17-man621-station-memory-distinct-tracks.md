@@ -14,24 +14,25 @@ three-track requirement should instead yield withheld, withheld, withheld.
 
 ## Decision
 
-`prior_occurrences` takes the smaller of the number of distinct earlier tracks
-and the number of mutually disjoint earlier spans. Thus a repeat on one track
-adds nothing, and overlapping copies on different tracks count as one
-transmission. Three separate transmissions on three tracks still qualify.
+`prior_occurrences` counts a set of earlier transmissions with disjoint spans
+and one span per track. The smaller of the distinct-track count and disjoint
+span count is an upper bound. Validation found that the bound can overcount
+when tracks 1, 2 and 3 copy the same transmission and only track 1 copies two
+later transmissions. The bound is three, and only two tracks can contribute
+separate transmissions.
 
-Greedily selecting one span per track can undercount: overlapping tracks 1
-and 2 followed by a later repeat on track 1 have two distinct tracks and two
-disjoint transmissions. Exact selection of disjoint spans with distinct
-tracks is NP-hard in general; the minimum of these two counts is an upper
-bound that does not undercount this case.
+The search tries spans in end-time order, then tries other assignments until
+it reaches the upper bound or runs out of work. For example, when tracks 1
+and 2 overlap and track 1 repeats later, it can select track 2's first span
+and track 1's later span.
 
 ## Consequences
 
-The bound can overcount when one track's single span straddles two disjoint
-spans on another track. Self-ID spans are decoded words, making that layout
-unlikely in practice. Merged-track aliases still count by raw track ID, and
-`copies = 1` still allows one unlisted self-ID. Both are outside this change.
+The search allows one pass through the candidates plus 4,096 steps. If it
+runs out of steps, it returns the best set found and can withhold an otherwise
+qualifying spot. Merged-track aliases still count by raw track ID, and
+`copies = 1` still allows one unlisted self-ID.
 
-The MASTER.SCP arm asks only for one prior occurrence. Both counts are
-positive exactly when a qualifying prior exists, so that arm is unchanged.
+The MASTER.SCP arm asks only for one prior occurrence. The first qualifying
+prior satisfies it.
 The unlisted option remains off by default, leaving default output unchanged.

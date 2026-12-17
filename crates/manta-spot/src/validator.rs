@@ -1088,11 +1088,11 @@ impl Validator {
     }
 
     /// `[spot] station_memory_unlisted_copies`: with station memory on, a
-    /// call missing from MASTER.SCP spots once it self-identified on at least
-    /// `copies` distinct tracks (this one included), each in its own
-    /// transmission, within 100 Hz and the memory window. A second
-    /// transmission on one track adds nothing. 0 (the default) keeps station
-    /// memory SCP-only.
+    /// call missing from MASTER.SCP can spot once it self-identified on at
+    /// least `copies` distinct tracks (this one included), each in its own
+    /// transmission, within 100 Hz and the memory window. Each track counts
+    /// at most once. The bounded search can withhold a qualifying spot.
+    /// 0 (the default) keeps station memory SCP-only.
     pub fn with_station_memory_unlisted_copies(mut self, copies: u32) -> Self {
         self.station_memory_unlisted_copies = copies;
         self

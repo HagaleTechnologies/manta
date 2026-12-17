@@ -82,10 +82,11 @@ the git history and `docs/DECISIONS/`.
 ### Decoder output
 
 - MAN-621: with `[spot] station_memory_unlisted_copies` set, an unlisted call
-  now needs that many distinct tracks, the current one included. A second
-  transmission on one track no longer counts again, so `3` can no longer be
-  met by two tracks. MASTER.SCP calls and output with the option at its
-  default `0` do not change. Not yet graded on the live-RBN 20 m recording.
+  now needs that many distinct tracks, the current one included. Each counted
+  track supplies one non-overlapping transmission, so repeats on one track
+  cannot fill in for missing tracks. MASTER.SCP calls and output with the
+  option at its default `0` do not change. Not yet graded on the live-RBN 20 m
+  recording.
 - MAN-614: when `[spot] resegment` splits one fused word, each piece now
   gets its own sample span, ending one sample before the next piece starts,
   and the rival ledger records each piece at its own end. A call doubled

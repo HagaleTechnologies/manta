@@ -84,9 +84,8 @@ impl StationMemory {
 
     /// Independent earlier transmissions of `call` on distinct other tracks
     /// within [`MEMORY_MAX_HZ`] of `freq_hz` and the memory window. The count
-    /// is the smaller of distinct tracks and mutually disjoint spans: a
-    /// second transmission on one track adds nothing, and one transmission
-    /// copied on two tracks counts once (MAN-621).
+    /// comes from a set of mutually disjoint spans with one span per track.
+    /// A bounded search can return fewer than the maximum (MAN-621).
     pub fn prior_occurrences(
         &self,
         call: &str,
@@ -98,7 +97,7 @@ impl StationMemory {
             return 0;
         };
         let (start, end) = span;
-        let prior: Vec<&SelfId> = list
+        let mut prior: Vec<&SelfId> = list
             .iter()
             .filter(|e| {
                 e.track_id != track_id
@@ -108,7 +107,15 @@ impl StationMemory {
             })
             .collect();
         let tracks: BTreeSet<u32> = prior.iter().map(|e| e.track_id).collect();
-        disjoint_count(prior.iter().map(|e| e.span).collect()).min(tracks.len())
+        if tracks.len() <= 1 {
+            return tracks.len();
+        }
+        let upper_bound = disjoint_count(prior.iter().map(|e| e.span).collect()).min(tracks.len());
+        if upper_bound == 1 {
+            return 1;
+        }
+        prior.sort_unstable_by_key(|e| (e.span.1, e.span.0, e.track_id));
+        count_distinct_disjoint(&prior, upper_bound)
     }
 
     /// Forget self-IDs that ended more than the window before `now_ts`.
@@ -201,6 +208,41 @@ impl SignOffMemory {
     pub fn is_empty(&self) -> bool {
         self.by_call.is_empty()
     }
+}
+
+/// Try spans by end time, then backtrack to try other assignments. Keep
+/// the best feasible count, even if the search budget runs out.
+fn count_distinct_disjoint(prior: &[&SelfId], upper_bound: usize) -> usize {
+    const BACKTRACK_STEPS: usize = 4_096;
+    let mut selected: Vec<usize> = Vec::new();
+    let mut used_tracks = BTreeSet::new();
+    let mut best = 0;
+    let mut next = 0;
+    // Allow one full greedy pass and a fixed amount of additional work.
+    for _ in 0..prior.len().saturating_add(BACKTRACK_STEPS) {
+        if best == upper_bound {
+            break;
+        }
+        if selected.len() + (prior.len() - next) <= best {
+            let Some(previous) = selected.pop() else {
+                break;
+            };
+            used_tracks.remove(&prior[previous].track_id);
+            next = previous + 1;
+            continue;
+        }
+        let entry = prior[next];
+        if selected
+            .last()
+            .is_none_or(|&last| prior[last].span.1 < entry.span.0)
+            && used_tracks.insert(entry.track_id)
+        {
+            selected.push(next);
+            best = best.max(selected.len());
+        }
+        next += 1;
+    }
+    best
 }
 
 /// The most mutually disjoint spans (greedy by end), so simultaneous copies
@@ -348,6 +390,20 @@ mod tests {
         m.record("KJ9X", 14_054_500.0, 2, (10_500, 12_100));
         m.record("KJ9X", 14_054_500.0, 1, (50_000, 52_000));
         assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 3, at(100)), 2);
+    }
+
+    #[test]
+    fn repeats_cannot_make_three_overlapping_tracks_independent() {
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, (10_000, 12_000));
+        m.record("KJ9X", 14_054_510.0, 2, (10_200, 12_050));
+        m.record("KJ9X", 14_054_520.0, 3, (10_400, 12_100));
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        m.record("KJ9X", 14_054_500.0, 1, at(120));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 4, at(180)), 2);
+
+        m.record("KJ9X", 14_054_520.0, 3, at(90));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 4, at(180)), 3);
     }
 
     #[test]
