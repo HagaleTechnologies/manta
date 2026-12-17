@@ -56,6 +56,13 @@ fn required_failure_reports_whether_the_prefix_was_saved() {
         "required IQ recording ./session.cf32 stopped: could not close recording: Permission \
          denied (os error 13)."
     );
+    // A recovery that fails with the payload's own OS error still says the
+    // pair was not closed.
+    let same = "No space left on device (os error 28)";
+    assert!(
+        required_failure_message(path, &format!("write failed: {same}"), &Err(same.into()))
+            .ends_with(&format!("Could not close recording: {same}."))
+    );
     let err = report_recording(
         path,
         manta_input::RecordingOutcome::RequiredFailure {

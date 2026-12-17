@@ -142,7 +142,13 @@ pub(crate) fn start_input_recording(
         path.display(),
         manta_input::metadata_path(path).display()
     ));
-    Ok((Box::new(rec.with_stop_flag(stop)), handle))
+    // `start_required_recording` has set the flag already.
+    let rec = if required {
+        rec
+    } else {
+        rec.with_stop_flag(stop)
+    };
+    Ok((Box::new(rec), handle))
 }
 
 /// MAN-309: how long `run` gives its recordings, in total, to finalize
@@ -234,7 +240,18 @@ pub(crate) fn discard_empty_recording(
 ) {
     let recorded = handle.path().to_path_buf();
     match finish_by(handle, deadline) {
-        manta_input::RecordingOutcome::Finished { samples: 0, .. } => {
+        // MAN-617: a required recording that failed before its first
+        // sample published an empty pair too; say why, then remove it.
+        outcome @ (manta_input::RecordingOutcome::Finished { samples: 0, .. }
+        | manta_input::RecordingOutcome::RequiredFailure { closure: Ok(0), .. }) => {
+            if matches!(
+                outcome,
+                manta_input::RecordingOutcome::RequiredFailure { .. }
+            ) {
+                if let Err(e) = report_recording(&recorded, outcome) {
+                    logging::warning(&format!("warning: {e:#}"));
+                }
+            }
             let removed = std::fs::remove_file(manta_input::metadata_path(&recorded))
                 .and_then(|()| std::fs::remove_file(&recorded));
             match removed {
@@ -315,7 +332,8 @@ fn required_failure_message(
     );
     match closure {
         Ok(samples) => format!("{head} Saved {samples} samples."),
-        Err(close) if cause.ends_with(close.as_str()) => head,
+        // The library says when the cause is the close failure itself.
+        Err(_) if cause.starts_with(manta_input::CLOSE_FAILURE) => head,
         Err(close) => format!("{head} Could not close recording: {close}."),
     }
 }

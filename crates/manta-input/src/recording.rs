@@ -30,6 +30,11 @@ pub const RECORDING_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// of queued messages, and so their bookkeeping, for any read size.
 const MIN_CHARGED_FRAMES: usize = 64;
 
+/// MAN-617: how a `RecordingOutcome::RequiredFailure` cause begins when the
+/// failure was the metadata or its publication itself, so the close error
+/// is the cause and is said once.
+pub const CLOSE_FAILURE: &str = "could not close recording";
+
 /// Called once, from whichever thread sees it, when a recording stops early.
 pub type RecordingNotice = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -171,8 +176,10 @@ pub fn start_recording<S: IqSource + ?Sized>(
 /// recording. A payload write failure or a full queue sets `stop`; after a
 /// write failure the writer drops what it buffered, cuts the payload at its
 /// last complete frame, ends the metadata there as `stopped` and publishes
-/// the pair. `finish` reports `RecordingOutcome::RequiredFailure`. The
-/// returned source labels an end of input after `stop` as `stopped`.
+/// the pair, and `finish` reports `RecordingOutcome::RequiredFailure`, as
+/// for a metadata or publication failure. A full queue still finishes as
+/// `Finished` with `EndReason::Backpressure`. The returned source labels
+/// an end of input after `stop` as `stopped`.
 pub fn start_required_recording<S: IqSource + ?Sized>(
     inner: Box<S>,
     path: &Path,
@@ -603,7 +610,7 @@ fn write_recording(
             shared.close();
             shared.request_stop();
             return RecordingOutcome::RequiredFailure {
-                cause: format!("could not close recording: {e}"),
+                cause: format!("{CLOSE_FAILURE}: {e}"),
                 closure: Err(e.to_string()),
             };
         }
@@ -631,22 +638,33 @@ fn required_failure(
 ) -> RecordingOutcome {
     shared.close();
     required.stop.store(true, Ordering::Release);
-    (required.discard_payload)();
-    drop(payload);
     let e = match fault {
         Fault::Payload(e) => e,
         Fault::Sidecar(e) => {
+            // The pair stays unclosed; the payload keeps what it buffered.
+            drop(payload);
             drop(meta);
             return RecordingOutcome::RequiredFailure {
-                cause: format!("could not close recording: {e}"),
+                cause: format!("{CLOSE_FAILURE}: {e}"),
                 closure: Err(e.to_string()),
             };
         }
     };
+    (required.discard_payload)();
+    drop(payload);
     let flushed = meta.flush();
     drop(meta);
     let closure = flushed
-        .and_then(|()| (required.recover)())
+        .and_then(|()| {
+            // A `finish` that gave up already said "unconfirmed": leave the
+            // files as they are.
+            if shared.state.load(Ordering::Acquire) == CANCELLED {
+                return Err(std::io::Error::other(
+                    "finalization timed out; completion is unconfirmed",
+                ));
+            }
+            (required.recover)()
+        })
         .and_then(|samples| {
             if !claim_publication(shared) {
                 return Err(std::io::Error::other(

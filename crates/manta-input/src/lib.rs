@@ -34,7 +34,7 @@ pub use recording_format::{
 pub mod recording;
 pub use recording::{
     start_recording, start_required_recording, RecordingHandle, RecordingNotice, RecordingOutcome,
-    RecordingSource,
+    RecordingSource, CLOSE_FAILURE,
 };
 
 mod overflow;
