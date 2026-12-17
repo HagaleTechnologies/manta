@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-16 | MAN-616 | [MAN-616: activity words (CWT, POTA, SKCC, ...) are CQ fillers, so their CQers are spotted](2026-12-16-man616-activity-fillers.md) |
+| 2026-12-16 | MAN-612 | [MAN-612: a station answering on the same frequency is decoded with its own timing](2026-12-16-man612-turn-boundary-timing-recheck.md) |
 | 2026-12-16 | MAN-607 | [MAN-607: callsigns lost to word spacing are recovered by re-segmentation; with MAN-611 and MAN-613, spot yield more than doubles at the same precision](2026-12-16-man607-resegmentation-and-spot-yield.md) |
 | 2026-12-16 | — | [Sign-off self-IDs: a runner who signs every QSO "TU <call>" spots as a CQ after three separate sign-offs](2026-12-16-signoff-self-id-spots.md) |
 | 2026-12-16 | — | [Station memory and bust suppression: stations copied once per track are spotted, one-character busts of a nearby spot are withheld](2026-12-16-station-memory-and-bust-suppression.md) |
