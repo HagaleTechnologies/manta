@@ -78,7 +78,11 @@ fn noise_false_rate() {
     for seed in 1..=3 {
         let c = census(seed, 30.0, false, 11.5).close_counts;
         assert_eq!(c.not_cw, 0);
-        assert!(c.unconfirmed <= [10, 26, 0][seed as usize - 1]);
+        // MAN-633 moved the floor from bin centres to exact ring values:
+        // over seeds 1-8 unconfirmed tracks went 104 -> 111 in total,
+        // per seed both ways (seed 1: 10 -> 13, seed 4: 16 -> 14). None
+        // confirms, so none spots.
+        assert!(c.unconfirmed <= [13, 26, 0][seed as usize - 1]);
         assert_eq!(c.false_lease_hops, 0);
     }
 }
@@ -87,6 +91,7 @@ fn noise_false_rate() {
 fn v1_false_rate() {
     let c = census(1, 120.0, true, 11.5).close_counts;
     assert_eq!(c.not_cw, 0);
-    assert!(c.unconfirmed <= 10);
+    // 10 -> 13 with MAN-633's exact floor; see noise_false_rate.
+    assert!(c.unconfirmed <= 13);
     assert_eq!(c.false_lease_hops, 0);
 }

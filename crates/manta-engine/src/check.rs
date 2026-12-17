@@ -399,9 +399,9 @@ mod tests {
         assert_eq!(
             summary,
             NoiseFloorSummary {
-                min: -49.75,
-                median: -44.75,
-                max: -39.75,
+                min: -50.0,
+                median: -45.0,
+                max: -40.0,
                 channels: 2
             }
         );
