@@ -280,10 +280,18 @@ power stream to bound cost:
 - Maintain a per-channel histogram of the ring contents: 0.5 dB bins spanning
   −140..0 dBFS (280 bins, `u8` counts; increment on push, decrement on evict —
   O(1) per update, no sorting).
-- Floor `F_ch[k]` = the **25th percentile** of the histogram. Median is NOT
+- Floor `F_ch[k]` = the **25th percentile** of the ring. Median is NOT
   used: CW key-down duty cycle reaches 50–60 % on a busy channel, which
   inflates the median by the full signal power; the lower quartile stays on
   the noise rail unless duty exceeds 75 %.
+- The histogram only locates the bin holding the quartile's rank; `F_ch[k]`
+  is the **exact ring value** of that rank, found among that bin's entries
+  (MAN-633). A bin centre sits on a fixed absolute grid, so scaling the
+  input by `a` moved the floor by anything from 0 to 0.5 dB rather than by
+  `20·log10(a)`, and flipped detections near the threshold. With the exact
+  value, scaling the input moves every floor by exactly `20·log10(a)`. The
+  bottom bin, which also holds digital silence and powers below −140 dBFS,
+  still reads as its centre.
 
 ### 2.2 Neighborhood floor and effective floor
 

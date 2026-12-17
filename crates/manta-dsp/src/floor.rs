@@ -42,10 +42,15 @@ fn bin_index(power_db: f64) -> usize {
 }
 
 /// One channel's order-statistic floor estimator: a 250-entry ring backed
-/// by a 280-bin histogram for O(1)-amortized quantile lookup (no sorting).
-/// SPEC §2.1.
+/// by a 280-bin histogram that locates the quantile's bin without sorting;
+/// the quantile itself is the exact ring value of that rank. SPEC §2.1.
 struct ChannelFloor {
     ring: [u16; RING_LEN],
+    /// MAN-633: the exact dB value of each ring entry, so the floor is a
+    /// measured power rather than a bin centre. A bin centre sits on a
+    /// fixed absolute grid, so scaling the input moved the floor by a
+    /// different amount than the input and flipped threshold detections.
+    vals: [f64; RING_LEN],
     hist: [u8; HIST_BINS],
     ring_pos: usize,
     filled: usize,
@@ -59,6 +64,7 @@ impl ChannelFloor {
     fn new() -> Self {
         ChannelFloor {
             ring: [0; RING_LEN],
+            vals: [0.0; RING_LEN],
             hist: [0; HIST_BINS],
             ring_pos: 0,
             filled: 0,
@@ -79,13 +85,17 @@ impl ChannelFloor {
             self.filled += 1;
         }
         self.ring[self.ring_pos] = bin as u16;
+        self.vals[self.ring_pos] = power_db;
         self.hist[bin] = self.hist[bin].saturating_add(1);
         self.ring_pos = (self.ring_pos + 1) % RING_LEN;
     }
 
-    /// SPEC §2.1: 25th percentile via cumulative histogram scan. Startup
-    /// (ring partially filled): quantile is taken over whatever's present,
-    /// less `skip` bottom-bin entries.
+    /// SPEC §2.1: 25th percentile. A cumulative histogram scan finds the
+    /// bin holding the target rank; the result is the exact ring value of
+    /// that rank (MAN-633). The bottom bin, which also holds digital
+    /// silence and anything below its range, still reads as its centre.
+    /// Startup (ring partially filled): quantile is taken over whatever's
+    /// present, less `skip` bottom-bin entries.
     fn quantile_db(&self, q: f64, skip: usize) -> f64 {
         let n = self.filled - skip;
         if n == 0 {
@@ -100,10 +110,35 @@ impl ChannelFloor {
                 c as usize
             };
             if cum >= target {
-                return HIST_MIN_DB + (b as f64 + 0.5) * BIN_WIDTH_DB;
+                if b == 0 {
+                    return HIST_MIN_DB + 0.5 * BIN_WIDTH_DB;
+                }
+                // The target is the (target - before)-th smallest entry
+                // of bin b, where `before` entries sit in lower bins.
+                let rank = target - (cum - c as usize);
+                return self.nth_in_bin(b as u16, rank);
             }
         }
         HIST_MIN_DB + (HIST_BINS as f64 - 0.5) * BIN_WIDTH_DB
+    }
+
+    /// The `rank`-th smallest (1-based) exact value among the ring's
+    /// entries in `bin`. The histogram guarantees at least `rank` exist.
+    fn nth_in_bin(&self, bin: u16, rank: usize) -> f64 {
+        let mut buf = [0.0f64; RING_LEN];
+        let mut m = 0;
+        for (&b, &v) in self.ring[..self.filled]
+            .iter()
+            .zip(&self.vals[..self.filled])
+        {
+            if b == bin {
+                buf[m] = v;
+                m += 1;
+            }
+        }
+        let in_bin = &mut buf[..m];
+        let (_, nth, _) = in_bin.select_nth_unstable_by(rank - 1, f64::total_cmp);
+        *nth
     }
 
     fn floor_db(&self) -> f64 {
@@ -882,8 +917,8 @@ mod tests {
         let mut powers = vec![-100.0; 64];
         powers[31] = -40.0;
         bank.update_db(&powers);
-        assert_eq!(bank.channel_floor_db(31), -39.75);
-        assert_eq!(bank.effective_floor_db(31), -96.75);
+        assert_eq!(bank.channel_floor_db(31), -40.0);
+        assert_eq!(bank.effective_floor_db(31), -97.0);
     }
 
     #[test]
@@ -925,12 +960,12 @@ mod tests {
         for _ in 0..250 {
             ch.push(-50.0);
         }
-        assert_eq!(ch.floor_db(), -49.75); // all mass in the -50.0 bin
+        assert_eq!(ch.floor_db(), -50.0); // every entry is -50.0
         for _ in 0..250 {
             ch.push(-10.0);
         }
         // fully evicted the -50 dB population; floor should now reflect only -10 dB
-        assert_eq!(ch.floor_db(), -9.75);
+        assert_eq!(ch.floor_db(), -10.0);
     }
 
     #[test]
@@ -941,7 +976,7 @@ mod tests {
         ch.push(-30.0);
         ch.push(-30.0);
         // 4 entries, all -30 dB: 25th percentile of 4 identical values is -30 dB.
-        assert_eq!(ch.floor_db(), -29.75);
+        assert_eq!(ch.floor_db(), -30.0);
     }
 
     #[test]
@@ -1008,15 +1043,15 @@ mod tests {
     #[test]
     fn seed_does_not_change_the_raw_channel_floor() {
         let bank = young_bank();
-        // -110.0 falls in the [-110.0, -109.5) bin; its centre is -109.75.
-        assert_eq!(bank.channel_floor_db(3), -109.75);
+        // The quartile is the exact ring value, -110.0 (MAN-633).
+        assert_eq!(bank.channel_floor_db(3), -110.0);
     }
 
     #[test]
     fn seed_stops_applying_after_seed_pushes() {
         // The block median of raw power is -90 dB on every push, so the
         // seed is -93.8 dB; channel 3 always reads -110 dB, so once the
-        // seed lapses its effective floor is its own -109.75 dB quartile.
+        // seed lapses its effective floor is its own -110.0 dB quartile.
         let mut bank = FloorBank::new(64);
         let mut p = vec![-90.0; 64];
         p[3] = -110.0;
@@ -1032,7 +1067,7 @@ mod tests {
                     "push {push}: expected the seed {seed}, got {f}"
                 );
             } else {
-                assert_eq!(f, -109.75, "push {push}: the seed must have lapsed");
+                assert_eq!(f, -110.0, "push {push}: the seed must have lapsed");
             }
         }
     }
@@ -1090,7 +1125,7 @@ mod tests {
             }
             assert_eq!(
                 bank.effective_floor_db(3),
-                -109.75,
+                -110.0,
                 "a {low} dB entry revived the startup seed"
             );
         }
@@ -1125,12 +1160,12 @@ mod tests {
         }
         // 45 entries, quartile rank 12: the raw floor is a silent entry.
         assert_eq!(bank.channel_floor_db(3), -139.75);
-        assert_eq!(bank.effective_floor_db(3), -89.75);
+        assert_eq!(bank.effective_floor_db(3), -90.0);
         for _ in 0..SEED_PUSHES as u64 * DECIMATION_HOPS {
             bank.update_db(&[-110.0; 64]);
         }
         assert_eq!(bank.channel_floor_db(3), -139.75);
-        assert_eq!(bank.effective_floor_db(3), -109.75);
+        assert_eq!(bank.effective_floor_db(3), -110.0);
     }
 
     fn warmed_up_bank(n: usize, floor_db: f64) -> FloorBank {
@@ -1330,7 +1365,7 @@ mod tests {
             held.update_db(&[-90.0; 64]);
         }
         let ref_before = held.spectral_reference_db(10);
-        assert_eq!(plain.channel_floor_db(10), -89.75);
+        assert_eq!(plain.channel_floor_db(10), -90.0);
 
         // Hop 15 is a decimated push: the -120 dB entry becomes the
         // lower quartile of a two-entry ring in both banks.
@@ -1343,7 +1378,7 @@ mod tests {
             "the unheld reference must step, {stepped} vs {ref_before}"
         );
         for k in 0..64 {
-            assert_eq!(held.channel_floor_db(k), -119.75);
+            assert_eq!(held.channel_floor_db(k), -120.0);
             assert_eq!(held.channel_floor_db(k), plain.channel_floor_db(k));
             assert_eq!(held.effective_floor_db(k), plain.effective_floor_db(k));
         }
@@ -1415,5 +1450,80 @@ mod tests {
             changed_hops > 10,
             "the floor must actually move: {changed_hops}"
         );
+    }
+
+    /// Deterministic chi-squared 2-DOF noise powers in dB around `mean_db`
+    /// (exponential linear power), one row of `n` channels per hop.
+    fn noise_rows(n: usize, hops: usize, mean_db: f64) -> Vec<Vec<f64>> {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        (0..hops)
+            .map(|_| {
+                (0..n)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let u = ((x >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+                        mean_db + 10.0 * (-u.ln()).log10()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// MAN-633: scaling the input by k moves every floor by exactly
+    /// 20*log10(k) dB, whatever k is, so detections near the threshold do
+    /// not depend on where the input level falls on the histogram's bins.
+    #[test]
+    fn floor_tracks_any_input_scale_exactly() {
+        let n = 64;
+        let rows = noise_rows(n, RING_LEN * DECIMATION_HOPS as usize + 37, -97.3);
+        let run = |offset_db: f64| {
+            let mut bank = FloorBank::new(n);
+            for row in &rows {
+                let shifted: Vec<f64> = row.iter().map(|p| p + offset_db).collect();
+                bank.update_db(&shifted);
+            }
+            bank
+        };
+        let base = run(0.0);
+        // 0.04 dB (a 1.0046 amplitude scale), x3, and x4 (a power of two).
+        for k in [1.0046f64, 3.0, 4.0] {
+            let d = 20.0 * k.log10();
+            let scaled = run(d);
+            for c in 0..n {
+                for (what, a, b) in [
+                    (
+                        "channel",
+                        base.channel_floor_db(c),
+                        scaled.channel_floor_db(c),
+                    ),
+                    (
+                        "effective",
+                        base.effective_floor_db(c),
+                        scaled.effective_floor_db(c),
+                    ),
+                    ("rise", base.rise_floor_db[c], scaled.rise_floor_db[c]),
+                ] {
+                    assert!(
+                        (b - a - d).abs() < 1e-9,
+                        "x{k}: channel {c} {what} floor moved {} dB, not {d}",
+                        b - a
+                    );
+                }
+            }
+        }
+    }
+
+    /// MAN-633: the floor is a value the ring actually holds, not a bin
+    /// centre.
+    #[test]
+    fn floor_is_an_exact_ring_value() {
+        let mut ch = ChannelFloor::new();
+        for i in 0..RING_LEN {
+            ch.push(-90.0 + 0.013 * i as f64);
+        }
+        // ceil(0.25*250) = 63rd smallest = index 62.
+        assert!((ch.floor_db() - (-90.0 + 0.013 * 62.0)).abs() < 1e-12);
     }
 }
