@@ -146,7 +146,10 @@ pub fn v6() -> VectorSpec {
             offset_hz: -15_000.0,
             snr_2500_db: 20.0, // peak SNR; QSB brings the trough toward ~0 dB
             jitter: None,
-            qsb: Some(QsbSine { rate_hz: 0.2 }),
+            qsb: Some(QsbSine {
+                rate_hz: 0.2,
+                depth_db: 20.0, // SPEC §7 V6: 0.55 + 0.45*sin -> 20 dB power depth
+            }),
             watterson: None,
             char_wpm: None,
             weight: 3.0,
@@ -1114,6 +1117,7 @@ mod tests {
         assert_eq!(s.wpm, 20.0);
         let qsb = s.qsb.expect("V6 must carry a QsbSine spec");
         assert_eq!(qsb.rate_hz, 0.2);
+        assert_eq!(qsb.depth_db, 20.0);
     }
 
     #[test]

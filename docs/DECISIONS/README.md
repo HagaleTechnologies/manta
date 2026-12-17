@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-18 | MAN-619 | [MAN-619: the noise-run flood is adjacent-keying leakage; the slicer lands opt-in, the blanker adds nothing, and neither is promoted](2026-12-18-man619-noise-run-attribution.md) |
 | 2026-12-16 | MAN-616 | [MAN-616: activity words (CWT, POTA, SKCC, ...) are CQ fillers, so their CQers are spotted](2026-12-16-man616-activity-fillers.md) |
 | 2026-12-16 | MAN-612 | [MAN-612: a station answering on the same frequency is decoded with its own timing](2026-12-16-man612-turn-boundary-timing-recheck.md) |
 | 2026-12-16 | MAN-607 | [MAN-607: callsigns lost to word spacing are recovered by re-segmentation; with MAN-611 and MAN-613, spot yield more than doubles at the same precision](2026-12-16-man607-resegmentation-and-spot-yield.md) |

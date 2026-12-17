@@ -16,6 +16,20 @@ pub struct DemodConfig {
     pub tau_lo_ms: f64,
     pub tau_hi_init_ms: f64,
     pub tau_hi_bounds_ms: (f64, f64),
+    /// MAN-619: `E_hi`'s downward time constant, ms -- the fast-attack/
+    /// slow-decay rail asymmetry. `None` (the default, and the shipped
+    /// state) keeps the symmetric rail: `E_hi` moves with the same alpha
+    /// on rises and falls, and decode is bit-identical to the pre-MAN-619
+    /// behaviour. When set, a sample above `E_hi` still uses the (dit-
+    /// tracked) attack alpha, but a sample below it decays `E_hi` toward
+    /// the sample with this fixed tau, so the keying threshold falls slowly
+    /// after strong keying and adjacent-keying leakage into a key-up
+    /// track's channel stays below the key-down bound for longer. The
+    /// measured value is 10000 ms (92 -> 0 noise characters at +150 Hz
+    /// neighbour spacing in the MAN-619 scenes); it does not clear a
+    /// one-channel (93.75 Hz) leak (90 -> 163). See
+    /// docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md.
+    pub tau_hi_decay_ms: Option<f64>,
 }
 
 impl Default for DemodConfig {
@@ -26,6 +40,7 @@ impl Default for DemodConfig {
             tau_lo_ms: 500.0,
             tau_hi_init_ms: 200.0,
             tau_hi_bounds_ms: (100.0, 400.0),
+            tau_hi_decay_ms: None,
         }
     }
 }
@@ -88,6 +103,11 @@ pub struct Demod {
     e_hi: f32,
     e_lo: f32,
     alpha_hi: f32,
+    /// MAN-619: `E_hi`'s downward alpha. With `tau_hi_decay_ms` unset this
+    /// always equals `alpha_hi` (symmetric rail, bit-identical to the
+    /// pre-MAN-619 behaviour); when set it is fixed at the configured tau
+    /// and never re-scaled by `set_dit_ms`.
+    alpha_decay: f32,
     alpha_lo: f32,
     key_down: bool,
     open: Option<Run>,
@@ -105,6 +125,10 @@ impl Demod {
     /// SPEC §3.1–§3.2.
     pub fn new(cfg: DemodConfig) -> Self {
         let alpha_hi = alpha_from_tau_ms(cfg.tau_hi_init_ms);
+        let alpha_decay = cfg
+            .tau_hi_decay_ms
+            .map(alpha_from_tau_ms)
+            .unwrap_or(alpha_hi);
         let alpha_lo = alpha_from_tau_ms(cfg.tau_lo_ms);
         let debounce_hops = ms_to_hops(cfg.debounce_ms);
         Demod {
@@ -118,6 +142,7 @@ impl Demod {
             e_hi: 0.0,
             e_lo: 0.0,
             alpha_hi,
+            alpha_decay,
             alpha_lo,
             key_down: false,
             open: None,
@@ -140,6 +165,12 @@ impl Demod {
         let tau =
             (5.0 * dit_ms as f64).clamp(self.cfg.tau_hi_bounds_ms.0, self.cfg.tau_hi_bounds_ms.1);
         self.alpha_hi = alpha_from_tau_ms(tau);
+        // MAN-619: an unset decay tau keeps the rail symmetric under speed
+        // tracking too -- the decay alpha follows the attack alpha exactly,
+        // so `step`'s branch below is a no-op for the default config.
+        if self.cfg.tau_hi_decay_ms.is_none() {
+            self.alpha_decay = self.alpha_hi;
+        }
     }
 
     /// Duration of the currently-open space run, if one is open. SPEC §3.4.
@@ -349,7 +380,17 @@ impl Demod {
         let (mid, half) = self.decision_band();
         let t_cls = (self.e_hi * self.e_lo.max(E_LO_FLOOR)).sqrt();
         if a > t_cls {
-            self.e_hi += self.alpha_hi * (a - self.e_hi);
+            // MAN-619: fast attack, slow decay. A sample above the current
+            // `E_hi` pulls the rail up with the (dit-tracked) attack alpha;
+            // a sample below it eases the rail down with the decay alpha.
+            // With `tau_hi_decay_ms` unset the two alphas are identical and
+            // this reduces to the single symmetric EMA, bit for bit.
+            let alpha = if a > self.e_hi {
+                self.alpha_hi
+            } else {
+                self.alpha_decay
+            };
+            self.e_hi += alpha * (a - self.e_hi);
         } else {
             self.e_lo += self.alpha_lo * (a - self.e_lo);
         }
@@ -830,6 +871,83 @@ mod tests {
         for &m in &marks[1..] {
             assert!(m.abs_diff(30) <= 1, "faded mark length {marks:?}");
         }
+    }
+
+    /// MAN-619: with `tau_hi_decay_ms` set, `E_hi` rises with the (dit-
+    /// tracked) attack alpha and falls with the slower, fixed decay alpha;
+    /// with it unset the rail stays symmetric -- a downward step moves
+    /// `E_hi` by exactly the alpha an upward step would, so the default
+    /// decode is bit-identical to the pre-MAN-619 behaviour.
+    #[test]
+    fn rail_falls_slowly_and_rises_fast() {
+        fn warm_up(d: &mut Demod) {
+            let mut ts = 0u64;
+            for _ in 0..30 {
+                for _ in 0..30 {
+                    d.push(1.0, ts);
+                    ts += 256;
+                }
+                for _ in 0..30 {
+                    d.push(0.02, ts);
+                    ts += 256;
+                }
+            }
+        }
+
+        // Unset (the default): one hop down from a settled rail moves E_hi
+        // by the symmetric attack alpha -- the same alpha a hop up uses.
+        let mut d = Demod::new(DemodConfig::default());
+        warm_up(&mut d);
+        assert!((d.e_hi - 1.0).abs() < 0.05, "warm-up e_hi {}", d.e_hi);
+        let h = d.e_hi;
+        d.push(0.5, 0);
+        let alpha = alpha_from_tau_ms(DemodConfig::default().tau_hi_init_ms);
+        let expected = h + alpha * (0.5 - h);
+        assert!(
+            (d.e_hi - expected).abs() < 1e-6,
+            "unset decay must keep the symmetric alpha: e_hi {} vs expected {expected}",
+            d.e_hi
+        );
+
+        // Set: a hop down moves E_hi by the small decay alpha only, a hop
+        // up by the full attack alpha.
+        let mut d = Demod::new(DemodConfig {
+            tau_hi_decay_ms: Some(3000.0),
+            ..DemodConfig::default()
+        });
+        warm_up(&mut d);
+        assert!((d.e_hi - 1.0).abs() < 0.05, "warm-up e_hi {}", d.e_hi);
+        let h = d.e_hi;
+        d.push(0.5, 0);
+        let decay = alpha_from_tau_ms(3000.0);
+        let expected = h + decay * (0.5 - h);
+        assert!(
+            (d.e_hi - expected).abs() < 1e-6,
+            "down-step must use the decay alpha: e_hi {} vs expected {expected}",
+            d.e_hi
+        );
+        assert!(
+            (d.e_hi - h).abs() < 0.01,
+            "a 3000 ms decay barely moves the rail in one hop: {} -> {}",
+            h,
+            d.e_hi
+        );
+
+        let mut d = Demod::new(DemodConfig {
+            tau_hi_decay_ms: Some(3000.0),
+            ..DemodConfig::default()
+        });
+        warm_up(&mut d);
+        let h = d.e_hi;
+        d.push(2.0, 0);
+        let expected = h + alpha * (2.0 - h);
+        assert!(
+            (d.e_hi - expected).abs() < 1e-6,
+            "up-step must use the attack alpha: e_hi {} vs expected {expected}",
+            d.e_hi
+        );
+        assert!((d.e_hi - h).abs() > 0.01, "up-step must move fast");
+        assert!(decay < alpha / 10.0, "decay alpha must be far slower");
     }
 
     /// MAN-213 review: with `debounce_ms` rounding to 0 hops the fade

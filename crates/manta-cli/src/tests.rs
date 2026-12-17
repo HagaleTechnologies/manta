@@ -1032,6 +1032,28 @@ fn load_decode_config_file_rejects_inverted_tau_hi_bounds() {
 }
 
 #[test]
+fn load_decode_config_file_rejects_nonpositive_tau_hi_decay_ms() {
+    // MAN-619: a set key must be a usable time constant; 0 (or NaN) would
+    // poison every E_hi update with a zero alpha. Unset must stay valid.
+    let f = write_temp_file(b"[decode]\ntau_hi_decay_ms = 0.0\n");
+    assert!(load_decode_config_file(Some(f.path())).is_err());
+    let f = write_temp_file(b"[decode]\ntau_hi_decay_ms = -5.0\n");
+    assert!(load_decode_config_file(Some(f.path())).is_err());
+}
+
+#[test]
+fn load_decode_config_file_accepts_tau_hi_decay_ms() {
+    // MAN-619: the key parses, flows into the demod config, and stays
+    // unset (None, the bit-identical default) when absent.
+    let f = write_temp_file(b"[decode]\ntau_hi_decay_ms = 10000.0\n");
+    let cfg = load_decode_config_file(Some(f.path())).unwrap();
+    assert_eq!(cfg.demod.tau_hi_decay_ms, Some(10000.0));
+    let f = write_temp_file(b"[decode]\ntau_lo_ms = 450.0\n");
+    let cfg = load_decode_config_file(Some(f.path())).unwrap();
+    assert_eq!(cfg.demod.tau_hi_decay_ms, None);
+}
+
+#[test]
 fn load_decode_config_file_rejects_nonpositive_tau_lo_ms() {
     let f = write_temp_file(b"[decode]\ntau_lo_ms = 0.0\n");
     assert!(load_decode_config_file(Some(f.path())).is_err());

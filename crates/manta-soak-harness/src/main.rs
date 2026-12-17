@@ -253,6 +253,7 @@ fn pileup_signals() -> Vec<SignalSpec> {
                 }),
                 qsb: (i % 5 == 0).then_some(QsbSine {
                     rate_hz: 0.15 + i as f32 * 0.01,
+                    depth_db: 20.0,
                 }),
                 watterson: None,
                 char_wpm: None,
