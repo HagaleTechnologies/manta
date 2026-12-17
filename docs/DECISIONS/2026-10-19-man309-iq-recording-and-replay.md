@@ -36,7 +36,10 @@ described on the command line. Operator guide:
   full queue stops the recording at the last accepted block
   (`reason: backpressure`); a write, flush or publication error stops it
   and leaves the `.partial` metadata. Either warns once, decoding
-  continues, and `run` exits 1 at the end. When decoding ends, `run`
+  continues, and `run` exits 1 at the end. (Amended by MAN-617: with
+  `record_required` a failure stops the run instead, and a write failure
+  closes the prefix as `stopped`;
+  [decision](2026-12-17-man617-required-iq-recording.md).) When decoding ends, `run`
   closes every recording and gives them one 5 s deadline in total; the
   writers finalize during the client drain and are collected after it, so
   recording adds no time to the 50 + 2 s that `TimeoutStopSec=60` covers

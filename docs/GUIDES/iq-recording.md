@@ -92,6 +92,42 @@ at its own start time; replaying several together uses the first input's
 start time, as any multi-file replay does (MAN-13), not the original
 staggered start of each receiver.
 
+### Stopping the run when the recording fails (MAN-617)
+
+By default a recording that cannot be written (or whose writer falls
+behind) warns once, decoding continues, and `run` exits 1 at the end. A
+capture that matters more than the live spots can ask the run to stop
+instead, with `--record-required` or `record_required = true` next to
+`record_iq`:
+
+```console
+$ manta listen --source v1.wav --source-iq --json --realtime --loop \
+    --record-iq ./session.cf32 --record-required >/dev/null
+manta: listening; send SIGINT or SIGTERM to stop
+recording IQ to ./session.cf32; metadata: ./session.cf32.meta.jsonl
+error: required IQ recording ./session.cf32 stopped: write failed: File too large (os error 27). Saved 262144 samples.
+$ echo $?
+1
+```
+
+- After a write failure the run shuts down as on a stop signal. The writer
+  drops what it had buffered, cuts the payload at its last complete
+  sample, keeps the gaps up to there and closes the metadata with
+  `"reason":"stopped"`, so the saved prefix replays like any recording.
+- If the pair cannot be closed (the metadata cannot be written or
+  renamed), the error says `Could not close recording: ...` and the
+  metadata keeps its `.partial` name; nothing claims the prefix was saved.
+- A full writer queue warns `writer queue full for PATH. Stopping the run.`
+  and ends as `backpressure`, as without the option.
+- It needs a destination: `--record-required` without `--record-iq` or
+  `record_iq`, or `record_required = true` without `record_iq`, fails
+  before any input opens, and `manta config check` reports the same error.
+  `MANTA_INPUT_RECORD_REQUIRED` overrides the file for a single input; a
+  source flag that replaces the configured input drops both keys. With
+  several receivers set `record_required` per `[[input]]`; one required
+  input's failure stops the whole run, and the other recordings close as
+  `stopped`.
+
 ### Disk use
 
 The payload is 8 bytes per complex sample: 1.38 GB per hour at 48 kS/s,

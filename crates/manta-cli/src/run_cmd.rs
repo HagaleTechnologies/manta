@@ -34,7 +34,9 @@ use crate::recording::check_record_destination;
 use crate::recording::check_record_destinations;
 use crate::recording::close_recordings;
 use crate::recording::finish_recordings;
-use crate::recording::start_input_recording;
+use crate::recording::{
+    check_required_destination, check_required_destinations, start_input_recording,
+};
 use crate::refuse_rbn_compare_replay;
 use crate::reload;
 use crate::resolve::needs_dial_freq;
@@ -250,9 +252,17 @@ pub(crate) struct RunArgs {
     /// Writes little-endian complex-float32 samples to PATH and its
     /// metadata to PATH.meta.jsonl. Existing files are never
     /// overwritten. Recording stops if storage cannot keep up; decoding
-    /// continues.
+    /// continues, unless --record-required is set.
     #[arg(long, value_name = "PATH")]
     record_iq: Option<PathBuf>,
+    /// Stop the run if IQ recording cannot continue.
+    ///
+    /// A write failure or a writer that falls behind stops the run as a
+    /// stop signal would and exits 1. After a write failure the recording
+    /// is closed at its last complete sample, as `stopped`. Needs
+    /// --record-iq or input.record_iq.
+    #[arg(long)]
+    record_required: bool,
     /// Replay the file at the recording's own pace instead of as fast as
     /// possible.
     ///
@@ -382,6 +392,7 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         iq_format,
         sample_rate_hz,
         record_iq,
+        record_required,
         realtime,
         loop_replay,
         filters,
@@ -476,6 +487,13 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             resolved.inputs.len()
         );
     }
+    // MAN-617: the policy is per input, like the destination.
+    if record_required && !resolved.inputs.is_empty() {
+        bail!(
+            "--record-required applies to one input. Set record_required in each [[input]] \
+             entry that requires a recording."
+        );
+    }
     // CLI > environment > file (`input.record_iq`). A source flag
     // that replaced the configured input(s) drops their record_iq
     // with their other keys, as `resolve` does.
@@ -483,6 +501,23 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         Some(_) => None,
         None => loaded.input.shared.record_iq.clone(),
     });
+    // MAN-617: the flag > environment > file (`input.record_required`),
+    // dropped with the rest of a replaced input; checked before any I/O.
+    let record_required_flag = record_required;
+    // A multi-input run's `[input]` view is not one input: each entry is
+    // checked on its own.
+    let record_required = record_required_flag
+        || match resolved.replaced_file_source {
+            Some(_) => false,
+            None => resolved.inputs.is_empty() && loaded.input.shared.record_required,
+        };
+    check_required_destination(
+        record_required,
+        record_iq.as_deref(),
+        record_required_flag,
+        None,
+    )?;
+    check_required_destinations(&resolved.inputs)?;
     // MAN-141: `input.spectrum_udp`, dropped with the rest of the
     // file's input when a source flag replaced it.
     let spectrum_out = match resolved.replaced_file_source {
@@ -1171,7 +1206,8 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
                 Some(epoch) => epoch,
                 None => resolve_epoch(replay_path.as_deref(), replay_epoch)?,
             };
-            let (src, handle) = start_input_recording(src, path, start, stop.clone())?;
+            let (src, handle) =
+                start_input_recording(src, path, start, stop.clone(), record_required)?;
             (src, Some(handle))
         }
         None => (src, None),

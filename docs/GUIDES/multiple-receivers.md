@@ -340,4 +340,6 @@ ignores the config's entries.
 - Adding or removing receivers without a restart.
 - One `--record-iq` file for all receivers: set `record_iq` in each
   `[[input]]` entry instead, one file per receiver
-  ([iq-recording.md](iq-recording.md)).
+  ([iq-recording.md](iq-recording.md)). Likewise `--record-required`:
+  set `record_required = true` in each entry whose recording must not
+  fail; that input's failure stops the whole run (MAN-617).

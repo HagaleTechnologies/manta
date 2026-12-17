@@ -550,6 +550,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             let input_live = input.spec.is_reconnectable();
             let (capture, dial) = (input.capture_rate_hz, input.dial_freq_hz);
             let record_iq = input.record_iq.clone();
+            let record_required = input.record_required;
             let recordings = recordings.clone();
             let session_file = session_file.clone();
             let name = input.name.clone();
@@ -694,6 +695,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                             path,
                             start.expect("recording epoch"),
                             record_stop,
+                            record_required,
                         )?;
                         slots[index] = Some(handle);
                         src
@@ -1485,6 +1487,7 @@ mod tests {
             dial_freq_hz: None,
             capture_rate_hz: None,
             record_iq: None,
+            record_required: false,
             spectrum: None,
             spawn_band_hz: None,
         }];

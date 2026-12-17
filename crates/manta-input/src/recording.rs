@@ -30,6 +30,11 @@ pub const RECORDING_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// of queued messages, and so their bookkeeping, for any read size.
 const MIN_CHARGED_FRAMES: usize = 64;
 
+/// MAN-617: how a `RecordingOutcome::RequiredFailure` cause begins when the
+/// failure was the metadata or its publication itself, so the close error
+/// is the cause and is said once.
+pub const CLOSE_FAILURE: &str = "could not close recording";
+
 /// Called once, from whichever thread sees it, when a recording stops early.
 pub type RecordingNotice = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -48,6 +53,14 @@ pub enum RecordingOutcome {
     /// is not published and will not be, unless publication had begun and
     /// itself outlasted the grace (MAN-453); completion is unconfirmed.
     TimedOut(PathBuf),
+    /// MAN-617: a required recording could not continue and asked the run
+    /// to stop. `cause` says why; `closure` is the samples saved when the
+    /// pair was closed at the last complete frame and published, or why it
+    /// could not be (the partial metadata then keeps its name).
+    RequiredFailure {
+        cause: String,
+        closure: std::result::Result<u64, String>,
+    },
 }
 
 enum Msg {
@@ -99,12 +112,22 @@ struct Shared {
     outcome: Mutex<Option<RecordingOutcome>>,
     notified: AtomicBool,
     notice: Option<RecordingNotice>,
+    /// MAN-617: the run's stop flag, for a required recording only.
+    stop: Option<Arc<AtomicBool>>,
+    path: PathBuf,
 }
 
 impl Shared {
     fn close(&self) {
         if let Ok(mut sender) = self.sender.lock() {
             sender.take();
+        }
+    }
+
+    /// MAN-617: asks the run to stop, when the recording is required.
+    fn request_stop(&self) {
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::Release);
         }
     }
 
@@ -146,7 +169,27 @@ pub fn start_recording<S: IqSource + ?Sized>(
     start: std::time::SystemTime,
     notice: Option<RecordingNotice>,
 ) -> Result<(RecordingSource<S>, RecordingHandle)> {
-    start_recording_with(inner, path, start, notice, spawn_writer)
+    start_recording_with(inner, path, start, notice, None, spawn_writer)
+}
+
+/// MAN-617: `start_recording` for a run that must not outlive its
+/// recording. A payload write failure or a full queue sets `stop`; after a
+/// write failure the writer drops what it buffered, cuts the payload at its
+/// last complete frame, ends the metadata there as `stopped` and publishes
+/// the pair, and `finish` reports `RecordingOutcome::RequiredFailure`, as
+/// for a metadata or publication failure. A full queue still finishes as
+/// `Finished` with `EndReason::Backpressure`. The returned source labels
+/// an end of input after `stop` as `stopped`.
+pub fn start_required_recording<S: IqSource + ?Sized>(
+    inner: Box<S>,
+    path: &Path,
+    start: std::time::SystemTime,
+    notice: Option<RecordingNotice>,
+    stop: Arc<AtomicBool>,
+) -> Result<(RecordingSource<S>, RecordingHandle)> {
+    let (rec, handle) =
+        start_recording_with(inner, path, start, notice, Some(stop.clone()), spawn_writer)?;
+    Ok((rec.with_stop_flag(stop), handle))
 }
 
 fn start_recording_with<S: IqSource + ?Sized>(
@@ -154,6 +197,7 @@ fn start_recording_with<S: IqSource + ?Sized>(
     path: &Path,
     start: std::time::SystemTime,
     notice: Option<RecordingNotice>,
+    stop: Option<Arc<AtomicBool>>,
     spawn: SpawnWriter,
 ) -> Result<(RecordingSource<S>, RecordingHandle)> {
     let meta = metadata_path(path);
@@ -194,14 +238,23 @@ fn start_recording_with<S: IqSource + ?Sized>(
     let header = RecordingHeader::for_source(&*inner, start);
     let publish_path = path.to_path_buf();
     let publish: Publish = Box::new(move || publish_metadata(&publish_path));
+    let payload = std::io::BufWriter::with_capacity(1 << 20, payload);
+    let (payload, required): (Box<dyn Write + Send>, _) = match stop {
+        None => (Box::new(payload), None),
+        Some(stop) => {
+            let (sink, required) = required_file_sinks(payload, path, stop);
+            (sink, Some(required))
+        }
+    };
     start_with_sinks(
         inner,
         path,
         header,
-        Box::new(std::io::BufWriter::with_capacity(1 << 20, payload)),
+        payload,
         Box::new(std::io::BufWriter::new(meta_file)),
         publish,
         notice,
+        required,
         spawn,
     )
     .inspect_err(|_| {
@@ -214,6 +267,103 @@ fn start_recording_with<S: IqSource + ?Sized>(
 }
 
 type Publish = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+
+/// MAN-617: closes a required recording's files at the last complete frame
+/// and returns the samples kept; a seam, as `Publish` is.
+type Recover = Box<dyn FnOnce() -> std::io::Result<u64> + Send>;
+
+/// MAN-617: what a required recording's writer needs beyond an optional
+/// one's.
+struct Required {
+    stop: Arc<AtomicBool>,
+    /// Drops the payload's buffered bytes unwritten, so closing the sink
+    /// cannot retry the write that failed.
+    discard_payload: Box<dyn FnOnce() + Send>,
+    recover: Recover,
+}
+
+/// MAN-617: a buffered sink whose buffer `Required::discard_payload` can
+/// drop through a shared handle; writes after that fail.
+struct DiscardableSink<W: Write>(Arc<Mutex<Option<std::io::BufWriter<W>>>>);
+
+impl<W: Write> Write for DiscardableSink<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(w) => w.write(buf),
+            None => Err(std::io::Error::other(
+                "the IQ recording payload was discarded",
+            )),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().map_or(Ok(()), |w| w.flush())
+    }
+}
+
+/// MAN-617: the payload sink and recovery steps of a required recording at
+/// `path` whose payload is written through `payload`.
+fn required_file_sinks<W: Write + Send + 'static>(
+    payload: std::io::BufWriter<W>,
+    path: &Path,
+    stop: Arc<AtomicBool>,
+) -> (Box<dyn Write + Send>, Required) {
+    let cell = Arc::new(Mutex::new(Some(payload)));
+    let discard = cell.clone();
+    let recover_path = path.to_path_buf();
+    (
+        Box::new(DiscardableSink(cell)),
+        Required {
+            stop,
+            discard_payload: Box::new(move || {
+                let taken = discard.lock().unwrap_or_else(|e| e.into_inner()).take();
+                // `into_parts` hands back the unwritten bytes instead of
+                // writing them, as dropping a `BufWriter` would.
+                drop(taken.map(std::io::BufWriter::into_parts));
+            }),
+            recover: Box::new(move || recover_pair(&recover_path)),
+        },
+    )
+}
+
+/// MAN-617: cuts the payload at `path` to its last complete cf32 frame,
+/// keeps the partial metadata's header and the gaps at or before that
+/// frame count, and appends an `end` record (`stopped`) there. Returns the
+/// samples kept. The metadata keeps its partial name: publication is the
+/// caller's claim.
+fn recover_pair(path: &Path) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    let frame = crate::raw::RawIqFormat::Cf32.frame_bytes() as u64;
+    let payload = std::fs::OpenOptions::new().write(true).open(path)?;
+    let len = payload.metadata()?.len();
+    let samples = len / frame;
+    if len % frame != 0 {
+        payload.set_len(samples * frame)?;
+    }
+    drop(payload);
+    let partial = partial_metadata_path(path);
+    let mut meta = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&partial)?;
+    let keep = crate::recording_format::recoverable_metadata_len(
+        &mut std::io::BufReader::new(&meta),
+        samples,
+        &partial,
+    )
+    .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+    meta.set_len(keep)?;
+    // The reader above may have moved the cursor past the kept lines.
+    meta.seek(SeekFrom::Start(keep))?;
+    let end = MetadataRecord::End {
+        sample_count: samples,
+        reason: EndReason::Stopped,
+    };
+    meta.write_all(end.to_line().as_bytes())?;
+    meta.flush()?;
+    Ok(samples)
+}
 
 /// The writer's work, handed to `SpawnWriter`.
 type WriterTask = Box<dyn FnOnce() + Send>;
@@ -253,6 +403,7 @@ fn start_with_sinks<S: IqSource + ?Sized>(
     meta: Box<dyn Write + Send>,
     publish: Publish,
     notice: Option<RecordingNotice>,
+    required: Option<Required>,
     spawn: SpawnWriter,
 ) -> Result<(RecordingSource<S>, RecordingHandle)> {
     let (tx, rx) = mpsc::channel();
@@ -265,6 +416,8 @@ fn start_with_sinks<S: IqSource + ?Sized>(
         outcome: Mutex::new(None),
         notified: AtomicBool::new(false),
         notice,
+        stop: required.as_ref().map(|r| r.stop.clone()),
+        path: path.to_path_buf(),
     });
     let worker_shared = shared.clone();
     let worker_path = path.to_path_buf();
@@ -277,6 +430,7 @@ fn start_with_sinks<S: IqSource + ?Sized>(
             meta,
             publish,
             &worker_shared,
+            required,
         );
         if let Ok(mut slot) = worker_shared.outcome.lock() {
             *slot = Some(outcome.clone());
@@ -316,26 +470,24 @@ fn start_with_sinks<S: IqSource + ?Sized>(
     ))
 }
 
-fn write_recording(
-    path: &Path,
+/// Which file a writer step failed on (MAN-617): a required recording
+/// recovers a prefix only after a payload fault.
+enum Fault {
+    Payload(std::io::Error),
+    Sidecar(std::io::Error),
+}
+
+/// Writes the header, every queued block and the final records; returns
+/// the samples written and the end reason.
+fn write_stream(
     header: RecordingHeader,
-    rx: Receiver<Msg>,
-    mut payload: Box<dyn Write + Send>,
-    mut meta: Box<dyn Write + Send>,
-    publish: Publish,
+    rx: &Receiver<Msg>,
+    payload: &mut Box<dyn Write + Send>,
+    meta: &mut Box<dyn Write + Send>,
     shared: &Shared,
-) -> RecordingOutcome {
-    let fail = |e: std::io::Error| {
-        // Stop the producer: a failed recording stays failed.
-        shared.close();
-        RecordingOutcome::Failed(format!(
-            "IQ recording stopped: write failed for {}: {e}; decoding continues",
-            path.display()
-        ))
-    };
-    if let Err(e) = meta.write_all(MetadataRecord::Header(header).to_line().as_bytes()) {
-        return fail(e);
-    }
+) -> std::result::Result<(u64, EndReason), Fault> {
+    meta.write_all(MetadataRecord::Header(header).to_line().as_bytes())
+        .map_err(Fault::Sidecar)?;
     let mut samples: u64 = 0;
     // A gap is held until the next block or the end so that two gaps at one
     // position become one record.
@@ -347,21 +499,23 @@ fn write_recording(
             *pending = Some(total);
             Ok(())
         }
-        None => Err(std::io::Error::other(
+        None => Err(Fault::Sidecar(std::io::Error::other(
             "input gaps overflow the sample clock",
-        )),
+        ))),
     };
     let flush_gap =
         |pending: &mut Option<u64>, meta: &mut Box<dyn Write + Send>, at: u64| match pending.take()
         {
-            Some(missing) => meta.write_all(
-                MetadataRecord::Gap {
-                    before_sample: at,
-                    missing_samples: missing,
-                }
-                .to_line()
-                .as_bytes(),
-            ),
+            Some(missing) => meta
+                .write_all(
+                    MetadataRecord::Gap {
+                        before_sample: at,
+                        missing_samples: missing,
+                    }
+                    .to_line()
+                    .as_bytes(),
+                )
+                .map_err(Fault::Sidecar),
             None => Ok(()),
         };
     while let Ok(msg) = rx.recv() {
@@ -377,9 +531,9 @@ fn write_recording(
                     bytes.extend_from_slice(&s.im.to_bits().to_le_bytes());
                 }
                 gap.map_or(Ok(()), |g| add_gap(&mut pending, g))
-                    .and_then(|()| flush_gap(&mut pending, &mut meta, samples))
+                    .and_then(|()| flush_gap(&mut pending, meta, samples))
                     .and_then(|()| {
-                        payload.write_all(&bytes)?;
+                        payload.write_all(&bytes).map_err(Fault::Payload)?;
                         samples += block.len() as u64;
                         Ok(())
                     })
@@ -387,9 +541,7 @@ fn write_recording(
             Msg::TerminalGap(g) => add_gap(&mut pending, g),
         };
         shared.queued.fetch_sub(charge, Ordering::AcqRel);
-        if let Err(e) = result {
-            return fail(e);
-        }
+        result?;
     }
     let reason = match shared.reason.load(Ordering::Acquire) {
         REASON_EOF => EndReason::Eof,
@@ -400,35 +552,130 @@ fn write_recording(
         sample_count: samples,
         reason,
     };
-    let finalize = flush_gap(&mut pending, &mut meta, samples)
-        .and_then(|()| payload.flush())
-        .and_then(|()| meta.write_all(end.to_line().as_bytes()))
-        .and_then(|()| meta.flush());
-    if let Err(e) = finalize {
-        return fail(e);
-    }
-    drop(payload);
-    drop(meta);
-    // Publication is a claim (MAN-453): only a writer that moves the state
-    // from `PENDING` publishes, so a `finish` that cancelled first has
-    // reported the truth.
-    if shared
+    flush_gap(&mut pending, meta, samples)?;
+    payload.flush().map_err(Fault::Payload)?;
+    meta.write_all(end.to_line().as_bytes())
+        .and_then(|()| meta.flush())
+        .map_err(Fault::Sidecar)?;
+    Ok((samples, reason))
+}
+
+/// Publication is a claim (MAN-453): only a writer that moves the state
+/// from `PENDING` publishes, so a `finish` that cancelled first has
+/// reported the truth. `false` when `finish` gave up first.
+fn claim_publication(shared: &Shared) -> bool {
+    shared
         .state
         .compare_exchange(PENDING, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+        .is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_recording(
+    path: &Path,
+    header: RecordingHeader,
+    rx: Receiver<Msg>,
+    mut payload: Box<dyn Write + Send>,
+    mut meta: Box<dyn Write + Send>,
+    publish: Publish,
+    shared: &Shared,
+    required: Option<Required>,
+) -> RecordingOutcome {
+    let fail = |e: std::io::Error| {
+        // Stop the producer: a failed recording stays failed.
+        shared.close();
+        RecordingOutcome::Failed(format!(
+            "IQ recording stopped: write failed for {}: {e}; decoding continues",
+            path.display()
+        ))
+    };
+    let written = write_stream(header, &rx, &mut payload, &mut meta, shared);
+    let (samples, reason) = match (written, required) {
+        (Ok(done), _) => done,
+        (Err(Fault::Payload(e) | Fault::Sidecar(e)), None) => return fail(e),
+        (Err(fault), Some(required)) => {
+            return required_failure(fault, required, payload, meta, publish, shared)
+        }
+    };
+    drop(payload);
+    drop(meta);
+    if !claim_publication(shared) {
         return RecordingOutcome::Failed(format!(
             "IQ recording finalization timed out: {}; completion is unconfirmed",
             path.display()
         ));
     }
     if let Err(e) = publish() {
+        if shared.stop.is_some() {
+            shared.close();
+            shared.request_stop();
+            return RecordingOutcome::RequiredFailure {
+                cause: format!("{CLOSE_FAILURE}: {e}"),
+                closure: Err(e.to_string()),
+            };
+        }
         return fail(e);
     }
     RecordingOutcome::Finished {
         path: path.to_path_buf(),
         samples,
         reason,
+    }
+}
+
+/// MAN-617: a required recording's writer failed. Stops the producer and
+/// asks the run to stop before any recovery I/O. After a payload fault it
+/// drops the payload's unwritten buffer, flushes the metadata once, closes
+/// the pair at the last complete frame and publishes it unless `finish`
+/// gave up first; a sidecar fault leaves the pair unclosed.
+fn required_failure(
+    fault: Fault,
+    required: Required,
+    payload: Box<dyn Write + Send>,
+    mut meta: Box<dyn Write + Send>,
+    publish: Publish,
+    shared: &Shared,
+) -> RecordingOutcome {
+    shared.close();
+    required.stop.store(true, Ordering::Release);
+    let e = match fault {
+        Fault::Payload(e) => e,
+        Fault::Sidecar(e) => {
+            // The pair stays unclosed; the payload keeps what it buffered.
+            drop(payload);
+            drop(meta);
+            return RecordingOutcome::RequiredFailure {
+                cause: format!("{CLOSE_FAILURE}: {e}"),
+                closure: Err(e.to_string()),
+            };
+        }
+    };
+    (required.discard_payload)();
+    drop(payload);
+    let flushed = meta.flush();
+    drop(meta);
+    let closure = flushed
+        .and_then(|()| {
+            // A `finish` that gave up already said "unconfirmed": leave the
+            // files as they are.
+            if shared.state.load(Ordering::Acquire) == CANCELLED {
+                return Err(std::io::Error::other(
+                    "finalization timed out; completion is unconfirmed",
+                ));
+            }
+            (required.recover)()
+        })
+        .and_then(|samples| {
+            if !claim_publication(shared) {
+                return Err(std::io::Error::other(
+                    "finalization timed out; completion is unconfirmed",
+                ));
+            }
+            publish().map(|()| samples)
+        });
+    RecordingOutcome::RequiredFailure {
+        cause: format!("write failed: {e}"),
+        closure: closure.map_err(|e| e.to_string()),
     }
 }
 
@@ -469,8 +716,17 @@ impl<S: ?Sized> RecordingSource<S> {
                     .store(REASON_BACKPRESSURE, Ordering::Release);
                 guard.take();
                 drop(guard);
-                self.shared
-                    .notify("IQ recording stopped: writer queue full; decoding continues");
+                if self.shared.stop.is_some() {
+                    // MAN-617: the run stops before anyone reads the notice.
+                    self.shared.request_stop();
+                    self.shared.notify(&format!(
+                        "IQ recording stopped: writer queue full for {}. Stopping the run.",
+                        self.shared.path.display()
+                    ));
+                } else {
+                    self.shared
+                        .notify("IQ recording stopped: writer queue full; decoding continues");
+                }
                 return;
             }
             // Unbounded, so it never waits; the charge above bounds it.
@@ -792,6 +1048,7 @@ mod tests {
                 Ok(())
             }),
             Some(notice),
+            None,
             spawn_writer,
         )
         .unwrap()
@@ -933,6 +1190,7 @@ mod tests {
             Box::new(meta),
             Box::new(|| Err(std::io::Error::other("exists"))),
             None,
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1021,6 +1279,7 @@ mod tests {
                 Ok(())
             }),
             Some(notice),
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1118,6 +1377,7 @@ mod tests {
             &path,
             std::time::UNIX_EPOCH,
             None,
+            None,
             refuse,
         ) else {
             panic!("a refused writer thread still started a recording");
@@ -1173,6 +1433,7 @@ mod tests {
                 Ok(())
             }),
             Some(notice),
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1212,6 +1473,7 @@ mod tests {
             Box::new(meta),
             held_publish(entered_tx, release_rx, published.clone(), Ok(())),
             Some(notice),
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1257,6 +1519,7 @@ mod tests {
                 Err(std::io::Error::other("link failed")),
             ),
             Some(notice),
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1299,6 +1562,7 @@ mod tests {
             Box::new(meta),
             Box::new(|| Ok(())),
             Some(notice),
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1367,6 +1631,7 @@ mod tests {
             Box::new(meta),
             Box::new(|| Ok(())),
             None,
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1411,6 +1676,7 @@ mod tests {
             Box::new(meta),
             Box::new(|| Ok(())),
             None,
+            None,
             spawn_writer,
         )
         .unwrap();
@@ -1431,5 +1697,433 @@ mod tests {
         let meta = String::from_utf8(meta_kept.lock().unwrap().clone()).unwrap();
         assert!(!meta.contains("\"gap\""), "{meta}");
         assert_eq!(meta.lines().count(), 2, "header and end only: {meta}");
+    }
+    /// MAN-617: a file that takes writes up to `fail_at` bytes (the last
+    /// one short), fails once there, then takes writes again, so a retried
+    /// flush (a dropped `BufWriter`) would show in the file.
+    struct FailOnceAt {
+        file: std::fs::File,
+        written: u64,
+        fail_at: u64,
+        failed: bool,
+    }
+
+    impl Write for FailOnceAt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.failed && self.written + buf.len() as u64 > self.fail_at {
+                let room = (self.fail_at - self.written) as usize;
+                if room == 0 {
+                    self.failed = true;
+                    return Err(std::io::Error::other("disk full"));
+                }
+                let n = self.file.write(&buf[..room])?;
+                self.written += n as u64;
+                return Ok(n);
+            }
+            let n = self.file.write(buf)?;
+            self.written += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    /// MAN-617: sample `i` is `(i, -i)`; read number `k` (1-based) listed
+    /// in `gaps` is preceded by that many missing samples; the input ends
+    /// after `limit` samples, if set.
+    struct Counting {
+        next: u64,
+        reads: usize,
+        gaps: Vec<(usize, u64)>,
+        pending: Option<u64>,
+        limit: Option<u64>,
+    }
+
+    impl Counting {
+        fn new(gaps: Vec<(usize, u64)>, limit: Option<u64>) -> Self {
+            Counting {
+                next: 0,
+                reads: 0,
+                gaps,
+                pending: None,
+                limit,
+            }
+        }
+    }
+
+    impl IqSource for Counting {
+        fn sample_rate(&self) -> f64 {
+            48_000.0
+        }
+        fn center_freq_hz(&self) -> f64 {
+            0.0
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+            let left = self.limit.map_or(u64::MAX, |l| l.saturating_sub(self.next));
+            let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            for s in &mut buf[..n] {
+                *s = Complex32::new(self.next as f32, -(self.next as f32));
+                self.next += 1;
+            }
+            if n > 0 {
+                self.reads += 1;
+                if let Some(&(_, missing)) = self.gaps.iter().find(|(k, _)| *k == self.reads) {
+                    self.pending = Some(missing);
+                }
+            }
+            Ok(n)
+        }
+        fn take_discontinuity(&mut self) -> Option<u64> {
+            self.pending.take()
+        }
+    }
+
+    /// The payload bytes of `Counting`'s first `n` samples.
+    fn counting_bytes(n: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n as usize * 8);
+        for i in 0..n {
+            out.extend_from_slice(&(i as f32).to_bits().to_le_bytes());
+            out.extend_from_slice(&(-(i as f32)).to_bits().to_le_bytes());
+        }
+        out
+    }
+
+    /// MAN-617: a required recording to real files at `path` whose payload
+    /// fails once at `fail_at` bytes. The metadata buffer holds one gap
+    /// line, so earlier gaps reach the file and the last stays buffered.
+    fn required_file(
+        path: &Path,
+        fail_at: u64,
+        src: Counting,
+        stop: &Arc<AtomicBool>,
+        publish: Option<Publish>,
+    ) -> (RecordingSource<Counting>, RecordingHandle) {
+        let create = |p: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(p)
+                .unwrap()
+        };
+        let payload = std::io::BufWriter::with_capacity(
+            1 << 20,
+            FailOnceAt {
+                file: create(path),
+                written: 0,
+                fail_at,
+                failed: false,
+            },
+        );
+        let meta = std::io::BufWriter::with_capacity(100, create(&partial_metadata_path(path)));
+        let (payload, required) = required_file_sinks(payload, path, stop.clone());
+        let publish_path = path.to_path_buf();
+        let publish = publish.unwrap_or_else(|| Box::new(move || publish_metadata(&publish_path)));
+        let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
+        start_with_sinks(
+            Box::new(src),
+            path,
+            header,
+            payload,
+            Box::new(meta),
+            publish,
+            None,
+            Some(required),
+            spawn_writer,
+        )
+        .unwrap()
+    }
+
+    /// Reads `reads` blocks through `rec`, then closes it and finishes.
+    fn drive(
+        mut rec: RecordingSource<Counting>,
+        handle: RecordingHandle,
+        reads: usize,
+    ) -> RecordingOutcome {
+        let mut buf = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+        for _ in 0..reads {
+            rec.read(&mut buf).unwrap();
+        }
+        drop(rec);
+        handle.finish(Duration::from_secs(10), Duration::ZERO)
+    }
+
+    /// MAN-617 (AC3): after a short write to an odd offset, a required
+    /// recording drops what it buffered, cuts the payload at the last
+    /// complete frame, keeps only the gaps at or before it and publishes a
+    /// pair the production reader accepts, whether the fault comes from a
+    /// block write, the final flush, or leaves no complete frame.
+    #[test]
+    fn required_payload_failure_closes_at_the_last_complete_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = RECORDING_BLOCK_FRAMES as u64;
+        // (fail_at bytes, gaps, input end, reads, kept samples, kept gaps)
+        type Case = (u64, Vec<(usize, u64)>, Option<u64>, usize, u64, u64);
+        let cases: [Case; 3] = [
+            // A block write fails 5 bytes into the 4th MiB: 128 blocks were
+            // accepted, 96 reached the file. Gaps before, at, beyond
+            // (flushed) and beyond (buffered) the kept count.
+            (
+                3 * (1 << 20) + 5,
+                vec![(2, 3), (97, 3), (101, 3), (120, 3)],
+                None,
+                140,
+                3 * (1 << 20) / 8,
+                2,
+            ),
+            // The final flush fails: every block fit in the buffer.
+            (
+                100_003,
+                vec![(2, 3), (5, 3)],
+                Some(10 * block),
+                11,
+                12_500,
+                1,
+            ),
+            // No complete frame reached the file.
+            (5, vec![(2, 3)], Some(2 * block), 3, 0, 0),
+        ];
+        for (i, (fail_at, gaps, limit, reads, kept, kept_gaps)) in cases.into_iter().enumerate() {
+            let path = dir.path().join(format!("case{i}.cf32"));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (rec, handle) =
+                required_file(&path, fail_at, Counting::new(gaps, limit), &stop, None);
+            match drive(rec, handle, reads) {
+                RecordingOutcome::RequiredFailure { cause, closure } => {
+                    assert_eq!(cause, "write failed: disk full", "case {i}");
+                    assert_eq!(closure, Ok(kept), "case {i}");
+                }
+                other => panic!("case {i}: {other:?}"),
+            }
+            assert!(stop.load(Ordering::Acquire), "case {i}");
+            assert!(!partial_metadata_path(&path).exists(), "case {i}");
+            let summary = crate::read_recording_summary(&path).unwrap();
+            assert_eq!(summary.sample_count, kept, "case {i}");
+            assert_eq!(summary.reason, EndReason::Stopped, "case {i}");
+            assert_eq!(summary.gap_count, kept_gaps, "case {i}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                counting_bytes(kept),
+                "case {i}"
+            );
+        }
+    }
+
+    /// An in-memory required recording's extra steps: nothing to discard,
+    /// and `recover` as given.
+    fn mem_required(stop: &Arc<AtomicBool>, recover: Recover) -> Required {
+        Required {
+            stop: stop.clone(),
+            discard_payload: Box::new(|| {}),
+            recover,
+        }
+    }
+
+    fn start_required(
+        payload: Sink,
+        meta: Sink,
+        publish: Publish,
+        required: Required,
+        notice: Option<RecordingNotice>,
+    ) -> (RecordingSource<Endless>, RecordingHandle) {
+        let header = RecordingHeader::for_source(&Endless, std::time::UNIX_EPOCH);
+        start_with_sinks(
+            Box::new(Endless),
+            Path::new("test.cf32"),
+            header,
+            Box::new(payload),
+            Box::new(meta),
+            publish,
+            notice,
+            Some(required),
+            spawn_writer,
+        )
+        .unwrap()
+    }
+
+    /// MAN-617 (AC4): a fault that keeps the pair from closing stops the
+    /// run, keeps the partial marker and never claims a saved prefix:
+    /// a refused publication after a payload fault, a metadata flush that
+    /// fails during recovery, and a failed metadata write on its own.
+    #[test]
+    fn a_required_recording_reports_a_close_failure() {
+        // Payload fault, then publication refused, on real files.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.cf32");
+        let stop = Arc::new(AtomicBool::new(false));
+        let refuse: Publish = Box::new(|| Err(std::io::Error::other("rename refused")));
+        let (rec, handle) =
+            required_file(&path, 5, Counting::new(vec![], None), &stop, Some(refuse));
+        assert_eq!(
+            drive(rec, handle, 300),
+            RecordingOutcome::RequiredFailure {
+                cause: "write failed: disk full".into(),
+                closure: Err("rename refused".into()),
+            }
+        );
+        assert!(stop.load(Ordering::Acquire));
+        assert!(partial_metadata_path(&path).exists());
+        assert!(!metadata_path(&path).exists());
+
+        // Payload fault, then the metadata cannot be flushed: no recovery.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (payload, _) = sink(None, true);
+        let (meta, _, _) = kept_sink(None, false, true);
+        let recovered = Arc::new(AtomicBool::new(false));
+        let probe = recovered.clone();
+        let published = Arc::new(AtomicBool::new(false));
+        let publish_probe = published.clone();
+        let (mut rec, handle) = start_required(
+            payload,
+            meta,
+            Box::new(move || {
+                publish_probe.store(true, Ordering::Release);
+                Ok(())
+            }),
+            mem_required(
+                &stop,
+                Box::new(move || {
+                    probe.store(true, Ordering::Release);
+                    Ok(0)
+                }),
+            ),
+            None,
+        );
+        let mut buf = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+        rec.read(&mut buf).unwrap();
+        drop(rec);
+        assert_eq!(
+            handle.finish(Duration::from_secs(10), Duration::ZERO),
+            RecordingOutcome::RequiredFailure {
+                cause: "write failed: disk on fire".into(),
+                closure: Err("flush lost".into()),
+            }
+        );
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!recovered.load(Ordering::Acquire));
+        assert!(!published.load(Ordering::Acquire));
+
+        // The metadata itself fails: reported as the close failure, once.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (payload, _) = sink(None, false);
+        let (meta, _) = sink(None, true);
+        let (notices, notice) = Notices::new();
+        let (rec, handle) = start_required(
+            payload,
+            meta,
+            Box::new(|| Ok(())),
+            mem_required(
+                &stop,
+                Box::new(|| panic!("no recovery after a sidecar fault")),
+            ),
+            Some(notice),
+        );
+        drop(rec);
+        assert_eq!(
+            handle.finish(Duration::from_secs(10), Duration::ZERO),
+            RecordingOutcome::RequiredFailure {
+                cause: "could not close recording: disk on fire".into(),
+                closure: Err("disk on fire".into()),
+            }
+        );
+        assert!(stop.load(Ordering::Acquire));
+        // The outcome carries the cause; no generic warning repeats it.
+        assert!(notices.get().is_empty(), "{:?}", notices.get());
+    }
+
+    /// MAN-617 (AC8): a full queue asks the run to stop while the writer is
+    /// still held, names the file, and the accepted prefix still closes as
+    /// `backpressure`.
+    #[test]
+    fn required_queue_backpressure_requests_stop_and_closes_the_prefix() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let (payload, payload_bytes) = sink(None, false);
+        let (meta, _) = sink(Some(gate), false);
+        let published = Arc::new(AtomicBool::new(false));
+        let probe = published.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (notices, notice) = Notices::new();
+        let (mut rec, handle) = start_required(
+            payload,
+            meta,
+            Box::new(move || {
+                probe.store(true, Ordering::Release);
+                Ok(())
+            }),
+            mem_required(&stop, Box::new(|| panic!("no recovery after backpressure"))),
+            Some(notice),
+        );
+        let mut buf = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES * 100];
+        for _ in 0..6 {
+            assert_eq!(rec.read(&mut buf).unwrap(), buf.len());
+        }
+        assert!(
+            stop.load(Ordering::Acquire),
+            "stop is set before the writer runs"
+        );
+        assert_eq!(
+            notices.get(),
+            vec![
+                "IQ recording stopped: writer queue full for test.cf32. Stopping the run."
+                    .to_string()
+            ]
+        );
+        release.send(()).unwrap();
+        drop(rec);
+        match handle.finish(Duration::from_secs(10), Duration::ZERO) {
+            RecordingOutcome::Finished {
+                samples, reason, ..
+            } => {
+                assert_eq!(reason, EndReason::Backpressure);
+                assert_eq!(samples, (QUEUE_BLOCKS * RECORDING_BLOCK_FRAMES) as u64);
+                assert_eq!(payload_bytes.load(Ordering::Relaxed), samples as usize * 8);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(published.load(Ordering::Acquire));
+    }
+
+    /// MAN-617 (AC9): a deadline that passes while a required recording is
+    /// still recovering cancels publication for good, even when the
+    /// recovery then succeeds.
+    #[test]
+    fn a_timeout_cancels_required_prefix_publication() {
+        let (payload, _) = sink(None, true);
+        let (meta, _) = sink(None, false);
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        // Dropped on a failed assertion too, which releases the writer.
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let published = Arc::new(AtomicBool::new(false));
+        let probe = published.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut rec, handle) = start_required(
+            payload,
+            meta,
+            Box::new(move || {
+                probe.store(true, Ordering::Release);
+                Ok(())
+            }),
+            mem_required(
+                &stop,
+                Box::new(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(7)
+                }),
+            ),
+            None,
+        );
+        let mut buf = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+        rec.read(&mut buf).unwrap();
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(stop.load(Ordering::Acquire), "stop is set before recovery");
+        drop(rec);
+        assert_eq!(
+            handle.finish(Duration::from_millis(50), Duration::from_millis(50)),
+            RecordingOutcome::TimedOut(PathBuf::from("test.cf32"))
+        );
+        release.send(()).unwrap();
+        wait_until_dropped(&published);
+        assert!(!published.load(Ordering::Acquire));
     }
 }

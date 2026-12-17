@@ -352,6 +352,11 @@
 # overwritten, so a restart needs a new name. No default: no recording.
 #record_iq = "captures/session.cf32"
 
+# `manta run` only: stop the run, exit 1, when that recording cannot
+# continue (a write failure or a writer that falls behind), instead of
+# decoding on without it. Needs record_iq. Default false.
+#record_required = false
+
 # `manta run` only: send this input's spectrum to N1MM+'s Spectrum Display
 # (N1MM+ listens on UDP 13064), about 3 times a second, as CW Skimmer's
 # "Send Spectrum via UDP" does. Needs a real RF frequency. No default:
