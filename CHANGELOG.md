@@ -76,6 +76,12 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-612: a station answering on the same frequency at another speed is
+  decoded with its own timing. A pause of at least 1.2 s re-estimates the
+  speed from the next marks; a different speed replaces the learned timing,
+  the same sender keeps it. A 16 WPM answer after a 25 WPM call no longer
+  splits `TO1P` into `T O 1 P`. See
+  [docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md](docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md).
 - MAN-208: bounded replay revisits ambiguous observations on the single-input
   and multi-input listen paths and in offline `manta decode`. Support moves
   between callsigns (in the repetition gate and the rival ledger) without adding

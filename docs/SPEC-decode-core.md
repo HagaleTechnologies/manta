@@ -1354,6 +1354,24 @@ back, and the §4.2 gap classifier, flushed one-character-word gaps and the
 primary, or 64 marks old is dropped. The rules above (regime change,
 fragment-seeded lock, §4.1 MAN-402 bootstrap) are unchanged.
 
+**Turn-boundary recheck** — **[DEVIATION]** (MAN-612,
+`docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md`): a track
+keeps one tracker through any drop under the engine's 5 s `hang_ms`, so a
+second station answering on the same frequency would be read in the first
+sender's dits. A word gap the §4.2 flush resolved, whose closed length is at
+least 1200 ms and which §4.1b calls a pause, re-opens estimation: the
+learned tracker is held aside, a fresh one takes the resumed marks, and the
+resumed runs buffer as warm-up buffers them. When the fresh pair is ready
+and confirmed (or after 16 marks, or at end-of-signal, an input gap or a
+bookkeeping close) the fresh estimate is adopted only if its pair is
+confirmed and its `μ_dit` is outside 0.8–1.25 of the learned `μ_dit`; the
+§4.2 gap classifier, flushed one-character-word gaps and §4.1b sender model
+then reset, as on a bank switch. Otherwise the learned tracker is restored
+and the same sender keeps its timing. The buffered runs then replay in
+order (through the live path on restore); a buffered space that outran the
+§4.2 flush threshold inside a word replays as that flush handled it, never
+through `classify`.
+
 #### 4.1a WPM reporting: symmetric mark/gap dit-period estimate
 
 **[DEVIATION]** (MAN-103, `docs/DECISIONS/2026-09-07-man103-keying-edge-placement.md`):
@@ -1436,6 +1454,10 @@ uses the same unit):
 - `u < 2.0` → **inter-element** (within a character)
 - `2.0 ≤ u < 5.0` → **inter-character**
 - `u ≥ 5.0` → **inter-word**
+
+`u` is measured in the current sender's dit: after a turn boundary an
+answering station at another speed is measured in its own (§4.1
+**Turn-boundary recheck**, MAN-612).
 
 A space before the decoder's first mark (MAN-199) is a truncation: the
 decoder started inside it, as at the start of a §2.4 lead-in. It is
