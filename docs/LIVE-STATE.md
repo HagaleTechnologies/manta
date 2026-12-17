@@ -323,11 +323,14 @@ with a confidence sum of 0.885, loses to W4KCL, 2 repetitions with 1.016.
 - The stream is not decoder output. It never changes which spots manta
   produces, and the decoder-output rule in [CHANGELOG.md](../CHANGELOG.md)
   does not apply to it.
-- There is no cross-repo contract for it yet. A proposed dispensa
-  `liveState.v1` JSON Schema fragment is in the
-  [decision record](DECISIONS/2026-10-12-man324-live-state-stream.md#proposed-dispensa-livestatev1-schema-fragment);
-  it has not been filed in dispensa. Until it is, this page is the
-  reference.
+- The cross-repo contract is dispensa `contracts/manta/live-state.v1.md`
+  (prose) and `contracts/manta/live-state.v1.schema.json` (JSON Schema),
+  filed by Q-0111. manta concurred on 2026-12-05, with `bands` capped at
+  14 entries. The dispensa files are the source of truth; this page is
+  manta's reference for them. The fragment in the
+  [decision record](DECISIONS/2026-10-12-man324-live-state-stream.md#proposed-dispensa-livestatev1-schema-fragment)
+  is superseded. A change to a record's shape is proposed in dispensa
+  first.
 - The bounds (128 characters of `text`, 8 `candidates`, the 4096-record
   lag allowance and the 32-client limit) are constants, not config keys.
 
