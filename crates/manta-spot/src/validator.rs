@@ -1088,10 +1088,11 @@ impl Validator {
     }
 
     /// `[spot] station_memory_unlisted_copies`: with station memory on, a
-    /// call missing from MASTER.SCP spots once it self-identified in at
-    /// least `copies` separate transmissions on different tracks (this one
-    /// included) within 100 Hz and the memory window. 0 (the default) keeps
-    /// station memory SCP-only.
+    /// call missing from MASTER.SCP can spot once it self-identified on at
+    /// least `copies` distinct tracks (this one included), each in its own
+    /// transmission, within 100 Hz and the memory window. Each track counts
+    /// at most once. The bounded search can withhold a qualifying spot.
+    /// 0 (the default) keeps station memory SCP-only.
     pub fn with_station_memory_unlisted_copies(mut self, copies: u32) -> Self {
         self.station_memory_unlisted_copies = copies;
         self
@@ -7985,6 +7986,31 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         assert!(self_id(&mut v, 2, 14_054_500.0, TWO_MINUTES, "QQ9ZZZ").is_empty());
         let spots = self_id(&mut v, 3, 14_054_520.0, 2 * TWO_MINUTES, "QQ9ZZZ");
         assert_eq!(spots.len(), 1, "{spots:?}");
+        let spotted: Vec<_> = v
+            .take_decisions()
+            .into_iter()
+            .filter(|d| d.verdict == Verdict::Spotted)
+            .collect();
+        assert_eq!(spotted.len(), 1, "{spotted:?}");
+        assert_eq!(spotted[0].track_id, 3);
+        assert_eq!(spotted[0].confirmation, Some(Confirmation::StationMemory));
+    }
+
+    /// MAN-621: a second transmission on track 1 cannot supply a third track.
+    #[test]
+    fn an_unlisted_call_heard_on_two_tracks_does_not_meet_three() {
+        let mut v = memory_validator(false)
+            .with_station_memory(600)
+            .with_station_memory_unlisted_copies(3);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 1, 14_054_500.0, 180, "QQ9ZZZ").is_empty());
+        let spots = self_id(&mut v, 2, 14_054_540.0, 300, "QQ9ZZZ");
+        assert!(spots.is_empty(), "{spots:?}");
+        let log = v.take_decisions();
+        assert!(log.iter().all(|d| d.verdict != Verdict::Spotted), "{log:?}");
+        assert!(log
+            .iter()
+            .all(|d| d.confirmation != Some(Confirmation::StationMemory)));
     }
 
     /// Two copies on one track within the gate window: an ordinary spot.

@@ -641,6 +641,8 @@ struct InputToml {
     replay_epoch: Option<i64>,
     /// MAN-309: `run` records this input's IQ here.
     record_iq: Option<PathBuf>,
+    /// MAN-617: `run` stops when that recording cannot continue.
+    record_required: Option<bool>,
     /// MAN-141: `run` sends this input's spectrum to N1MM+ at this
     /// `IP:port`, under `spectrum_name` (default `manta <name>`).
     spectrum_udp: Option<String>,
@@ -845,6 +847,9 @@ pub(crate) struct SharedInput {
     pub replay_epoch: Option<i64>,
     /// MAN-309: `run` records this input's IQ to this path.
     pub record_iq: Option<PathBuf>,
+    /// MAN-617: `run` stops when that recording cannot continue (default
+    /// false); it needs a destination.
+    pub record_required: bool,
     /// MAN-141: `run` sends this input's spectrum to N1MM+'s Spectrum
     /// Display.
     pub spectrum: Option<SpectrumOut>,
@@ -2359,6 +2364,7 @@ fn validate_input(
             .map(|v| crate::cli_parse::check_replay_epoch("input.replay_epoch", v))
             .transpose()?,
         record_iq: t.record_iq.clone().map(|p| resolve_path("record_iq", p)),
+        record_required: t.record_required.unwrap_or(false),
         spectrum: spectrum_out(&t)?,
     };
     check_input_keys(&t)?;

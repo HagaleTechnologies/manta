@@ -326,6 +326,8 @@ pub(crate) struct ResolvedInput {
     pub(crate) capture_rate_hz: Option<f64>,
     /// MAN-309: `run` records this input's IQ here (`record_iq`).
     pub(crate) record_iq: Option<PathBuf>,
+    /// MAN-617: `run` stops when that recording cannot continue.
+    pub(crate) record_required: bool,
     /// MAN-141: `run` sends this input's spectrum here (`spectrum_udp`).
     pub(crate) spectrum: Option<config::SpectrumOut>,
     /// MAN-310: this stream's share of a split band plan.
@@ -536,6 +538,7 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
                     dial_freq_hz: n.input.shared.center_freq_hz,
                     capture_rate_hz: n.input.shared.capture_rate_hz,
                     record_iq: n.input.shared.record_iq.clone(),
+                    record_required: n.input.shared.record_required,
                     spectrum: n.input.shared.spectrum.clone(),
                     spawn_band_hz: n.spawn_band_hz,
                 })

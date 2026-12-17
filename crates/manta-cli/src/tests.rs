@@ -2499,6 +2499,7 @@ const FLAG_KEYS: &[(&str, &str)] = &[
     ("capture_rate_hz", "input.capture_rate_hz"),
     ("replay_epoch", "input.replay_epoch"),
     ("record_iq", "input.record_iq"),
+    ("record_required", "input.record_required"),
     ("iq_format", "input.iq_format"),
     ("sample_rate_hz", "input.sample_rate_hz"),
     ("allowlist", "spot.allowlist"),
@@ -2700,6 +2701,10 @@ fn every_flag_key_is_accepted_by_the_loader() {
             ),
             ("input.replay_epoch", "[input]\nreplay_epoch = 0\n"),
             ("input.record_iq", "[input]\nrecord_iq = \"s.cf32\"\n"),
+            (
+                "input.record_required",
+                "[input]\nrecord_iq = \"s.cf32\"\nrecord_required = true\n",
+            ),
             ("spot.allowlist", "[spot]\nallowlist = [\"W1AW\"]\n"),
             (
                 "spot.blocklist_path",
