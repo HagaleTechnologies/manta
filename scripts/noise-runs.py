@@ -21,8 +21,8 @@ of the neighbour's dits read as its own `E`).
 
 `--json` prints the same numbers as one machine-readable document.
 Real copy is never counted: a word with any character other than E or T
-(like `TEST` or `CQ`) is not a noise word, and characters outside noise
-runs do not count even when the word itself is E/T-only but isolated.
+(like `TEST` or `CQ`) is not a noise word and ends any run in progress,
+and an isolated E/T-only word is a noise run of one word.
 """
 
 import argparse
@@ -103,10 +103,11 @@ def track_stats(track_events, run_gap_secs, sample_rate_hz):
     noise_words = [(i, w) for i, w in enumerate(words) if _is_noise_word(w)]
     runs = []
     current = None
-    for _, w in noise_words:
+    prev_i = None
+    for i, w in noise_words:
         if current is not None:
             gap_secs = (w[0][0] - current["last_ts"]) / sample_rate_hz
-            if gap_secs > run_gap_secs:
+            if i != prev_i + 1 or gap_secs > run_gap_secs:
                 runs.append(current)
                 current = None
         if current is None:
@@ -119,6 +120,7 @@ def track_stats(track_events, run_gap_secs, sample_rate_hz):
         current["chars"] += len(w)
         current["last_ts"] = w[-1][0]
         current["text"].append("".join(g for _, g in w))
+        prev_i = i
     if current is not None:
         runs.append(current)
     for r in runs:

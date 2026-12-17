@@ -97,6 +97,7 @@ else
   suite score_against_rbn_replay
   suite corpus
   suite score_transcript
+  suite noise_run_stats
   suite engine_overlap
   linux_suite ci_gates
   linux_suite decisions_index

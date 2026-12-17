@@ -77,6 +77,27 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(t["single_char_words"], 1)
         self.assertEqual(res["total"]["noise_run_chars"], 1)
 
+    def test_real_copy_between_noise_words_splits_the_run(self):
+        # "TTTT", then real copy "CQ" and "TEST", then "EEE", all 1 s apart:
+        # two runs of 4 and 3 characters, not one joined run of 7.
+        events = [
+            char(1, 100, "T"), char(1, 150, "T"), char(1, 200, "T"),
+            char(1, 250, "T"), boundary(1, 300),
+            char(1, 1100, "C"), char(1, 1150, "Q"), boundary(1, 1200),
+            char(1, 2100, "T"), char(1, 2150, "E"), char(1, 2200, "S"),
+            char(1, 2250, "T"), boundary(1, 2300),
+            char(1, 3100, "E"), char(1, 3150, "E"), char(1, 3200, "E"),
+            boundary(1, 3300),
+        ]
+        res = nr.analyze(report(events), run_gap_secs=10.0, sample_rate_hz=RATE)
+        t = res["tracks"][0]
+        self.assertEqual(len(t["runs"]), 2)
+        self.assertEqual([r["chars"] for r in t["runs"]], [4, 3])
+        self.assertEqual([r["text"] for r in t["runs"]], ["TTTT", "EEE"])
+        self.assertEqual(t["noise_run_chars"], 7)
+        self.assertEqual(t["longest_run_chars"], 4)
+        self.assertEqual(t["longest_run_s"], 0.15)  # 100 -> 250
+
     def test_gap_threshold_splits_runs(self):
         # Two E/T words 11 s apart: with a 10 s gap threshold they are two
         # runs; the longest run (by characters) is reported.
