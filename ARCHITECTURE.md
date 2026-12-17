@@ -109,7 +109,7 @@ wiring into its own module
 
 - `run_cmd.rs`: `RunArgs` (the `run`/`listen` flags) and `run`, the daemon.
 - `source_spec.rs`: `LiveSourceSpec`, source opening and the source warnings.
-- `recording.rs`: `--record-iq` checks, start, finish and report.
+- `recording.rs`: `--record-iq` and `--record-required` checks, start, finish and report.
 - `cli_parse.rs`: the clap `value_parser` functions and their ranges.
 - `session_epoch.rs`: the session epoch and spot-id nonce for replays.
 - `resolve.rs`: `CliOverrides`, `Resolved`, `resolve` and `spec_from_file`.
@@ -351,7 +351,9 @@ both `listen` and the offline `decode_source` turn into a new segment
 (fresh channelizer and track manager, clock advanced past the outage). `RecordingSource` wraps the final source `run` hands
 to `listen` (`--record-iq`): reads pass through unchanged while a bounded,
 non-blocking queue feeds one writer thread per recording, which stops the
-recording rather than make the decoder wait. Format and failure handling:
+recording rather than make the decoder wait. A required recording
+(`--record-required`, MAN-617) instead sets the run's stop flag and closes
+its prefix at the last complete frame. Format and failure handling:
 `docs/GUIDES/iq-recording.md` and
 `docs/DECISIONS/2026-10-19-man309-iq-recording-and-replay.md`.
 

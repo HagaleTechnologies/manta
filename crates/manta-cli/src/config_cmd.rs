@@ -56,6 +56,15 @@ pub(crate) fn check(config_flag: Option<PathBuf>) -> Result<()> {
     crate::refuse_rbn_compare_replay(&prepared.resolved, false)?;
     reject_placeholders(&prepared.loaded)?;
     reject_duplicate_ports(&prepared.loaded)?;
+    // MAN-617: `run`'s required-recording check without CLI overrides; no
+    // destination is created or checked on disk here.
+    crate::recording::check_required_destination(
+        prepared.resolved.inputs.is_empty() && prepared.loaded.input.shared.record_required,
+        prepared.loaded.input.shared.record_iq.as_deref(),
+        false,
+        None,
+    )?;
+    crate::recording::check_required_destinations(&prepared.resolved.inputs)?;
 
     let origin_line = match (&path, source) {
         (Some(p), ConfigSource::Flag) => format!("{}: valid (from --config)", p.display()),
@@ -830,6 +839,11 @@ fn input_summary(file: &crate::config::InputFile) -> String {
         (
             "record_iq",
             shared.record_iq.as_ref().map(|p| p.display().to_string()),
+        ),
+        // MAN-617: only when set, so every existing summary is unchanged.
+        (
+            "record_required",
+            shared.record_required.then(|| "true".to_string()),
         ),
         // MAN-141: only when set, so every existing summary is unchanged.
         (

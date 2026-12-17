@@ -256,6 +256,78 @@ fn parse_record(buf: &[u8], meta: &Path, line_no: u64) -> Result<MetadataRecord>
     serde_json::from_slice(buf).with_context(|| format!("{} line {line_no}", meta.display()))
 }
 
+/// MAN-617: how many leading bytes of a partial metadata file a recording
+/// closed at `sample_count` keeps: the v1 header and, in order, every gap
+/// at or before `sample_count`, cut at the first later gap or at an
+/// unterminated tail. Bounded by one line. Fails on anything else (a
+/// missing or invalid header, a misordered gap, an end record), so a
+/// recovered pair passes `read_recording_summary`.
+pub(crate) fn recoverable_metadata_len(
+    reader: &mut impl BufRead,
+    sample_count: u64,
+    meta: &Path,
+) -> Result<u64> {
+    let mut buf = Vec::new();
+    let mut keep = 0u64;
+    let mut line_no = 0u64;
+    let mut header = false;
+    let mut last_gap: Option<u64> = None;
+    let mut missing_total = 0u64;
+    loop {
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_METADATA_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .with_context(|| format!("read {}", meta.display()))?;
+        if n == 0 || buf.last() != Some(&b'\n') {
+            break;
+        }
+        buf.pop();
+        line_no += 1;
+        match parse_record(&buf, meta, line_no)? {
+            MetadataRecord::Header(h) if !header => {
+                h.validate(meta)?;
+                header = true;
+            }
+            MetadataRecord::Gap {
+                before_sample,
+                missing_samples,
+            } if header => {
+                if before_sample > sample_count {
+                    break;
+                }
+                if last_gap.is_some_and(|last| before_sample <= last) {
+                    bail!(
+                        "{} line {line_no}: gap positions must strictly increase",
+                        meta.display()
+                    );
+                }
+                missing_total = missing_total
+                    .checked_add(missing_samples)
+                    .filter(|t| sample_count.saturating_add(*t) <= MAX_RECORDING_SPAN_SAMPLES)
+                    .with_context(|| {
+                        format!(
+                            "{} line {line_no}: the recording spans more than \
+                             {MAX_RECORDING_SPAN_SAMPLES} samples",
+                            meta.display()
+                        )
+                    })?;
+                last_gap = Some(before_sample);
+            }
+            _ => bail!(
+                "{} line {line_no}: not a header followed by gaps",
+                meta.display()
+            ),
+        }
+        keep += n as u64;
+    }
+    if !header {
+        bail!("{}: no header record", meta.display());
+    }
+    Ok(keep)
+}
+
 /// Validates `payload`'s metadata in one bounded-memory pass and checks the
 /// payload length against it. Fails when the metadata is missing, only
 /// partial, or malformed.

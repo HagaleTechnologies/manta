@@ -1647,3 +1647,380 @@ fn headerless_iq_flags_refuse_bad_values() {
         assert!(stderr.contains(want), "{args:?}: {stderr}");
     }
 }
+
+/// MAN-617: waits at most `secs` for `child`, killing and reaping it on
+/// timeout, and returns its status with all of its stderr.
+#[cfg(unix)]
+fn wait_bounded(mut child: std::process::Child, secs: u64) -> (std::process::ExitStatus, String) {
+    use std::io::Read;
+    let mut stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        let _ = stderr.read_to_string(&mut all);
+        all
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("manta did not stop by itself: {}", reader.join().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    (status, reader.join().unwrap())
+}
+
+/// MAN-617 (AC1, AC2): a paced, looping `listen --record-required` stops by
+/// itself when its recording cannot be written, exits 1 naming the file
+/// and the cause, and leaves a published pair holding the complete frames
+/// that reached the file, which `decode` replays.
+#[cfg(unix)]
+#[test]
+fn a_required_recording_write_failure_stops_listen_and_keeps_a_replayable_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = v1_fixture_secs(&dir.path().join("long"), 30.0);
+    let rec = dir.path().join("session.cf32");
+    // 2 MiB plus 3 bytes: the payload's last frame is cut short.
+    let child = manta_with_file_size_limit((2 << 20) + 3)
+        .args([
+            "listen".as_ref(),
+            "--source".as_ref(),
+            wav.as_os_str(),
+            "--source-iq".as_ref(),
+            "--json".as_ref(),
+            "--realtime".as_ref(),
+            "--loop".as_ref(),
+            "--record-iq".as_ref(),
+            rec.as_os_str(),
+            "--record-required".as_ref(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (status, stderr) = wait_bounded(child, 90);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    let saved: u64 = (2 << 20) / 8;
+    assert!(
+        stderr.contains(&format!(
+            "error: required IQ recording {} stopped: write failed: ",
+            rec.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("Saved {saved} samples.")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("decoding continues"), "{stderr}");
+    assert!(!manta_input::partial_metadata_path(&rec).exists());
+    let records = records(&rec);
+    assert!(matches!(records.first(), Some(MetadataRecord::Header(_))));
+    assert_eq!(
+        records.last(),
+        Some(&MetadataRecord::End {
+            sample_count: saved,
+            reason: EndReason::Stopped,
+        })
+    );
+    let payload = std::fs::read(&rec).unwrap();
+    assert_eq!(payload.len() as u64, saved * 8);
+    assert_eq!(payload, cf32_bytes(&wav_samples(&wav)[..saved as usize]));
+    run_ok(&["decode".as_ref(), rec.as_os_str(), "--json".as_ref()]);
+}
+
+/// MAN-617 (AC10): a required recording with healthy storage finishes at
+/// the end of its input and the run exits 0.
+#[test]
+fn a_required_recording_with_healthy_storage_finishes_at_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wav, _) = v1_fixture(dir.path());
+    let rec = dir.path().join("ok.cf32");
+    let out = run_ok(&[
+        "run".as_ref(),
+        "--source".as_ref(),
+        wav.as_os_str(),
+        "--source-iq".as_ref(),
+        "--json".as_ref(),
+        "--record-iq".as_ref(),
+        rec.as_os_str(),
+        "--record-required".as_ref(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let samples = wav_samples(&wav).len() as u64;
+    assert!(
+        stderr.contains(&format!(
+            "recording finished: {}, {samples} samples",
+            rec.display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(
+        records(&rec).last(),
+        Some(&MetadataRecord::End {
+            sample_count: samples,
+            reason: EndReason::Eof,
+        })
+    );
+}
+
+/// MAN-617 (AC6): a required input's recording failure stops its daemon
+/// peers through the shared stop flag; the healthy peer closes as
+/// `stopped` and the run exits 1 naming the failed input's file.
+#[cfg(unix)]
+#[test]
+fn a_required_recording_failure_stops_the_multi_input_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = v1_fixture_secs(&dir.path().join("fast"), 30.0);
+    let slow_dir = dir.path().join("slow");
+    std::fs::create_dir_all(&slow_dir).unwrap();
+    let spec = manta_testkit::vectors::VectorSpec {
+        duration_s: 30.0,
+        fs: 48_000.0,
+        ..manta_testkit::vectors::v1()
+    };
+    manta_testkit::vectors::write_fixture_set(&spec, &slow_dir).unwrap();
+    let slow = slow_dir.join("v1.wav");
+    let entry = |name: &str, wav: &Path, rec: &str, required: bool| {
+        format!(
+            "[[input]]\nname = \"{name}\"\ntype = \"file\"\npath = {}\niq = true\n\
+             record_iq = \"{rec}\"\nrecord_required = {required}\n\n",
+            toml_str(wav)
+        )
+    };
+    let toml = dir.path().join("multi.toml");
+    std::fs::write(
+        &toml,
+        entry("fast", &fast, "fast.cf32", true) + &entry("slow", &slow, "slow.cf32", false),
+    )
+    .unwrap();
+    // 4 MiB is 5.5 s of the 96 kS/s input; the 48 kS/s peer has written
+    // about half of that when the fast one fails.
+    let child = manta_with_file_size_limit(4 << 20)
+        .args(["run", "--json", "--realtime", "--config"])
+        .arg(&toml)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (status, stderr) = wait_bounded(child, 90);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    let (fast_rec, slow_rec) = (dir.path().join("fast.cf32"), dir.path().join("slow.cf32"));
+    assert!(
+        stderr.contains(&format!(
+            "required IQ recording {} stopped: write failed: ",
+            fast_rec.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("recording finished: {}", slow_rec.display())),
+        "{stderr}"
+    );
+    let Some(MetadataRecord::End {
+        sample_count,
+        reason,
+    }) = records(&slow_rec).last().cloned()
+    else {
+        panic!("no end record");
+    };
+    assert_eq!(reason, EndReason::Stopped);
+    assert!(
+        sample_count > 0 && sample_count < 30 * 48_000,
+        "{sample_count}"
+    );
+    assert_eq!(
+        records(&fast_rec).last().map(|r| matches!(
+            r,
+            MetadataRecord::End {
+                reason: EndReason::Stopped,
+                ..
+            }
+        )),
+        Some(true)
+    );
+}
+
+/// MAN-617 (AC7): the policy defaults to off; the file can set it, the
+/// environment overrides the file, the flag turns it on again, and a
+/// source flag that replaces the configured input drops it with the
+/// input's destination unless the recording flags are given again.
+#[cfg(unix)]
+#[test]
+fn record_required_respects_config_env_and_source_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = v1_fixture_secs(&dir.path().join("long"), 30.0);
+    let cfg = |name: &str, required: Option<bool>| {
+        let p = dir.path().join(name);
+        let mut body = format!(
+            "[input]\ntype = \"file\"\npath = {}\niq = true\nrecord_iq = \"{name}.cf32\"\n",
+            toml_str(&wav)
+        );
+        if let Some(r) = required {
+            body.push_str(&format!("record_required = {r}\n"));
+        }
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let check = |cfg: &Path, env: Option<&str>| {
+        let mut cmd = manta();
+        cmd.current_dir(dir.path())
+            .args(["config", "check", "--config"])
+            .arg(cfg);
+        if let Some(env) = env {
+            cmd.env("MANTA_INPUT_RECORD_REQUIRED", env);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let plain = cfg("plain.toml", None);
+    let required = cfg("required.toml", Some(true));
+    assert!(!check(&plain, None).contains("record_required"));
+    let summary = check(&required, None);
+    assert!(summary.contains(" record_required=true"), "{summary}");
+    assert!(!check(&required, Some("false")).contains("record_required"));
+    // config check creates nothing.
+    assert!(!dir.path().join("required.toml.cf32").exists());
+
+    // Under a 1 MiB file limit, which policy a run applied shows in how
+    // its recording failure is reported.
+    let limited = |args: &[&std::ffi::OsStr], env: Option<&str>| {
+        let mut cmd = manta_with_file_size_limit(1 << 20);
+        cmd.current_dir(dir.path()).args(args);
+        if let Some(env) = env {
+            cmd.env("MANTA_INPUT_RECORD_REQUIRED", env);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let stderr = limited(
+        &[
+            "run".as_ref(),
+            "--json".as_ref(),
+            "--record-required".as_ref(),
+            "--config".as_ref(),
+            required.as_os_str(),
+        ],
+        Some("false"),
+    );
+    assert!(stderr.contains("error: required IQ recording"), "{stderr}");
+
+    // A source flag drops the replaced input's destination and policy.
+    let out = manta()
+        .current_dir(dir.path())
+        .args(["run", "--json", "--source"])
+        .arg(&wav)
+        .args(["--source-iq", "--config"])
+        .arg(&required)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("recording IQ to"), "{stderr}");
+    let replaced = dir.path().join("replaced.cf32");
+    let stderr = limited(
+        &[
+            "run".as_ref(),
+            "--json".as_ref(),
+            "--source".as_ref(),
+            wav.as_os_str(),
+            "--source-iq".as_ref(),
+            "--record-iq".as_ref(),
+            replaced.as_os_str(),
+            "--config".as_ref(),
+            required.as_os_str(),
+        ],
+        None,
+    );
+    assert!(stderr.contains("decoding continues"), "{stderr}");
+    assert!(!stderr.contains("required IQ recording"), "{stderr}");
+}
+
+/// MAN-617 (AC7): a required policy without a destination fails before any
+/// input opens (the inputs here do not exist), in `run` and in
+/// `config check`; the multi-input flag is refused.
+#[test]
+fn record_required_without_a_destination_is_rejected_before_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.wav");
+    let (code, stderr) = stderr_of(&[
+        "listen".as_ref(),
+        "--source".as_ref(),
+        missing.as_os_str(),
+        "--source-iq".as_ref(),
+        "--record-required".as_ref(),
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: --record-required needs an IQ recording destination (--record-iq or \
+             input.record_iq)"
+        ),
+        "{stderr}"
+    );
+
+    let incomplete = dir.path().join("incomplete.toml");
+    std::fs::write(
+        &incomplete,
+        format!(
+            "[input]\ntype = \"file\"\npath = {}\niq = true\nrecord_required = true\n",
+            toml_str(&missing)
+        ),
+    )
+    .unwrap();
+    let want = "error: input.record_required needs an IQ recording destination \
+                (input.record_iq or --record-iq)";
+    for cmd in [
+        &["run", "--config"][..],
+        &["config", "check", "--config"][..],
+    ] {
+        let mut args: Vec<&std::ffi::OsStr> = cmd.iter().map(|s| s.as_ref()).collect();
+        args.push(incomplete.as_os_str());
+        let (code, stderr) = stderr_of(&args);
+        assert_eq!(code, 1, "{cmd:?}: {stderr}");
+        assert!(stderr.contains(want), "{cmd:?}: {stderr}");
+    }
+
+    let entry = |name: &str, extra: &str| {
+        format!(
+            "[[input]]\nname = \"{name}\"\ntype = \"file\"\npath = {}\niq = true\n{extra}\n",
+            toml_str(&missing)
+        )
+    };
+    let multi = dir.path().join("multi.toml");
+    std::fs::write(
+        &multi,
+        entry("west", "record_required = true\n") + &entry("east", ""),
+    )
+    .unwrap();
+    let (code, stderr) = stderr_of(&["run".as_ref(), "--config".as_ref(), multi.as_os_str()]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("error: input \"west\": record_required needs record_iq"),
+        "{stderr}"
+    );
+    let (code, stderr) = stderr_of(&[
+        "run".as_ref(),
+        "--config".as_ref(),
+        multi.as_os_str(),
+        "--record-required".as_ref(),
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: --record-required applies to one input. Set record_required in each \
+             [[input]] entry that requires a recording."
+        ),
+        "{stderr}"
+    );
+}

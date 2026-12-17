@@ -27,3 +27,68 @@ fn recording_finish_budget_shares_one_grace_after_the_deadline() {
 fn recording_finalization_ends_inside_the_client_drain() {
     assert!(RECORDING_FINISH_TIMEOUT + RECORDING_PUBLICATION_GRACE <= SHUTDOWN_DRAIN_DEADLINE);
 }
+
+/// MAN-617 (AC4): a required failure says whether the prefix was saved,
+/// and never claims it was when the pair could not be closed.
+#[test]
+fn required_failure_reports_whether_the_prefix_was_saved() {
+    let path = Path::new("./session.cf32");
+    let cause = "write failed: File too large (os error 27)";
+    assert_eq!(
+        required_failure_message(path, cause, &Ok(262_144)),
+        "required IQ recording ./session.cf32 stopped: write failed: File too large (os error \
+         27). Saved 262144 samples."
+    );
+    let closed =
+        required_failure_message(path, cause, &Err("Permission denied (os error 13)".into()));
+    assert_eq!(
+        closed,
+        "required IQ recording ./session.cf32 stopped: write failed: File too large (os error \
+         27). Could not close recording: Permission denied (os error 13)."
+    );
+    assert!(!closed.contains("Saved"));
+    assert_eq!(
+        required_failure_message(
+            path,
+            "could not close recording: Permission denied (os error 13)",
+            &Err("Permission denied (os error 13)".into()),
+        ),
+        "required IQ recording ./session.cf32 stopped: could not close recording: Permission \
+         denied (os error 13)."
+    );
+    let err = report_recording(
+        path,
+        manta_input::RecordingOutcome::RequiredFailure {
+            cause: cause.into(),
+            closure: Err("Permission denied (os error 13)".into()),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), closed);
+}
+
+/// MAN-617 (AC7): the destination check's three wordings.
+#[test]
+fn a_required_recording_without_a_destination_is_refused() {
+    assert!(check_required_destination(false, None, false, None).is_ok());
+    assert!(check_required_destination(true, Some(Path::new("s.cf32")), true, None).is_ok());
+    assert_eq!(
+        check_required_destination(true, None, true, None)
+            .unwrap_err()
+            .to_string(),
+        "--record-required needs an IQ recording destination (--record-iq or input.record_iq)"
+    );
+    assert_eq!(
+        check_required_destination(true, None, false, None)
+            .unwrap_err()
+            .to_string(),
+        "input.record_required needs an IQ recording destination (input.record_iq or \
+         --record-iq)"
+    );
+    assert_eq!(
+        check_required_destination(true, None, false, Some("west"))
+            .unwrap_err()
+            .to_string(),
+        "input \"west\": record_required needs record_iq"
+    );
+}

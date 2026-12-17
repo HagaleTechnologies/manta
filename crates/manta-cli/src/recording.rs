@@ -78,21 +78,65 @@ pub(crate) fn check_record_destinations(inputs: &[ResolvedInput]) -> Result<()> 
     Ok(())
 }
 
-/// MAN-309: starts recording `src` to `path` and logs where.
+/// MAN-617: a required recording needs a destination. `flag` says
+/// whether `--record-required` asked for it; `entry` names a multi-input
+/// `[[input]]` entry. Checked before any input or listener opens.
+pub(crate) fn check_required_destination(
+    required: bool,
+    record_iq: Option<&Path>,
+    flag: bool,
+    entry: Option<&str>,
+) -> Result<()> {
+    if !required || record_iq.is_some() {
+        return Ok(());
+    }
+    match (flag, entry) {
+        (true, _) => bail!(
+            "--record-required needs an IQ recording destination (--record-iq or \
+             input.record_iq)"
+        ),
+        (false, Some(name)) => bail!(
+            "input {}: record_required needs record_iq",
+            crate::fmt::quoted(name)
+        ),
+        (false, None) => bail!(
+            "input.record_required needs an IQ recording destination (input.record_iq or \
+             --record-iq)"
+        ),
+    }
+}
+
+/// MAN-617: every `[[input]]` entry that requires a recording names one.
+pub(crate) fn check_required_destinations(inputs: &[ResolvedInput]) -> Result<()> {
+    for input in inputs {
+        let entry = input.entry.as_deref().unwrap_or(&input.name);
+        check_required_destination(
+            input.record_required,
+            input.record_iq.as_deref(),
+            false,
+            Some(entry),
+        )?;
+    }
+    Ok(())
+}
+
+/// MAN-309: starts recording `src` to `path` and logs where. MAN-617: a
+/// `required` recording sets `stop` when it cannot continue, so the run
+/// shuts down as on a stop signal.
 pub(crate) fn start_input_recording(
     src: Box<dyn IqSource>,
     path: &Path,
     start: std::time::SystemTime,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    required: bool,
 ) -> Result<(Box<dyn IqSource>, manta_input::RecordingHandle)> {
-    let (rec, handle) = manta_input::start_recording(
-        src,
-        path,
-        start,
-        Some(Box::new(|msg: &str| {
-            logging::warning(&format!("warning: {msg}"))
-        })),
-    )?;
+    let notice: manta_input::RecordingNotice =
+        Box::new(|msg: &str| logging::warning(&format!("warning: {msg}")));
+    let (rec, handle) = if required {
+        manta_input::start_required_recording(src, path, start, Some(notice), stop.clone())?
+    } else {
+        manta_input::start_recording(src, path, start, Some(notice))?
+    };
     logging::note(&format!(
         "recording IQ to {}; metadata: {}",
         path.display(),
@@ -239,6 +283,10 @@ fn report_recording(recorded: &Path, outcome: manta_input::RecordingOutcome) -> 
             "IQ recording {} is incomplete: it stopped early (see the warning above)",
             recorded.display()
         )),
+        manta_input::RecordingOutcome::RequiredFailure { cause, closure } => Err(anyhow!(
+            "{}",
+            required_failure_message(recorded, &cause, &closure)
+        )),
         manta_input::RecordingOutcome::TimedOut(path) => {
             logging::warning(&format!(
                 "warning: IQ recording finalization timed out: {}; completion is unconfirmed",
@@ -250,6 +298,25 @@ fn report_recording(recorded: &Path, outcome: manta_input::RecordingOutcome) -> 
                 path.display()
             ))
         }
+    }
+}
+
+/// MAN-617: the final error of a required recording that stopped: its
+/// cause, then the samples saved or why the pair could not be closed. A
+/// cause that is itself the close failure is said once.
+fn required_failure_message(
+    recorded: &Path,
+    cause: &str,
+    closure: &std::result::Result<u64, String>,
+) -> String {
+    let head = format!(
+        "required IQ recording {} stopped: {cause}.",
+        recorded.display()
+    );
+    match closure {
+        Ok(samples) => format!("{head} Saved {samples} samples."),
+        Err(close) if cause.ends_with(close.as_str()) => head,
+        Err(close) => format!("{head} Could not close recording: {close}."),
     }
 }
 
