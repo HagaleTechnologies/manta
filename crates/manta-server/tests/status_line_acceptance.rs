@@ -78,6 +78,7 @@ async fn the_periodic_status_line_reports_tracks_spot_rate_clients_and_uplink_st
         spot_type: manta_spot::SpotType::Cq,
         confidence: 0.9,
         emission_state: manta_spot::EmissionState::Confirmed,
+        policy_level: manta_spot::SpotPolicy::Canonical,
         track_id: 1,
         sample_ts: 0,
         rst: None,

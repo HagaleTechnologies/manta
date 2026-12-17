@@ -137,6 +137,7 @@ mod worker {
             spot_type,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: at_s * RATE as u64,
             rst: None,

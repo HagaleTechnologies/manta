@@ -135,6 +135,10 @@ pub struct Spot {
     /// `confirmed` when the pattern tier's repetition requirement is met,
     /// otherwise `tentative`. CLI JSON only (MAN-106).
     pub emission_state: EmissionState,
+    /// The admission level this spot was published at (MAN-610): every spot
+    /// the validator publishes today meets the canonical bar and is stamped
+    /// [`SpotPolicy::Canonical`]. `policyLevel` in CLI JSON.
+    pub policy_level: SpotPolicy,
     pub track_id: u32,
     pub sample_ts: u64,
     /// The most recent RST signal report this spot's track decoded before
@@ -170,6 +174,7 @@ struct SpotJson {
     #[serde(rename = "decodeConfidence")]
     confidence: f32,
     emission_state: EmissionState,
+    policy_level: SpotPolicy,
     track_id: u32,
     sample_ts: u64,
     rst: Option<String>,
@@ -190,6 +195,7 @@ impl From<Spot> for SpotJson {
             spot_type,
             confidence,
             emission_state,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -205,6 +211,7 @@ impl From<Spot> for SpotJson {
             spot_type,
             confidence,
             emission_state,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -1739,6 +1746,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -3319,6 +3327,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -3466,6 +3475,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -3861,6 +3871,7 @@ impl Validator {
                     spot_type: SpotType::Beacon,
                     confidence,
                     emission_state,
+                    policy_level: SpotPolicy::Canonical,
                     track_id,
                     sample_ts: pb.sample_ts,
                     rst: rst.clone(),
@@ -5603,6 +5614,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             spot_type: SpotType::Cq,
             confidence: 0.794,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,
@@ -5612,7 +5624,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&cw).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","policyLevel":"canonical","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}"#
         );
         let rtty = Spot {
             wpm: 0.0,
@@ -5622,7 +5634,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&rtty).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","policyLevel":"canonical","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}"#
         );
     }
 

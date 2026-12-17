@@ -461,6 +461,7 @@ mod tests {
             spot_type,
             confidence: 0.64,
             emission_state: EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             // One sample per second on the test bus: 21 s after its epoch.
             sample_ts: (SPOT_UNIX - EPOCH_UNIX as i64) as u64,

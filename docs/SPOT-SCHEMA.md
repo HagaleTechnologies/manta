@@ -118,9 +118,12 @@ keys (MAN-138), never `cty.dat`.
 
 CLI `--json` additionally carries `emissionState`, either `confirmed` or
 `tentative`, according to whether the pattern tier's repetition requirement
-was met. Both states publish. This field is absent from the :7301 stream.
-Candidates with no finite positive character confidence never emit a spot;
-their live-state decision has reason `noEvidence` (MAN-106).
+was met. Both states publish. It also carries `policyLevel`, `canonical` or
+`permissive` (MAN-610): the admission level the spot was published at. Every
+spot is `canonical` for now, an exempt single-copy `tentative` spot included.
+Both fields are absent from the :7301 stream. Candidates with no finite
+positive character confidence never emit a spot; their live-state decision
+has reason `noEvidence` (MAN-106).
 
 FT8 and FT4 spots (MAN-323) use the same 30 keys in the same order, with
 `mode` `"FT8"` or `"FT4"`. The rows below say where their values differ from

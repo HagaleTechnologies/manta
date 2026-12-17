@@ -116,6 +116,7 @@ mod tests {
             spot_type,
             confidence: 0.9,
             emission_state: EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,
