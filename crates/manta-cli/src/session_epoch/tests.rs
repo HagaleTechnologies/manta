@@ -326,3 +326,32 @@ fn session_nonce_for_replay_path_differs_across_different_recordings() {
         "two different recordings must not collide on the same replay session nonce"
     );
 }
+
+/// MAN-632: a named pipe is a live stream; a regular file is not.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_a_live_stream_and_a_regular_file_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("iq.fifo");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    assert!(is_live_stream_path(&fifo));
+    let file = write_temp_file(b"recording");
+    assert!(!is_live_stream_path(file.path()));
+    assert!(!is_live_stream_path(&dir.path().join("missing")));
+}
+
+/// MAN-632: hashing a pipe for a replay identity would block forever
+/// waiting for an end the stream never has; it is refused at once instead.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_has_no_replay_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("iq.fifo");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let err = session_nonce_for_replay_path(&fifo)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a recording"), "{err}");
+}

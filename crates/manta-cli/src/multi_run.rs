@@ -427,7 +427,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     check_rf_references(m.inputs)?;
     let n = m.inputs.len();
     let names: Vec<String> = m.inputs.iter().map(|i| i.name.clone()).collect();
-    let live = m.inputs.iter().any(|i| i.spec.is_reconnectable());
+    // MAN-632: a file input that is a named pipe is a live stream too.
+    let live = m.inputs.iter().any(|i| {
+        i.spec.is_reconnectable()
+            || matches!(&i.spec, LiveSourceSpec::File { path, .. }
+                if crate::session_epoch::is_live_stream_path(path))
+    });
     // MAN-78: a daemon's SIGHUP is a reload, handled on the reload thread
     // alone: blocked here, before the input threads and the servers start,
     // so each inherits the mask (`reload::mask_sighup`).
