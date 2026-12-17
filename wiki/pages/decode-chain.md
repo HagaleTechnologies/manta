@@ -22,6 +22,7 @@ Each active track runs a classical CW decode chain on its ~375 Hz complex channe
 - Dual-EMA threshold + hysteresis/debounce key decisions: SPEC §3.2–3.4.
 - Online 2-means speed tracking of dit/dah durations, Farnsworth-tolerant gap classification: SPEC §4.1–4.2 (`manta-decode::timing`).
 - Per-track sender timing (dot, dash, element/char/word gap, mean and variance in dits; `SenderTiming`, `TimingUpdate`): SPEC §4.1b, MAN-315 decision `docs/DECISIONS/2026-10-11-man315-sender-timing.md`.
+- For the pause and speed thresholds that govern timing on the next turn, see SPEC §4.1 **Turn-boundary recheck** and the MAN-612 decision `docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md`.
 - Beam search over the Morse tree keeps marginal dit/dah hypotheses alive to the character boundary: SPEC §4.3–4.5 (`manta-decode::beam`, `::tree`). Beam is **character-local** — greedy across characters; word context belongs to the validator (SPEC §10.3).
 - Per-character and per-callsign confidence feed [[spot-validation]]: SPEC §4.5–4.6.
 

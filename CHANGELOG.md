@@ -76,6 +76,12 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-612: after a qualifying pause on the same frequency, the decoder
+  rechecks timing from the next turn's marks. It replaces the learned timing
+  when the new dit estimate is confirmed and its ratio to the learned dit
+  falls outside 0.8–1.25. A 16 WPM reply after a 25 WPM call keeps
+  `TO1P` together. See
+  [docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md](docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md).
 - MAN-208: bounded replay revisits ambiguous observations on the single-input
   and multi-input listen paths and in offline `manta decode`. Support moves
   between callsigns (in the repetition gate and the rival ledger) without adding

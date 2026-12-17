@@ -379,6 +379,13 @@ impl SpeedTracker {
         self.pair.ready()
     }
 
+    /// Whether the dit/dah pair is confirmed: both clusters rest on observed
+    /// marks, not a unimodal bootstrap's assumed placeholder. SPEC §4.1.
+    /// MAN-612's turn recheck adopts only a confirmed fresh estimate.
+    pub fn is_confirmed(&self) -> bool {
+        self.pair.confirmed()
+    }
+
     /// Current dit-cluster centroid, in milliseconds. SPEC §4.1.
     pub fn mu_dit_ms(&self) -> f32 {
         self.pair.lo
