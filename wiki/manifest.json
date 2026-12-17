@@ -329,7 +329,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:9d3e213344b01a773bec9f75b94c387474b0c006c8dafaccfb99a12b99d1d318",
+      "hash": "sha256:dc21f6f37abf89582f195c5f10b22510aa5b9616540be99b71b453cd727bb961",
       "id": "spot-validation",
       "kind": "subsystem",
       "links": [
