@@ -24,6 +24,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+<<<<<<< HEAD
 - MAN-619: `[decode] tau_hi_decay_ms` (default unset, live: legacy only):
   `E_hi` rail's downward time constant. Unset keeps the symmetric rail and
   a bit-identical decode; setting it makes the keying threshold fall
@@ -35,6 +36,13 @@ the git history and `docs/DECISIONS/`.
   character counter over `manta decode --json` reports. The shipped
   default stays unset: neither candidate is promoted. See
   [docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md](docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md).
+=======
+- MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
+  `canonical` or `permissive`: the admission level the spot was published
+  at. Every spot is `canonical` for now, an exempt single-copy `tentative`
+  spot included. The decoded spot set is unchanged. Per-output policies
+  follow in MAN-624.
+>>>>>>> c0d3d41a3153648dc4de6af8fec659a547267c46
 - MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
   `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
   `/usr/bin/manta`, the systemd service (enabled, not started) and
@@ -87,6 +95,17 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-614: when `[spot] resegment` splits one fused word, each piece now
+  gets its own sample span, ending one sample before the next piece starts,
+  and the rival ledger records each piece at its own end. A call doubled
+  inside one fused word (`IO0AIO0ATEST`) therefore counts as two copies
+  under `[spot] repetition_count = "every_copy"` and spots on its second
+  copy. Strict counting still folds both copies into one repetition,
+  replays still count once, and output with `resegment` off does not
+  change. With `[spot] repetition_fusion` on, the fusion lattice keeps the
+  second copy as one more vote instead of a duplicate. B2 is not yet
+  measured. See
+  [docs/DECISIONS/2026-12-17-man614-split-pieces-count-separately.md](docs/DECISIONS/2026-12-17-man614-split-pieces-count-separately.md).
 - MAN-612: after a qualifying pause on the same frequency, the decoder
   rechecks timing from the next turn's marks. It replaces the learned timing
   when the new dit estimate is confirmed and its ratio to the learned dit

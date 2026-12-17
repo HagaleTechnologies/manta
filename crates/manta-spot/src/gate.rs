@@ -1470,6 +1470,48 @@ mod tests {
     }
 
     #[test]
+    fn spans_sharing_one_sample_count_once() {
+        // MAN-614: spans are closed, so two spans that share exactly one
+        // boundary sample are the same samples decoded again, even under
+        // `every_copy`. `split_word` keeps its pieces off this case
+        // whenever the word spans at least one sample per character.
+        let mut gate = RepetitionGate::new(FS).with_repetition_count(RepetitionCount::EveryCopy);
+        assert_eq!(
+            gate.record_span(1, 14_000_000.0, "IO0A", (1000, 1400), 1, always_active),
+            1
+        );
+        assert_eq!(
+            gate.record_span(1, 14_000_000.0, "IO0A", (1400, 1800), 2, always_active),
+            1
+        );
+    }
+
+    #[test]
+    fn a_replay_of_disjoint_pieces_still_counts_once() {
+        // MAN-614: two disjoint pieces of one fused word count as two
+        // copies; a replay of the first, exact or shifted, adds nothing.
+        let mut gate = RepetitionGate::new(FS).with_repetition_count(RepetitionCount::EveryCopy);
+        assert_eq!(
+            gate.record_span(1, 14_000_000.0, "IO0A", (1000, 1399), 1, always_active),
+            1
+        );
+        assert_eq!(
+            gate.record_span(1, 14_000_000.0, "IO0A", (1400, 1799), 2, always_active),
+            2
+        );
+        assert_eq!(
+            gate.record_span(1, 14_000_000.0, "IO0A", (1000, 1399), 3, always_active),
+            2,
+            "an exact replay of the first piece"
+        );
+        assert_eq!(
+            gate.record_span(1, 14_000_000.0, "IO0A", (1040, 1439), 4, always_active),
+            2,
+            "a shifted replay of the first piece"
+        );
+    }
+
+    #[test]
     fn a_duplicate_does_not_move_its_tracks_anchor_backwards() {
         // A replay of an older span after a newer message keeps the
         // track's watermark at the newer message: a third message still

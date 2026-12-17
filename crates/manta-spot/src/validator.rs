@@ -68,6 +68,28 @@ pub enum EmissionState {
     Tentative,
 }
 
+/// Admission level for a decoded call. Ordered from a first clean copy to
+/// the repetition and validation bar used by external spot networks.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SpotPolicy {
+    Permissive,
+    #[default]
+    Canonical,
+}
+
 /// The mode a spot was decoded in (MAN-322). Every spot the validator
 /// builds today is `Cw`; `Rtty` is set by the RTTY decode path the MAN-321
 /// follow-up adds. Outputs read it to pick the mode label and the speed
@@ -114,6 +136,10 @@ pub struct Spot {
     /// `confirmed` when the pattern tier's repetition requirement is met,
     /// otherwise `tentative`. CLI JSON only (MAN-106).
     pub emission_state: EmissionState,
+    /// The admission level this spot was published at (MAN-610): every spot
+    /// the validator publishes today meets the canonical bar and is stamped
+    /// [`SpotPolicy::Canonical`]. `policyLevel` in CLI JSON.
+    pub policy_level: SpotPolicy,
     pub track_id: u32,
     pub sample_ts: u64,
     /// The most recent RST signal report this spot's track decoded before
@@ -149,6 +175,7 @@ struct SpotJson {
     #[serde(rename = "decodeConfidence")]
     confidence: f32,
     emission_state: EmissionState,
+    policy_level: SpotPolicy,
     track_id: u32,
     sample_ts: u64,
     rst: Option<String>,
@@ -169,6 +196,7 @@ impl From<Spot> for SpotJson {
             spot_type,
             confidence,
             emission_state,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -184,6 +212,7 @@ impl From<Spot> for SpotJson {
             spot_type,
             confidence,
             emission_state,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -330,6 +359,11 @@ impl Word {
 /// each piece its characters' confidences and alternatives and a share of
 /// the word's sample span in proportion to its characters. The last piece
 /// keeps the word's turn end; damage only applies to an unsplit word.
+/// MAN-614: a non-last piece ends one sample before the next piece starts,
+/// so the closed-interval span rules (MAN-200 D2) see the pieces as
+/// separate decodes, and a doubled call counts both copies. A word with
+/// fewer samples than characters (never real keying) can still give
+/// touching pieces; the clamp only keeps each span from inverting.
 fn split_word(
     word: Word,
     ok_call: &impl Fn(&str) -> bool,
@@ -362,7 +396,11 @@ fn split_word(
                 .get(r.clone())
                 .map_or_else(Vec::new, <[_]>::to_vec),
             start_ts: at(r.start),
-            end_ts: if i == last { e0 } else { at(r.end) },
+            end_ts: if i == last {
+                e0
+            } else {
+                at(r.end).saturating_sub(1).max(at(r.start))
+            },
             freq_lo_hz: word.freq_lo_hz,
             freq_hi_hz: word.freq_hi_hz,
             ends_turn: i == last && word.ends_turn,
@@ -1869,6 +1907,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -2260,7 +2299,7 @@ impl Validator {
             } => {
                 self.advance_clock(*sample_ts);
                 let track = self.tracks.entry(*track_id).or_default();
-                let mut newly_completed: Vec<(String, u64, u64, f32)> = Vec::new();
+                let mut newly_completed: Vec<(String, u64, u64, u64, f32)> = Vec::new();
                 if !track.current.text.is_empty() {
                     let mut word = std::mem::take(&mut track.current);
                     // MAN-272: scan the word that just completed, so "most
@@ -2324,6 +2363,7 @@ impl Validator {
                             back.text.clone(),
                             back.seq,
                             back.start_ts.min(back.end_ts),
+                            back.end_ts,
                             confidence::geo_mean(&back.confidences),
                         ));
                     }
@@ -2332,18 +2372,15 @@ impl Validator {
                 // MAN-100/MAN-531: only grammar/cty-plausible, unblocked
                 // words may supply variant support. A blocked reading
                 // must not veto an eligible call.
-                for (text, seq, start_ts, geo) in newly_completed {
+                // MAN-614: each piece of a split word is observed at its
+                // own end, so copies from one fused word stay disjoint.
+                for (text, seq, start_ts, end_ts, geo) in newly_completed {
                     if grammar::is_plausible(&text)
                         && self.cty.is_allocated(&text)
                         && !self.blocklist.contains(&text)
                     {
-                        self.ledger.observe_span(
-                            *track_id,
-                            &text,
-                            seq,
-                            (start_ts, *sample_ts),
-                            geo,
-                        );
+                        self.ledger
+                            .observe_span(*track_id, &text, seq, (start_ts, end_ts), geo);
                     }
                 }
                 self.try_spot(*track_id, *sample_ts, false)
@@ -3518,6 +3555,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -3680,6 +3718,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -4050,13 +4089,14 @@ impl Validator {
                         return None;
                     }
                 }
-                let outcome = self.dedupe.assess(
+                let outcome = self.dedupe.assess_at(
                     &pb.candidate,
                     pb.freq_hz,
                     pb.snr_db,
                     SpotType::Beacon,
                     pb.sample_ts,
                     input,
+                    SpotPolicy::Canonical,
                 );
                 if outcome != DedupeOutcome::Emit {
                     self.count_cross_input_dedupe(outcome, input);
@@ -4074,6 +4114,7 @@ impl Validator {
                     spot_type: SpotType::Beacon,
                     confidence,
                     emission_state,
+                    policy_level: SpotPolicy::Canonical,
                     track_id,
                     sample_ts: pb.sample_ts,
                     rst: rst.clone(),
@@ -4263,6 +4304,86 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
 
     fn decisions_for<'a>(log: &'a [Decision], call: &str) -> Vec<&'a Decision> {
         log.iter().filter(|d| d.call == call).collect()
+    }
+
+    // ---- MAN-614: copies split from one fused word ----
+
+    /// Allocates `I`, so `IO0A` is a valid call.
+    const CTY_ITALY: &str = "Italy:    24:  28:  EU:  42.0:  12.0:  6.0:  I:\n    I;\n";
+
+    /// One track decodes `IO0AIO0ATEST` as a single word (characters at
+    /// 1000, 1100, ..., boundary at 2200) through a resegmenting validator.
+    fn split_fused_copies(v: &mut Validator) -> (Vec<Spot>, Vec<Decision>) {
+        v.record_decisions(true);
+        seed_meta(v, 1);
+        let (events, _) = word_events(1, "IO0AIO0ATEST", 1000);
+        let spots = run(&events, v);
+        (spots, v.take_decisions())
+    }
+
+    #[test]
+    fn two_copies_split_from_one_fused_word_count_as_two_repetitions() {
+        let mut v = Validator::new(FS, CTY_ITALY, None)
+            .with_resegment(true)
+            .with_repetition_count(RepetitionCount::EveryCopy);
+        let (spots, log) = split_fused_copies(&mut v);
+
+        let words = &v.tracks.get(&1).expect("track 1").words;
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["IO0A", "IO0A", "TEST"]);
+        for pair in words.iter().collect::<Vec<_>>().windows(2) {
+            assert!(
+                pair[0].end_ts < pair[1].start_ts,
+                "split pieces must not share a sample: {:?} then {:?}",
+                (pair[0].start_ts, pair[0].end_ts),
+                (pair[1].start_ts, pair[1].end_ts),
+            );
+        }
+
+        let decisions = decisions_for(&log, "IO0A");
+        assert_eq!(decisions.len(), 2, "one decision per copy: {log:?}");
+        assert_eq!(decisions[0].reps, Some(1));
+        assert_eq!(decisions[0].verdict, Verdict::Withheld);
+        assert_eq!(
+            decisions[1].reps,
+            Some(2),
+            "the second copy counts as a second repetition"
+        );
+        assert_eq!(decisions[1].verdict, Verdict::Spotted);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "IO0A");
+        assert_eq!(v.ledger.support(1, "IO0A", 2200).reps, 2);
+    }
+
+    #[test]
+    fn split_copies_still_count_once_under_strict() {
+        let mut v = Validator::new(FS, CTY_ITALY, None).with_resegment(true);
+        let (spots, log) = split_fused_copies(&mut v);
+
+        let decisions = decisions_for(&log, "IO0A");
+        assert_eq!(decisions.len(), 2, "one decision per copy: {log:?}");
+        for d in decisions {
+            assert_eq!(d.reps, Some(1), "strict folds consecutive copies");
+            assert_eq!(d.verdict, Verdict::Withheld);
+            assert_eq!(d.reason, Some(Reason::Repetition));
+        }
+        assert!(spots.is_empty(), "{spots:?}");
+        assert_eq!(v.ledger.support(1, "IO0A", 2200).reps, 1);
+    }
+
+    #[test]
+    fn split_copies_are_separate_fusion_lattice_copies() {
+        // MAN-614: with fusion on, the second copy is a lattice copy of its
+        // own, not a duplicate of the first, under either counting rule.
+        for count in [RepetitionCount::Strict, RepetitionCount::EveryCopy] {
+            let mut v = Validator::new(FS, CTY_ITALY, None)
+                .with_resegment(true)
+                .with_repetition_fusion(true)
+                .with_repetition_count(count);
+            split_fused_copies(&mut v);
+            let counts = v.lattice_counts().expect("fusion is on");
+            assert_eq!((counts.added, counts.duplicates), (2, 0), "{count:?}");
+        }
     }
 
     // ---- MAN-318: the callsign lookup step ----
@@ -5816,6 +5937,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             spot_type: SpotType::Cq,
             confidence: 0.794,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,
@@ -5825,7 +5947,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&cw).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","policyLevel":"canonical","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}"#
         );
         let rtty = Spot {
             wpm: 0.0,
@@ -5835,7 +5957,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&rtty).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","policyLevel":"canonical","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}"#
         );
     }
 
