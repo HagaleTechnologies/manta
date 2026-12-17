@@ -1358,19 +1358,20 @@ fragment-seeded lock, §4.1 MAN-402 bootstrap) are unchanged.
 `docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md`): a track
 keeps one tracker through any drop under the engine's 5 s `hang_ms`, so a
 second station answering on the same frequency would be read in the first
-sender's dits. A word gap the §4.2 flush resolved, whose closed length is at
-least 1200 ms and which §4.1b calls a pause, re-opens estimation: the
-learned tracker is held aside, a fresh one takes the resumed marks, and the
-resumed runs buffer as warm-up buffers them. When the fresh pair is ready
-and confirmed (or after 16 marks, or at end-of-signal, an input gap or a
-bookkeeping close) the fresh estimate is adopted only if its pair is
-confirmed and its `μ_dit` is outside 0.8–1.25 of the learned `μ_dit`; the
-§4.2 gap classifier, flushed one-character-word gaps and §4.1b sender model
-then reset, as on a bank switch. Otherwise the learned tracker is restored
-and the same sender keeps its timing. The buffered runs then replay in
-order (through the live path on restore); a buffered space that outran the
-§4.2 flush threshold inside a word replays as that flush handled it, never
-through `classify`.
+sender's dits. A closed gap of at least 1200 ms that §4.1b calls a pause
+reopens estimation, including when the final mark was still held at the
+§4.2 flush. The learned tracker is held aside, a fresh tracker takes the
+resumed marks, and the resumed runs buffer as in warm-up. The recheck
+resolves when the fresh pair is ready and confirmed, after 16 marks, at
+the next qualifying pause, at end-of-signal, at an input gap, or at a
+bookkeeping close. A new pause closes the buffered turn before any marks
+of the following turn enter the estimate. Adoption requires a confirmed
+pair with a fresh-to-learned `μ_dit` ratio outside the inclusive 0.8–1.25
+band. Adoption resets the §4.2 gap classifier, flushed one-character-word
+gaps and §4.1b sender model, as on a bank switch. The other outcome
+restores the learned tracker. The buffered runs replay in order (through
+the live path on restore). A buffered space that outran the §4.2 flush
+threshold inside a word replays through the flush bookkeeping.
 
 #### 4.1a WPM reporting: symmetric mark/gap dit-period estimate
 
@@ -1455,9 +1456,9 @@ uses the same unit):
 - `2.0 ≤ u < 5.0` → **inter-character**
 - `u ≥ 5.0` → **inter-word**
 
-`u` is measured in the current sender's dit: after a turn boundary an
-answering station at another speed is measured in its own (§4.1
-**Turn-boundary recheck**, MAN-612).
+`u` uses the learned dit period until a turn-boundary recheck adopts a
+confirmed estimate outside the corroboration band (§4.1 **Turn-boundary
+recheck**, MAN-612).
 
 A space before the decoder's first mark (MAN-199) is a truncation: the
 decoder started inside it, as at the start of a §2.4 lead-in. It is

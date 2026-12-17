@@ -25,43 +25,44 @@ fresh decoder (MAN-108).
 ## Decision
 
 A closed silence that may be a turn boundary re-opens speed estimation, and
-the resumed signal's own marks decide whose timing reads it
-(`crates/manta-decode/src/decoder.rs`, `maybe_arm_turn_recheck`,
+the resumed signal's marks determine whether to keep the learned timing
+(`crates/manta-decode/src/decoder.rs`, `try_close_turn_pause`,
 `buffer_turn_run`, `resolve_turn_recheck`; SPEC §4.1 **Turn-boundary
 recheck**).
 
-1. **Trigger.** A live word gap the 7-dit flush resolved, whose closed
-   length is at least `TURN_BOUNDARY_MS` (1200 ms) and which
+1. **Trigger.** A live gap whose closed length is at least
+   `TURN_BOUNDARY_MS` (1200 ms) and which
    `SenderTiming::is_pause` calls a pause (at least `max(15, 4 x char gap)`
    dits). 1.2 s is below every bench turn pause
    (`scripts/spot_bench/synth.py` draws 1.5-4.0 s) and the ticket's 2 s and
    3 s, and above a standard-spacing 7-dit word gap from 7 WPM up; below
    7 WPM the 15-dit `is_pause` floor is what keeps ordinary word gaps from
-   arming a recheck.
+   arming a recheck. The trigger uses the closed length after a 7-dit
+   flush or when the demod held the preceding single mark past that flush.
 2. **Buffer.** The learned `SpeedTracker` is held aside, a fresh one is
    installed, and the resumed runs buffer in `pending` as warm-up buffers
-   them; marks feed the fresh tracker only. The flush has already emptied
-   the character in progress, so nothing else runs while they buffer.
+   them; marks feed the fresh tracker only. The decoder finishes the
+   preceding character before it installs the fresh tracker.
 3. **Resolve** when the fresh dit/dah pair is ready and confirmed
    (`SpeedTracker::is_confirmed`), or after `TURN_RECHECK_MAX_MARKS` (16)
-   marks, or at end-of-signal, an input gap (MAN-202) or a bookkeeping close
-   (`finish_speed_only`).
+   marks, or at the next qualifying pause, end-of-signal, an input gap
+   (MAN-202) or a bookkeeping close (`finish_speed_only`). A qualifying
+   pause closes the buffered turn before the next turn contributes marks.
    - **Adopt** the fresh estimate only when its pair is confirmed and its
-     dit is outside `TURN_CORROBORATE_RATIO` (0.8-1.25) of the learned
-     dit: a different station is answering. The gap classifier, the flushed
+     ratio to the learned dit is outside the inclusive
+     `TURN_CORROBORATE_RATIO` band (0.8–1.25). The gap classifier, the flushed
      one-character-word gaps and the sender timing reset (`on_speed_switch`,
      as a MAN-544 bank switch resets them), the bank's challengers are
      cleared, and the reported speed is reseeded from the replayed gaps
      (MAN-265).
-   - **Restore** the learned tracker otherwise. The same sender's turn keeps
-     its timing: no fresh start, and its `TimingUpdate` observation counts
-     continue across the pause.
+   - **Restore** the learned tracker otherwise. Its `TimingUpdate`
+     observation counts continue across the pause.
 4. **Replay** the buffered runs in order. On restore they go through the
    live path (the restored tracker has not seen their marks); on adopt as
    the warm-up replay sends them (the fresh tracker has). A buffered space
    that outran the flush threshold inside a word is replayed as the live
-   flush handled it, not through `classify` (pitfall 2 below). A pause
-   inside the buffer opens no second recheck.
+   flush handled it (pitfall 2 below). The pause that closes a buffered turn
+   replays with that turn.
 
 Why these values:
 
@@ -80,14 +81,12 @@ Why these values:
 
 ## Pitfalls the implementation must keep avoiding
 
-1. **Arm after the one-character-word bookkeeping.** The trigger sits in
-   `process_run`'s `word_flushed` arm, which observes the flushed
-   one-character-word gap (`observe_single_flush`) after the word gap.
-   Arming between the two divides by the fresh tracker's dit, 0 before
-   readiness, and pushes `inf` into the Farnsworth rebuild. The closed
-   length is staged in `turn_boundary_at` and armed by `on_run` after the
-   whole arm ran. Symptom if violated: `legacy_bootstraps_heavy_farnsworth`
-   and `legacy_heavy_farnsworth_survives_a_dropped_dit` merge every word.
+1. **Arm after the one-character-word bookkeeping.** The live run path
+   checks the pause in the learned tracker's units. It handles the gap,
+   including any `observe_single_flush` bookkeeping, before it installs
+   the fresh tracker. Before readiness a fresh tracker can have a zero dit
+   estimate. Using it for this bookkeeping pushed `inf` into the
+   Farnsworth rebuild and merged words in the heavy Farnsworth tests.
 2. **The replay must re-run the flush.** A buffered space that outran
    `flush_threshold_dits x unit` was flushed live by `check_flush` at the
    threshold crossing; `classify` never saw it. `replay_flush_gap` mirrors
@@ -97,7 +96,28 @@ Why these values:
    into the gap pair. Symptom if violated: the four Farnsworth/pause tests
    named below split every character into its own word.
 
-## Measured (this branch)
+## Synthetic measurements
+
+Using the research's Appendix A generator and the repaired build's
+`manta decode --json` at 20 dB SNR:
+
+- The literal 25-to-16 WPM exchange decoded exactly on all six seeds.
+  The research baseline decoded four of six.
+- The 2 s pause sweep decoded all 30 scenes exactly across ten speed
+  pairs. The baseline decoded 13 of 30.
+- The 25 WPM sender's return after 3 s decoded exactly on all three
+  seeds. The element-gap count rose from 40 to 42 at the first
+  post-pause timing update on each seed. The dit period stayed between
+  48.0 and 48.9 ms at those updates and the preceding ones.
+- Across 48 same-speed scenes and four fists, total Levenshtein distance
+  matched the retained-timing baseline at 134 edits. The totals were
+  0 for keyer, 23 for k4ewg, 75 for bug and 36 for heavy.
+- Both validation probes decoded exactly in the corresponding decoder
+  tests and in one synthetic IQ scene each. The 25 WPM sender's short
+  `TO` survived the following 16 WPM reply. A 25 WPM reply after a
+  16 WPM turn ending in `E` began with `ED1P`.
+
+Other checks on this branch:
 
 - Ideal-envelope sweep, `TO1P DE ED1P ED1P K` answering `CQ CQ CQ DE ED1P
   ED1P K` (hops per dit 18 -> 28/30/32/34/38, 28 -> 18, 22 -> 34,
@@ -115,21 +135,11 @@ Why these values:
   `legacy_one_char_words_after_a_false_rebuild_do_not_confirm_it`),
   `speed_step` (MAN-544), `golden_vw` and `docs_consistency`.
 
-The plan's prototype (same design, measured with the research's two-turn
-generator) reported the ticket's literal scene 4/6 -> 6/6 exact over
-seeds 1-6 and a 30-scene speed-ratio sweep 13/30 -> 30/30; that generator is
-not in the repository and was not rerun here.
-
 ## Known limits (accepted, not fixed here)
 
-- **Latency while buffering.** The resumed signal's characters wait until
-  the fresh pair confirms, 16 marks arrive or the track ends. A short turn
-  (`R`, `TU`, `K`) followed by more silence under the 5 s hang waits for the
-  next mark or the track's close. Nothing is lost; it is late.
-- **A second pause inside the buffer opens no recheck of its own.** If a
-  short answer of under 5 marks is followed by another pause and the first
-  sender, the fresh estimate can mix both senders' marks. The cap and the
-  confirmed-only adopt bound it; a per-pause resolution is a follow-up.
+- **Latency while buffering.** A short turn can wait for its closing
+  pause or the track's close before its characters are emitted. If it
+  supplies too few marks to confirm a fresh pair, it uses learned timing.
 - **Outlier marks in the fresh init.** A noise blip that passes debounce
   can land in the fresh tracker's 5-mark init, as it can in a new track's
   warm-up, and push the fresh dit outside the band. The cost is the

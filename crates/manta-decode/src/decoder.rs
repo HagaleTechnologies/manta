@@ -233,9 +233,8 @@ const TURN_BOUNDARY_MS: f32 = 1200.0;
 /// resolves on whatever the fresh tracker has (a dah-heavy opening such as
 /// `TO1P` confirms its pair at mark 6; 16 bounds the buffer).
 const TURN_RECHECK_MAX_MARKS: usize = 16;
-/// MAN-612: the fresh/learned dit ratio band inside which the resumed
-/// signal corroborates the learned timing (the same sender) and the learned
-/// timing is kept. Outside it the fresh estimate is adopted.
+/// MAN-612: the inclusive fresh/learned dit ratio band that keeps learned
+/// timing. A confirmed fresh estimate outside the band replaces it.
 const TURN_CORROBORATE_RATIO: (f32, f32) = (0.8, 1.25);
 
 /// Per-track decode glue: demod -> timing -> beam -> events. SPEC §3–§5.
@@ -353,11 +352,6 @@ pub struct TrackDecoder {
     /// `Some` is the buffering mode: runs go to `pending` until
     /// `resolve_turn_recheck` keeps or replaces the learned timing.
     turn_recheck: Option<SpeedTracker>,
-    /// MAN-612: the closed length, in ms, of a flushed word gap the live
-    /// `process_run` just finished; `on_run` arms the recheck from it once
-    /// the whole gap arm has run (the one-character-word bookkeeping must
-    /// still see the learned tracker).
-    turn_boundary_at: Option<f32>,
     /// MAN-201: the newest character decoded, held or released. See
     /// `DecoderEvent::TrackMeta::last_char_ts`.
     last_char_ts: u64,
@@ -421,7 +415,6 @@ impl TrackDecoder {
             post_gap_mark_seen: false,
             last_char_ts: 0,
             turn_recheck: None,
-            turn_boundary_at: None,
         }
     }
 
@@ -604,7 +597,6 @@ impl TrackDecoder {
         // MAN-612: a turn recheck does not span the loss; its buffered runs
         // came before it and decode as the live path would have.
         self.resolve_turn_recheck(false, events);
-        self.turn_boundary_at = None;
         if self.tracker.ready() && !self.cur_marks.is_empty() {
             if let Some((hops, ts)) = open_space {
                 if self.reaches_char_gap(hops) {
@@ -1263,6 +1255,20 @@ impl TrackDecoder {
         }
         if run.mark {
             self.mark_seen = true;
+            if self.flushed_gap_ms.is_some() {
+                // A sub-debounce remainder can be folded into this mark.
+                // Close a qualifying pause before feeding the mark.
+                self.try_close_turn_pause(
+                    Run {
+                        mark: false,
+                        hops: 0,
+                        ..run
+                    },
+                    events,
+                );
+            }
+        } else if self.try_close_turn_pause(run, events) {
+            return;
         }
         if self.turn_recheck.is_some() {
             self.buffer_turn_run(run, events);
@@ -1311,9 +1317,6 @@ impl TrackDecoder {
             return;
         }
         self.process_run(run, true, events);
-        if let Some(closed_ms) = self.turn_boundary_at.take() {
-            self.maybe_arm_turn_recheck(closed_ms);
-        }
     }
 
     fn process_run(&mut self, run: Run, live: bool, events: &mut Vec<DecoderEvent>) {
@@ -1367,21 +1370,12 @@ impl TrackDecoder {
                 // This gap was already handled by the 7-dit flush. Its
                 // closed length is the sender's word gap (MAN-315 D2), and
                 // the bank scores it at that length (MAN-544).
-                let mut closed_ms = None;
                 if let Some(flushed_ms) = self.flushed_gap_ms.take() {
                     self.observe_gap(GapClass::InterWord, flushed_ms + dur_ms);
                     self.bank.on_gap(&self.tracker, flushed_ms + dur_ms);
-                    closed_ms = Some(flushed_ms + dur_ms);
                 }
                 if let Some(flushed_ms) = self.single_flush_ms.take() {
                     self.observe_single_flush(flushed_ms + dur_ms);
-                }
-                // MAN-612: staged, not armed: the caller arms a turn
-                // recheck only from a live gap, after this whole arm ran
-                // (`observe_single_flush` above measures in the learned
-                // tracker's unit; a fresh tracker's is 0 before readiness).
-                if live {
-                    self.turn_boundary_at = closed_ms;
                 }
                 return;
             }
@@ -1410,27 +1404,39 @@ impl TrackDecoder {
         }
     }
 
-    /// MAN-612: arm a turn-boundary recheck when the live word gap that just
-    /// closed, `closed_ms` long, may be a turn boundary: at least
-    /// `TURN_BOUNDARY_MS` and a pause by the sender's own timing
-    /// (`SenderTiming::is_pause`). The learned tracker is held for restore,
-    /// a fresh one re-estimates the speed of whatever resumes, and the
-    /// resumed runs buffer in `pending` (`buffer_turn_run`) as warm-up does.
-    /// The 7-dit flush emptied `cur_marks` and set `word_flushed`, so
-    /// `check_flush` stays inert while the runs buffer.
-    fn maybe_arm_turn_recheck(&mut self, closed_ms: f32) {
-        if self.turn_recheck.is_some()
-            || !self.learn_gaps
-            || !self.tracker.ready()
-            || !self.cur_marks.is_empty()
-            || closed_ms < TURN_BOUNDARY_MS
-            || !self.sender.is_pause(closed_ms / self.gap_unit_ms())
-        {
-            return;
+    /// MAN-612: handle a live space that closes a qualifying turn pause.
+    /// The sender's gap model is still in the learned tracker's units
+    /// while a recheck buffers marks.
+    fn try_close_turn_pause(&mut self, space: Run, events: &mut Vec<DecoderEvent>) -> bool {
+        let closed_ms = self.flushed_gap_ms.unwrap_or(0.0) + space.hops as f32 * HOP_MS as f32;
+        if !self.learn_gaps || closed_ms < TURN_BOUNDARY_MS {
+            return false;
         }
-        let learned = std::mem::replace(&mut self.tracker, SpeedTracker::new());
-        self.turn_recheck = Some(learned);
-        self.pending.clear();
+        let learned = self.turn_recheck.as_ref().unwrap_or(&self.tracker);
+        if !learned.ready() || !self.sender.is_pause(closed_ms / learned.dit_estimate_ms()) {
+            return false;
+        }
+
+        // A pause closes a buffered turn before the next turn contributes
+        // marks to its estimate. Replay that final space with the turn it
+        // closes, including any flush bookkeeping its length calls for.
+        if self.turn_recheck.is_some() {
+            self.pending.push(space);
+            self.resolve_turn_recheck(false, events);
+        } else {
+            // A single final mark can still be held at the open-space
+            // flush. Its gap is handled by the ordinary classification
+            // path once the demod releases the mark and closes the gap.
+            self.process_run(space, true, events);
+        }
+
+        // Finish the gap's bookkeeping before installing a fresh tracker.
+        if self.cur_marks.is_empty() {
+            let learned = std::mem::replace(&mut self.tracker, SpeedTracker::new());
+            self.turn_recheck = Some(learned);
+            self.pending.clear();
+        }
+        true
     }
 
     /// MAN-612: buffer one run of a resumed signal while a turn recheck is
@@ -1452,10 +1458,9 @@ impl TrackDecoder {
     /// MAN-612: end a turn recheck. The fresh estimate is adopted only when
     /// its pair is ready and confirmed (a lone dit-assumed guess never
     /// replaces a learned scale) and its dit is outside
-    /// `TURN_CORROBORATE_RATIO` of the learned one: another station is
-    /// answering, so everything learned in the old sender's units goes
-    /// (`on_speed_switch`). Otherwise the learned tracker is restored: the
-    /// same sender's turn keeps its timing. The buffered runs then replay
+    /// `TURN_CORROBORATE_RATIO` of the learned one. Adoption clears the
+    /// timing learned in the old units (`on_speed_switch`). Otherwise the
+    /// learned tracker is restored. The buffered runs then replay
     /// in order -- through the live path on restore, since the restored
     /// tracker has not seen their marks, and as warm-up replays them on
     /// adopt. `at_finish`: the last buffered space is the one the stream
@@ -1495,9 +1500,6 @@ impl TrackDecoder {
         for (i, r) in drained.into_iter().enumerate() {
             self.learn_gaps = !(at_finish && i == last && !r.mark);
             self.replay_turn_run(r, !adopt, events);
-            // A pause inside the buffer opens no second recheck: the window
-            // it would open is the one being resolved.
-            self.turn_boundary_at = None;
         }
         self.learn_gaps = true;
         if adopt {
@@ -4493,6 +4495,33 @@ mod tests {
         assert_eq!(
             decode_with(Engine::Legacy, &env),
             "CQ CQ CQ DE ED1P ED1P K ED1P DE TO1P TO1P K"
+        );
+    }
+
+    #[test]
+    fn turn_answerer_at_a_faster_speed_after_a_single_mark_ending() {
+        let (env, _) = two_turns(
+            "CQ CQ CQ DE ED1P ED1P E",
+            28,
+            2000.0,
+            "ED1P DE TO1P TO1P K",
+            18,
+        );
+        assert_eq!(
+            decode_with(Engine::Legacy, &env),
+            "CQ CQ CQ DE ED1P ED1P E ED1P DE TO1P TO1P K"
+        );
+    }
+
+    #[test]
+    fn short_same_sender_turn_keeps_its_timing_before_a_slower_answer() {
+        let (mut env, _) = two_turns("CQ CQ CQ DE ED1P ED1P K", 18, 3000.0, "TO", 18);
+        // The short return already ends with 8 dits of silence.
+        env.extend(std::iter::repeat_n(0.0, 750 - 8 * 18));
+        env.extend(rect_envelope("TO1P DE ED1P ED1P K", 28));
+        assert_eq!(
+            decode_with(Engine::Legacy, &env),
+            "CQ CQ CQ DE ED1P ED1P K TO TO1P DE ED1P ED1P K"
         );
     }
 
