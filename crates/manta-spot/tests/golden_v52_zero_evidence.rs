@@ -9,7 +9,7 @@
 
 use manta_decode::events::DecoderEvent;
 use manta_decode::tree::Glyph;
-use manta_spot::{Decision, EmissionState, Reason, Spot, SpotType, Validator, Verdict};
+use manta_spot::{Decision, EmissionState, Reason, Spot, SpotPolicy, SpotType, Validator, Verdict};
 
 const FS: f64 = 96_000.0;
 const CTY_FIXTURE: &str = "\
@@ -195,6 +195,9 @@ fn v52_single_repetition_allowlisted_spot_is_tentative() {
         .collect();
     assert_eq!(spots.len(), 1, "allowlisted spots on one decode: {spots:?}");
     assert_eq!(spots[0].emission_state, EmissionState::Tentative);
+    // MAN-610 AC3: the exemption meets the canonical bar, so the single-copy
+    // spot is canonical even though it is tentative.
+    assert_eq!(spots[0].policy_level, SpotPolicy::Canonical);
 }
 
 #[test]
@@ -207,6 +210,7 @@ fn v52_emission_state_serializes_camel_case_and_documented_labels() {
         spot_type: SpotType::Cq,
         confidence: 0.71,
         emission_state: EmissionState::Confirmed,
+        policy_level: SpotPolicy::Canonical,
         track_id: 7,
         sample_ts: 4_123_456,
         rst: None,
@@ -219,12 +223,19 @@ fn v52_emission_state_serializes_camel_case_and_documented_labels() {
         json.contains(r#""emissionState":"confirmed""#),
         "field serializes as emissionState with the documented label: {json}"
     );
+    // MAN-610: `policyLevel` follows `emissionState` with its lowercase label.
+    assert!(
+        json.contains(r#""emissionState":"confirmed","policyLevel":"canonical""#),
+        "{json}"
+    );
     let tentative = Spot {
         emission_state: EmissionState::Tentative,
+        policy_level: SpotPolicy::Permissive,
         ..base
     };
     let json = serde_json::to_string(&tentative).unwrap();
     assert!(json.contains(r#""emissionState":"tentative""#), "{json}");
+    assert!(json.contains(r#""policyLevel":"permissive""#), "{json}");
 }
 
 #[test]
