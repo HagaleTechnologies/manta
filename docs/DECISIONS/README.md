@@ -21,11 +21,8 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
-<<<<<<< HEAD
 | 2026-12-18 | MAN-619 | [MAN-619: the noise-run flood is adjacent-keying leakage; the slicer lands opt-in, the blanker adds nothing, and neither is promoted](2026-12-18-man619-noise-run-attribution.md) |
-=======
 | 2026-12-17 | MAN-614 | [MAN-614: copies of a call split from one fused word count as separate repetitions](2026-12-17-man614-split-pieces-count-separately.md) |
->>>>>>> c0d3d41a3153648dc4de6af8fec659a547267c46
 | 2026-12-16 | MAN-616 | [MAN-616: activity words (CWT, POTA, SKCC, ...) are CQ fillers, so their CQers are spotted](2026-12-16-man616-activity-fillers.md) |
 | 2026-12-16 | MAN-612 | [MAN-612: a station answering on the same frequency is decoded with its own timing](2026-12-16-man612-turn-boundary-timing-recheck.md) |
 | 2026-12-16 | MAN-610 | [MAN-610: every spot carries a policy level; per-output policies land in MAN-624](2026-12-16-man610-per-output-spot-policies.md) |
