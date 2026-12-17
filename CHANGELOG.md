@@ -92,6 +92,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-608: legacy and EdgeLegacy tracks classify each completed gap from
+  their own sender's learned char-gap and word-gap spacing once they hold 20
+  char gaps and 5 word gaps, instead of one fixed boundary. A gap decided
+  this way carries its word-gap posterior in `WordBoundary.confidence`
+  (`0.5` to `1.0`); forced flushes and warm-up decisions keep `1.0`.
+  Ambiguous gaps no longer train the sender's spacing, so `timing.charGap.n`
+  and `timing.wordGap.n` can be lower. Standard 3/7 spacing decodes as
+  before. Not yet graded on B2 or the 2026-12-16 40 m recording. See
+  [docs/DECISIONS/2026-12-17-man608-sender-word-gap-posterior.md](docs/DECISIONS/2026-12-17-man608-sender-word-gap-posterior.md).
 - MAN-621: with `[spot] station_memory_unlisted_copies` set, an unlisted call
   now needs that many distinct tracks, the current one included. Each counted
   track supplies one non-overlapping transmission, so repeats on one track

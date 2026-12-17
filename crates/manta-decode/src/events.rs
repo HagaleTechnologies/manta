@@ -37,7 +37,11 @@ pub enum DecoderEvent {
     WordBoundary {
         track_id: u32,
         sample_ts: u64,
-        /// v2 §4.9: posterior that this gap is a word gap. 1.0 for legacy.
+        /// v2 §4.9: posterior that this gap is a word gap. For the legacy
+        /// engines, the sender's own gap posterior when its learned gap
+        /// clusters decided the gap (SPEC §4.2, MAN-608), at least 0.5;
+        /// 1.0 for a forced flush, a warm-up decision and the final
+        /// truncated space. Absent in old logs, read as 1.0.
         #[serde(default = "one")]
         confidence: f32,
     },

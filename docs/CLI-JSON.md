@@ -102,7 +102,7 @@ emitted. Every event has `event` and `trackId`.
 | `event` | string | never | `"WordBoundary"`. |
 | `trackId` | integer | never | The track. |
 | `sampleTs` | integer | never | Input sample counter at the gap. |
-| `confidence` | number | never | Probability that this gap is a word gap. Always `1.0` with the `legacy` engine. |
+| `confidence` | number | never | Probability that this gap is a word gap. With the `legacy` engine, a gap decided from the track's own learned char-gap and word-gap spacing (SPEC §4.2 sender gap posterior, MAN-608) carries that posterior, at least `0.5`; a forced flush, a gap decided during warm-up and the final truncated space carry `1.0`. |
 
 ### `SpeedUpdate`
 
@@ -216,7 +216,7 @@ Each class in `timing` that has at least one observation.
 |---|---|---|---|
 | `meanDits` | number | never | Mean duration, in dits of `ditMs`. |
 | `varDits2` | number | never | Variance, in dits squared. |
-| `n` | integer | never | Number of observations. |
+| `n` | integer | never | Number of observations. Once the track's own gap spacing classifies gaps (MAN-608), `charGap` and `wordGap` count only the gaps confident enough to train it, so an ambiguous gap is decoded but not counted. |
 
 ## `rtty` entries
 

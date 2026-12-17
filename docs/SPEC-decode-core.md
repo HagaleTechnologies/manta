@@ -1436,10 +1436,16 @@ the first sample sets `mean = x`, `var = 0`.
 |---|---|
 | dot / dash | the marks of a character decoded as a plain `Char` whose pattern has as many elements as there were marks, labelled by that pattern; garbles, prosigns and length mismatches feed nothing |
 | element gap | gaps classified inter-element (§4.2), live and replayed |
-| char gap | closed gaps classified inter-character |
-| word gap | closed gaps classified inter-word, and flushed gaps at their closed length (flush length + the space that follows, or the flush length alone when the next mark absorbs a remainder shorter than the demod's debounce window); a gap ≥ `max(15, 4·char-gap mean)` dits is a pause and is not learned |
+| char gap | closed gaps classified inter-character; once §4.2's sender gap posterior decides, only those with word-gap posterior ≤ 0.30 (MAN-608) |
+| word gap | closed gaps classified inter-word, and flushed gaps at their closed length (flush length + the space that follows, or the flush length alone when the next mark absorbs a remainder shorter than the demod's debounce window); a gap ≥ `max(15, 4·char-gap mean)` dits is a pause and is not learned; once the sender gap posterior is available, only gaps with posterior ≥ 0.70 (MAN-608) |
 
-Uses: §4.1's ratio re-anchor target and §4.2's sender word boundary.
+Gaps the hard boundaries of §4.2 decide (warm-up, and the cases listed
+there) train their label as before. The posterior gate keeps an ambiguous
+decision from reinforcing its own label. The trailing space at `finish()`
+trains nothing.
+
+Uses: §4.1's ratio re-anchor target, §4.2's sender word boundary and §4.2's
+sender gap posterior.
 MAN-111 (scored boundaries) reads the means and variances; this section
 uses only the means. The MAN-544 speed hypothesis bank (§4.1) reads neither
 and resets this model when it switches the primary. A §4.1 drift re-init
@@ -1500,6 +1506,36 @@ boundary, then `5.0`. The inter-element/inter-character threshold stays
 `2.0` (scoring it from the learned variances is MAN-111's). Measured
 (envelope level, 25 WPM, 5 ms rise): letter gaps of 4.5 dits and word gaps
 of 9 decoded `C Q T E S T W 1 A W` before; `CQ TEST W1AW` after.
+
+**Sender gap posterior** — **[DEVIATION]** (MAN-608,
+`docs/DECISIONS/2026-12-17-man608-sender-word-gap-posterior.md`). Once the
+track's §4.1b model holds at least 20 char gaps and 5 word gaps, a closed gap
+with `u ≥ 2.0` is classified from the sender's own two gap classes instead of
+any of the thresholds above, the active Farnsworth pair included. Each class
+is a normal likelihood in log dits with `m = ln(mean)` and
+`v = max(0.10², ln(1 + var/mean²))`. With `x = ln(u)` clamped to
+`[m_char, m_word]`:
+
+```text
+z       = 0.5 · (ln(v_char / v_word) + (x − m_char)² / v_char − (x − m_word)² / v_word) + ln(0.40 / 0.60)
+P(word) = 1 / (1 + e^(−z))
+```
+
+The gap is inter-word when `P(word) ≥ 0.5`, and the `WordBoundary` event
+carries `P(word)` as its `confidence` (§5). The prior is fixed at 0.40 so the
+class counts, which follow the classifier's own labels, cannot reinforce a
+mistaken label. The clamp keeps the score monotone in both tails. The
+thresholds above still decide, and the event carries `1.0`, for an element
+gap, during warm-up, when the means are not positive and ordered or a
+variance is invalid, when the char centre scores above 0.30 or the word
+centre below 0.70 (§4.1b's training gates, so neither class can lock), while a flush-built pair awaits confirmation or is disproved
+by this gap, for the trailing space at `finish()`, and for every gap the
+safety-net flush below resolves. A §4.1b reset (drift re-init, bank switch)
+empties both classes, so the warm-up restarts. Measured on synthetic gap
+streams drawn from the 2026-12-16 40 m senders' moments (seed `0x5EED1234`),
+the NZ0T-like sender's false splits fall from 10.0% to 3.0% of char gaps and
+its merges rise from 3.8% to 5.7% of word gaps; WB5NHH-like merges stay at
+22.6%; standard 3/7 spacing has no errors either way (decision record).
 
 A trailing space reaching `7·μ_dit` without a new mark forces character +
 word flush immediately (don't wait for the next mark to close a word —
