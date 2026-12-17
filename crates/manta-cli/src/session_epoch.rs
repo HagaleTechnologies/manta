@@ -163,6 +163,14 @@ pub(crate) fn resolve_ftx_epoch(
 /// A network client's `timestamp` must always be truthful.
 pub(crate) fn session_nonce_for_replay_path(path: &std::path::Path) -> Result<u128> {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    // MAN-632: hashing reads the file to its end, which a pipe never has;
+    // callers treat a live stream as a live session instead.
+    if is_live_stream_path(path) {
+        bail!(
+            "{} is a pipe or device, not a recording; it has no replay identity",
+            path.display()
+        );
+    }
     let mut hash = fnv1a_file(OFFSET_BASIS, path)?;
     // MAN-309: a manta IQ recording's metadata (start, gaps, guards) is part
     // of the recording, so it continues the same hash. Its name is not.
@@ -170,6 +178,27 @@ pub(crate) fn session_nonce_for_replay_path(path: &std::path::Path) -> Result<u1
         hash = fnv1a_recording_metadata(hash, path)?;
     }
     Ok(hash as u128)
+}
+
+/// MAN-632: whether `path` is a live stream (a named pipe, character device
+/// or socket) rather than a regular recording file. Another program writes
+/// such a stream as it receives it, so a run reading it is a live session:
+/// its spots take the current time, and it has no content to hash for a
+/// replay identity.
+pub(crate) fn is_live_stream_path(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        std::fs::metadata(path).is_ok_and(|m| {
+            let t = m.file_type();
+            t.is_fifo() || t.is_char_device() || t.is_socket()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// MAN-309: continues `hash` over the replay-relevant content of `payload`'s

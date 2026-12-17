@@ -45,7 +45,7 @@ use crate::resolve::wrap_file_replay;
 use crate::resolve::CliOverrides;
 use crate::session_epoch::resolve_epoch;
 use crate::session_epoch::resolve_ftx_epoch;
-use crate::session_epoch::session_nonce_for_replay_path;
+use crate::session_epoch::{is_live_stream_path, session_nonce_for_replay_path};
 use crate::shutdown_runtime_after_drain;
 use crate::signal_spot_server_shutdown;
 use crate::source_health_sink;
@@ -610,9 +610,10 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     // and every reopen below: binding the CLI's raw value here dropped a
     // config/env capture rate on a MAN-73 reconnect.
     let capture_rate_hz = resolved.capture_rate_hz;
-    // Needed to derive a recording-specific replay epoch/nonce.
+    // Needed to derive a recording-specific replay epoch/nonce. A named pipe
+    // another program writes as it receives (MAN-632) is a live session.
     let replay_path = match spec {
-        LiveSourceSpec::File { path, .. } => Some(path.clone()),
+        LiveSourceSpec::File { path, .. } if !is_live_stream_path(path) => Some(path.clone()),
         _ => None,
     };
     let has_rf_aware_source = spec.is_rf_aware();
@@ -1089,9 +1090,10 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         // every loop pass reopens through `spec.open`, so it gets a
         // fresh decimator and the same dial override.
         let reopen_spec = spec.clone();
-        let label = replay_path
-            .as_ref()
-            .map_or_else(String::new, |p| p.display().to_string());
+        let label = match spec {
+            LiveSourceSpec::File { path, .. } => path.display().to_string(),
+            _ => String::new(),
+        };
         wrap_file_replay(
             first,
             resolved.replay,
