@@ -81,6 +81,17 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-614: when `[spot] resegment` splits one fused word, each piece now
+  gets its own sample span, ending one sample before the next piece starts,
+  and the rival ledger records each piece at its own end. A call doubled
+  inside one fused word (`IO0AIO0ATEST`) therefore counts as two copies
+  under `[spot] repetition_count = "every_copy"` and spots on its second
+  copy. Strict counting still folds both copies into one repetition,
+  replays still count once, and output with `resegment` off does not
+  change. With `[spot] repetition_fusion` on, the fusion lattice keeps the
+  second copy as one more vote instead of a duplicate. B2 is not yet
+  measured. See
+  [docs/DECISIONS/2026-12-17-man614-split-pieces-count-separately.md](docs/DECISIONS/2026-12-17-man614-split-pieces-count-separately.md).
 - MAN-612: after a qualifying pause on the same frequency, the decoder
   rechecks timing from the next turn's marks. It replaces the learned timing
   when the new dit estimate is confirmed and its ratio to the learned dit
