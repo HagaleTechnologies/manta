@@ -62,7 +62,8 @@ pub struct SoapySdrIqSource {
 const TIMEOUT_US: i64 = 100_000;
 
 /// Bound on consecutive read-timeout retries before giving up and
-/// propagating an error. TIMEOUT_US * MAX_TIMEOUT_RETRIES = ~2s of
+/// propagating an error, expressed as time since MAN-623 (see
+/// `HARD_STALL_AFTER`): TIMEOUT_US * MAX_TIMEOUT_RETRIES = ~2s of
 /// sustained silence tolerated before `read()` gives up -- long enough to
 /// absorb a normal brief signal gap or USB scheduling jitter (the reason
 /// SoapySDR's per-call timeout exists at all), short enough that a genuinely
@@ -94,7 +95,17 @@ const MAX_OVERFLOW_RETRIES: u32 = 100;
 /// 5 s bound on SoapySDR too.
 const SOFT_STALL_AFTER: Duration = Duration::from_secs(1);
 
-/// The hard bound the soft report must precede, as elapsed time.
+/// MAN-623: the shortest a no-sample attempt may take. A driver that returns
+/// at once instead of waiting out its timeout is paced to this, so the wait
+/// for the next packet does not spin a CPU core; short enough that the
+/// driver's own buffering absorbs it at any supported rate.
+const MIN_NO_SAMPLE_ATTEMPT: Duration = Duration::from_millis(2);
+
+/// The hard bound the soft report must precede, as elapsed time. MAN-623:
+/// this, not an attempt count, is the silence budget -- a driver may return
+/// a timeout at once instead of after `TIMEOUT_US` (SoapySDRPlay3 on SoapySDR
+/// 0.9 does so thousands of times a second between packets), so counting
+/// attempts would end a delivering stream within milliseconds.
 const HARD_STALL_AFTER: Duration =
     Duration::from_millis((MAX_TIMEOUT_RETRIES as u64 * TIMEOUT_US as u64) / 1_000);
 
@@ -155,14 +166,24 @@ impl RetryState {
     /// reconnect layer reports it as `no usable samples`; the text is
     /// unchanged. The overflow bound below is not: there the host is too
     /// slow, not the stream useless.
-    fn spend_silence_budget(&mut self) -> anyhow::Result<()> {
+    ///
+    /// MAN-623: the budget is the time since the last delivered samples, not
+    /// the number of attempts, so a driver that returns early cannot spend
+    /// it faster than real silence does. `attempt_started` paces an early
+    /// return to `MIN_NO_SAMPLE_ATTEMPT`.
+    fn spend_silence_budget(&mut self, attempt_started: Instant) -> anyhow::Result<()> {
         self.timeout_retries += 1;
-        if self.timeout_retries >= MAX_TIMEOUT_RETRIES {
+        let took = attempt_started.elapsed();
+        if took < MIN_NO_SAMPLE_ATTEMPT {
+            std::thread::sleep(MIN_NO_SAMPLE_ATTEMPT - took);
+        }
+        let silent = self.last_delivery.elapsed();
+        if silent >= HARD_STALL_AFTER {
             return Err(NoUsableSamples::new(format!(
-                "SoapySDR read timed out after {} consecutive no-sample attempts (~{}s of \
-                 silence)",
-                MAX_TIMEOUT_RETRIES,
-                (MAX_TIMEOUT_RETRIES as i64 * TIMEOUT_US) / 1_000_000
+                "SoapySDR read timed out after {:.1}s of silence ({} consecutive no-sample \
+                 attempts)",
+                silent.as_secs_f64(),
+                self.timeout_retries
             ))
             .into());
         }
@@ -180,6 +201,7 @@ impl RetryState {
         unknown_gap: &mut UnknownGapLatch,
     ) -> Result<usize> {
         loop {
+            let attempt_started = Instant::now();
             match read_once(self.next_timeout_us()) {
                 ReadAttempt::Samples(n) if n > 0 => {
                     self.timeout_retries = 0;
@@ -194,8 +216,8 @@ impl RetryState {
                 // no-sample attempt, so it spends the silence budget a
                 // `Timeout` does -- repeated zeros cannot keep this loop
                 // alive forever (MAN-489 review).
-                ReadAttempt::Samples(_) => self.spend_silence_budget()?,
-                ReadAttempt::Timeout => self.spend_silence_budget()?,
+                ReadAttempt::Samples(_) => self.spend_silence_budget(attempt_started)?,
+                ReadAttempt::Timeout => self.spend_silence_budget(attempt_started)?,
                 ReadAttempt::Overflow => {
                     // Before the retry-bound check so the bound's own
                     // `bail!` overflow is counted too (MAN-233). The
@@ -583,7 +605,14 @@ mod tests {
             .unwrap_err();
         assert!(crate::is_no_usable_samples(&err), "{err:#}");
         assert!(err.to_string().contains("timed out after"), "{err}");
-        assert_eq!(attempts, MAX_TIMEOUT_RETRIES);
+        // MAN-623: bounded by silence time, not attempt count; instant
+        // zeros are paced, so the bound is reached in a bounded number.
+        assert!(attempts > 1, "{attempts}");
+        assert!(
+            attempts as u128
+                <= HARD_STALL_AFTER.as_millis() / MIN_NO_SAMPLE_ATTEMPT.as_millis() + 1,
+            "{attempts}"
+        );
     }
 
     /// MAN-533 D4: the overflow bound means the host cannot keep up, not
@@ -834,5 +863,69 @@ mod tests {
         let reported = started.elapsed();
         assert!(reported < Duration::from_secs(5), "{reported:?}");
         assert!(state.stall.take());
+    }
+
+    /// MAN-623: SoapySDRPlay3 (SoapySDR 0.9) returns a read timeout at once,
+    /// not after the requested 100 ms, thousands of times between packets a
+    /// few milliseconds apart. Those early returns must not spend the
+    /// two-second silence budget as if each had waited 100 ms.
+    #[test]
+    fn instant_timeouts_between_packets_do_not_end_the_stream() {
+        let mut state = RetryState::new();
+        let (health, notice, mut last_warn, mut unknown) = retry_parts();
+        let mut attempts = 0u32;
+        let n = state
+            .run(
+                &mut |_| {
+                    attempts += 1;
+                    if attempts <= 5 * MAX_TIMEOUT_RETRIES {
+                        ReadAttempt::Timeout
+                    } else {
+                        ReadAttempt::Samples(640)
+                    }
+                },
+                &health,
+                &notice,
+                &mut last_warn,
+                &mut unknown,
+            )
+            .expect("early-returning timeouts inside the silence bound must not end the stream");
+        assert_eq!(n, 640);
+    }
+
+    /// MAN-623: a driver whose timeouts return at once still ends the stream
+    /// after about two seconds of real silence, and is paced so the loop
+    /// does not spin a CPU core while it waits.
+    #[test]
+    fn instant_timeouts_still_end_the_stream_after_two_seconds_of_silence() {
+        let mut state = RetryState::new();
+        let (health, notice, mut last_warn, mut unknown) = retry_parts();
+        let mut attempts = 0u32;
+        let started = Instant::now();
+        let err = state
+            .run(
+                &mut |_| {
+                    attempts += 1;
+                    ReadAttempt::Timeout
+                },
+                &health,
+                &notice,
+                &mut last_warn,
+                &mut unknown,
+            )
+            .unwrap_err();
+        let waited = started.elapsed();
+        assert!(crate::is_no_usable_samples(&err), "{err:#}");
+        assert!(err.to_string().contains("timed out after"), "{err}");
+        assert!(waited >= HARD_STALL_AFTER, "ended after {waited:?}");
+        assert!(
+            waited < HARD_STALL_AFTER + Duration::from_millis(500),
+            "ended after {waited:?}"
+        );
+        let per_second = attempts as f64 / waited.as_secs_f64();
+        assert!(
+            per_second <= 1_000.0,
+            "{attempts} attempts in {waited:?}: the wait spins"
+        );
     }
 }
