@@ -2359,6 +2359,10 @@ mod tests {
         ("spot", "scp_sha256"),
         ("spot", "pattern_path"),
         ("spot", "pattern_url"),
+        // MAN-619: the scaffold's 10000.0 is the measured example; the
+        // built-in default is unset (None, the symmetric rail), so no
+        // scaffold value can equal it.
+        ("decode", "tau_hi_decay_ms"),
     ];
 
     /// `Option` keys whose absence means a built-in value: setting them to
