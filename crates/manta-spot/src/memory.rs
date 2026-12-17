@@ -19,7 +19,7 @@
 //! Both are keyed and swept by `sample_ts` only, and iterate `BTreeMap`s
 //! and `Vec`s in insertion order (SPEC-decode-core.md §6 rules 2 and 3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::variant::levenshtein;
 
@@ -82,12 +82,11 @@ impl StationMemory {
         }
     }
 
-    /// Independent earlier transmissions of `call` that confirm an
-    /// occurrence on `track_id` spanning `span`: self-IDs on other tracks
-    /// within [`MEMORY_MAX_HZ`] of `freq_hz` that end before `span` starts
-    /// (so a second track on the same transmission never counts) and no
-    /// more than the window before `span` ends. Overlapping earlier
-    /// occurrences (one transmission on two tracks) count once.
+    /// Independent earlier transmissions of `call` on distinct other tracks
+    /// within [`MEMORY_MAX_HZ`] of `freq_hz` and the memory window. The count
+    /// is the smaller of distinct tracks and mutually disjoint spans: a
+    /// second transmission on one track adds nothing, and one transmission
+    /// copied on two tracks counts once (MAN-621).
     pub fn prior_occurrences(
         &self,
         call: &str,
@@ -99,7 +98,7 @@ impl StationMemory {
             return 0;
         };
         let (start, end) = span;
-        let prior: Vec<(u64, u64)> = list
+        let prior: Vec<&SelfId> = list
             .iter()
             .filter(|e| {
                 e.track_id != track_id
@@ -107,9 +106,9 @@ impl StationMemory {
                     && e.span.1 < start
                     && end - e.span.1 <= self.window_samples
             })
-            .map(|e| e.span)
             .collect();
-        disjoint_count(prior)
+        let tracks: BTreeSet<u32> = prior.iter().map(|e| e.track_id).collect();
+        disjoint_count(prior.iter().map(|e| e.span).collect()).min(tracks.len())
     }
 
     /// Forget self-IDs that ended more than the window before `now_ts`.
@@ -332,6 +331,23 @@ mod tests {
         m.record("KJ9X", 14_054_510.0, 3, (10_500, 12_100));
         m.record("KJ9X", 14_054_500.0, 4, (50_000, 52_000));
         assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 5, at(100)), 2);
+    }
+
+    #[test]
+    fn the_same_other_track_heard_twice_counts_once() {
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        m.record("KJ9X", 14_054_500.0, 1, at(240));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_540.0, 2, at(300)), 1);
+    }
+
+    #[test]
+    fn an_overlapping_pair_then_a_repeat_on_one_track_counts_two() {
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, (10_000, 12_000));
+        m.record("KJ9X", 14_054_500.0, 2, (10_500, 12_100));
+        m.record("KJ9X", 14_054_500.0, 1, (50_000, 52_000));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 3, at(100)), 2);
     }
 
     #[test]
