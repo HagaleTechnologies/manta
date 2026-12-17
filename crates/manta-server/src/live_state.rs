@@ -549,6 +549,7 @@ mod tests {
             spot_type: SpotType::De,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 9,
             sample_ts: 0,
             rst: None,
@@ -649,6 +650,7 @@ mod tests {
                 "withheld",
                 "lookupNotFound",
             ),
+            (Verdict::Withheld, Reason::Bust, "withheld", "bust"),
         ];
         for (verdict, reason, decision_s, reason_s) in cases {
             let line = serde_json::to_string(&CandidateDecisionRecord::new(

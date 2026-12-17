@@ -1476,6 +1476,10 @@ fn spec_documents_every_input_and_spot_key() {
                 "repetition_fusion",
                 "resegment",
                 "repetition_count",
+                "station_memory_s",
+                "station_memory_unlisted_copies",
+                "bust_suppression",
+                "signoff_self_id_copies",
             ],
         ),
     ];
@@ -3764,6 +3768,7 @@ fn cli_json_doc_lists_every_field_both_ways() {
             spot_type: SpotType::Cq,
             confidence: 0.55,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 2_006_272,
             rst: Some("599".into()),

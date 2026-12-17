@@ -15,6 +15,7 @@
 
 use std::ops::Range;
 
+use crate::context::FUSED_FILLER;
 use crate::exchange::{self, TokClass};
 
 /// The most fragments `join_len` will glue into one call.
@@ -97,7 +98,9 @@ pub fn join_len(
 }
 
 /// Split a word the decoder fused across a word gap into its pieces, as
-/// byte ranges of `word`: leading `CQ`s and an optional `DE`, then the rest.
+/// byte ranges of `word`: leading `CQ`s, an optional activity or contest
+/// filler of `context::FUSED_FILLER` (`CWT`, `POTA`, `TEST`, ...) followed
+/// by a letter or the end, and an optional `DE`, then the rest.
 /// `None` leaves the word as it is. The word must not be a keyword; a word
 /// that is already an accepted call splits only into one; at least one
 /// prefix must be stripped; and
@@ -126,6 +129,18 @@ pub fn split_fused(word: &str, ok_call: impl Fn(&str) -> bool) -> Option<Vec<Ran
     while strips(at, "CQ") {
         pieces.push(at..at + 2);
         at += 2;
+    }
+    // A filler of three or more letters strips only before a letter or the
+    // end: no call has four letters before its digit (`CWTN3QE`).
+    if let Some(f) = FUSED_FILLER.iter().find(|f| {
+        word[at..].starts_with(**f)
+            && word[at + f.len()..]
+                .bytes()
+                .next()
+                .is_none_or(|b| b.is_ascii_uppercase())
+    }) {
+        pieces.push(at..at + f.len());
+        at += f.len();
     }
     if strips(at, "DE") {
         pieces.push(at..at + 2);
@@ -374,6 +389,30 @@ mod tests {
         assert_eq!(split("CQDEWB5NHH"), Some(vec!["CQ", "DE", "WB5NHH"]));
         assert_eq!(split("DEN8OO"), Some(vec!["DE", "N8OO"]));
         assert_eq!(split("CQDE"), Some(vec!["CQ", "DE"]));
+    }
+
+    #[test]
+    fn fused_activity_fillers_split_off_an_accepted_call() {
+        assert_eq!(split("CWTN3QE"), Some(vec!["CWT", "N3QE"]));
+        assert_eq!(split("CQCWTK3JT"), Some(vec!["CQ", "CWT", "K3JT"]));
+        assert_eq!(
+            split("CQPOTADEW1AW"),
+            Some(vec!["CQ", "POTA", "DE", "W1AW"])
+        );
+        assert_eq!(split("POTAW1AW"), Some(vec!["POTA", "W1AW"]));
+        assert_eq!(split("TESTW1AW"), Some(vec!["TEST", "W1AW"]));
+        assert_eq!(split("CQSKCC"), Some(vec!["CQ", "SKCC"]));
+    }
+
+    #[test]
+    fn a_filler_before_a_digit_or_inside_a_word_does_not_split() {
+        // `SST` then a digit would cut the word mid-call; `POTATO` has no
+        // accepted remainder. A lone trailing letter splits off for a later
+        // join, as `DEW` does.
+        assert_eq!(split("SST1A"), None);
+        assert_eq!(split("CWT"), None);
+        assert_eq!(split("POTATO"), None);
+        assert_eq!(split("CWTS"), Some(vec!["CWT", "S"]));
     }
 
     #[test]

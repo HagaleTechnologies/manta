@@ -466,6 +466,28 @@
 # counts; more spots, slightly lower precision). Changes need a restart.
 #repetition_count = "strict"
 
+# Station memory: a CQ/DE self-ID one repetition short still spots when
+# the same call identified itself on another track within 100 Hz in the
+# last station_memory_s seconds. MASTER.SCP calls only. 0 is off (the
+# default). Changes need a restart.
+#station_memory_s = 0
+
+# With station memory on, how many distinct tracks must identify a call
+# MASTER.SCP does not list before it spots. 0 (the default) keeps station
+# memory to listed calls. Changes need a restart.
+#station_memory_unlisted_copies = 0
+
+# Withhold a spot one character from a different call spotted within 100 Hz
+# in the previous 5 minutes, as RBN marks busted calls. Off by default.
+# Changes need a restart.
+#bust_suppression = false
+
+# Spot a contest or CWT runner that only signs with "TU <call>": once the
+# call follows a sign-off in this many separate transmissions within 100 Hz
+# and 10 minutes, it spots as a CQ. 0 is off (the default). Changes need a
+# restart.
+#signoff_self_id_copies = 0
+
 # Callsign-pattern list used in place of the copy built into manta (derived
 # from MASTER.SCP). One pattern per line, a leading + marks a common one, `#`
 # starts a comment: "+K5@@@". Relative to this file's directory. Unset: the

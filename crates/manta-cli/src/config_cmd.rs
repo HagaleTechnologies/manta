@@ -662,6 +662,24 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.repetition_count == manta_spot::RepetitionCount::EveryCopy {
             line.push_str(" repetition_count=every_copy");
         }
+        if spot.station_memory_s > 0 {
+            line.push_str(&format!(" station_memory_s={}", spot.station_memory_s));
+            if spot.station_memory_unlisted_copies > 0 {
+                line.push_str(&format!(
+                    " station_memory_unlisted_copies={}",
+                    spot.station_memory_unlisted_copies
+                ));
+            }
+        }
+        if spot.bust_suppression {
+            line.push_str(" bust_suppression=on");
+        }
+        if spot.signoff_self_id_copies > 0 {
+            line.push_str(&format!(
+                " signoff_self_id_copies={}",
+                spot.signoff_self_id_copies
+            ));
+        }
     }
 
     if let Some(path) = &spot.calls_heard_path {

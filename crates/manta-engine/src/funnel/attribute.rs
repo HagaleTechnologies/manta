@@ -306,7 +306,7 @@ fn reason_effect(r: Reason) -> ReasonEffect {
         | Reason::BeaconOverflow
         | Reason::BeaconDiscarded => ReasonEffect::LacksEvidence,
         Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
-        Reason::LookupPending | Reason::LookupNotFound => ReasonEffect::Withholds,
+        Reason::LookupPending | Reason::LookupNotFound | Reason::Bust => ReasonEffect::Withholds,
         Reason::Dedupe => ReasonEffect::Duplicate,
     }
 }
@@ -589,6 +589,7 @@ pub fn attribute(op: &Opportunity, ev: &Evidence, geo: &Geometry, tol: &Toleranc
                 Some(Reason::Notch) => Some("policy:notch"),
                 Some(Reason::LookupPending) => Some("lookupPending"),
                 Some(Reason::LookupNotFound) => Some("lookupNotFound"),
+                Some(Reason::Bust) => Some("bust"),
                 Some(Reason::Dedupe) => Some("dedupeOutsideWindow"),
                 _ => None,
             })
@@ -1276,6 +1277,7 @@ mod tests {
             Reason::NoEvidence,
             Reason::LookupPending,
             Reason::LookupNotFound,
+            Reason::Bust,
         ];
         for r in all {
             let expected = match r {
@@ -1291,7 +1293,9 @@ mod tests {
                 | Reason::BeaconOverflow
                 | Reason::BeaconDiscarded => ReasonEffect::LacksEvidence,
                 Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
-                Reason::LookupPending | Reason::LookupNotFound => ReasonEffect::Withholds,
+                Reason::LookupPending | Reason::LookupNotFound | Reason::Bust => {
+                    ReasonEffect::Withholds
+                }
                 Reason::Dedupe => ReasonEffect::Duplicate,
             };
             assert_eq!(reason_effect(r), expected, "{r:?}");

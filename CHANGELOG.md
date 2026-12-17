@@ -24,6 +24,11 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
+  `canonical` or `permissive`: the admission level the spot was published
+  at. Every spot is `canonical` for now, an exempt single-copy `tentative`
+  spot included. The decoded spot set is unchanged. Per-output policies
+  follow in MAN-624.
 - MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
   `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
   `/usr/bin/manta`, the systemd service (enabled, not started) and
@@ -76,6 +81,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+<<<<<<< HEAD
 - MAN-614: when `[spot] resegment` splits one fused word, each piece now
   gets its own sample span, ending one sample before the next piece starts,
   and the rival ledger records each piece at its own end. A call doubled
@@ -87,6 +93,14 @@ the git history and `docs/DECISIONS/`.
   second copy as one more vote instead of a duplicate. B2 is not yet
   measured. See
   [docs/DECISIONS/2026-12-17-man614-split-pieces-count-separately.md](docs/DECISIONS/2026-12-17-man614-split-pieces-count-separately.md).
+=======
+- MAN-612: after a qualifying pause on the same frequency, the decoder
+  rechecks timing from the next turn's marks. It replaces the learned timing
+  when the new dit estimate is confirmed and its ratio to the learned dit
+  falls outside 0.8–1.25. A 16 WPM reply after a 25 WPM call keeps
+  `TO1P` together. See
+  [docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md](docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md).
+>>>>>>> abad33e9942a9816e9a471a27da2de1b86733db4
 - MAN-208: bounded replay revisits ambiguous observations on the single-input
   and multi-input listen paths and in offline `manta decode`. Support moves
   between callsigns (in the repetition gate and the rival ledger) without adding

@@ -15,6 +15,7 @@ use crate::gate::{
 use crate::grammar;
 use crate::lattice::{self, EvidenceLattice, LatticeCounts};
 use crate::lookup::{CallsignLookup, Existence, LookupStatus};
+use crate::memory::{BustLedger, SignOffMemory, StationMemory, SIGNOFF_WINDOW_SECONDS};
 use crate::message;
 use crate::notch::NotchList;
 use crate::observation::{
@@ -67,6 +68,28 @@ pub enum EmissionState {
     Tentative,
 }
 
+/// Admission level for a decoded call. Ordered from a first clean copy to
+/// the repetition and validation bar used by external spot networks.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SpotPolicy {
+    Permissive,
+    #[default]
+    Canonical,
+}
+
 /// The mode a spot was decoded in (MAN-322). Every spot the validator
 /// builds today is `Cw`; `Rtty` is set by the RTTY decode path the MAN-321
 /// follow-up adds. Outputs read it to pick the mode label and the speed
@@ -113,6 +136,10 @@ pub struct Spot {
     /// `confirmed` when the pattern tier's repetition requirement is met,
     /// otherwise `tentative`. CLI JSON only (MAN-106).
     pub emission_state: EmissionState,
+    /// The admission level this spot was published at (MAN-610): every spot
+    /// the validator publishes today meets the canonical bar and is stamped
+    /// [`SpotPolicy::Canonical`]. `policyLevel` in CLI JSON.
+    pub policy_level: SpotPolicy,
     pub track_id: u32,
     pub sample_ts: u64,
     /// The most recent RST signal report this spot's track decoded before
@@ -148,6 +175,7 @@ struct SpotJson {
     #[serde(rename = "decodeConfidence")]
     confidence: f32,
     emission_state: EmissionState,
+    policy_level: SpotPolicy,
     track_id: u32,
     sample_ts: u64,
     rst: Option<String>,
@@ -168,6 +196,7 @@ impl From<Spot> for SpotJson {
             spot_type,
             confidence,
             emission_state,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -183,6 +212,7 @@ impl From<Spot> for SpotJson {
             spot_type,
             confidence,
             emission_state,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -680,6 +710,9 @@ pub struct SuppressionCounts {
     /// its report proves it hears. One element per input
     /// (`with_input_count`); a same-input repeat is not counted here.
     pub cross_input_dedupe_by_input: Vec<u64>,
+    /// `[spot] bust_suppression`: spots withheld as one-edit busts of a
+    /// different call spotted nearby moments earlier.
+    pub bust: u64,
 }
 
 pub struct Validator {
@@ -785,6 +818,19 @@ pub struct Validator {
     /// MAN-609: how separate copies are counted (`[spot]
     /// repetition_count`, `with_repetition_count`).
     repetition_count: RepetitionCount,
+    /// `[spot] station_memory_s`: cross-track self-ID memory, `None` when off.
+    station_memory: Option<StationMemory>,
+    /// `[spot] station_memory_unlisted_copies`: distinct tracks an unlisted
+    /// call needs before station memory spots it; 0 keeps the arm SCP-only.
+    station_memory_unlisted_copies: u32,
+    /// `[spot] bust_suppression`: recent spots, `None` when off.
+    bust: Option<BustLedger>,
+    /// `[spot] signoff_self_id_copies`: recent `TU <call>` self-IDs, `None`
+    /// when off.
+    signoff: Option<SignOffMemory>,
+    /// `[spot] signoff_self_id_copies`: distinct sign-off transmissions a
+    /// call needs before it spots as a CQ.
+    signoff_copies: u32,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -1002,6 +1048,11 @@ impl Validator {
             lattice: None,
             resegment: false,
             repetition_count: RepetitionCount::Strict,
+            station_memory: None,
+            station_memory_unlisted_copies: 0,
+            bust: None,
+            signoff: None,
+            signoff_copies: 0,
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -1024,6 +1075,104 @@ impl Validator {
     pub fn with_resegment(mut self, on: bool) -> Self {
         self.resegment = on;
         self
+    }
+
+    /// `[spot] station_memory_s`: a CQ/DE self-ID withheld only for
+    /// repetition spots when the same call self-identified on another
+    /// track within 100 Hz in the last `seconds` (MASTER.SCP calls; see
+    /// [`Validator::with_station_memory_unlisted_copies`] for the rest).
+    /// 0 (the default) turns it off.
+    pub fn with_station_memory(mut self, seconds: u32) -> Self {
+        self.station_memory = (seconds > 0).then(|| StationMemory::new(self.fs, seconds));
+        self
+    }
+
+    /// `[spot] station_memory_unlisted_copies`: with station memory on, a
+    /// call missing from MASTER.SCP spots once it self-identified in at
+    /// least `copies` separate transmissions on different tracks (this one
+    /// included) within 100 Hz and the memory window. 0 (the default) keeps
+    /// station memory SCP-only.
+    pub fn with_station_memory_unlisted_copies(mut self, copies: u32) -> Self {
+        self.station_memory_unlisted_copies = copies;
+        self
+    }
+
+    /// `[spot] bust_suppression`: withhold a spot one edit away from a
+    /// different call spotted within 100 Hz in the previous 300 s.
+    pub fn with_bust_suppression(mut self, on: bool) -> Self {
+        self.bust = on.then(|| BustLedger::new(self.fs));
+        self
+    }
+
+    /// `[spot] signoff_self_id_copies`: a call seen after a sign-off
+    /// (`TU <call>`) in at least `copies` distinct transmissions within
+    /// 100 Hz and [`SIGNOFF_WINDOW_SECONDS`] spots as a CQ, as a contest or
+    /// CWT runner signs every QSO. 0 (the default) turns it off.
+    pub fn with_signoff_self_id_copies(mut self, copies: u32) -> Self {
+        self.signoff_copies = copies;
+        self.signoff = (copies > 0).then(|| SignOffMemory::new(self.fs, SIGNOFF_WINDOW_SECONDS));
+        self
+    }
+
+    /// Whether `call`'s sign-offs near `freq_hz` reach the configured
+    /// number of transmissions by `end`. `false` when the rule is off.
+    fn signoff_confirms(&self, call: &str, freq_hz: f64, end: u64) -> bool {
+        self.signoff
+            .as_ref()
+            .is_some_and(|m| m.turns(call, freq_hz, end) >= self.signoff_copies as usize)
+    }
+
+    /// Records a CQ/DE self-ID in station memory and says whether the
+    /// memory confirms it (before this occurrence was added). `false`
+    /// whenever station memory is off.
+    fn station_memory_confirms(
+        &mut self,
+        call: &str,
+        spot_type: SpotType,
+        freq_hz: f64,
+        track_id: u32,
+        span: (u64, u64),
+    ) -> bool {
+        if !matches!(spot_type, SpotType::Cq | SpotType::De) {
+            return false;
+        }
+        let Some(memory) = self.station_memory.as_mut() else {
+            return false;
+        };
+        let prior = memory.prior_occurrences(call, freq_hz, track_id, span);
+        memory.record(call, freq_hz, track_id, span);
+        if self.scp.as_ref().is_some_and(|s| s.contains(call)) {
+            prior >= 1
+        } else {
+            self.station_memory_unlisted_copies > 0
+                && prior + 1 >= self.station_memory_unlisted_copies as usize
+        }
+    }
+
+    /// The earlier spot this candidate would bust, if bust suppression is
+    /// on. Allowlisted calls and beacons are exempt.
+    fn bust_rival(
+        &self,
+        call: &str,
+        freq_hz: f64,
+        sample_ts: u64,
+        allowlisted: bool,
+        spot_type: SpotType,
+    ) -> Option<String> {
+        if allowlisted || spot_type == SpotType::Beacon {
+            return None;
+        }
+        self.bust
+            .as_ref()?
+            .rival(call, freq_hz, sample_ts)
+            .map(str::to_string)
+    }
+
+    /// Notes an emitted spot for bust suppression.
+    fn note_emitted(&mut self, spot: &Spot) {
+        if let Some(bust) = self.bust.as_mut() {
+            bust.record(&spot.callsign, spot.freq_hz, spot.sample_ts);
+        }
     }
 
     /// MAN-609: count separate copies per `count` (`[spot]
@@ -1069,6 +1218,7 @@ impl Validator {
                 self.decide(at, None, || {
                     Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
                 });
+                self.note_emitted(&spot);
                 return Some(spot);
             }
         };
@@ -1083,6 +1233,7 @@ impl Validator {
                 self.decide(at, None, || {
                     Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
                 });
+                self.note_emitted(&spot);
                 Some(spot)
             }
             LookupStatus::Pending => {
@@ -1148,17 +1299,32 @@ impl Validator {
             {
                 let at = At::new(id.track_id, id.word_seq, Cause::Settled)
                     .with_call_confidence(spot.confidence);
+                let allowlisted = self.allowlist.contains(&spot.callsign);
                 if let Some(reason) = self.held_operator_suppressed(&spot) {
                     self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
-                } else if existence == Existence::NotFound
-                    && !self.allowlist.contains(&spot.callsign)
-                {
+                } else if existence == Existence::NotFound && !allowlisted {
                     let reason = Reason::LookupNotFound;
+                    self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
+                } else if self
+                    .bust_rival(
+                        &spot.callsign,
+                        spot.freq_hz,
+                        spot.sample_ts,
+                        allowlisted,
+                        spot.spot_type,
+                    )
+                    .is_some()
+                {
+                    // A rival released or spotted while this spot waited on
+                    // its lookup now makes it a bust (Codex review, PR #671).
+                    self.suppression_counts.bust += 1;
+                    let reason = Reason::Bust;
                     self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
                 } else {
                     self.decide(at, None, || {
                         Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
                     });
+                    self.note_emitted(&spot);
                     spots.push(spot);
                 }
             }
@@ -1530,6 +1696,11 @@ impl Validator {
             let plausible = grammar::is_plausible(&refined.call)
                 && self.cty.is_allocated(&refined.call)
                 && !self.blocklist.contains(&refined.call);
+            // Station memory holds the old reading as a self-ID of
+            // `old_call`: it no longer is one (Codex review, PR #671).
+            if let Some(memory) = self.station_memory.as_mut() {
+                memory.forget(&old_call, track_id, span);
+            }
             self.ledger.revise_occurrence(
                 track_id,
                 word_seq,
@@ -1656,19 +1827,21 @@ impl Validator {
             });
             return Vec::new();
         }
+        let memory_ok = !is_allowlisted
+            && self.station_memory_confirms(&candidate, spot_type, freq_hz, track_id, span);
         let tier = self.patterns.tier(&candidate);
         let mut confidence = confidence::c_call(&refined.confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
         }
         let at = at.with_call_confidence(confidence);
-        let emission_state = if reps >= self.level.required_reps(tier) {
+        let repeated = reps >= self.level.required_reps(tier);
+        let emission_state = if repeated || memory_ok {
             EmissionState::Confirmed
         } else {
             EmissionState::Tentative
         };
-        if !is_allowlisted && spot_type != SpotType::Beacon && reps < self.level.required_reps(tier)
-        {
+        if !is_allowlisted && spot_type != SpotType::Beacon && !repeated && !memory_ok {
             self.decide(at, Some(Reason::Repetition), || {
                 withheld(Reason::Repetition)
             });
@@ -1700,6 +1873,14 @@ impl Validator {
             self.note_refine_hint(track_id, word_seq, Some(rival_for_hint));
             return Vec::new();
         }
+        if self
+            .bust_rival(&candidate, freq_hz, sample_ts, is_allowlisted, spot_type)
+            .is_some()
+        {
+            self.suppression_counts.bust += 1;
+            self.decide(at, Some(Reason::Bust), || withheld(Reason::Bust));
+            return Vec::new();
+        }
         let input = self.input_of(track_id);
         if self
             .dedupe
@@ -1726,6 +1907,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -1733,7 +1915,12 @@ impl Validator {
             mode: SpotMode::Cw,
             baud: None,
         };
-        match self.admit(spot, reps, is_allowlisted, Confirmation::ExactRepeat, at) {
+        let how = if repeated || is_allowlisted || spot_type == SpotType::Beacon {
+            Confirmation::ExactRepeat
+        } else {
+            Confirmation::StationMemory
+        };
+        match self.admit(spot, reps, is_allowlisted, how, at) {
             Some(spot) => vec![spot],
             None => Vec::new(),
         }
@@ -1891,6 +2078,15 @@ impl Validator {
             self.gate.sweep(self.now_ts);
             if let Some(lattice) = self.lattice.as_mut() {
                 lattice.sweep(self.now_ts);
+            }
+            if let Some(memory) = self.station_memory.as_mut() {
+                memory.sweep(self.now_ts);
+            }
+            if let Some(bust) = self.bust.as_mut() {
+                bust.sweep(self.now_ts);
+            }
+            if let Some(signoff) = self.signoff.as_mut() {
+                signoff.sweep(self.now_ts);
             }
             self.observations.sweep(self.now_ts);
             self.dedupe.sweep(self.dedupe_floor());
@@ -2565,13 +2761,43 @@ impl Validator {
         // List case: no framing words at all), unless a power-step
         // candidate already names that word. An `addressee` or
         // `relayed_mention` occurrence is never a candidate.
+        // `[spot] signoff_self_id_copies`: each word's turn start (the
+        // first word after the previous turn-ending word), so every
+        // sign-off in one transmission shares a span start and counts once.
+        let mut turn_start = Vec::with_capacity(track.words.len());
+        let mut start = 0usize;
+        for (i, w) in track.words.iter().enumerate() {
+            turn_start.push(start);
+            if w.ends_turn {
+                start = i + 1;
+            }
+        }
         for (index, entry) in roles.iter().enumerate() {
             let Some((role, frame, involved)) = *entry else {
                 continue;
             };
             let word = &track.words[index];
+            // `[spot] signoff_self_id_copies`: every settled `TU <call>`
+            // self-ID is remembered; one whose call has reached the
+            // configured number of sign-off transmissions by its own end
+            // is offered as a CQ.
+            let mut signoff_cq = false;
+            if role == Role::SelfId && frame == Some(Frame::SignOff) {
+                if let Some(memory) = self.signoff.as_mut() {
+                    let freq_hz = track.freq_hz * self.freq_calibration;
+                    // From its turn's start to this word's end: repeats
+                    // of the call in one turn overlap (Codex review, PR
+                    // #675).
+                    let first = &track.words[turn_start[index]];
+                    let span = (first.start_ts.min(word.end_ts), word.end_ts);
+                    memory.record(&word.text, freq_hz, track_id, span);
+                    signoff_cq = memory.turns(&word.text, freq_hz, word.end_ts)
+                        >= self.signoff_copies as usize;
+                }
+            }
             let spot_type = match (role, frame.and_then(Frame::spot_type)) {
                 (Role::SelfId, Some(ty)) => ty,
+                (Role::SelfId, None) if signoff_cq => SpotType::Cq,
                 (Role::SelfId | Role::Uncertain, _)
                     if self.allowlist.contains(&word.text)
                         && !power_step_seqs.contains(&word.seq) =>
@@ -3189,13 +3415,25 @@ impl Validator {
             self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
             return None;
         }
+        let memory_ok = !is_allowlisted
+            && self.station_memory_confirms(
+                &candidate,
+                spot_type,
+                freq_hz,
+                track_id,
+                (start_ts, sample_ts),
+            );
+        let signoff_ok = !is_allowlisted
+            && spot_type == SpotType::Cq
+            && self.signoff_confirms(&candidate, freq_hz, sample_ts);
         let tier = self.patterns.tier(&candidate);
         let mut confidence = confidence::c_call(&char_confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
         }
         let at = at.with_call_confidence(confidence);
-        let emission_state = if reps >= self.level.required_reps(tier) {
+        let repeated = reps >= self.level.required_reps(tier);
+        let emission_state = if repeated || memory_ok || signoff_ok {
             EmissionState::Confirmed
         } else {
             EmissionState::Tentative
@@ -3206,7 +3444,11 @@ impl Validator {
         // here for an ALLOWLISTED Beacon candidate -- non-allowlisted
         // ones never reach this function body at all (see the early
         // dispatch above).
-        if !is_allowlisted && spot_type != SpotType::Beacon && reps < self.level.required_reps(tier)
+        if !is_allowlisted
+            && spot_type != SpotType::Beacon
+            && !repeated
+            && !memory_ok
+            && !signoff_ok
         {
             // MAN-200 D10: a fused winner that is this candidate's own text
             // replaces its `Repetition` decision; any other winner is
@@ -3271,6 +3513,15 @@ impl Validator {
             return None;
         }
 
+        if self
+            .bust_rival(&candidate, freq_hz, sample_ts, is_allowlisted, spot_type)
+            .is_some()
+        {
+            self.suppression_counts.bust += 1;
+            let reason = Reason::Bust;
+            self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
+            return None;
+        }
         let input = self.input_of(track_id);
         // MAN-201 D5: a settled occurrence is decided at its own, possibly
         // older, timestamp. One older than this station's last spot here
@@ -3304,6 +3555,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -3311,7 +3563,14 @@ impl Validator {
             mode: SpotMode::Cw,
             baud: None,
         };
-        self.admit(spot, reps, is_allowlisted, Confirmation::ExactRepeat, at)
+        let how = if repeated || is_allowlisted || spot_type == SpotType::Beacon {
+            Confirmation::ExactRepeat
+        } else if memory_ok {
+            Confirmation::StationMemory
+        } else {
+            Confirmation::SignOff
+        };
+        self.admit(spot, reps, is_allowlisted, how, at)
     }
 
     /// MAN-200 D8/D9: the episode's confirmed winner, if every position is
@@ -3425,6 +3684,14 @@ impl Validator {
             });
             return None;
         }
+        if self
+            .bust_rival(&call, freq_hz, sample_ts, is_allowlisted, spot_type)
+            .is_some()
+        {
+            self.suppression_counts.bust += 1;
+            self.decide(at, Some(Reason::Bust), || withheld(Reason::Bust));
+            return None;
+        }
         let input = self.input_of(track_id);
         if self
             .dedupe
@@ -3451,6 +3718,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id,
             sample_ts,
             rst,
@@ -3821,13 +4089,14 @@ impl Validator {
                         return None;
                     }
                 }
-                let outcome = self.dedupe.assess(
+                let outcome = self.dedupe.assess_at(
                     &pb.candidate,
                     pb.freq_hz,
                     pb.snr_db,
                     SpotType::Beacon,
                     pb.sample_ts,
                     input,
+                    SpotPolicy::Canonical,
                 );
                 if outcome != DedupeOutcome::Emit {
                     self.count_cross_input_dedupe(outcome, input);
@@ -3845,6 +4114,7 @@ impl Validator {
                     spot_type: SpotType::Beacon,
                     confidence,
                     emission_state,
+                    policy_level: SpotPolicy::Canonical,
                     track_id,
                     sample_ts: pb.sample_ts,
                     rst: rst.clone(),
@@ -5667,6 +5937,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             spot_type: SpotType::Cq,
             confidence: 0.794,
             emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Canonical,
             track_id: 1,
             sample_ts: 0,
             rst: None,
@@ -5676,7 +5947,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&cw).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":19.9,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","policyLevel":"canonical","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"CW","baud":null}"#
         );
         let rtty = Spot {
             wpm: 0.0,
@@ -5686,7 +5957,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         };
         assert_eq!(
             serde_json::to_string(&rtty).unwrap(),
-            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}"#
+            r#"{"dxCall":"W1AW","frequency":14000759.2,"snr":29.2,"wpm":null,"spotType":"cq","decodeConfidence":0.794,"emissionState":"confirmed","policyLevel":"canonical","trackId":1,"sampleTs":0,"rst":null,"qrlQuery":false,"mode":"RTTY","baud":45.45}"#
         );
     }
 
@@ -7616,6 +7887,276 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         });
         assert!(spots.is_empty(), "got {spots:?}");
         assert!(v.suppression_counts().pending_beacon_rejected_wpm >= 1);
+    }
+
+    // ---- station memory and bust suppression ----
+
+    /// A validator that knows QQ9 calls (a common pattern: 2 repetitions)
+    /// and, when `listed`, has QQ9ZZZ on its MASTER.SCP.
+    fn memory_validator(listed: bool) -> Validator {
+        let cty = Arc::new(cty::Table::parse(&format!("{CTY_FIXTURE}{QQ9_ENTITY}")));
+        let scp = Arc::new(scp::Set::parse(if listed { "QQ9ZZZ\n" } else { "W1AW\n" }));
+        let mut v = Validator::from_tables(FS, cty, Some(scp))
+            .with_patterns(Arc::new(pattern::Table::parse("+QQ9@@@\n").unwrap()));
+        v.record_decisions(true);
+        v
+    }
+
+    fn memory_meta(v: &mut Validator, track_id: u32, freq_hz: f64, sample_ts: u64) {
+        v.ingest(&DecoderEvent::TrackMeta {
+            track_id,
+            sample_ts,
+            snr_2500_db: 20.0,
+            freq_hz,
+            last_char_ts: sample_ts,
+        });
+    }
+
+    /// One `DE <call> K` on `track_id` at `freq_hz`, starting `at_s` seconds in.
+    fn self_id(v: &mut Validator, track_id: u32, freq_hz: f64, at_s: u64, call: &str) -> Vec<Spot> {
+        let ts = at_s * FS as u64;
+        memory_meta(v, track_id, freq_hz, ts);
+        run(
+            &transmission_events(track_id, &["DE", call, "K"], ts + 1),
+            v,
+        )
+    }
+
+    const TWO_MINUTES: u64 = 120;
+
+    #[test]
+    fn station_memory_spots_a_listed_call_seen_once_on_each_of_two_tracks() {
+        let mut v = memory_validator(true).with_station_memory(600);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        let spots = self_id(&mut v, 2, 14_054_540.0, TWO_MINUTES, "QQ9ZZZ");
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "QQ9ZZZ");
+        assert_eq!(spots[0].emission_state, EmissionState::Confirmed);
+        let log = v.take_decisions();
+        let spotted: Vec<_> = log
+            .iter()
+            .filter(|d| d.verdict == Verdict::Spotted)
+            .collect();
+        assert_eq!(spotted.len(), 1);
+        assert_eq!(spotted[0].confirmation, Some(Confirmation::StationMemory));
+    }
+
+    #[test]
+    fn station_memory_is_off_by_default() {
+        let mut v = memory_validator(true);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 2, 14_054_540.0, TWO_MINUTES, "QQ9ZZZ").is_empty());
+    }
+
+    #[test]
+    fn station_memory_never_counts_the_same_track() {
+        let mut v = memory_validator(true).with_station_memory(600);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 1, 14_054_500.0, TWO_MINUTES, "QQ9ZZZ").is_empty());
+    }
+
+    #[test]
+    fn station_memory_needs_the_other_track_within_100_hz() {
+        let mut v = memory_validator(true).with_station_memory(600);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 2, 14_054_650.0, TWO_MINUTES, "QQ9ZZZ").is_empty());
+    }
+
+    #[test]
+    fn station_memory_forgets_after_its_window() {
+        let mut v = memory_validator(true).with_station_memory(600);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 2, 14_054_500.0, 700, "QQ9ZZZ").is_empty());
+    }
+
+    #[test]
+    fn station_memory_alone_needs_the_call_on_master_scp() {
+        let mut v = memory_validator(false).with_station_memory(600);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 2, 14_054_500.0, TWO_MINUTES, "QQ9ZZZ").is_empty());
+    }
+
+    #[test]
+    fn an_unlisted_call_needs_its_configured_number_of_tracks() {
+        let mut v = memory_validator(false)
+            .with_station_memory(600)
+            .with_station_memory_unlisted_copies(3);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 2, 14_054_500.0, TWO_MINUTES, "QQ9ZZZ").is_empty());
+        let spots = self_id(&mut v, 3, 14_054_520.0, 2 * TWO_MINUTES, "QQ9ZZZ");
+        assert_eq!(spots.len(), 1, "{spots:?}");
+    }
+
+    /// Two copies on one track within the gate window: an ordinary spot.
+    fn spot_twice(
+        v: &mut Validator,
+        track_id: u32,
+        freq_hz: f64,
+        at_s: u64,
+        call: &str,
+    ) -> Vec<Spot> {
+        let mut spots = self_id(v, track_id, freq_hz, at_s, call);
+        spots.extend(self_id(v, track_id, freq_hz, at_s + 20, call));
+        spots
+    }
+
+    #[test]
+    fn a_one_character_bust_of_an_earlier_spot_is_withheld() {
+        let mut v = memory_validator(false).with_bust_suppression(true);
+        assert_eq!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").len(), 1);
+        v.take_decisions();
+        assert!(spot_twice(&mut v, 2, 14_020_010.0, 60, "QQ9ZZY").is_empty());
+        let log = v.take_decisions();
+        assert!(
+            log.iter()
+                .any(|d| d.call == "QQ9ZZY" && d.reason == Some(Reason::Bust)),
+            "{log:?}"
+        );
+        assert_eq!(v.suppression_counts().bust, 1);
+    }
+
+    #[test]
+    fn without_bust_suppression_the_one_character_variant_spots() {
+        let mut v = memory_validator(false);
+        assert_eq!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").len(), 1);
+        assert_eq!(spot_twice(&mut v, 2, 14_020_010.0, 60, "QQ9ZZY").len(), 1);
+    }
+
+    #[test]
+    fn a_held_spot_released_after_its_rival_is_withheld_as_a_bust() {
+        let lookup = Arc::new(ScriptedLookup::default());
+        let mut v = memory_validator(false).with_bust_suppression(true);
+        v.set_callsign_lookup(lookup.clone());
+        assert!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").is_empty());
+        assert!(spot_twice(&mut v, 2, 14_020_010.0, 60, "QQ9ZZY").is_empty());
+        lookup.settle("QQ9ZZZ", Existence::Exists);
+        lookup.settle("QQ9ZZY", Existence::Exists);
+        v.take_decisions();
+        let released = v.poll_lookups();
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0].callsign, "QQ9ZZZ");
+        let log = v.take_decisions();
+        assert!(
+            log.iter()
+                .any(|d| d.call == "QQ9ZZY" && d.reason == Some(Reason::Bust)),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_track_on_the_same_transmission_does_not_confirm_by_memory() {
+        let mut v = memory_validator(true).with_station_memory(600);
+        let ts = 0;
+        memory_meta(&mut v, 1, 14_054_500.0, ts);
+        memory_meta(&mut v, 2, 14_054_520.0, ts);
+        let words = ["DE", "QQ9ZZZ", "K"];
+        let mut spots = run(&transmission_events(1, &words, ts + 1), &mut v);
+        spots.extend(run(&transmission_events(2, &words, ts + 1), &mut v));
+        assert!(
+            !v.take_decisions()
+                .iter()
+                .any(|d| d.confirmation == Some(Confirmation::StationMemory)),
+            "{spots:?}"
+        );
+    }
+
+    /// One `<words…> TU <call>` transmission on `track_id` at `freq_hz`,
+    /// starting `at_s` seconds in.
+    fn sign_off(
+        v: &mut Validator,
+        track_id: u32,
+        freq_hz: f64,
+        at_s: u64,
+        words: &[&str],
+    ) -> Vec<Spot> {
+        let ts = at_s * FS as u64;
+        memory_meta(v, track_id, freq_hz, ts);
+        run(&transmission_events(track_id, words, ts + 1), v)
+    }
+
+    /// The runner's sign-off at `t` seconds, as `5NN TU QQ9ZZZ` then an
+    /// unrelated next word, so the sign-off settles.
+    fn runner(v: &mut Validator, track_id: u32, freq_hz: f64, at_s: u64) -> Vec<Spot> {
+        sign_off(v, track_id, freq_hz, at_s, &["5NN", "TU", "QQ9ZZZ", "EE"])
+    }
+
+    #[test]
+    fn a_call_signing_off_in_three_transmissions_spots_as_a_cq() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_010.0, 100).is_empty());
+        let spots = runner(&mut v, 3, 14_030_000.0, 200);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "QQ9ZZZ");
+        assert_eq!(spots[0].spot_type, SpotType::Cq);
+        let log = v.take_decisions();
+        assert!(log.iter().any(
+            |d| d.verdict == Verdict::Spotted && d.confirmation == Some(Confirmation::SignOff)
+        ));
+    }
+
+    #[test]
+    fn two_sign_off_transmissions_do_not_meet_three() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_000.0, 100).is_empty());
+    }
+
+    #[test]
+    fn sign_offs_are_ignored_when_the_rule_is_off() {
+        let mut v = memory_validator(false);
+        for (track, at) in [(1, 0), (2, 100), (3, 200), (4, 300)] {
+            assert!(runner(&mut v, track, 14_030_000.0, at).is_empty());
+        }
+    }
+
+    #[test]
+    fn simultaneous_copies_of_one_sign_off_count_once() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_020.0, 0).is_empty());
+        assert!(runner(&mut v, 3, 14_030_000.0, 100).is_empty());
+    }
+
+    #[test]
+    fn a_call_repeated_in_one_sign_off_counts_once() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        let words = ["5NN", "TU", "QQ9ZZZ", "QQ9ZZZ", "QQ9ZZZ", "EE"];
+        assert!(sign_off(&mut v, 1, 14_030_000.0, 0, &words).is_empty());
+        let words = ["5NN", "TU", "QQ9ZZZ", "QQ9ZZZ", "EE"];
+        assert!(sign_off(&mut v, 1, 14_030_000.0, 100, &words).is_empty());
+    }
+
+    #[test]
+    fn sign_offs_more_than_100_hz_apart_do_not_combine() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        assert!(runner(&mut v, 1, 14_030_000.0, 0).is_empty());
+        assert!(runner(&mut v, 2, 14_030_200.0, 100).is_empty());
+        assert!(runner(&mut v, 3, 14_030_400.0, 200).is_empty());
+    }
+
+    #[test]
+    fn sign_offs_to_different_callers_each_once_do_not_spot() {
+        let mut v = memory_validator(false).with_signoff_self_id_copies(3);
+        for (track, at, call) in [(1, 0, "QQ9AAA"), (2, 100, "QQ9BBB"), (3, 200, "QQ9CCC")] {
+            let spots = sign_off(&mut v, track, 14_030_000.0, at, &["5NN", "TU", call, "EE"]);
+            assert!(spots.is_empty(), "{spots:?}");
+        }
+    }
+
+    #[test]
+    fn a_two_character_difference_is_not_a_bust() {
+        let mut v = memory_validator(false).with_bust_suppression(true);
+        assert_eq!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").len(), 1);
+        assert_eq!(spot_twice(&mut v, 2, 14_020_010.0, 60, "QQ9ZYY").len(), 1);
+    }
+
+    #[test]
+    fn a_bust_needs_the_earlier_spot_within_100_hz_and_five_minutes() {
+        let mut v = memory_validator(false).with_bust_suppression(true);
+        assert_eq!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").len(), 1);
+        assert_eq!(spot_twice(&mut v, 2, 14_020_200.0, 60, "QQ9ZZY").len(), 1);
+        assert_eq!(spot_twice(&mut v, 3, 14_020_000.0, 400, "QQ9ZZX").len(), 1);
     }
 }
 

@@ -50,10 +50,23 @@ pub type ContextMatch = (String, SpotType, Range<usize>, Option<Range<usize>>);
 /// capture the NEXT station instead. `CQ` is listed so a repeated "CQ WPX CQ
 /// WPX <call>" resolves to the call.
 ///
+/// The activity and operating-event words (`CQ POTA <call>`, `CQ CWT
+/// <call>`, `CQ SKCC <call>`) are fillers in the same way: on the
+/// 2026-12-16 20 m recording a CWT session left 1,937 `CQ CWT <call>`
+/// occurrences framing `CWT` as the CQer and the real call unframed.
+///
 /// Invariant: no entry contains a digit, so `grammar::is_plausible` rejects
 /// every one (pinned by `no_filler_word_is_a_plausible_callsign`). Adding a
 /// filler can therefore never create a spot by itself.
-pub(crate) const CQ_FILLER: &str = "CQ|TEST|CONTEST|WPX|WW|NA|SS|FD|DX";
+pub(crate) const CQ_FILLER: &str =
+    "CQ|TEST|CONTEST|WPX|WW|NA|SS|FD|DX|CWT|SST|MST|POTA|SOTA|WWFF|SKCC";
+
+/// Fillers of three or more letters that `resegment::split_fused` strips
+/// from the front of a fused word (`CWTN3QE`, `CQPOTAW1AW`) when a letter
+/// follows: no callsign has four letters before its digit, so the strip
+/// cannot cut a real call.
+pub(crate) const FUSED_FILLER: [&str; 8] =
+    ["TEST", "CWT", "SST", "MST", "POTA", "SOTA", "WWFF", "SKCC"];
 
 /// Sign-off words that make a following bare `TEST` the run station's
 /// trailing "TU TEST" form, so the call after it is the next caller's, not

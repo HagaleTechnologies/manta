@@ -315,12 +315,95 @@ pub fn key_text_steps(text: &str, segments: &[(KeyerSpec, f64)], fs: f64) -> Res
     Ok(KeyedSteps { env, steps, texts })
 }
 
+/// MAN-612: a keyed exchange of turns on one frequency. `steps[i]` is the
+/// first sample of turn `i + 1` (its first nonzero sample); `texts[i]` is
+/// turn `i`'s keyed text.
+#[derive(Debug, Clone)]
+pub struct KeyedTurns {
+    pub env: Vec<f32>,
+    pub steps: Vec<usize>,
+    pub texts: Vec<String>,
+}
+
+/// MAN-612: keyed turns, as two stations taking turns on one frequency.
+/// Each turn is `key_text_loop(text, spec, fs, secs)`. Turns are joined as
+/// `key_text_steps` joins segments (trailing and leading exact-zero samples
+/// trimmed), but with `pause_ms` of exact zeros between the previous turn's
+/// last nonzero sample and the next turn's first: a turn boundary, not a
+/// speed step inside one transmission.
+pub fn key_text_turns(
+    text: &str,
+    turns: &[(KeyerSpec, f64)],
+    pause_ms: f64,
+    fs: f64,
+) -> Result<KeyedTurns> {
+    if turns.is_empty() {
+        bail!("key_text_turns needs at least one turn");
+    }
+    if !pause_ms.is_finite() || pause_ms < 0.0 {
+        bail!("key_text_turns needs a finite, non-negative pause, got {pause_ms} ms");
+    }
+    let mut env: Vec<f32> = Vec::new();
+    let mut steps = Vec::with_capacity(turns.len() - 1);
+    let mut texts = Vec::with_capacity(turns.len());
+    for (i, (spec, secs)) in turns.iter().enumerate() {
+        let (seg, keyed) = key_text_loop(text, spec, fs, *secs)?;
+        if i == 0 {
+            env.extend_from_slice(&seg);
+        } else {
+            let last = env.iter().rposition(|&v| v != 0.0).map_or(0, |p| p + 1);
+            env.truncate(last);
+            let join = (pause_ms * fs / 1000.0).round() as usize;
+            env.resize(env.len() + join, 0.0);
+            let first = seg.iter().position(|&v| v != 0.0).unwrap_or(seg.len());
+            steps.push(env.len());
+            env.extend_from_slice(&seg[first..]);
+        }
+        texts.push(keyed);
+    }
+    Ok(KeyedTurns { env, steps, texts })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn last_nonzero(env: &[f32]) -> usize {
         env.iter().rposition(|&v| v != 0.0).expect("a mark")
+    }
+
+    #[test]
+    fn key_text_turns_joins_with_exact_zeros_of_the_pause() {
+        let a = KeyerSpec::new(25.0);
+        let b = KeyerSpec::new(16.0);
+        let k = key_text_turns("TO1P DE ED1P K", &[(a, 6.0), (b, 12.0)], 2000.0, 96_000.0).unwrap();
+        assert_eq!(k.steps.len(), 1);
+        let end = last_nonzero(&k.env[..k.steps[0]]) + 1;
+        assert_eq!(k.steps[0] - end, 192_000, "2 s at 96 kS/s");
+        assert!(k.env[end..k.steps[0]].iter().all(|&v| v == 0.0));
+        assert!(k.env[k.steps[0]] > 0.0, "turn 2 starts with a mark");
+        assert_eq!(k.texts.len(), 2);
+        assert!(k.texts[1].starts_with("TO1P DE ED1P K"), "{}", k.texts[1]);
+        assert!(key_text_turns("K", &[], 2000.0, FS).is_err());
+        assert!(key_text_turns("K", &[(a, 2.0), (b, 2.0)], -1.0, FS).is_err());
+    }
+
+    #[test]
+    fn key_text_turns_is_deterministic_and_matches_key_text_loop_per_turn() {
+        let a = KeyerSpec::new(25.0);
+        let b = KeyerSpec::new(16.0);
+        let turns = [(a, 6.0), (b, 8.0)];
+        let k1 = key_text_turns("CQ K", &turns, 3000.0, FS).unwrap();
+        let k2 = key_text_turns("CQ K", &turns, 3000.0, FS).unwrap();
+        assert_eq!(k1.env, k2.env);
+        assert_eq!(k1.steps, k2.steps);
+        let (seg2, text2) = key_text_loop("CQ K", &b, FS, 8.0).unwrap();
+        let first = seg2.iter().position(|&v| v != 0.0).unwrap();
+        assert_eq!(&k1.env[k1.steps[0]..], &seg2[first..]);
+        assert_eq!(k1.texts[1], text2);
+        let (seg1, _) = key_text_loop("CQ K", &a, FS, 6.0).unwrap();
+        let end1 = last_nonzero(&seg1) + 1;
+        assert_eq!(&k1.env[..end1], &seg1[..end1]);
     }
 
     #[test]
