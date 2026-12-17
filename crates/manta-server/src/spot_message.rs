@@ -541,6 +541,7 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
             spot_type: SpotType::Cq,
             confidence: 0.9,
             emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level: manta_spot::SpotPolicy::Canonical,
             track_id: 7,
             sample_ts: 12_345,
             rst: None,

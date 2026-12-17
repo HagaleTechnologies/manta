@@ -24,6 +24,11 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
+  `canonical` or `permissive`: the admission level the spot was published
+  at. Every spot is `canonical` for now, an exempt single-copy `tentative`
+  spot included. The decoded spot set is unchanged. Per-output policies
+  follow in MAN-624.
 - MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
   `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
   `/usr/bin/manta`, the systemd service (enabled, not started) and
