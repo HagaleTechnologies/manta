@@ -253,3 +253,63 @@ a score: nothing gates on it.
 Do not commit funnel outputs: B2 and its truth are not in the repository,
 and the numbers belong in the decision record of the ticket that acts on
 them.
+
+## 7. Grading an hour with a second receiver (MAN-636)
+
+A strict miss is not always a decode error. `score-against-rbn.py` sorts
+every primary spot into one of four outcomes, in this order:
+
+1. **true positives**: the strict match against the RBN CSV
+   (`--time-tol-s`, default 90 s; `--freq-tol-hz`, default 500 Hz).
+2. **RBN near**: the CSV holds the same call within 900 s and 1000 Hz,
+   from any spotter, even when `--spotter` or `--min-spotters` narrows the
+   strict reference.
+3. **corroborated, not in RBN**: an `--also-heard-by` report holds the
+   same call in the same amateur band within 120 s and 1000 Hz.
+4. **false positives**: everything left. `false-spot rate` is this count
+   over all primary spots.
+
+The evidence limits are inclusive and fixed: the strict tolerances do not
+move them. `confirmed elsewhere` is the sum of outcomes 2 and 3. Precision,
+recall and `scripts/corpus.py`'s numbers stay strict.
+
+Grade the 122-16's 12:00-13:00 UTC hour with the RSP1B as the second
+receiver:
+
+```sh
+scripts/score-against-rbn.py 122-16-1200.json rbn-1145-1315.csv \
+  --capture-start 2026-12-17T12:00:00Z --sample-rate-hz 192000 \
+  --also-heard-by rsp1b.json 2026-12-17T11:00:00Z 48000
+```
+
+- The primary hour slice must keep its original capture start and
+  `sampleTs` counters. A slice re-based to zero gives every spot the wrong
+  time.
+- Give each peer report whole, with its own capture start and sample rate.
+  It must cover the scored hour plus at least two minutes either side when
+  that audio exists, or a spot near the hour edge loses its corroboration.
+- Give the RBN CSV 15 minutes either side of the hour, or a spot near the
+  edge loses its RBN-near evidence.
+- The CSV and the strict filters set the recall denominator: `RBN truth
+  unique call+kHz bins in window` counts the strict reference's bins in the
+  CSV you supplied, so a padded CSV adds bins from outside the hour and
+  lowers recall and raises false negatives. Read recall from a run with
+  the unpadded hour's CSV, or compare recall only between runs padded the
+  same way. The padding is for the RBN-near evidence.
+- If the primary node uploads its own spots to RBN, remove its skimmer's
+  rows from the CSV first. Otherwise its own uploads match its own spots:
+  as strict true positives with no `--spotter`, and as RBN near even with
+  one, because the RBN-near pass reads every spotter's rows.
+- Decode each peer with its RF frequency (`--center-freq-hz` or the dial
+  frequency for audio). A peer report whose spots all fall outside the
+  amateur bands exits 2.
+- `--also-heard-by` repeats for a third receiver. A peer that is the
+  primary file (a symlink or hard link included) or repeats another peer
+  exits 2. A copied report from the same receiver is not independent
+  evidence either; the script cannot detect that, so do not supply one.
+- Grade the other direction too: swap the primary and the peer. Both
+  directions should list the shared calls as corroborated.
+
+Two receivers can share a decoder error, so a corroborated call is strong
+evidence, not proof. The definitions and fixture results are in
+[the decision record](../DECISIONS/2026-12-18-man636-spot-grading-corroboration.md).

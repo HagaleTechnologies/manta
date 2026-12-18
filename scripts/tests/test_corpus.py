@@ -112,11 +112,21 @@ class ScoreReportTests(unittest.TestCase):
         self.assertEqual(p["RBN truth rows excluded (callsign shape manta's grammar can never accept)"],
                          str(r["excluded"]))
         self.assertEqual(p["true positives"], str(len(r["tp"])))
-        self.assertEqual(p["false positives"], str(len(r["fp"])))
+        # MAN-636: the printed false positives are the residual false spots; the
+        # legacy `fp` list keeps every strict miss for corpus.py.
+        self.assertEqual(p["false positives"], str(len(r["false_spots"])))
+        self.assertEqual(p["false-spot rate"], f"{r['false_spot_rate']:.3%}")
+        self.assertEqual(p["  RBN near"], str(len(r["rbn_near"])))
+        self.assertEqual(p["  corroborated, not in RBN"], str(len(r["corroborated_not_in_rbn"])))
         self.assertEqual(p["false negatives"], str(len(r["fn_keys"])))
         self.assertEqual(p["precision"], f"{r['precision']:.3%}")
         self.assertEqual(p["recall"].strip(), f"{r['recall']:.3%}")
+        strict_misses = [s for s in self.spots() if s["callsign"] not in {t["callsign"] for t in r["tp"]}]
+        self.assertEqual([s["callsign"] for s in r["fp"]], [s["callsign"] for s in strict_misses])
         return r
+
+    def spots(self):
+        return scorer.load_manta_spots(self.report, rbn_tests.CAPTURE_START, 192000.0)
 
     def test_all_rbn(self):
         r = self.check(None)
@@ -134,6 +144,361 @@ class ScoreReportTests(unittest.TestCase):
             json.dump({"spots": []}, f)
         r = self.check(None)
         self.assertEqual((r["n_manta"], r["precision"]), (0, 0.0))
+        self.assertEqual(r["false_spot_rate"], 0.0)
+        self.assertEqual((r["rbn_near"], r["corroborated_not_in_rbn"], r["false_spots"]), ([], [], []))
+
+
+# MAN-636: the 122-16 primary hour (12:00-13:00 UTC, 192 kS/s) and an RSP1B
+# report started at 12:58 UTC at 48 kS/s. K1ABC is a strict match, KA3L is in
+# RBN 600 s and 400 Hz away, W0RH is heard only by the RSP1B (80 s later, across
+# the hour boundary) and K9ZZZ is heard by nobody.
+PRIMARY_START = "2026-12-17T12:00:00Z"
+PEER_START = "2026-12-17T12:58:00Z"
+EVIDENCE_RBN = [
+    ("K5TR", "14020.0", "K1ABC", "2026-12-17 12:10:30"),
+    ("DL1ABC", "14030.4", "KA3L", "2026-12-17 12:25:00"),
+]
+PRIMARY_SPOTS = [("K1ABC", 14020000.0, 600), ("KA3L", 14030000.0, 900),
+                 ("K9ZZZ", 14037000.0, 1200), ("W0RH", 14041250.0, 3560)]
+PEER_SPOTS = [("W0RH", 14041000.0, 160)]
+
+DESIGN_STDOUT = """spotters: all
+min_spotters: 1
+manta spots: 4
+RBN truth rows excluded (callsign shape manta's grammar can never accept): 0
+RBN truth unique call+kHz bins in window: 2
+true positives: 1
+confirmed elsewhere: 2
+  RBN near: 1
+  corroborated, not in RBN: 1
+false positives: 1
+false-spot rate: 25.000%
+false negatives: 1
+precision: 25.000%
+recall:    50.000%
+
+--- sample true positives (up to 10) ---
+  K1ABC         14020.00 kHz  2026-12-17T12:10:00+00:00  conf=0.80 type=cq
+
+--- sample RBN near (up to 10) ---
+  KA3L          14030.00 kHz  2026-12-17T12:15:00+00:00  conf=0.80 type=cq
+
+--- sample corroborated, not in RBN (up to 10) ---
+  W0RH          14041.25 kHz  2026-12-17T12:59:20+00:00  conf=0.80 type=cq
+
+--- sample false positives (no supporting observation; up to 10) ---
+  K9ZZZ         14037.00 kHz  2026-12-17T12:20:00+00:00  conf=0.80 type=cq
+
+--- sample false negatives (strict RBN reference; up to 10) ---
+  KA3L         ~14030 kHz
+"""
+
+
+def write_evidence_report(path, spots, rate):
+    """`spots`: (call, RF Hz, seconds after the report's capture start)."""
+    with open(path, "w") as f:
+        json.dump({"events": [], "spots": [
+            {"dxCall": c, "frequency": fq, "snr": 10.0, "decodeConfidence": 0.8,
+             "spotType": "cq", "sampleTs": int(t * rate)} for c, fq, t in spots]}, f)
+    return path
+
+
+def write_evidence_rbn(path, rows):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["callsign", "de_pfx", "de_cont", "freq", "band", "dx", "dx_pfx", "dx_cont",
+                    "mode", "db", "date", "speed", "tx_mode"])
+        for spotter, freq, dx, date in rows:
+            w.writerow([spotter, "", "", freq, "20m", dx, "", "", "CQ", "20", date, "28", "CW"])
+    return path
+
+
+class ReceiverEvidenceTests(unittest.TestCase):
+    """MAN-636: strict misses split into RBN near, corroborated by an independent
+    receiver, and residual false spots; only the residual counts as false."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="corpus-receiver-evidence-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.primary = write_evidence_report(self.path("122-16.json"), PRIMARY_SPOTS, 192000)
+        self.peer = write_evidence_report(self.path("rsp1b.json"), PEER_SPOTS, 48000)
+        self.csv = write_evidence_rbn(self.path("rbn.csv"), EVIDENCE_RBN)
+
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+    def score(self, primary=None, peers=(), start=PRIMARY_START, rate=192000.0, csv_path=None,
+              **kw):
+        return scorer.score_report(primary or self.primary, csv_path or self.csv,
+                                   scorer.parse_iso(start), rate,
+                                   receiver_reports=[(p, scorer.parse_iso(s), r) for p, s, r in peers],
+                                   **kw)
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = scorer.main(list(args))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def main_args(self, primary=None, start=PRIMARY_START, rate="192000"):
+        return [primary or self.primary, self.csv, "--capture-start", start,
+                "--sample-rate-hz", rate]
+
+    @staticmethod
+    def calls(spots):
+        return [s["callsign"] for s in spots]
+
+    def buckets(self, r):
+        return (self.calls(r["tp"]), self.calls(r["rbn_near"]),
+                self.calls(r["corroborated_not_in_rbn"]), self.calls(r["false_spots"]))
+
+    def test_corroborates_w0rh_across_hour_boundary(self):
+        peer = (self.peer, PEER_START, 48000.0)
+        r = self.score(peers=[peer])
+        self.assertEqual(self.buckets(r), (["K1ABC"], ["KA3L"], ["W0RH"], ["K9ZZZ"]))
+        self.assertEqual(r["corroborated_not_in_rbn"][0]["time"].isoformat(),
+                         "2026-12-17T12:59:20+00:00")
+
+        # The design's complete stdout, one relevant and one unrelated peer report.
+        unrelated = write_evidence_report(self.path("other.json"),
+                                          [("W0RH", 7041000.0, 60), ("N0CALL", 14041000.0, 160)],
+                                          96000)
+        code, out, err = self.run_main(*self.main_args(), "--also-heard-by", self.peer,
+                                       PEER_START, "48000")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, DESIGN_STDOUT)
+        code, out2, _ = self.run_main(*self.main_args(), "--also-heard-by", self.peer,
+                                      PEER_START, "48000", "--also-heard-by", unrelated,
+                                      PEER_START, "96000")
+        self.assertEqual((code, out2), (0, DESIGN_STDOUT))
+
+        # Without the peer, W0RH is a false spot again.
+        code, out, _ = self.run_main(*self.main_args())
+        self.assertEqual(code, 0)
+        self.assertIn("  corroborated, not in RBN: 0\nfalse positives: 2\nfalse-spot rate: 50.000%\n", out)
+        self.assertIn("  W0RH          14041.25 kHz", out.split("no supporting observation")[1])
+
+        # --show-samples 0 keeps the counts and drops every sample section.
+        code, out, _ = self.run_main(*self.main_args(), "--show-samples", "0",
+                                     "--also-heard-by", self.peer, PEER_START, "48000")
+        self.assertEqual((code, out), (0, DESIGN_STDOUT.split("\n\n", 1)[0] + "\n"))
+
+        # The reversal: the RSP1B is primary, the 122-16 the peer.
+        r = self.score(primary=self.peer, start=PEER_START, rate=48000.0,
+                       peers=[(self.primary, PRIMARY_START, 192000.0)])
+        self.assertEqual(r["n_manta"], 1)
+        self.assertEqual(self.buckets(r), ([], [], ["W0RH"], []))
+        self.assertEqual(r["false_spot_rate"], 0.0)
+        code, out, _ = self.run_main(*self.main_args(primary=self.peer, start=PEER_START,
+                                                     rate="48000"),
+                                     "--also-heard-by", self.primary, PRIMARY_START, "192000")
+        self.assertEqual(code, 0)
+        self.assertIn("manta spots: 1\n", out)
+        self.assertIn("  corroborated, not in RBN: 1\nfalse positives: 0\nfalse-spot rate: 0.000%\n", out)
+
+    def test_rbn_near_precedes_receiver_agreement(self):
+        # The peer hears KA3L too; RBN near still wins.
+        peer = write_evidence_report(self.path("peer.json"),
+                                     [("KA3L", 14030000.0, 900), ("W0RH", 14041000.0, 3600)],
+                                     48000)
+        peers = [(peer, PRIMARY_START, 48000.0)]
+        # (strict filter, strict truth bins, strict recall, RBN near). The evidence pass
+        # reads every plausible row of the CSV but credits nothing to strict recall.
+        cases = [
+            ({}, 2, 0.5, ["KA3L"]),
+            ({"spotters": {"K5TR"}}, 1, 1.0, ["KA3L"]),  # KA3L's only RBN row is DL1ABC's
+            ({"min_spotters": 2}, 0, 0.0, ["K1ABC", "KA3L"]),  # no bin has two spotters
+        ]
+        for kw, n_truth, recall, near in cases:
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                r = self.score(peers=peers, **kw)
+                self.assertEqual(self.calls(r["rbn_near"]), near)
+                self.assertEqual(self.calls(r["corroborated_not_in_rbn"]), ["W0RH"])
+                self.assertEqual((r["n_truth"], r["recall"], r["excluded"]), (n_truth, recall, 0))
+        # RBN near needs no peer argument.
+        r = self.score()
+        self.assertEqual(self.buckets(r), (["K1ABC"], ["KA3L"], [], ["K9ZZZ", "W0RH"]))
+        code, out, _ = self.run_main(*self.main_args(), "--spotter", "K5TR")
+        self.assertEqual(code, 0)
+        self.assertIn("RBN truth unique call+kHz bins in window: 1\n", out)
+        self.assertIn("  RBN near: 1\n", out)
+        self.assertIn("  KA3L          14030.00 kHz", out.split("sample RBN near")[1].split("---")[1])
+
+    def test_evidence_window_boundaries(self):
+        t0, f0 = 1800, 14041000.0
+        # (peer spot, primary freq, corroborated?)
+        peer_cases = [
+            ("exact +120 s +1000 Hz", ("W0RH", f0 + 1000, t0 + 120), f0, True),
+            ("exact -120 s -1000 Hz", ("W0RH", f0 - 1000, t0 - 120), f0, True),
+            ("half-kHz bins two apart", ("W0RH", 14041500.0, t0), 14040500.0, True),
+            ("121 s", ("W0RH", f0, t0 + 121), f0, False),
+            ("-121 s", ("W0RH", f0, t0 - 121), f0, False),
+            ("1001 Hz", ("W0RH", f0 + 1001, t0), f0, False),
+            ("another call", ("W0RG", f0, t0), f0, False),
+            ("another band", ("W0RH", 7041000.0, t0), f0, False),
+            ("20 m edge, peer out of band", ("W0RH", 13999800.0, t0), 14000500.0, False),
+            ("20 m edge, both in band", ("W0RH", 14000000.0, t0), 14000500.0, True),
+        ]
+        for name, peer_spot, primary_f, want in peer_cases:
+            with self.subTest(pass_="peer", case=name):
+                primary = write_evidence_report(self.path("p.json"), [("W0RH", primary_f, t0)], 192000)
+                # N0CALL keeps the report in band; a report with no in-band spot exits 2.
+                peer = write_evidence_report(self.path("q.json"),
+                                             [peer_spot, ("N0CALL", 14020000.0, t0)], 48000)
+                r = self.score(primary=primary, peers=[(peer, PRIMARY_START, 48000.0)])
+                self.assertEqual(r["tp"] + r["rbn_near"], [])
+                self.assertEqual(len(r["corroborated_not_in_rbn"]), int(want))
+                self.assertEqual(len(r["false_spots"]), int(not want))
+
+        # (RBN freq kHz, RBN time, primary freq, RBN near?); primary at 12:30:00.
+        rbn_cases = [
+            ("exact +900 s +1000 Hz", "14042.0", "2026-12-17 12:45:00", f0, True),
+            ("exact -900 s -1000 Hz", "14040.0", "2026-12-17 12:15:00", f0, True),
+            ("half-kHz bins two apart", "14041.5", "2026-12-17 12:30:00", 14040500.0, True),
+            ("901 s", "14041.0", "2026-12-17 12:45:01", f0, False),
+            ("-901 s", "14041.0", "2026-12-17 12:14:59", f0, False),
+            ("1001 Hz", "14042.001", "2026-12-17 12:30:00", f0, False),
+            ("another band", "7041.0", "2026-12-17 12:30:00", f0, False),
+        ]
+        for name, freq, when, primary_f, want in rbn_cases:
+            with self.subTest(pass_="rbn", case=name):
+                primary = write_evidence_report(self.path("p.json"), [("KA3L", primary_f, t0)], 192000)
+                rbn = write_evidence_rbn(self.path("near.csv"), [("DL1ABC", freq, "KA3L", when)])
+                r = self.score(primary=primary, csv_path=rbn)
+                self.assertEqual(r["tp"], [])
+                self.assertEqual(len(r["rbn_near"]), int(want))
+                self.assertEqual(len(r["false_spots"]), int(not want))
+        rbn = write_evidence_rbn(self.path("call.csv"),
+                                 [("DL1ABC", "14041.0", "KA3M", "2026-12-17 12:30:00")])
+        primary = write_evidence_report(self.path("p.json"), [("KA3L", f0, t0)], 192000)
+        self.assertEqual(self.calls(self.score(primary=primary, csv_path=rbn)["false_spots"]), ["KA3L"])
+
+        # Strict tolerances do not move the evidence windows.
+        r = self.score(peers=[(self.peer, PEER_START, 48000.0)], time_tol_s=10.0, freq_tol_hz=100.0)
+        self.assertEqual(self.buckets(r), ([], ["K1ABC", "KA3L"], ["W0RH"], ["K9ZZZ"]))
+
+    def test_false_spot_rate_counts_only_residual_spots(self):
+        # K1ABC is also in a peer report and RBN-near: the strict match wins. W0RH is
+        # heard twice by one peer and once by another: still one corroborated spot.
+        peer_a = write_evidence_report(self.path("a.json"),
+                                       [("W0RH", 14041000.0, 160), ("W0RH", 14041100.0, 170),
+                                        ("K1ABC", 14020000.0, 0)], 48000)
+        peer_b = write_evidence_report(self.path("b.json"), [("W0RH", 14041200.0, 100)], 24000)
+        r = self.score(peers=[(peer_a, PEER_START, 48000.0), (peer_b, PEER_START, 24000.0)])
+        self.assertEqual(self.buckets(r), (["K1ABC"], ["KA3L"], ["W0RH"], ["K9ZZZ"]))
+        self.assertEqual(r["n_manta"], len(r["tp"]) + len(r["rbn_near"])
+                         + len(r["corroborated_not_in_rbn"]) + len(r["false_spots"]))
+        self.assertEqual(r["false_spot_rate"], 0.25)
+        # Every primary occurrence counts once: two W0RH spots, both corroborated.
+        twice = write_evidence_report(self.path("twice.json"),
+                                      PRIMARY_SPOTS + [("W0RH", 14041250.0, 3570)], 192000)
+        r = self.score(primary=twice, peers=[(self.peer, PEER_START, 48000.0)])
+        self.assertEqual(self.calls(r["corroborated_not_in_rbn"]), ["W0RH", "W0RH"])
+        self.assertEqual(r["false_spot_rate"], 1 / 5)
+        # An empty primary report.
+        empty = write_evidence_report(self.path("empty.json"), [], 192000)
+        header_only = write_evidence_rbn(self.path("header.csv"), [])
+        r = self.score(primary=empty, csv_path=header_only, peers=[(self.peer, PEER_START, 48000.0)])
+        self.assertEqual((r["n_manta"], r["false_spot_rate"]), (0, 0.0))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = scorer.main([empty, header_only, "--capture-start", PRIMARY_START,
+                                "--sample-rate-hz", "192000", "--show-samples", "0"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), (
+            "spotters: all\nmin_spotters: 1\nmanta spots: 0\n"
+            "RBN truth rows excluded (callsign shape manta's grammar can never accept): 0\n"
+            "RBN truth unique call+kHz bins in window: 0\ntrue positives: 0\n"
+            "confirmed elsewhere: 0\n  RBN near: 0\n  corroborated, not in RBN: 0\n"
+            "false positives: 0\nfalse-spot rate: 0.000%\nfalse negatives: 0\n"
+            "precision: 0.000%\nrecall:    0.000%\n"))
+        # With samples on, empty buckets keep their heading and print no rows.
+        code, out, _ = self.run_main(empty, header_only, "--capture-start", PRIMARY_START,
+                                     "--sample-rate-hz", "192000")
+        self.assertEqual(code, 0)
+        self.assertIn("\n--- sample corroborated, not in RBN (up to 10) ---\n\n", out)
+
+    def test_rejects_self_corroboration(self):
+        # The primary's own repeats are not evidence.
+        repeats = write_evidence_report(self.path("repeats.json"),
+                                        [("W0RH", 14041250.0, 3560), ("W0RH", 14041250.0, 3570)],
+                                        192000)
+        r = self.score(primary=repeats)
+        self.assertEqual(self.calls(r["false_spots"]), ["W0RH", "W0RH"])
+        link = self.path("alias.json")
+        os.symlink(self.primary, link)
+        hard = self.path("hard.json")
+        os.link(self.primary, hard)
+        for alias in (self.primary, link, hard):
+            with self.subTest(alias=os.path.basename(alias)):
+                code, out, err = self.run_main(*self.main_args(), "--also-heard-by", alias,
+                                               PRIMARY_START, "192000")
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err.splitlines()[-1],
+                                 "score-against-rbn.py: error: --also-heard-by must refer to a "
+                                 "different receiver report: %s" % alias)
+                with self.assertRaises(scorer.ReceiverReportError):
+                    self.score(peers=[(alias, PRIMARY_START, 192000.0)])
+        # The same peer twice is one receiver, not two.
+        code, out, err = self.run_main(*self.main_args(), "--also-heard-by", self.peer, PEER_START,
+                                       "48000", "--also-heard-by", self.peer, PEER_START, "48000")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--also-heard-by must refer to a different receiver report", err)
+
+    def test_invalid_peer_input_exits_2(self):
+        bad_json = self.path("bad.json")
+        with open(bad_json, "w") as f:
+            f.write("{not json")
+        no_spots = self.path("nospots.json")
+        with open(no_spots, "w") as f:
+            json.dump({"events": []}, f)
+        bad_freq = write_evidence_report(self.path("badfreq.json"), [("W0RH", "14041000", 1)], 48000)
+        baseband = write_evidence_report(self.path("baseband.json"), [("W0RH", 700.0, 1)], 48000)
+        missing = self.path("missing.json")
+        cases = [
+            ("missing fields", ["--also-heard-by", self.peer, PEER_START], "expected 3 arguments"),
+            ("bad capture start", ["--also-heard-by", self.peer, "yesterday", "48000"],
+             "CAPTURE_START must be ISO-8601"),
+            ("zero rate", ["--also-heard-by", self.peer, PEER_START, "0"], "SAMPLE_RATE_HZ"),
+            ("nan rate", ["--also-heard-by", self.peer, PEER_START, "nan"], "SAMPLE_RATE_HZ"),
+            ("inf rate", ["--also-heard-by", self.peer, PEER_START, "inf"], "SAMPLE_RATE_HZ"),
+            ("text rate", ["--also-heard-by", self.peer, PEER_START, "fast"], "SAMPLE_RATE_HZ"),
+            ("missing file", ["--also-heard-by", missing, PEER_START, "48000"], missing),
+            ("invalid JSON", ["--also-heard-by", bad_json, PEER_START, "48000"], bad_json),
+            ("no spots", ["--also-heard-by", no_spots, PEER_START, "48000"], no_spots),
+            ("bad frequency", ["--also-heard-by", bad_freq, PEER_START, "48000"], bad_freq),
+            ("baseband frequencies", ["--also-heard-by", baseband, PEER_START, "48000"],
+             "no spot has an amateur-band RF frequency"),
+        ]
+        for name, extra, needle in cases:
+            with self.subTest(case=name):
+                code, out, err = self.run_main(*self.main_args(), *extra)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("score-against-rbn.py: error:", err)
+                self.assertIn(needle, err)
+
+    def test_strict_score_is_unchanged(self):
+        peers = [(self.peer, PEER_START, 48000.0)]
+        strict_keys = ("n_manta", "n_truth", "excluded", "tp", "fp", "fn_keys", "precision", "recall")
+        for kw in ({}, {"freq_tol_hz": 500.0, "time_tol_s": 90.0},
+                   {"freq_tol_hz": 1000.0, "time_tol_s": 900.0}, {"spotters": {"K5TR"}},
+                   {"min_spotters": 2}):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                base = self.score(**kw)
+                with_peer = self.score(peers=peers, **kw)
+                for key in strict_keys:
+                    self.assertEqual(with_peer[key], base[key], key)
+        r = self.score(peers=peers)
+        self.assertEqual(self.calls(r["fp"]), ["KA3L", "K9ZZZ", "W0RH"])
+        self.assertEqual((r["precision"], r["recall"]), (0.25, 0.5))
+        self.assertEqual(r["fn_keys"], {("KA3L", 14030)})
+        # Wider strict tolerances turn KA3L into a true positive; W0RH stays a strict miss.
+        r = self.score(peers=peers, time_tol_s=900.0, freq_tol_hz=1000.0)
+        self.assertEqual(self.buckets(r), (["K1ABC", "KA3L"], [], ["W0RH"], ["K9ZZZ"]))
 
 
 class ManifestTests(unittest.TestCase):
