@@ -1,9 +1,10 @@
 # manta JSON spot stream
 
 `manta run` with a `[server]` table publishes every validated spot as a JSON
-object on `[server].json_port` (default 7301). This stream is the ingest
-surface for cqdx and other consumers that want more than the RBN telnet line
-on port 7300. This page lists every field of that object. With
+object on `[server].json_port` (default 7301). cqdx and other consumers that
+want more than the RBN telnet line on port 7300 read this stream; cqdx reads
+it through its node program (see [Delivery to cqdx](#delivery-to-cqdx)).
+This page lists every field of that object. With
 `[rbn_compare]` enabled the same stream also carries one `spotGrade` record
 per graded spot (MAN-301); see [`spotGrade` records](#spotgrade-records).
 
@@ -64,6 +65,39 @@ per graded spot (MAN-301); see [`spotGrade` records](#spotgrade-records).
 
 The behaviour above is implemented in
 [`crates/manta-server/src/json_stream.rs`](../crates/manta-server/src/json_stream.rs).
+
+## Delivery to cqdx
+
+cqdx does not connect to this port, and manta has no cqdx ingest key or
+cqdx setting. cqdx takes a node's spots over the node uplink. The cqdx node
+program runs beside `manta run`, reads this stream from `[server].json_port`,
+and forwards each spot to cqdx through the node-uplink spots extension. The
+program opens the connection to cqdx itself, so cqdx needs no inbound access
+to the node. The contract is dispensa Q-0117 and ADR-0026. cqdx's own
+documentation covers installing, linking and running the node program.
+
+cqdx cannot see this node's decoder settings, so the node is responsible for
+the quality of what it publishes. Publish only canonical spots (MAN-610):
+
+- Today every CW and RTTY spot on this stream is `canonical`, and no setting
+  is needed. The validator withholds a call's first copy below its tier's
+  repetition bar (`[spot] validation_level`) unless the allowlist or beacon
+  exemption applies. The call reaches the stream only when a later copy
+  meets the bar, and that spot is stamped `canonical`. This stream does not
+  carry `policyLevel`; CLI `--json` does.
+- FT8 and FT4 spots (MAN-323) come from the CRC-checked FTX decoder, not the
+  validator, and carry no policy level.
+- Relayed spots (`[[skimmer_relay]]`, `[[wsjtx_relay]]`) go only to the RBN
+  uplink and never reach this stream.
+- Planned, not in this release: MAN-624 will publish a call's first copy at
+  `permissive` and add `[server].json_spot_policy`, planned to default to
+  `permissive`. Once it ships, a node that feeds cqdx must set
+  `json_spot_policy = "canonical"` in `[server]`.
+
+`man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonical`
+in [`crates/manta-spot/tests/golden_v52_zero_evidence.rs`](../crates/manta-spot/tests/golden_v52_zero_evidence.rs)
+pins this rule. The two levels are defined in the
+[MAN-610 decision record](DECISIONS/2026-12-16-man610-per-output-spot-policies.md).
 
 ## `hello` record
 

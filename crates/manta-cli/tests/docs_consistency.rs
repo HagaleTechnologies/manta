@@ -3632,6 +3632,43 @@ fn spot_schema_transport_points_at_the_stream_contract() {
     assert!(!transport.contains("no history"));
 }
 
+#[test]
+fn spot_schema_names_the_cqdx_delivery_route() {
+    let md = doc("docs/SPOT-SCHEMA.md");
+    let intro = md.split("\n## ").next().unwrap();
+    assert!(intro.contains("(#delivery-to-cqdx)"));
+    let delivery = squash_whitespace(section(&md, "Delivery to cqdx"));
+    for phrase in [
+        "cqdx node program",
+        "node-uplink spots extension",
+        "Q-0117",
+        "ADR-0026",
+        "no cqdx ingest key",
+        "withholds",
+        "FT8 and FT4",
+        "never reach this stream",
+        "MAN-624",
+        "json_spot_policy = \"canonical\"",
+        "man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonical",
+    ] {
+        assert!(
+            delivery.contains(phrase),
+            "missing {phrase} in Delivery to cqdx"
+        );
+    }
+    assert!(
+        doc("crates/manta-spot/tests/golden_v52_zero_evidence.rs").contains(
+            "fn man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonical"
+        )
+    );
+    for path in ["README.md", "wiki/pages/spot-output-contract.md"] {
+        assert!(
+            doc(path).contains("SPOT-SCHEMA.md#delivery-to-cqdx"),
+            "{path}"
+        );
+    }
+}
+
 // ---- MAN-139: docs/CLI-JSON.md lists every field of the CLI JSON ----
 
 const CLI_JSON_REF: &str = "docs/CLI-JSON.md";
