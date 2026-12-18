@@ -329,7 +329,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:dc21f6f37abf89582f195c5f10b22510aa5b9616540be99b71b453cd727bb961",
+      "hash": "sha256:e8c474aac6a8ec843b4e2557ec45405c7bb9a18a180c7f5cbf33de0960cd2b63",
       "id": "spot-validation",
       "kind": "subsystem",
       "links": [
@@ -350,7 +350,8 @@
         "docs/DECISIONS/2026-10-16-man272-rst-and-qrl-on-spots.md",
         "docs/DECISIONS/2026-11-02-man201-callsign-roles.md",
         "docs/DECISIONS/2026-11-03-man200-repetition-evidence-fusion.md",
-        "docs/DECISIONS/2026-11-09-man531-blocklisted-variant-support.md"
+        "docs/DECISIONS/2026-11-09-man531-blocklisted-variant-support.md",
+        "docs/DECISIONS/2026-12-18-man639-noise-dominated-single-copy-suppression.md"
       ],
       "status": "current",
       "title": "How does manta decide a decoded call is trustworthy enough to spot?",

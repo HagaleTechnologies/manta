@@ -96,6 +96,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-639: a single-copy `tentative` spot (the `[spot].allowlist`
+  exemption) is now withheld as `noiseTrack` when the track's recent word
+  window, the call's own word excluded, holds at least three E/T noise words
+  forming a strict majority. The audit's K8UDH copy inside
+  `UTTTT TTT TTTT TTT TET DE K8UDH` no longer spots. Repeated, station
+  memory, signoff, fused and beacon admissions do not change, and a first
+  copy in a clean track still spots. Not yet graded on the live-RBN
+  recordings. See
+  [docs/DECISIONS/2026-12-18-man639-noise-dominated-single-copy-suppression.md](docs/DECISIONS/2026-12-18-man639-noise-dominated-single-copy-suppression.md).
 - MAN-621: with `[spot] station_memory_unlisted_copies` set, an unlisted call
   now needs that many distinct tracks, the current one included. Each counted
   track supplies one non-overlapping transmission, so repeats on one track
