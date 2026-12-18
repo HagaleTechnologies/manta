@@ -684,3 +684,30 @@ fn audio_overrun_warning_is_the_exact_operator_text() {
     let w = audio_overrun_warning(&manta_input::devices::quoted_name("Mic\u{1b}[2J\"x\""));
     assert!(!w.contains('\u{1b}'), "{w}");
 }
+
+/// MAN-648: a source whose samples are already swapped (a recording made
+/// with `iq_swap`) is refused, never swapped back to the mirror.
+#[test]
+fn iq_swap_refuses_samples_that_are_already_swapped() {
+    struct Silent;
+    impl IqSource for Silent {
+        fn sample_rate(&self) -> f64 {
+            96_000.0
+        }
+        fn center_freq_hz(&self) -> f64 {
+            7_030_000.0
+        }
+        fn read(&mut self, _buf: &mut [num_complex::Complex32]) -> Result<usize> {
+            Ok(0)
+        }
+    }
+    let once = apply_iq_swap(Box::new(Silent), true).unwrap();
+    assert!(once.iq_swapped());
+    let err = apply_iq_swap(once, true)
+        .err()
+        .expect("double swap refused")
+        .to_string();
+    assert!(err.contains("already have I and Q swapped"), "{err}");
+    // Off leaves any source untouched.
+    assert!(!apply_iq_swap(Box::new(Silent), false).unwrap().iq_swapped());
+}

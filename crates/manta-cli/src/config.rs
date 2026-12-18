@@ -626,6 +626,9 @@ struct InputToml {
     // Shared keys, valid with any (or no) type.
     digital_modes: Option<Vec<String>>,
     iq_correction: Option<String>,
+    /// MAN-648: swap I and Q for a receiver that delivers its spectrum
+    /// mirror-image (a Red Pitaya on HPSDR protocol 1).
+    iq_swap: Option<bool>,
     iq_gain_ratio: Option<f64>,
     iq_phase_deg: Option<f64>,
     iq_calibrated_center_hz: Option<f64>,
@@ -2325,6 +2328,7 @@ fn iq_conditioning(
     Ok(ConditioningConfig {
         iq: mode,
         iq_calibration: calibration,
+        iq_swap: t.iq_swap.unwrap_or(false),
         ..Default::default()
     })
 }
@@ -4834,6 +4838,23 @@ mod tests {
             parse_sha256("abc"),
             Err("expected 64 hexadecimal digits (a SHA-256)".to_string())
         );
+    }
+
+    /// MAN-648: `iq_swap` reaches the input's IQ settings; unset is off.
+    #[test]
+    fn iq_swap_is_read_per_input_and_defaults_off() {
+        let on = load_file("[input]\niq_swap = true\n").unwrap();
+        assert!(on.input.shared.conditioning().iq_swap);
+        let off = load_file("[input]\niq_correction = \"off\"\n").unwrap();
+        assert!(!off.input.shared.conditioning().iq_swap);
+        let multi = load_file(
+            "[[input]]\nname = \"rp\"\ntype = \"audio\"\ncenter_freq_hz = 7030000.0\niq_swap = true\n\
+             [[input]]\nname = \"rsp\"\ntype = \"audio\"\ncenter_freq_hz = 7030000.0\n",
+        )
+        .unwrap();
+        assert!(multi.inputs[0].input.shared.conditioning().iq_swap);
+        assert!(!multi.inputs[1].input.shared.conditioning().iq_swap);
+        assert!(load_file("[input]\niq_swap = \"yes\"\n").is_err());
     }
 
     #[test]

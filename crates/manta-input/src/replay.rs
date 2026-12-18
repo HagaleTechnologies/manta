@@ -183,6 +183,10 @@ impl IqSource for PacedSource {
     fn health_counters(&self) -> Option<Arc<InputHealthCounters>> {
         self.inner.health_counters()
     }
+
+    fn iq_swapped(&self) -> bool {
+        self.inner.iq_swapped()
+    }
 }
 
 /// Reopens the recording each time it ends, so replay continues until the
@@ -324,6 +328,10 @@ impl IqSource for LoopingSource {
 
     fn health_counters(&self) -> Option<Arc<InputHealthCounters>> {
         self.inner.health_counters()
+    }
+
+    fn iq_swapped(&self) -> bool {
+        self.inner.iq_swapped()
     }
 }
 

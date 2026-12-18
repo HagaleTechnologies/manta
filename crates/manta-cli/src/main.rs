@@ -2301,7 +2301,7 @@ fn decode_for_cli(
         if !native && (sample_rate_hz.is_none() || center_freq_hz.is_none()) {
             bail!("headerless IQ requires --sample-rate-hz and --center-freq-hz");
         }
-        let mut src = manta_input::open_iq_file(
+        let src = manta_input::open_iq_file(
             path,
             manta_input::IqFileOptions {
                 raw_format: iq_format,
@@ -2324,6 +2324,7 @@ fn decode_for_cli(
             None,
             &std::sync::atomic::AtomicBool::new(false),
         );
+        let mut src = source_spec::apply_iq_swap(src, cfg.conditioning.iq_swap)?;
         // `decode_source` segments the decode at each recorded gap.
         manta_engine::decode_source_observed(src.as_mut(), cfg, policy)
     } else {
@@ -2338,7 +2339,7 @@ fn decode_for_cli(
                 center_freq_hz = Some(0.0);
             }
         }
-        let mut src = match center_freq_hz {
+        let src = match center_freq_hz {
             Some(hz) => manta_input::WavIqSource::open_with_center_freq_hz(path, hz)?,
             None => manta_input::WavIqSource::open(path)?,
         };
@@ -2348,7 +2349,8 @@ fn decode_for_cli(
             None,
             &std::sync::atomic::AtomicBool::new(false),
         );
-        manta_engine::decode_source_observed(&mut src, cfg, policy)
+        let mut src = source_spec::apply_iq_swap(Box::new(src), cfg.conditioning.iq_swap)?;
+        manta_engine::decode_source_observed(src.as_mut(), cfg, policy)
     }
 }
 

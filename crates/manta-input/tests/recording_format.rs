@@ -19,6 +19,7 @@ fn header(fs: f64) -> RecordingHeader {
         rf_passband_hz: [-fs / 2.0, fs / 2.0],
         trusted_band_hz: None,
         analytic_guard_hz: 0.0,
+        iq_swapped: false,
     }
 }
 

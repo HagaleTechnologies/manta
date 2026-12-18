@@ -309,6 +309,11 @@ station_callsign = "N0CALL"
 #cw_schedule = []                   # no default: daily UTC entries that replace the base ranges
 #cw_overrides = []                  # no default: dated entries that replace the base and daily ranges
 
+# Swap I and Q for a receiver that delivers its spectrum mirror-image, such as a
+# Red Pitaya on HPSDR protocol 1. Applied before recording, so record_iq stores
+# corrected samples. Restart required.
+#iq_swap = false
+
 # IQ correction uses a controlled tone calibration for this receiver. Restart required.
 # Observe only measures mirrors; Apply requires the complete triple below.
 #iq_correction = "off"

@@ -2,7 +2,7 @@
 
 Date: 2026-12-15. Ticket: MAN-606.
 
-**Status:** accepted (field finding; the fix is MAN-606).
+**Status:** accepted (field finding). The setting shipped with MAN-648: `iq_swap = true` on the input (docs/CONFIG.md). MAN-606 closed with this record only, so until MAN-648 every live Red Pitaya spot carried a mirrored frequency.
 
 This record supersedes the hardware claim in
 [2026-11-24-red-pitaya-shipped-hpsdr-binary.md](2026-11-24-red-pitaya-shipped-hpsdr-binary.md).
@@ -52,8 +52,9 @@ around 7.030 MHz.
   server. The only correction manta needs is frequency, about +1 ppm here,
   which `freq_correction_ppm` already covers once the orientation is right.
 - The radio reports board 1, the same as a real Hermes, so discovery cannot
-  detect it. MAN-606 adds a per-input setting to swap I and Q, and asks
-  `manta calibrate` to say so when it finds the reference only at its mirror.
+  detect it. MAN-648 adds the per-input setting to swap I and Q (`iq_swap`). Having
+  `manta calibrate` say so when it finds the reference only at its mirror
+  is still open.
 - Spot yield is a separate problem. Both orientations confirmed exactly
   one spot from the same 3 minutes, with 170 to 224 decoded tracks.
 

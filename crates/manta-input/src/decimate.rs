@@ -282,6 +282,10 @@ impl IqSource for DecimatingSource {
         self.inner.health_counters()
     }
 
+    fn iq_swapped(&self) -> bool {
+        self.inner.iq_swapped()
+    }
+
     /// MAN-259: the inner driver's acquisition start; decimation adds no
     /// open-time work of its own.
     fn acquisition_start_offset(&self) -> std::time::Duration {

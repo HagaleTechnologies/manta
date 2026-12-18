@@ -73,6 +73,12 @@ pub struct RecordingHeader {
     pub trusted_band_hz: Option<[f64; 2]>,
     /// `IqSource::analytic_guard_hz` of the recorded source.
     pub analytic_guard_hz: f64,
+    /// MAN-648: the stored samples already have I and Q swapped
+    /// (`IqSource::iq_swapped`), so they decode at true frequency as they
+    /// are. Absent from the metadata when false, so recordings without a
+    /// swap are written exactly as before and older readers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub iq_swapped: bool,
 }
 
 impl RecordingHeader {
@@ -103,6 +109,7 @@ impl RecordingHeader {
             rf_passband_hz: [lo, hi],
             trusted_band_hz: src.trusted_band_hz().map(|(lo, hi)| [lo, hi]),
             analytic_guard_hz: src.analytic_guard_hz(),
+            iq_swapped: src.iq_swapped(),
         }
     }
 
@@ -541,6 +548,10 @@ impl IqSource for RecordedIqSource {
 
     fn analytic_guard_hz(&self) -> f64 {
         self.summary.header.analytic_guard_hz
+    }
+
+    fn iq_swapped(&self) -> bool {
+        self.summary.header.iq_swapped
     }
 
     fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {

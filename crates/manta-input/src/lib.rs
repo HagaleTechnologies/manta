@@ -19,6 +19,9 @@ pub use ka9q::{Ka9qConfig, Ka9qIqSource};
 pub mod decimate;
 pub use decimate::DecimatingSource;
 
+pub mod iq_swap;
+pub use iq_swap::IqSwapSource;
+
 pub mod replay;
 pub use replay::{LoopingSource, PacedSource, Reopen};
 
@@ -341,6 +344,16 @@ pub trait IqSource {
     /// type system; see that impl.
     fn health_counters(&self) -> Option<std::sync::Arc<InputHealthCounters>> {
         None
+    }
+
+    /// MAN-648: true when this source's samples have already had I and Q
+    /// swapped to correct a receiver that delivers its spectrum
+    /// mirror-image ([`IqSwapSource`], or a recording made through one).
+    /// Recording metadata carries it, so a replay is never swapped twice.
+    /// Wrappers that sit between an [`IqSwapSource`] and a recording
+    /// should forward it.
+    fn iq_swapped(&self) -> bool {
+        false
     }
 }
 
