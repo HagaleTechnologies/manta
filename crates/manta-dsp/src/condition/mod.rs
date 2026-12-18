@@ -55,6 +55,12 @@ pub struct ConditioningConfig {
     pub iq_calibration: Option<iq::IqCalibration>,
     /// Declared calibration-tone offset, measured before correction.
     pub iq_tone_hz: Option<f64>,
+    /// MAN-648: swap I and Q for a receiver that delivers its spectrum
+    /// mirror-image (`input.iq_swap`). Not a conditioning stage: the
+    /// source layer applies it before recording and before this module
+    /// sees a sample, so `is_off` ignores it. Carried here so it travels
+    /// with the rest of an input's IQ settings.
+    pub iq_swap: bool,
 }
 
 impl ConditioningConfig {

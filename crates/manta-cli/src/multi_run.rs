@@ -573,6 +573,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             let input_counters = input_counters.clone();
             let bad = bad[index].clone();
             let iq_cfg = input.conditioning.clone();
+            let iq_swap = input.conditioning.iq_swap;
             let iq_warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
             InputSpec {
                 cw_policy: input.cw_policy.clone(),
@@ -675,6 +676,8 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                             Ok((src, acquired_at))
                         }
                     })()?;
+                    // MAN-648: before recording, so the file holds corrected samples.
+                    let src = crate::source_spec::apply_iq_swap(src, iq_swap)?;
                     // Recordings keep their session epoch. FTx slots use this
                     // input's own file metadata or live sample-zero instant.
                     let ftx_epoch = if digital_modes.is_empty() {

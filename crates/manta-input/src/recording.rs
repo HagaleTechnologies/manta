@@ -819,6 +819,10 @@ impl<S: IqSource + ?Sized> IqSource for RecordingSource<S> {
         self.inner.acquisition_start_offset()
     }
 
+    fn iq_swapped(&self) -> bool {
+        self.inner.iq_swapped()
+    }
+
     fn health_counters(&self) -> Option<Arc<InputHealthCounters>> {
         self.inner.health_counters()
     }

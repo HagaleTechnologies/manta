@@ -1040,6 +1040,7 @@ mod tests {
                     center_freq_hz: 14e6,
                 }),
                 iq_tone_hz: Some(6000.0),
+                iq_swap: false,
                 dc: if combined {
                     StageMode::Apply
                 } else {

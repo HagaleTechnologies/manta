@@ -1202,6 +1202,8 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     // to the engine are recorded; the decoder never waits on the
     // writer. The recording starts at the session's epoch: a live
     // run's spot-server epoch, or a replay's own.
+    // MAN-648: before recording, so the file holds corrected samples.
+    let src = crate::source_spec::apply_iq_swap(src, cfg.conditioning.iq_swap)?;
     let (src, recording) = match &record_iq {
         Some(path) => {
             let start = match session_epoch {

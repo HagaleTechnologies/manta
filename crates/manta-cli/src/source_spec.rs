@@ -522,6 +522,24 @@ pub(crate) fn open_iq_source_file(
     manta_input::open_iq_file(path, opts)
 }
 
+/// MAN-648: `src` with I and Q swapped when the input's `iq_swap` asks,
+/// applied before recording and before any DSP so a recording stores the
+/// corrected samples. A source whose samples are already swapped (a
+/// recording made with `iq_swap`) is refused rather than swapped back.
+pub(crate) fn apply_iq_swap(src: Box<dyn IqSource>, swap: bool) -> Result<Box<dyn IqSource>> {
+    if !swap {
+        return Ok(src);
+    }
+    if src.iq_swapped() {
+        bail!(
+            "iq_swap is set, but this input's samples already have I and Q swapped \
+             (a recording made with iq_swap decodes at true frequency as it is); \
+             remove iq_swap for this input"
+        );
+    }
+    Ok(Box::new(manta_input::IqSwapSource::new(src)))
+}
+
 /// Overrides an inner source's `center_freq_hz()` with a fixed value.
 /// Audio sources now carry the operator's dial frequency natively
 /// (`open_audio_source` -> `AudioIqSource::with_center_freq_hz`, MAN-34);
@@ -604,6 +622,10 @@ impl IqSource for FixedCenterFreqSource {
 
     fn health_counters(&self) -> Option<std::sync::Arc<manta_input::InputHealthCounters>> {
         self.inner.health_counters()
+    }
+
+    fn iq_swapped(&self) -> bool {
+        self.inner.iq_swapped()
     }
 }
 
