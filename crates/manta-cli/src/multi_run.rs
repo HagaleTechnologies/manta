@@ -862,10 +862,13 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                 let metrics = server.metrics.clone();
                 let name = name.clone();
                 metrics.set_input_health(&name, counters.snapshot());
+                let counters = counters.clone();
                 rt.spawn(async move {
+                    // MAN-634: new lost samples warn, rate-limited per input.
+                    let mut warn = crate::run_cmd::LostSampleWarning::new();
                     loop {
                         tokio::time::sleep(crate::INPUT_HEALTH_POLL_INTERVAL).await;
-                        metrics.set_input_health(&name, counters.snapshot());
+                        crate::run_cmd::poll_input_health(&metrics, &name, &counters, &mut warn);
                     }
                 });
             }

@@ -119,6 +119,9 @@ impl CaptureProducer {
                 self.in_loss = true;
             }
             self.health.record_queue_dropped(rejected);
+            // MAN-634: rejected capture frames are samples lost before the
+            // decoder, so they join the same total the wire sources count.
+            self.health.record_lost(rejected);
             self.next_index = self.next_index.wrapping_add(rejected);
         }
     }
@@ -318,9 +321,12 @@ mod tests {
         p.write(&frames(4, 3));
         assert_eq!(health.queue_dropped_samples(), 3);
         assert_eq!(health.gaps_detected(), 1);
+        // MAN-634: rejected frames are lost samples too.
+        assert_eq!(health.lost_samples(), 3);
         assert_eq!(drain(&mut c, 8), (frames(0, 4), 0));
         p.write(&frames(7, 2));
         assert_eq!(drain(&mut c, 8), (frames(7, 2), 3));
+        assert_eq!(health.lost_samples(), 3);
     }
 
     #[test]

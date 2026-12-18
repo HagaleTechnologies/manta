@@ -140,6 +140,7 @@ fn add_health(a: InputHealth, b: InputHealth) -> InputHealth {
         dropped_packets: a.dropped_packets + b.dropped_packets,
         gaps_detected: a.gaps_detected + b.gaps_detected,
         malformed_packets: a.malformed_packets + b.malformed_packets,
+        lost_samples: a.lost_samples + b.lost_samples,
     }
 }
 

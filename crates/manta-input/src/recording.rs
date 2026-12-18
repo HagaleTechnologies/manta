@@ -41,11 +41,14 @@ pub type RecordingNotice = Box<dyn Fn(&str) + Send + Sync>;
 /// How a recording ended, as `RecordingHandle::finish` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordingOutcome {
-    /// The pair was published: payload plus final metadata.
+    /// The pair was published: payload plus final metadata. `lost_samples`
+    /// is the recording's marked loss total, breaks and splices together
+    /// (MAN-634).
     Finished {
         path: PathBuf,
         samples: u64,
         reason: EndReason,
+        lost_samples: u64,
     },
     /// The recording failed; the message says why.
     Failed(String),
@@ -63,12 +66,49 @@ pub enum RecordingOutcome {
     },
 }
 
+/// One gap the recording carries (MAN-634): a break closes a replay's
+/// tracks at the hole, a splice advances its sample clock over a short
+/// (under 0.5 s) loss without closing them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GapReport {
+    /// A short loss the source spliced over: `spliced: true` in the
+    /// metadata, replayed through `take_missing_samples`.
+    Splice(u64),
+    /// A break: a discontinuity (0.5 s or more), or a stall's zero-length
+    /// gap. Today's record, byte-identical when the count is what it was.
+    Break(u64),
+}
+
+impl GapReport {
+    /// The missing-sample count, whichever kind this is.
+    fn count(self) -> u64 {
+        match self {
+            GapReport::Splice(n) | GapReport::Break(n) => n,
+        }
+    }
+}
+
+/// Two gap reports for one position become one record: a break subsumes a
+/// splice at the same sample, exactly as the engine treats them (MAN-634).
+fn merge_gap(a: Option<GapReport>, b: Option<GapReport>) -> Option<GapReport> {
+    match (a, b) {
+        (None, None) => None,
+        (one, None) | (None, one) => one,
+        (Some(a), Some(b)) => Some(match (a, b) {
+            (GapReport::Splice(x), GapReport::Splice(y)) => GapReport::Splice(x + y),
+            (GapReport::Splice(x), GapReport::Break(y))
+            | (GapReport::Break(y), GapReport::Splice(x)) => GapReport::Break(x + y),
+            (GapReport::Break(x), GapReport::Break(y)) => GapReport::Break(x + y),
+        }),
+    }
+}
+
 enum Msg {
     Block {
-        gap: Option<u64>,
+        gap: Option<GapReport>,
         samples: Vec<Complex32>,
     },
-    TerminalGap(u64),
+    TerminalGap(GapReport),
 }
 
 impl Msg {
@@ -146,6 +186,10 @@ pub struct RecordingSource<S: ?Sized> {
     inner: Box<S>,
     shared: Arc<Shared>,
     pending_gap: Option<u64>,
+    /// MAN-634: a spliced loss taken from the inner source, pending for
+    /// `take_missing_samples()` exactly as `pending_gap` is for
+    /// `take_discontinuity()`.
+    pending_missing: Option<u64>,
     /// MAN-201: the inner source reported a stall, pending for
     /// `take_stalled()`.
     stalled: bool,
@@ -459,6 +503,7 @@ fn start_with_sinks<S: IqSource + ?Sized>(
             inner,
             shared: shared.clone(),
             pending_gap: None,
+            pending_missing: None,
             stalled: false,
             stop: None,
         },
@@ -478,46 +523,65 @@ enum Fault {
 }
 
 /// Writes the header, every queued block and the final records; returns
-/// the samples written and the end reason.
+/// the samples written, the end reason and the marked loss total (breaks
+/// and splices together, MAN-634).
 fn write_stream(
     header: RecordingHeader,
     rx: &Receiver<Msg>,
     payload: &mut Box<dyn Write + Send>,
     meta: &mut Box<dyn Write + Send>,
     shared: &Shared,
-) -> std::result::Result<(u64, EndReason), Fault> {
+) -> std::result::Result<(u64, EndReason, u64), Fault> {
     meta.write_all(MetadataRecord::Header(header).to_line().as_bytes())
         .map_err(Fault::Sidecar)?;
     let mut samples: u64 = 0;
+    let mut lost_samples: u64 = 0;
     // A gap is held until the next block or the end so that two gaps at one
     // position become one record.
-    let mut pending: Option<u64> = None;
+    let mut pending: Option<GapReport> = None;
     let mut bytes = Vec::with_capacity(RECORDING_BLOCK_FRAMES * 8);
     // Checked: an overflowing sum fails the recording, not the decoder.
-    let add_gap = |pending: &mut Option<u64>, g: u64| match pending.unwrap_or(0).checked_add(g) {
-        Some(total) => {
-            *pending = Some(total);
-            Ok(())
-        }
-        None => Err(Fault::Sidecar(std::io::Error::other(
-            "input gaps overflow the sample clock",
-        ))),
-    };
-    let flush_gap =
-        |pending: &mut Option<u64>, meta: &mut Box<dyn Write + Send>, at: u64| match pending.take()
-        {
-            Some(missing) => meta
-                .write_all(
-                    MetadataRecord::Gap {
-                        before_sample: at,
-                        missing_samples: missing,
-                    }
-                    .to_line()
-                    .as_bytes(),
-                )
-                .map_err(Fault::Sidecar),
-            None => Ok(()),
+    let add_gap = |pending: &mut Option<GapReport>, g: GapReport| {
+        let sum = pending
+            .map_or(0, GapReport::count)
+            .checked_add(g.count())
+            .ok_or_else(|| {
+                Fault::Sidecar(std::io::Error::other(
+                    "input gaps overflow the sample clock",
+                ))
+            })?;
+        *pending = match merge_gap(pending.take(), Some(g)) {
+            Some(report) => {
+                debug_assert_eq!(report.count(), sum);
+                Some(report)
+            }
+            // merge_gap(Some(g), _) is always Some.
+            None => unreachable!("one side of the merge is always Some"),
         };
+        Ok(())
+    };
+    let flush_gap = |pending: &mut Option<GapReport>,
+                     meta: &mut Box<dyn Write + Send>,
+                     at: u64,
+                     lost: &mut u64| match pending.take() {
+        Some(report) => {
+            let missing_samples = report.count();
+            *lost = lost
+                .checked_add(missing_samples)
+                .ok_or_else(|| Fault::Sidecar(std::io::Error::other("input gaps overflow")))?;
+            meta.write_all(
+                MetadataRecord::Gap {
+                    before_sample: at,
+                    missing_samples,
+                    spliced: matches!(report, GapReport::Splice(_)),
+                }
+                .to_line()
+                .as_bytes(),
+            )
+            .map_err(Fault::Sidecar)
+        }
+        None => Ok(()),
+    };
     while let Ok(msg) = rx.recv() {
         let charge = msg.charge();
         let result = match msg {
@@ -531,7 +595,7 @@ fn write_stream(
                     bytes.extend_from_slice(&s.im.to_bits().to_le_bytes());
                 }
                 gap.map_or(Ok(()), |g| add_gap(&mut pending, g))
-                    .and_then(|()| flush_gap(&mut pending, meta, samples))
+                    .and_then(|()| flush_gap(&mut pending, meta, samples, &mut lost_samples))
                     .and_then(|()| {
                         payload.write_all(&bytes).map_err(Fault::Payload)?;
                         samples += block.len() as u64;
@@ -552,12 +616,12 @@ fn write_stream(
         sample_count: samples,
         reason,
     };
-    flush_gap(&mut pending, meta, samples)?;
+    flush_gap(&mut pending, meta, samples, &mut lost_samples)?;
     payload.flush().map_err(Fault::Payload)?;
     meta.write_all(end.to_line().as_bytes())
         .and_then(|()| meta.flush())
         .map_err(Fault::Sidecar)?;
-    Ok((samples, reason))
+    Ok((samples, reason, lost_samples))
 }
 
 /// Publication is a claim (MAN-453): only a writer that moves the state
@@ -590,7 +654,7 @@ fn write_recording(
         ))
     };
     let written = write_stream(header, &rx, &mut payload, &mut meta, shared);
-    let (samples, reason) = match (written, required) {
+    let (samples, reason, lost_samples) = match (written, required) {
         (Ok(done), _) => done,
         (Err(Fault::Payload(e) | Fault::Sidecar(e)), None) => return fail(e),
         (Err(fault), Some(required)) => {
@@ -620,6 +684,7 @@ fn write_recording(
         path: path.to_path_buf(),
         samples,
         reason,
+        lost_samples,
     }
 }
 
@@ -687,10 +752,10 @@ impl<S: ?Sized> RecordingSource<S> {
         self
     }
 
-    /// Copies `samples` (and the gap before them) into the queue; when a
+    /// Copies `samples` (and the gaps before them) into the queue; when a
     /// block would take the queue past `RECORDING_QUEUE_BYTES`, stops the
     /// recording at the last accepted block.
-    fn enqueue(&self, mut gap: Option<u64>, samples: &[Complex32]) {
+    fn enqueue(&self, mut gap: Option<GapReport>, samples: &[Complex32]) {
         let Ok(mut guard) = self.shared.sender.lock() else {
             return;
         };
@@ -764,16 +829,23 @@ impl<S: IqSource + ?Sized> IqSource for RecordingSource<S> {
     fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
         let n = self.inner.read(buf)?;
         // Consumed here, recorded with the block it precedes, and handed to
-        // the engine unchanged.
+        // the engine unchanged. MAN-634: a spliced loss joins the break in
+        // the metadata -- a splice and a break at one position merge into
+        // one break record, so the writer's merge sees them together.
         let gap = self.inner.take_discontinuity();
+        let missing = self.inner.take_missing_samples();
         self.pending_gap = gap;
-        self.enqueue(gap, &buf[..n]);
+        self.pending_missing = missing;
+        let merged = merge_gap(gap.map(GapReport::Break), missing.map(GapReport::Splice));
+        // A report on an EOF read (n == 0) has no following block, so it
+        // lands as a terminal gap record at `sample_count` (MAN-634).
+        self.enqueue(merged, &buf[..n]);
         // MAN-201: a stalled stream's `0` is not an end of input. The engine
         // closes its tracks here, so a replay must too: a zero-length `gap`
         // record, in the existing format, has that effect.
         self.stalled = n == 0 && self.inner.take_stalled();
         if self.stalled {
-            self.enqueue(Some(0), &[]);
+            self.enqueue(Some(GapReport::Break(0)), &[]);
         }
         if n == 0 && !self.stalled {
             // A live source answers a stop request with EOF: that is a
@@ -798,10 +870,10 @@ impl<S: IqSource + ?Sized> IqSource for RecordingSource<S> {
         self.pending_gap.take()
     }
 
-    // MAN-305: a spliced loss reaches the engine; the recording does not
-    // carry it (docs/GUIDES/iq-recording.md).
+    // MAN-305/MAN-634: a spliced loss reaches the engine AND is recorded,
+    // with the block it precedes, as a `gap` record with `spliced: true`.
     fn take_missing_samples(&mut self) -> Option<u64> {
-        self.inner.take_missing_samples()
+        self.pending_missing.take()
     }
 
     // MAN-202: an unknown-length loss reaches the engine too, and is not
@@ -977,7 +1049,8 @@ mod tests {
 
     /// Endless constant source whose read number `gap_after` (1-based) is
     /// followed by a `missing`-sample discontinuity, or (MAN-202) by an
-    /// unknown-length gap when `missing` is 0 and `unknown` is set.
+    /// unknown-length gap when `missing` is 0 and `unknown` is set, or
+    /// (MAN-634) by a `missing`-sample spliced loss when `spliced` is set.
     struct GapOnce {
         reads: usize,
         gap_after: usize,
@@ -985,6 +1058,7 @@ mod tests {
         pending: Option<u64>,
         unknown: bool,
         pending_unknown: bool,
+        spliced: bool,
     }
 
     impl IqSource for GapOnce {
@@ -1007,7 +1081,18 @@ mod tests {
             Ok(buf.len())
         }
         fn take_discontinuity(&mut self) -> Option<u64> {
-            self.pending.take()
+            if self.spliced {
+                None
+            } else {
+                self.pending.take()
+            }
+        }
+        fn take_missing_samples(&mut self) -> Option<u64> {
+            if self.spliced {
+                self.pending.take()
+            } else {
+                None
+            }
         }
         fn take_unknown_gap(&mut self) -> bool {
             std::mem::take(&mut self.pending_unknown)
@@ -1266,6 +1351,7 @@ mod tests {
             pending: None,
             unknown: false,
             pending_unknown: false,
+            spliced: false,
         };
         let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
         let (mut rec, handle) = start_with_sinks(
@@ -1666,6 +1752,7 @@ mod tests {
             pending: None,
             unknown: true,
             pending_unknown: false,
+            spliced: false,
         };
         let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
         let (mut rec, handle) = start_with_sinks(
@@ -1697,6 +1784,234 @@ mod tests {
         let meta = String::from_utf8(meta_kept.lock().unwrap().clone()).unwrap();
         assert!(!meta.contains("\"gap\""), "{meta}");
         assert_eq!(meta.lines().count(), 2, "header and end only: {meta}");
+    }
+
+    /// MAN-634 (AC4): a spliced loss is recorded as a gap record with
+    /// `spliced: true` at the right `before_sample`, before the post-loss
+    /// block, and `RecordingOutcome::Finished` carries the marked loss.
+    #[test]
+    fn a_spliced_loss_is_recorded_as_a_gap_record() {
+        let (payload, _, _) = kept_sink(None, false, false);
+        let (meta, _, meta_kept) = kept_sink(None, false, false);
+        let src = GapOnce {
+            reads: 0,
+            gap_after: 2,
+            missing: 9_600,
+            pending: None,
+            unknown: false,
+            pending_unknown: false,
+            spliced: true,
+        };
+        let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
+        let (mut rec, handle) = start_with_sinks(
+            Box::new(src),
+            Path::new("spliced.cf32"),
+            header,
+            Box::new(payload),
+            Box::new(meta),
+            Box::new(|| Ok(())),
+            None,
+            None,
+            spawn_writer,
+        )
+        .unwrap();
+        let mut one = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+        assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        assert_eq!(rec.take_missing_samples(), None);
+        // The read whose block follows the splice reports it to the engine
+        // and records it with that block.
+        assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        assert_eq!(rec.take_missing_samples(), Some(9_600));
+        assert_eq!(rec.take_discontinuity(), None);
+        assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        assert_eq!(rec.take_missing_samples(), None);
+        drop(rec);
+        match handle.finish(Duration::from_secs(10), Duration::ZERO) {
+            RecordingOutcome::Finished {
+                samples,
+                lost_samples,
+                ..
+            } => {
+                assert_eq!(samples, 3 * RECORDING_BLOCK_FRAMES as u64);
+                assert_eq!(lost_samples, 9_600);
+            }
+            other => panic!("{other:?}"),
+        }
+        let meta = String::from_utf8(meta_kept.lock().unwrap().clone()).unwrap();
+        assert!(
+            meta.contains(
+                MetadataRecord::Gap {
+                    before_sample: RECORDING_BLOCK_FRAMES as u64,
+                    missing_samples: 9_600,
+                    spliced: true,
+                }
+                .to_line()
+                .trim()
+            ),
+            "{meta}"
+        );
+        assert_eq!(meta.lines().count(), 3, "header, gap and end: {meta}");
+    }
+
+    /// MAN-634 (AC4): a splice and a break reported at one position merge
+    /// into one break record with the summed count, byte-identical to
+    /// today's break record (no `spliced` field).
+    #[test]
+    fn a_splice_and_a_break_at_one_position_merge_into_one_break() {
+        /// Reports a splice and a break together on read number 2.
+        struct SpliceAndBreak {
+            reads: usize,
+            splice: Option<u64>,
+            brk: Option<u64>,
+        }
+        impl IqSource for SpliceAndBreak {
+            fn sample_rate(&self) -> f64 {
+                48_000.0
+            }
+            fn center_freq_hz(&self) -> f64 {
+                0.0
+            }
+            fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+                buf.fill(Complex32::new(0.25, -0.25));
+                self.reads += 1;
+                if self.reads == 2 {
+                    self.splice = Some(30);
+                    self.brk = Some(70);
+                }
+                Ok(buf.len())
+            }
+            fn take_discontinuity(&mut self) -> Option<u64> {
+                self.brk.take()
+            }
+            fn take_missing_samples(&mut self) -> Option<u64> {
+                self.splice.take()
+            }
+        }
+        let (payload, _, _) = kept_sink(None, false, false);
+        let (meta, _, meta_kept) = kept_sink(None, false, false);
+        let src = SpliceAndBreak {
+            reads: 0,
+            splice: None,
+            brk: None,
+        };
+        let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
+        let (mut rec, handle) = start_with_sinks(
+            Box::new(src),
+            Path::new("merged.cf32"),
+            header,
+            Box::new(payload),
+            Box::new(meta),
+            Box::new(|| Ok(())),
+            None,
+            None,
+            spawn_writer,
+        )
+        .unwrap();
+        let mut one = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+        assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        assert_eq!(rec.take_missing_samples(), Some(30));
+        assert_eq!(rec.take_discontinuity(), Some(70));
+        drop(rec);
+        match handle.finish(Duration::from_secs(10), Duration::ZERO) {
+            RecordingOutcome::Finished { lost_samples, .. } => {
+                assert_eq!(lost_samples, 100);
+            }
+            other => panic!("{other:?}"),
+        }
+        let meta = String::from_utf8(meta_kept.lock().unwrap().clone()).unwrap();
+        let want = MetadataRecord::Gap {
+            before_sample: RECORDING_BLOCK_FRAMES as u64,
+            missing_samples: 100,
+            spliced: false,
+        }
+        .to_line();
+        assert!(
+            meta.contains(want.trim()),
+            "{meta}\nwant {want} (a break record, byte-identical to today's)"
+        );
+        assert!(!meta.contains("spliced"), "{meta}");
+    }
+
+    /// MAN-634 (AC4): a spliced loss reported on the source's last read
+    /// writes a terminal gap record at `sample_count`.
+    #[test]
+    fn a_terminal_spliced_gap_is_recorded_at_sample_count() {
+        /// Two blocks, then an EOF read that still carries a splice.
+        struct LastReadSplice {
+            reads: usize,
+            pending: Option<u64>,
+        }
+        impl IqSource for LastReadSplice {
+            fn sample_rate(&self) -> f64 {
+                48_000.0
+            }
+            fn center_freq_hz(&self) -> f64 {
+                0.0
+            }
+            fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+                self.reads += 1;
+                if self.reads > 2 {
+                    self.pending = Some(50);
+                    return Ok(0);
+                }
+                buf.fill(Complex32::new(0.25, -0.25));
+                Ok(buf.len())
+            }
+            fn take_missing_samples(&mut self) -> Option<u64> {
+                self.pending.take()
+            }
+        }
+        let (payload, _, _) = kept_sink(None, false, false);
+        let (meta, _, meta_kept) = kept_sink(None, false, false);
+        let src = LastReadSplice {
+            reads: 0,
+            pending: None,
+        };
+        let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
+        let (mut rec, handle) = start_with_sinks(
+            Box::new(src),
+            Path::new("terminal.cf32"),
+            header,
+            Box::new(payload),
+            Box::new(meta),
+            Box::new(|| Ok(())),
+            None,
+            None,
+            spawn_writer,
+        )
+        .unwrap();
+        let mut one = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+        assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        // The last read returns 0 with the splice still pending.
+        assert_eq!(rec.read(&mut one).unwrap(), 0);
+        assert_eq!(rec.take_missing_samples(), Some(50));
+        drop(rec);
+        match handle.finish(Duration::from_secs(10), Duration::ZERO) {
+            RecordingOutcome::Finished {
+                samples,
+                lost_samples,
+                ..
+            } => {
+                assert_eq!(samples, 2 * RECORDING_BLOCK_FRAMES as u64);
+                assert_eq!(lost_samples, 50);
+            }
+            other => panic!("{other:?}"),
+        }
+        let meta = String::from_utf8(meta_kept.lock().unwrap().clone()).unwrap();
+        assert!(
+            meta.contains(
+                MetadataRecord::Gap {
+                    before_sample: 2 * RECORDING_BLOCK_FRAMES as u64,
+                    missing_samples: 50,
+                    spliced: true,
+                }
+                .to_line()
+                .trim()
+            ),
+            "{meta}"
+        );
     }
     /// MAN-617: a file that takes writes up to `fail_at` bytes (the last
     /// one short), fails once there, then takes writes again, so a retried

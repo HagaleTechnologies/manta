@@ -75,6 +75,11 @@ use std::path::{Path, PathBuf};
 /// indistinguishable from a sample taken a microsecond earlier.
 #[derive(Debug, Default)]
 pub struct InputHealthCounters {
+    /// MAN-634: samples this receiver lost before the decoder, wire or
+    /// kernel-buffer loss plus queue eviction together (disjoint: never
+    /// enqueued versus enqueued-then-evicted). Per receiver, like
+    /// `queue_dropped_samples`, not shared like the transport atomics.
+    lost_samples: std::sync::atomic::AtomicU64,
     queue_dropped_samples: std::sync::atomic::AtomicU64,
     dropped_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     gaps_detected: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -97,11 +102,30 @@ impl InputHealthCounters {
             .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// MAN-634: complex hardware-rate samples this input lost before the
+    /// decoder, whatever lost them: wire or kernel-buffer loss the input
+    /// proved (HPSDR's sequence tracker, KiwiSDR's lost frames,
+    /// ka9q-radio's lost packets, live audio's rejected callback frames)
+    /// plus samples evicted from its bounded queue. The two are disjoint,
+    /// so one counter sums them without double counting.
+    pub fn lost_samples(&self) -> u64 {
+        self.lost_samples.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// MAN-634: count `n` samples this input lost before the decoder (see
+    /// `lost_samples()`). Public like `record_dropped` so the wiring
+    /// layer's translation test can drive it from outside the crate.
+    pub fn record_lost(&self, n: u64) {
+        self.lost_samples
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn with_shared_transport(&self) -> Self {
         Self {
             dropped_packets: self.dropped_packets.clone(),
             gaps_detected: self.gaps_detected.clone(),
             malformed_packets: self.malformed_packets.clone(),
+            lost_samples: Default::default(),
             queue_dropped_samples: Default::default(),
         }
     }

@@ -93,6 +93,7 @@ fn native_pair(dir: &Path, name: &str, start_secs: i64, gap: u64) -> PathBuf {
         + &MetadataRecord::Gap {
             before_sample: 5,
             missing_samples: gap,
+            spliced: false,
         }
         .to_line()
         + &MetadataRecord::End {

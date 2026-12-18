@@ -531,6 +531,9 @@ impl Protocol2IqSource {
                 self.health_counters.record_dropped(u64::from(k));
                 self.health_counters.record_gap();
                 let missing = u64::from(k) * wire::SAMPLES_PER_DATAGRAM as u64;
+                // MAN-634: the same count in `lost_samples`, so the series
+                // means the same thing for every loss-reporting source.
+                self.health_counters.record_lost(missing);
                 if (missing as f64) < self.sample_rate_hz / 2.0 {
                     Self::add_pending(&mut self.pending_missing, missing);
                 } else {
@@ -662,6 +665,9 @@ impl Protocol2IqSource {
         self.health_counters.record_gap();
         let elapsed = (since_last.as_secs_f64() * self.sample_rate_hz).round();
         let missing = (elapsed - wire::SAMPLES_PER_DATAGRAM as f64).max(0.0) as u64;
+        // MAN-634: the estimate the engine sees is the count the series
+        // carries, restarts included.
+        self.health_counters.record_lost(missing);
         Self::add_pending(&mut self.pending_discontinuity, missing);
         missing
     }
@@ -1283,6 +1289,11 @@ mod tests {
         let reads = feed(&fake, &mut src, &[0, 404]);
         assert_eq!(reads, vec![(0, None, None), (404, Some(95_914), None)]);
         assert_eq!(src.gap_stats().dropped_packets, 403);
+        // MAN-634: the same count in lost_samples.
+        assert_eq!(
+            src.health_counters().unwrap().lost_samples(),
+            403u64 * wire::SAMPLES_PER_DATAGRAM as u64
+        );
     }
 
     #[test]

@@ -241,6 +241,7 @@ async fn operator_get_request_sees_input_packet_loss_counters() {
             dropped_packets: 9,
             gaps_detected: 2,
             malformed_packets: 4,
+            lost_samples: 185_022,
         },
     );
 

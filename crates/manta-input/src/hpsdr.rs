@@ -46,15 +46,27 @@
 //!
 //! ## Loss/reorder handling
 //!
-//! Protocol 1 carries **no per-DDC (or general per-packet) sequence
-//! number** usable for loss detection — see the spike doc. Gap detection
-//! here is therefore cadence-based: given the configured sample rate and
-//! receiver count, the expected inter-packet arrival interval is known, and
-//! [`GapDetector`] flags an arrival that's late enough to indicate a missed
-//! packet. Because a dropped/reordered Metis packet carries every
-//! configured receiver's samples for that instant, a detected gap applies
-//! to all DDCs demuxed from this device's stream at once — there is no way
-//! to attribute a gap to one specific receiver channel in Protocol 1.
+//! The Metis header's bytes 4-7 are a per-packet counter the upstream Red
+//! Pitaya `sdr_receiver_hpsdr` server increments per IQ datagram
+//! (`htonl(counter)`), and a 178.8 s capture from the operator's radio
+//! class arrived with contiguous counters and no gaps
+//! (`docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md`).
+//! MAN-634: `MetisSeqTracker` reads it and reports every stretch of
+//! lost samples exactly, at the hole's position, through
+//! `LossMarks` per DDC: a loss under `sample_rate/2`
+//! samples (0.5 s) through `IqSource::take_missing_samples`, a larger one
+//! through `take_discontinuity` (the MAN-305 rule). A radio whose counter
+//! never advances (an unnumbered gateware) stays inert, a small backward
+//! jump is treated as a reordered datagram and delivered, and a jump no
+//! wall clock can explain (or a large backward jump) resyncs as a restart:
+//! one gap event, no sample count, because the true count is unknown. The
+//! arrival-cadence estimator this used to rely on (`GapDetector`, retired
+//! by MAN-634) measured reader scheduling, not loss: a 40 ms reader stall
+//! with zero true loss reported 44,460 phantom samples. Because a dropped
+//! Metis packet carries every configured receiver's samples for that
+//! instant, a detected gap applies to all DDCs demuxed from this device's
+//! stream at once — there is no way to attribute a gap to one specific
+//! receiver channel in Protocol 1.
 //!
 //! ## DDC-count/rate cap
 //!
@@ -261,7 +273,9 @@ fn demux_usb_payload(payload: &[u8], num_receivers: usize, out: &mut [Vec<Comple
 /// 0xFE` sync, byte 2 = `0x01` (the USB-data-packet type identifier,
 /// matching the outbound EP2 C&C packet's own type byte -- PR #79 review,
 /// round 2), byte 3 = `0x06` (endpoint 6, the IQ-data-in endpoint). Bytes
-/// 4-7 are a sequence number this driver doesn't currently use.
+/// 4-7 are the per-packet counter `MetisSeqTracker` tracks (MAN-634):
+/// the upstream Red Pitaya server increments it per IQ datagram, and
+/// hardware evidence shows it populated and contiguous.
 const METIS_IQ_ENDPOINT_HEADER: [u8; 4] = [0xEF, 0xFE, 0x01, 0x06];
 
 /// Demux one full 1032-byte Metis packet into `num_receivers` per-DDC
@@ -322,87 +336,121 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-/// Cadence-based UDP loss/reorder detector for a Protocol 1 stream that
-/// carries no per-packet sequence number (module docs). Flags an arrival
-/// whose gap since the last packet exceeds `tolerance` x the expected
-/// inter-packet interval.
-pub struct GapDetector {
-    expected_interval: Duration,
-    tolerance: f64,
-    last_arrival: Option<Instant>,
-    /// MAN-56: shared with every `HpsdrIqSource` handle for this device (a
-    /// clone of the same `Arc`, mirroring `confirmed_live`) so a metrics
-    /// poller can read them without locking `Inner`.
-    counters: Arc<InputHealthCounters>,
+/// What one Metis header counter value means relative to the stream so far
+/// (MAN-634). Deliberately unlike protocol 2's `SeqTracker` in two places:
+/// a small backward jump stays inert (an unnumbered radio's constant field
+/// would otherwise deliver one packet and nothing more), and a restart
+/// reports no sample count (protocol 2's wall-clock estimate would be
+/// inflated here by pump-side scheduling under exactly the load MAN-634
+/// describes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetisSeqEvent {
+    /// The first packet, the next one in order (wrap included), or a small
+    /// backward jump: inert, delivered, `expected` unchanged.
+    InOrder,
+    /// `n` datagrams were lost immediately before this one.
+    Gap(u32),
+    /// The stream restarted: this packet is the new baseline, and no
+    /// sample count can be attributed.
+    Restart,
 }
 
-impl GapDetector {
-    /// `tolerance` of 1.5 means an arrival more than 1.5x the expected
-    /// interval late is flagged as a probable dropped packet.
-    pub fn new(sample_rate_hz: f64, num_receivers: usize, tolerance: f64) -> Self {
-        let samples_per_packet = USB_FRAMES_PER_PACKET * samples_per_usb_frame(num_receivers);
-        let expected_interval = if samples_per_packet == 0 || sample_rate_hz <= 0.0 {
-            Duration::from_secs(1)
+/// A small backward jump is a reordered or repeated datagram: deliver it
+/// and keep `expected` (protocol 2 discards; MAN-634 keeps the samples,
+/// because discarding real ones is the failure this tracker exists to
+/// end). Matches proto 2's `MAX_STALE_BEHIND` bound.
+const MAX_STALE_BEHIND: i32 = 64;
+
+/// One full `RCVBUF_BYTES` socket buffer of Metis datagrams: the base of
+/// the plausibility bound, the protocol-1 twin of proto 2's
+/// `MAX_BUFFERED_DATAGRAMS`.
+const BUFFERED_DATAGRAMS: u64 = (RCVBUF_BYTES / METIS_PACKET_LEN) as u64;
+
+/// Protocol-1 loss tracker on the Metis header counter (bytes 4-7),
+/// MAN-634. Classifies each valid packet's counter value against the
+/// expected next one; see [`MetisSeqEvent`] for the rules.
+#[derive(Debug, Clone)]
+pub(crate) struct MetisSeqTracker {
+    /// The counter value the next in-order packet should carry.
+    expected: Option<u32>,
+    /// Datagrams per second at this device's rate and receiver count.
+    datagrams_per_second: f64,
+}
+
+impl MetisSeqTracker {
+    pub(crate) fn new(sample_rate_hz: f64, num_receivers: usize) -> Self {
+        let samples_per_packet =
+            (USB_FRAMES_PER_PACKET * samples_per_usb_frame(num_receivers)) as f64;
+        let datagrams_per_second = if samples_per_packet > 0.0 && sample_rate_hz > 0.0 {
+            sample_rate_hz / samples_per_packet
         } else {
-            Duration::from_secs_f64(samples_per_packet as f64 / sample_rate_hz)
+            1.0
         };
-        GapDetector {
-            expected_interval,
-            tolerance,
-            last_arrival: None,
-            counters: Arc::new(InputHealthCounters::new()),
+        MetisSeqTracker {
+            expected: None,
+            datagrams_per_second,
         }
     }
 
-    /// The shared handle backing this detector's counters -- clone it into
-    /// every `HpsdrIqSource` sharing this device's stream (MAN-56).
-    pub fn counters(&self) -> Arc<InputHealthCounters> {
-        self.counters.clone()
+    /// Forget everything seen so far: the next packet is the new baseline.
+    pub(crate) fn reset(&mut self) {
+        self.expected = None;
     }
 
-    /// Record a datagram discarded because it wasn't a valid Metis/Hermes IQ
-    /// packet (wrong length, or a length-correct packet that failed sync/
-    /// framing validation) — MAN-22: a malformed or adversarially-crafted
-    /// UDP packet must be counted, not silently dropped.
-    pub fn record_malformed(&mut self) {
-        self.counters.record_malformed();
+    /// The most datagrams that can really have been lost between two valid
+    /// packets `since_last` apart: what the radio sent in that time (1% for
+    /// clock skew) plus one full socket buffer (proto 2's rule, with
+    /// protocol 1's own 4 MiB buffer size).
+    fn plausible_lost_datagrams(&self, since_last: Duration) -> u64 {
+        (since_last.as_secs_f64() * self.datagrams_per_second * 1.01).ceil() as u64
+            + BUFFERED_DATAGRAMS
     }
 
-    /// Record a packet's arrival at `now`, returning `true` if this arrival
-    /// closed a detected gap.
-    pub fn observe(&mut self, now: Instant) -> bool {
-        let mut flagged = false;
-        if let Some(last) = self.last_arrival {
-            let elapsed = now.saturating_duration_since(last);
-            let threshold = self.expected_interval.mul_f64(self.tolerance);
-            if elapsed > threshold && self.expected_interval > Duration::ZERO {
-                let missed =
-                    (elapsed.as_secs_f64() / self.expected_interval.as_secs_f64()).round() as u64;
-                self.counters
-                    .record_dropped(missed.saturating_sub(1).max(1));
-                self.counters.record_gap();
-                flagged = true;
+    /// Classify `seq`, arriving `since_last` after the last valid packet,
+    /// and advance the tracker.
+    pub(crate) fn observe(&mut self, seq: u32, since_last: Duration) -> MetisSeqEvent {
+        let Some(expected) = self.expected else {
+            self.rebaseline(seq);
+            return MetisSeqEvent::InOrder;
+        };
+        let delta = seq.wrapping_sub(expected) as i32;
+        if delta == 0 {
+            // Includes the 0xFFFF_FFFF -> 0 wrap.
+            self.rebaseline(seq);
+            MetisSeqEvent::InOrder
+        } else if delta > 0 {
+            // A jump no wall clock allows is a restart, not a loss: a
+            // corrupt or spoofed counter must not move the spot clock by
+            // hours (the next real packet then resyncs).
+            if u64::from(delta as u32) > self.plausible_lost_datagrams(since_last) {
+                self.rebaseline(seq);
+                MetisSeqEvent::Restart
+            } else {
+                self.rebaseline(seq);
+                MetisSeqEvent::Gap(delta as u32)
             }
+        } else if delta < -MAX_STALE_BEHIND {
+            // A large backward jump: the counter restarted.
+            self.rebaseline(seq);
+            MetisSeqEvent::Restart
+        } else {
+            // A reordered or repeated datagram (or an unnumbered radio's
+            // constant field): deliver it; `expected` does not move.
+            MetisSeqEvent::InOrder
         }
-        self.last_arrival = Some(now);
-        flagged
     }
 
-    pub fn stats(&self) -> GapStats {
-        GapStats {
-            dropped_packets: self.counters.dropped_packets(),
-            gaps_detected: self.counters.gaps_detected(),
-            malformed_packets: self.counters.malformed_packets(),
-        }
+    fn rebaseline(&mut self, seq: u32) {
+        self.expected = Some(seq.wrapping_add(1));
     }
 }
 
 /// Loss/reorder/malformed-packet counters for a device stream -- the
 /// HPSDR-facing snapshot of the shared `InputHealthCounters` handle
-/// (`GapDetector::counters`), which `manta-cli` polls into
-/// `manta_server::metrics::Metrics::set_input_health` (MAN-56). Audio
-/// capture-ring overruns are counted separately, through the same shared
-/// handle's queue-dropped and gap counters (MAN-530).
+/// (`HpsdrDevice::open`'s device-level one, MAN-634), which `manta-cli`
+/// polls into `manta_server::metrics::Metrics::set_input_health` (MAN-56).
+/// Audio capture-ring overruns are counted separately, through the same
+/// shared handle's queue-dropped and gap counters (MAN-530).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GapStats {
     pub dropped_packets: u64,
@@ -748,6 +796,11 @@ impl HpsdrSession {
             for queue in &mut inner.queues {
                 queue.clear();
             }
+            // MAN-634: a fresh generation starts a fresh counter, so the
+            // tracker and the marks reset with the queues.
+            inner.seq.reset();
+            inner.marks = fresh_marks(inner.num_receivers, inner.sample_rate_hz);
+            inner.enqueued = vec![0; inner.num_receivers];
             inner.confirmed_live.store(false, Ordering::Relaxed);
             let mut stop = build_start_command();
             stop[3] = 0;
@@ -770,8 +823,26 @@ struct Inner {
     queue_gaps: Vec<u64>,
     counters: Vec<Arc<InputHealthCounters>>,
     retired: Arc<AtomicBool>,
-    gap: GapDetector,
+    /// MAN-634: the device-level health handle (GapDetector's counters
+    /// role, retired with the cadence estimator). Malformed datagrams and
+    /// sequence-proven packet loss are counted on it; every per-DDC handle
+    /// in `counters` shares its transport atomics.
+    health: Arc<InputHealthCounters>,
+    /// MAN-634: protocol-1 loss tracker on the Metis header counter.
+    seq: MetisSeqTracker,
+    /// MAN-634: per-DDC position-carrying loss marks; a wire loss is
+    /// marked at each active DDC's enqueue frontier and reported by the
+    /// read that first returns post-loss samples.
+    marks: Vec<crate::loss_marks::LossMarks>,
+    /// MAN-634: total samples ever enqueued per DDC, the mark frontier.
+    enqueued: Vec<u64>,
+    /// Samples per Metis packet per DDC: one lost datagram costs this many
+    /// samples in every DDC of the device.
+    samples_per_packet: u64,
     num_receivers: usize,
+    /// MAN-634: kept so `retire` and a member's `Drop` can rebuild that
+    /// DDC's `LossMarks`.
+    sample_rate_hz: f64,
     last_keepalive: Instant,
     /// Reused across every `pump_one_packet` call (PR #75 review, round 3)
     /// rather than declared fresh per call: at the supported 8-DDC/192 kHz
@@ -844,6 +915,13 @@ struct Inner {
     read_timeout: Duration,
 }
 
+/// MAN-634: one fresh `LossMarks` per DDC, at `sample_rate_hz`.
+fn fresh_marks(num_receivers: usize, sample_rate_hz: f64) -> Vec<crate::loss_marks::LossMarks> {
+    (0..num_receivers)
+        .map(|_| crate::loss_marks::LossMarks::new(sample_rate_hz))
+        .collect()
+}
+
 impl Inner {
     fn enqueue(&mut self, index: usize, samples: impl IntoIterator<Item = Complex32>) {
         if !self.active[index] {
@@ -852,16 +930,26 @@ impl Inner {
         let queue = &mut self.queues[index];
         // Insert without ever growing past the bound, even for a large batch.
         let mut dropped = 0;
+        let mut pushed = 0u64;
         for sample in samples {
             if queue.len() == self.queue_limit {
                 queue.pop_front();
                 dropped += 1;
             }
             queue.push_back(sample);
+            pushed += 1;
         }
+        self.enqueued[index] = self.enqueued[index].saturating_add(pushed);
         if dropped > 0 {
             self.queue_gaps[index] += dropped;
             self.counters[index].record_queue_dropped(dropped);
+            // MAN-634: the evicted samples will never be delivered, so a
+            // wire-loss mark beyond them would never fire. Advancing the
+            // mark frontier by the evicted count keeps the next mark
+            // reachable, and the eviction's own queue-gap report lands on
+            // the same read, so both counts survive without overlap.
+            self.marks[index].delivered(usize::try_from(dropped).unwrap_or(usize::MAX));
+            self.counters[index].record_lost(dropped);
         }
     }
 
@@ -941,17 +1029,36 @@ impl Inner {
                     match demux_metis_packet(&self.recv_buf[..n], self.num_receivers, &mut demuxed)
                     {
                         Ok(()) => {
-                            // Cadence is observed only for packets that
-                            // pass framing validation (PR #75 review,
-                            // round 3) -- `GapStats`'s dropped/gap counters
-                            // describe the arrival cadence of valid Metis
-                            // packets specifically. Observing here on every
-                            // length-correct arrival, malformed or not,
-                            // would let malformed traffic during a real
-                            // device gap mask that gap once valid IQ
-                            // resumes, and could itself spuriously
-                            // increment the dropped/gap counters.
-                            self.gap.observe(Instant::now());
+                            // MAN-634: the sequence tracker runs only on
+                            // packets that pass framing validation (PR #75
+                            // review, round 3): the counter describes valid
+                            // Metis packets specifically, and malformed
+                            // traffic during a real device gap must not
+                            // mask that gap once valid IQ resumes.
+                            let seq = u32::from_be_bytes([
+                                self.recv_buf[4],
+                                self.recv_buf[5],
+                                self.recv_buf[6],
+                                self.recv_buf[7],
+                            ]);
+                            let since_last = self.last_valid_packet.elapsed();
+                            match self.seq.observe(seq, since_last) {
+                                MetisSeqEvent::InOrder => {}
+                                // A restart resyncs with no attributable
+                                // count: one gap event and nothing else.
+                                MetisSeqEvent::Restart => self.health.record_gap(),
+                                MetisSeqEvent::Gap(k) => {
+                                    self.health.record_dropped(u64::from(k));
+                                    self.health.record_gap();
+                                    let lost = u64::from(k) * self.samples_per_packet;
+                                    for index in 0..self.num_receivers {
+                                        if self.active[index] {
+                                            self.marks[index].mark(self.enqueued[index], lost);
+                                            self.counters[index].record_lost(lost);
+                                        }
+                                    }
+                                }
+                            }
                             // MAN-55: the first VALID Metis packet is the
                             // only real evidence a live device is on the
                             // other end -- UdpSocket::connect()/the
@@ -987,7 +1094,7 @@ impl Inner {
                             // payload). Discard and keep pumping rather
                             // than propagating a fatal error for one bad
                             // packet.
-                            self.gap.record_malformed();
+                            self.health.record_malformed();
                             self.consecutive_malformed += 1;
                             if self.usable.spend(waiting.elapsed()) {
                                 return Err(self.no_usable_samples());
@@ -1001,7 +1108,7 @@ impl Inner {
                     // or WSAEMSGSIZE'd, per RECV_BUF_LEN's doc comment).
                     self.last_datagram = Instant::now();
                     self.silent_waited = Duration::ZERO;
-                    self.gap.record_malformed();
+                    self.health.record_malformed();
                     self.consecutive_malformed += 1;
                     if self.usable.spend(waiting.elapsed()) {
                         return Err(self.no_usable_samples());
@@ -1132,9 +1239,12 @@ impl HpsdrDevice {
         let confirmed_live = Arc::new(AtomicBool::new(false));
         let cc_frame_count = cc_frames.len();
 
-        let gap = GapDetector::new(cfg.sample_rate_hz, cfg.ddc_count, 1.5);
+        // MAN-634: one device-level health handle; every per-DDC handle
+        // shares its transport atomics but keeps its own queue-loss and
+        // lost-sample counts.
+        let health = Arc::new(InputHealthCounters::new());
         let health_counters: Vec<_> = (0..cfg.ddc_count)
-            .map(|_| Arc::new(gap.counters().with_shared_transport()))
+            .map(|_| Arc::new(health.with_shared_transport()))
             .collect();
         let retired = Arc::new(AtomicBool::new(false));
         let authority = Arc::new(Mutex::new(()));
@@ -1149,8 +1259,14 @@ impl HpsdrDevice {
             queue_gaps: vec![0; cfg.ddc_count],
             counters: health_counters.clone(),
             retired: retired.clone(),
-            gap,
+            health,
+            seq: MetisSeqTracker::new(cfg.sample_rate_hz, cfg.ddc_count),
+            marks: fresh_marks(cfg.ddc_count, cfg.sample_rate_hz),
+            enqueued: vec![0; cfg.ddc_count],
+            samples_per_packet: (USB_FRAMES_PER_PACKET * samples_per_usb_frame(cfg.ddc_count))
+                as u64,
             num_receivers: cfg.ddc_count,
+            sample_rate_hz: cfg.sample_rate_hz,
             last_keepalive: Instant::now(),
             recv_buf: [0u8; RECV_BUF_LEN],
             confirmed_live: confirmed_live.clone(),
@@ -1434,11 +1550,17 @@ impl IqSource for HpsdrIqSource {
                 if missed > 0 {
                     self.discontinuity = Some(self.discontinuity.unwrap_or(0) + missed);
                 }
+                let queue_len = inner.queues[self.ddc_index].len();
+                let want = buf.len().min(queue_len);
+                // MAN-634: a read never spans a wire-loss mark; the mark's
+                // report becomes pending on the read that starts after the
+                // hole (begin_read promotes it here).
+                let n = inner.marks[self.ddc_index].begin_read(want);
                 let queue = &mut inner.queues[self.ddc_index];
-                let n = buf.len().min(queue.len());
                 for slot in buf.iter_mut().take(n) {
                     *slot = queue.pop_front().expect("checked len above");
                 }
+                inner.marks[self.ddc_index].delivered(n);
                 self.stall.note_delivery();
                 return Ok(n);
             }
@@ -1486,7 +1608,28 @@ impl IqSource for HpsdrIqSource {
     }
 
     fn take_discontinuity(&mut self) -> Option<u64> {
-        self.discontinuity.take()
+        // MAN-634: the queue-eviction gap (latched on the read) plus the
+        // marks' pending break, each taken once and summed: the two count
+        // disjoint samples (never-enqueued versus enqueued-then-evicted),
+        // so a hole reported by both carries both counts.
+        let marks_break = {
+            let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
+            inner.marks[self.ddc_index]
+                .take_discontinuity()
+                .unwrap_or(0)
+        };
+        let queue_gap = self.discontinuity.take().unwrap_or(0);
+        match queue_gap.checked_add(marks_break) {
+            Some(0) => None,
+            total => total,
+        }
+    }
+
+    /// MAN-634: a wire loss under 0.5 s, spliced over, reported at the
+    /// hole's position by the marks (see `MetisSeqTracker`).
+    fn take_missing_samples(&mut self) -> Option<u64> {
+        let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
+        inner.marks[self.ddc_index].take_missing()
     }
 
     fn confirmed_live_handle(&self) -> Option<Arc<AtomicBool>> {
@@ -1509,6 +1652,10 @@ impl Drop for HpsdrIqSource {
             inner.active[self.ddc_index] = false;
             inner.queues[self.ddc_index].clear();
             inner.queue_gaps[self.ddc_index] = 0;
+            // MAN-634: this DDC's mark state goes with its queue: an
+            // inactive DDC gets no further marks.
+            inner.marks[self.ddc_index] = crate::loss_marks::LossMarks::new(self.sample_rate_hz);
+            inner.enqueued[self.ddc_index] = 0;
         }
         // After releasing `inner`: `retire` takes the authority lock first.
         if self.retire_on_drop {
@@ -1585,7 +1732,10 @@ mod tests {
             "no stale stop or keepalive"
         );
         socket
-            .send_to(&synth_metis_packet(1, |_| Complex32::new(0.5, 0.0)), peer)
+            .send_to(
+                &synth_metis_packet(0, 1, |_| Complex32::new(0.5, 0.0)),
+                peer,
+            )
             .unwrap();
         let mut sample = [Complex32::default(); 1];
         assert_eq!(replacement[0].read(&mut sample).unwrap(), 1);
@@ -1745,7 +1895,7 @@ mod tests {
 
     #[test]
     fn packet_errors_use_deliberate_hex_byte_lists() {
-        let mut pkt = synth_metis_packet(1, |_| Complex32::new(0.0, 0.0));
+        let mut pkt = synth_metis_packet(0, 1, |_| Complex32::new(0.0, 0.0));
         let mut out = vec![Vec::new(); 1];
         pkt[0] = 0;
         assert_eq!(
@@ -1773,10 +1923,6 @@ mod tests {
         [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8]
     }
 
-    /// Build one synthetic Metis packet with `num_receivers` receivers,
-    /// each USB frame filled with a distinct, easily-checked IQ value per
-    /// receiver so demux correctness (and per-receiver attribution) can be
-    /// verified byte-for-byte, mirroring `kiwi.rs`'s synthetic-frame tests.
     /// Number of datagrams `HpsdrDevice::open` sends before returning, for
     /// a device configured with `ddc_count` receivers (PR #79 review,
     /// round 2 P1, round 4 P2): one start command, plus enough C&C
@@ -1804,9 +1950,19 @@ mod tests {
         addr.expect("initial_open_packet_count is always >= 1")
     }
 
-    fn synth_metis_packet(num_receivers: usize, value_for: impl Fn(usize) -> Complex32) -> Vec<u8> {
+    /// Build one synthetic Metis packet with `num_receivers` receivers,
+    /// sequence counter `seq` in the Metis header's bytes 4-7, and each USB
+    /// frame filled with a distinct, easily-checked IQ value per receiver
+    /// so demux correctness (and per-receiver attribution) can be verified
+    /// byte-for-byte, mirroring `kiwi.rs`'s synthetic-frame tests.
+    fn synth_metis_packet(
+        seq: u32,
+        num_receivers: usize,
+        value_for: impl Fn(usize) -> Complex32,
+    ) -> Vec<u8> {
         let mut pkt = vec![0u8; METIS_PACKET_LEN];
         pkt[0..4].copy_from_slice(&METIS_IQ_ENDPOINT_HEADER);
+        pkt[4..8].copy_from_slice(&seq.to_be_bytes());
         let stride = num_receivers * IQ_BYTES_PER_SAMPLE + MIC_AUX_BYTES;
         let n_frames = samples_per_usb_frame(num_receivers);
         for frame in 0..USB_FRAMES_PER_PACKET {
@@ -1853,7 +2009,7 @@ mod tests {
             Complex32::new(0.5, 0.1),
             Complex32::new(-0.75, 0.9),
         ];
-        let pkt = synth_metis_packet(num_receivers, |rx| values[rx]);
+        let pkt = synth_metis_packet(0, num_receivers, |rx| values[rx]);
         let mut out = vec![Vec::new(); num_receivers];
         demux_metis_packet(&pkt, num_receivers, &mut out).unwrap();
 
@@ -1873,9 +2029,383 @@ mod tests {
         assert!(demux_metis_packet(&[0u8; 100], 1, &mut out).is_err());
     }
 
+    // ---- MAN-634: the Metis sequence tracker, unit level ----
+
+    fn tracker() -> MetisSeqTracker {
+        MetisSeqTracker::new(96_000.0, 1)
+    }
+
+    #[test]
+    fn a_tracker_counts_in_order_packets_without_loss() {
+        let mut t = tracker();
+        assert_eq!(t.observe(5, Duration::ZERO), MetisSeqEvent::InOrder);
+        for seq in 6..20 {
+            assert_eq!(t.observe(seq, Duration::ZERO), MetisSeqEvent::InOrder);
+        }
+    }
+
+    #[test]
+    fn a_jump_of_k_counts_exactly_k_lost_datagrams() {
+        let mut t = tracker();
+        t.observe(5, Duration::ZERO);
+        // expected is 6; 10 arrives: 4 (6, 7, 8, 9) were lost.
+        assert_eq!(t.observe(10, Duration::ZERO), MetisSeqEvent::Gap(4));
+        assert_eq!(t.observe(11, Duration::ZERO), MetisSeqEvent::InOrder);
+    }
+
+    #[test]
+    fn a_counter_wrap_counts_as_in_order() {
+        let mut t = tracker();
+        t.observe(0xFFFF_FFFD, Duration::ZERO);
+        t.observe(0xFFFF_FFFE, Duration::ZERO);
+        t.observe(0xFFFF_FFFF, Duration::ZERO);
+        assert_eq!(t.observe(0, Duration::ZERO), MetisSeqEvent::InOrder);
+    }
+
+    #[test]
+    fn a_small_backward_jump_is_inert_and_keeps_expected() {
+        let mut t = tracker();
+        t.observe(10, Duration::ZERO);
+        // A reordered datagram: delivered, and `expected` must not move.
+        assert_eq!(t.observe(9, Duration::ZERO), MetisSeqEvent::InOrder);
+        // 11 is still the next in-order value, so this is NOT a Gap(1).
+        assert_eq!(t.observe(11, Duration::ZERO), MetisSeqEvent::InOrder);
+    }
+
+    #[test]
+    fn a_large_backward_jump_resyncs_as_a_restart() {
+        let mut t = tracker();
+        t.observe(2000, Duration::ZERO);
+        assert_eq!(t.observe(3, Duration::ZERO), MetisSeqEvent::Restart);
+        // The new baseline: delivery continues in order.
+        assert_eq!(t.observe(4, Duration::ZERO), MetisSeqEvent::InOrder);
+        assert_eq!(t.observe(5, Duration::ZERO), MetisSeqEvent::InOrder);
+    }
+
+    #[test]
+    fn a_jump_beyond_the_plausibility_bound_resyncs() {
+        let mut t = tracker();
+        t.observe(0, Duration::ZERO);
+        // One full socket buffer (BUFFERED_DATAGRAMS) is the floor of the
+        // bound even with no elapsed time; jump far past it.
+        let jump = BUFFERED_DATAGRAMS * 3;
+        assert_eq!(
+            t.observe(jump as u32, Duration::ZERO),
+            MetisSeqEvent::Restart
+        );
+        // A jump well inside the bound is a gap, not a restart.
+        let mut t = tracker();
+        t.observe(0, Duration::ZERO);
+        assert_eq!(
+            t.observe((BUFFERED_DATAGRAMS / 2) as u32, Duration::ZERO),
+            MetisSeqEvent::Gap((BUFFERED_DATAGRAMS / 2 - 1) as u32)
+        );
+    }
+
+    // ---- MAN-634: the loopback fake radio, device level ----
+
+    /// One fake-radio protocol-1 IQ packet: `seq` in the Metis counter
+    /// bytes 4-7, every receiver's samples carrying their absolute sample
+    /// index as the I value (encoded exactly within 24-bit full scale), so
+    /// index jumps in the delivered stream are exact ground truth. Returns
+    /// the packet and the index of the next packet's first sample.
+    fn fake_iq_packet(num_receivers: usize, seq: u32, first: u64) -> (Vec<u8>, u64) {
+        let per_packet = USB_FRAMES_PER_PACKET * samples_per_usb_frame(num_receivers);
+        let mut pkt = vec![0u8; METIS_PACKET_LEN];
+        pkt[0..4].copy_from_slice(&METIS_IQ_ENDPOINT_HEADER);
+        pkt[4..8].copy_from_slice(&seq.to_be_bytes());
+        let stride = num_receivers * IQ_BYTES_PER_SAMPLE + MIC_AUX_BYTES;
+        for frame in 0..USB_FRAMES_PER_PACKET {
+            let frame_start = METIS_HEADER_LEN + frame * USB_FRAME_LEN;
+            pkt[frame_start..frame_start + 3].copy_from_slice(&USB_SYNC);
+            let payload_start = frame_start + USB_SUBHEADER_LEN;
+            for f in 0..samples_per_usb_frame(num_receivers) {
+                let base = payload_start + f * stride;
+                let k = first + (frame * samples_per_usb_frame(num_receivers) + f) as u64;
+                for rx in 0..num_receivers {
+                    let off = base + rx * IQ_BYTES_PER_SAMPLE;
+                    pkt[off..off + 3].copy_from_slice(&encode_i24_be(k as f32 / IQ_FULL_SCALE));
+                }
+            }
+        }
+        (pkt, first + per_packet as u64)
+    }
+
+    /// Decodes a sample's ground-truth index back out of its I value.
+    fn sample_index(s: &Complex32) -> u64 {
+        (s.re * IQ_FULL_SCALE).round() as u64
+    }
+
+    /// Open one DDC at 96 kS/s against a loopback device socket, drain the
+    /// open burst, and return the source, the device socket and the
+    /// client's address.
+    fn open_seq_test_ddc() -> (HpsdrIqSource, StdUdpSocket, std::net::SocketAddr) {
+        let device_socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        device_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: device_addr.ip().to_string(),
+            port: device_addr.port(),
+            ddc_count: 1,
+            sample_rate_hz: 96_000.0,
+            center_freq_hz: vec![14_025_000.0],
+            auto_attenuation: None,
+        };
+        let mut sources = HpsdrDevice::open(cfg).unwrap();
+        let src = sources.remove(0);
+        let client_addr = drain_initial_open_packets(&device_socket, 1);
+        (src, device_socket, client_addr)
+    }
+
+    /// The per-DDC sample count of one Metis packet at one receiver, 96 kS/s.
+    const SEQ_TEST_SAMPLES_PER_PACKET: u64 = 126;
+
+    /// Sends every packet of `packets`, then reads `reads` blocks of
+    /// `buf_len` from `src`, returning each read's first sample index, its
+    /// length, and the (missing, discontinuity) reports taken after it.
+    fn drive_seq_gap(
+        src: &mut HpsdrIqSource,
+        device_socket: &StdUdpSocket,
+        client_addr: std::net::SocketAddr,
+        packets: &[(u32, u64)],
+        reads: usize,
+        buf_len: usize,
+    ) -> Vec<(u64, usize, Option<u64>, Option<u64>)> {
+        for &(seq, first) in packets {
+            let (pkt, _) = fake_iq_packet(1, seq, first);
+            device_socket.send_to(&pkt, client_addr).unwrap();
+        }
+        let mut buf = vec![Complex32::new(0.0, 0.0); buf_len];
+        let mut out = Vec::new();
+        for _ in 0..reads {
+            let n = src.read(&mut buf).unwrap();
+            let first = if n > 0 { sample_index(&buf[0]) } else { 0 };
+            out.push((
+                first,
+                n,
+                src.take_missing_samples(),
+                src.take_discontinuity(),
+            ));
+        }
+        out
+    }
+
+    /// MAN-634 (AC1): a mid-stream sequence jump under 0.5 s is reported
+    /// once, with the exact sample count, at the hole's position: the read
+    /// whose samples start past the hole carries `take_missing_samples`,
+    /// and no read spans the hole.
+    #[test]
+    fn a_sequence_gap_reports_the_exact_lost_samples_before_the_next_samples() {
+        let (mut src, device_socket, client_addr) = open_seq_test_ddc();
+        // Packets 2 and 3 (seq) are lost: 2 datagrams x 126 samples.
+        let packets: Vec<(u32, u64)> = vec![(0, 0), (1, 126), (4, 504), (5, 630)];
+        let got = drive_seq_gap(&mut src, &device_socket, client_addr, &packets, 4, 126);
+        // Every read starts where the previous ended, except across the
+        // hole: no read spans it.
+        assert_eq!(got[0], (0, 126, None, None));
+        assert_eq!(got[1], (126, 126, None, None));
+        // The read whose samples start past the hole (504 = 378 + 252
+        // lost) reports the exact count once.
+        assert_eq!(got[2], (504, 126, Some(252), None));
+        assert_eq!(got[3], (630, 126, None, None));
+        assert_eq!(
+            src.health_counters().unwrap().lost_samples(),
+            2 * SEQ_TEST_SAMPLES_PER_PACKET
+        );
+        assert_eq!(
+            src.health_counters().unwrap().dropped_packets(),
+            2,
+            "the gap is sequence-proven, not estimated"
+        );
+        assert_eq!(src.health_counters().unwrap().gaps_detected(), 1);
+    }
+
+    /// MAN-634 (AC1): a loss of 0.5 s or more is a discontinuity with the
+    /// exact count, not a splice.
+    #[test]
+    fn half_a_second_of_sequence_loss_is_a_discontinuity() {
+        let (mut src, device_socket, client_addr) = open_seq_test_ddc();
+        // 400 lost datagrams = 50400 samples >= 48000 (0.5 s at 96 kS/s).
+        let lost_packets = 400u64;
+        let lost = lost_packets * SEQ_TEST_SAMPLES_PER_PACKET;
+        let after = lost + 2 * SEQ_TEST_SAMPLES_PER_PACKET;
+        let packets: Vec<(u32, u64)> = vec![(0, 0), (1, 126), ((2 + lost_packets as u32), after)];
+        let got = drive_seq_gap(&mut src, &device_socket, client_addr, &packets, 3, 126);
+        assert_eq!(got[0], (0, 126, None, None));
+        assert_eq!(got[1], (126, 126, None, None));
+        assert_eq!(got[2], (after, 126, None, Some(lost)));
+        assert_eq!(src.health_counters().unwrap().lost_samples(), lost);
+    }
+
+    /// MAN-634 (AC2): reader jitter with no packet loss reports nothing.
+    #[test]
+    fn reader_jitter_alone_reports_no_loss() {
+        let (mut src, device_socket, client_addr) = open_seq_test_ddc();
+        // Absolute-schedule packets with an irregular 1-40 ms spread: the
+        // old cadence estimator flagged a 40 ms stall as 44,460 phantom
+        // samples; the tracker must stay quiet.
+        let mut first = 0u64;
+        for seq in 0..6u32 {
+            let (pkt, next) = fake_iq_packet(1, seq, first);
+            device_socket.send_to(&pkt, client_addr).unwrap();
+            std::thread::sleep(Duration::from_millis(1 + u64::from(seq) * 8));
+            first = next;
+        }
+        let mut buf = vec![Complex32::new(0.0, 0.0); 126];
+        for _ in 0..6 {
+            assert!(src.read(&mut buf).unwrap() > 0);
+            assert_eq!(src.take_missing_samples(), None);
+            assert_eq!(src.take_discontinuity(), None);
+        }
+        let counters = src.health_counters().unwrap();
+        assert_eq!(counters.lost_samples(), 0);
+        assert_eq!(counters.gaps_detected(), 0);
+        assert_eq!(counters.dropped_packets(), 0);
+    }
+
+    /// MAN-634 (AC2): a radio whose bytes 4-7 never advance (constant or
+    /// zero field) delivers every packet's samples and reports no loss.
+    #[test]
+    fn an_unnumbered_sequence_field_delivers_everything_and_reports_no_loss() {
+        let (mut src, device_socket, client_addr) = open_seq_test_ddc();
+        let mut first = 0u64;
+        for _ in 0..5 {
+            // Constant zero field, exactly like `synth_metis_packet`'s
+            // pre-MAN-634 packets and unnumbered gateware.
+            let (pkt, next) = fake_iq_packet(1, 0, first);
+            device_socket.send_to(&pkt, client_addr).unwrap();
+            first = next;
+        }
+        let mut buf = vec![Complex32::new(0.0, 0.0); 126];
+        let mut next_index = 0u64;
+        for _ in 0..5 {
+            let n = src.read(&mut buf).unwrap();
+            assert_eq!(n, 126);
+            assert_eq!(sample_index(&buf[0]), next_index);
+            next_index += 126;
+            assert_eq!(src.take_missing_samples(), None);
+            assert_eq!(src.take_discontinuity(), None);
+        }
+        assert_eq!(next_index, 5 * 126);
+        let counters = src.health_counters().unwrap();
+        assert_eq!(counters.lost_samples(), 0);
+        assert_eq!(counters.gaps_detected(), 0);
+        assert_eq!(counters.dropped_packets(), 0);
+    }
+
+    /// MAN-634 (AC2): a counter restart to a small value then counting on
+    /// delivers continuously, resyncs, and counts no loss.
+    #[test]
+    fn a_counter_restart_resyncs_without_counting_loss() {
+        let (mut src, device_socket, client_addr) = open_seq_test_ddc();
+        // 1000, 1001, then the counter falls far back (a restart): the
+        // tracker resyncs on the small value and keeps delivering.
+        let packets: Vec<(u32, u64)> = vec![(1000, 0), (1001, 126), (3, 252), (4, 378), (5, 504)];
+        let got = drive_seq_gap(&mut src, &device_socket, client_addr, &packets, 5, 126);
+        for (i, (first, n, missing, discontinuity)) in got.iter().enumerate() {
+            assert_eq!(*first, (i as u64) * 126, "delivery stays contiguous");
+            assert_eq!(*n, 126);
+            assert_eq!(*missing, None);
+            assert_eq!(*discontinuity, None);
+        }
+        let counters = src.health_counters().unwrap();
+        assert_eq!(counters.lost_samples(), 0);
+        assert_eq!(counters.dropped_packets(), 0);
+        assert_eq!(counters.gaps_detected(), 1, "the restart is one gap event");
+    }
+
+    /// MAN-634 (AC3): wire loss and queue eviction together, no double
+    /// counting: the per-DDC `lost_samples` counter equals the
+    /// sequence-proven loss plus the queue-evicted samples in a run that
+    /// contains both.
+    #[test]
+    fn lost_samples_counts_wire_loss_and_queue_eviction_without_double_counting() {
+        // Two receivers: one Metis packet carries 72 samples per DDC.
+        const PER: u64 = 72;
+        let device_socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        device_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: device_addr.ip().to_string(),
+            port: device_addr.port(),
+            ddc_count: 2,
+            sample_rate_hz: 96_000.0,
+            center_freq_hz: vec![14_025_000.0, 14_030_000.0],
+            auto_attenuation: None,
+        };
+        let mut sources = HpsdrDevice::open(cfg).unwrap();
+        let client_addr = drain_initial_open_packets(&device_socket, 2);
+        // Shrink the queues so eviction is deterministic (the existing
+        // bounded-queue test's knob): 2 packets each.
+        {
+            let mut inner = sources[0].inner.lock().unwrap();
+            inner.queue_limit = 2 * PER as usize;
+        }
+        // DDC 0 reads (and so drives the pump); DDC 1 never does, so its
+        // queue evicts. Packets 2 and 3 of the stream are lost on the wire.
+        let packets: Vec<(u32, u64)> = vec![
+            (0, 0),
+            (1, PER),
+            (2, 2 * PER),
+            (3, 3 * PER),
+            (6, 4 * PER),
+            (7, 5 * PER),
+        ];
+        for &(seq, first) in &packets {
+            let (pkt, _) = fake_iq_packet(2, seq, first);
+            device_socket.send_to(&pkt, client_addr).unwrap();
+        }
+        let mut buf = vec![Complex32::new(0.0, 0.0); PER as usize];
+        let mut seen_missing = Vec::new();
+        for _ in 0..packets.len() {
+            assert_eq!(sources[0].read(&mut buf).unwrap(), PER as usize);
+            seen_missing.push(sources[0].take_missing_samples());
+            assert_eq!(sources[0].take_discontinuity(), None);
+        }
+        // DDC 0 sees only the wire loss, once, on the post-hole read.
+        assert_eq!(
+            seen_missing,
+            vec![None, None, None, None, Some(2 * PER), None]
+        );
+        // DDC 0 lost only the wire loss; DDC 1 lost the wire loss plus
+        // everything its queue evicted (6 packets in, 2 kept).
+        assert_eq!(
+            sources[0].health_counters().unwrap().lost_samples(),
+            2 * PER
+        );
+        assert_eq!(
+            sources[1]
+                .health_counters()
+                .unwrap()
+                .queue_dropped_samples(),
+            4 * PER
+        );
+        assert_eq!(
+            sources[1].health_counters().unwrap().lost_samples(),
+            6 * PER,
+            "wire loss (2 packets) plus eviction (4 packets), each counted once"
+        );
+        // The hole reports once each, through both hooks, on the read that
+        // starts after it: the evicted prefix through the queue-gap
+        // discontinuity, the wire loss through the splice.
+        assert_eq!(sources[1].read(&mut buf).unwrap(), PER as usize);
+        assert_eq!(sample_index(&buf[0]), 4 * PER);
+        assert_eq!(sources[1].take_discontinuity(), Some(4 * PER));
+        assert_eq!(sources[1].take_missing_samples(), Some(2 * PER));
+        assert_eq!(sources[1].take_missing_samples(), None);
+        assert_eq!(sources[1].read(&mut buf).unwrap(), PER as usize);
+        assert_eq!(sample_index(&buf[0]), 5 * PER);
+        assert_eq!(sources[1].take_missing_samples(), None);
+        assert_eq!(sources[1].take_discontinuity(), None);
+    }
+
     #[test]
     fn bad_usb_sync_is_a_clean_error() {
-        let mut pkt = synth_metis_packet(1, |_| Complex32::new(0.0, 0.0));
+        let mut pkt = synth_metis_packet(0, 1, |_| Complex32::new(0.0, 0.0));
         pkt[METIS_HEADER_LEN] = 0x00; // corrupt first USB frame's sync
         let mut out = vec![Vec::new(); 1];
         assert!(demux_metis_packet(&pkt, 1, &mut out).is_err());
@@ -1911,33 +2441,6 @@ mod tests {
     #[test]
     fn validate_ddc_config_rejects_zero_ddcs() {
         assert!(validate_ddc_config(192_000.0, 0).is_err());
-    }
-
-    #[test]
-    fn gap_detector_stays_quiet_on_steady_cadence() {
-        let mut gap = GapDetector::new(192_000.0, 1, 1.5);
-        let interval = gap.expected_interval;
-        let mut now = Instant::now();
-        for _ in 0..10 {
-            assert!(!gap.observe(now));
-            now += interval;
-        }
-        assert_eq!(gap.stats(), GapStats::default());
-    }
-
-    #[test]
-    fn gap_detector_flags_a_missed_packet() {
-        let mut gap = GapDetector::new(192_000.0, 1, 1.5);
-        let interval = gap.expected_interval;
-        let mut now = Instant::now();
-        assert!(!gap.observe(now));
-        now += interval; // one normal arrival
-        assert!(!gap.observe(now));
-        now += interval * 3; // a missed packet: arrives 3 intervals late
-        assert!(gap.observe(now));
-        let stats = gap.stats();
-        assert_eq!(stats.gaps_detected, 1);
-        assert!(stats.dropped_packets >= 1);
     }
 
     #[test]
@@ -2129,7 +2632,7 @@ mod tests {
             .collect();
         drop(tx);
 
-        let pkt = synth_metis_packet(2, |rx| Complex32::new(0.1 * (rx as f32 + 1.0), 0.0));
+        let pkt = synth_metis_packet(0, 2, |rx| Complex32::new(0.1 * (rx as f32 + 1.0), 0.0));
         let next = |what: &str| rx.recv_timeout(Duration::from_secs(10)).expect(what);
         // A: one packet delivers to both queues.
         device_socket.send_to(&pkt, client_addr).unwrap();
@@ -2213,7 +2716,7 @@ mod tests {
             })
             .collect();
         drop(tx);
-        let pkt = synth_metis_packet(2, |rx| Complex32::new(0.1 * (rx as f32 + 1.0), 0.0));
+        let pkt = synth_metis_packet(0, 2, |rx| Complex32::new(0.1 * (rx as f32 + 1.0), 0.0));
         device_socket.send_to(&pkt, client_addr).unwrap();
         let next = || {
             rx.recv_timeout(Duration::from_secs(10))
@@ -2254,7 +2757,7 @@ mod tests {
         let client_addr = drain_initial_open_packets(&device_socket, 1);
         let hard = Duration::from_millis(400);
         src.inner.lock().unwrap().hard_stall_after = hard;
-        let pkt = synth_metis_packet(1, |_| Complex32::new(0.25, 0.0));
+        let pkt = synth_metis_packet(0, 1, |_| Complex32::new(0.25, 0.0));
         device_socket.send_to(&pkt, client_addr).unwrap();
         // Nobody reads for longer than the hard bound.
         std::thread::sleep(hard * 2);
@@ -2307,7 +2810,7 @@ mod tests {
                 let _ = device_socket.send_to(&packet[..len], client_addr);
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let pkt = synth_metis_packet(1, |_| Complex32::new(0.25, 0.0));
+            let pkt = synth_metis_packet(0, 1, |_| Complex32::new(0.25, 0.0));
             device_socket.send_to(&pkt, client_addr).unwrap();
         });
 
@@ -2409,7 +2912,7 @@ mod tests {
         let (mut src, device_socket, client_addr) = open_single_ddc_for_usable_tests();
         let budget = Duration::from_millis(400);
         src.inner.lock().unwrap().usable = UsableSampleBudget::new(budget);
-        let pkt = synth_metis_packet(1, |_| Complex32::new(0.25, 0.0));
+        let pkt = synth_metis_packet(0, 1, |_| Complex32::new(0.25, 0.0));
         device_socket.send_to(&pkt, client_addr).unwrap();
         // Nobody reads for longer than the budget.
         std::thread::sleep(budget * 2);
@@ -2525,7 +3028,7 @@ mod tests {
         let client_addr = drain_initial_open_packets(&device_socket, 2);
 
         let values = [Complex32::new(0.2, -0.3), Complex32::new(-0.4, 0.6)];
-        let pkt = synth_metis_packet(2, |rx| values[rx]);
+        let pkt = synth_metis_packet(0, 2, |rx| values[rx]);
         device_socket.send_to(&pkt, client_addr).unwrap();
 
         let mut buf0 = vec![Complex32::new(0.0, 0.0); 4096];
@@ -2601,7 +3104,7 @@ mod tests {
         // sent yet.
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            let pkt = synth_metis_packet(2, |_| Complex32::new(0.1, 0.1));
+            let pkt = synth_metis_packet(0, 2, |_| Complex32::new(0.1, 0.1));
             device_socket.send_to(&pkt, client_addr).unwrap();
         });
         let n = sources[0].read(&mut buf).unwrap();
@@ -2670,7 +3173,7 @@ mod tests {
         // Now a genuine packet -- the pipeline must still be able to
         // produce real samples after four malformed/adversarial datagrams.
         let value = Complex32::new(0.42, -0.17);
-        let pkt = synth_metis_packet(1, |_| value);
+        let pkt = synth_metis_packet(0, 1, |_| value);
         device_socket.send_to(&pkt, client_addr).unwrap();
 
         let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
@@ -2722,7 +3225,7 @@ mod tests {
             .send_to(&[0xFFu8; METIS_PACKET_LEN], client_addr)
             .unwrap();
         let value = Complex32::new(0.42, -0.17);
-        let pkt = synth_metis_packet(1, |_| value);
+        let pkt = synth_metis_packet(0, 1, |_| value);
         device_socket.send_to(&pkt, client_addr).unwrap();
 
         let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
@@ -2798,13 +3301,13 @@ mod tests {
         // drop, making this indistinguishable from the clean packet sent
         // right after it.
         let tampered_value = Complex32::new(0.11, 0.22);
-        let mut tampered = synth_metis_packet(1, |_| tampered_value);
+        let mut tampered = synth_metis_packet(0, 1, |_| tampered_value);
         tampered.extend_from_slice(&[0xAAu8; 50]);
         assert_eq!(tampered.len(), METIS_PACKET_LEN + 50);
         device_socket.send_to(&tampered, client_addr).unwrap();
 
         let clean_value = Complex32::new(-0.33, 0.44);
-        let clean_pkt = synth_metis_packet(1, |_| clean_value);
+        let clean_pkt = synth_metis_packet(0, 1, |_| clean_value);
         device_socket.send_to(&clean_pkt, client_addr).unwrap();
 
         let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
@@ -3120,7 +3623,7 @@ mod tests {
                 .recv_from(&mut buf)
                 .expect("expected a C&C packet within the keepalive window");
             if n == METIS_PACKET_LEN && buf[2] == 0x01 && buf[3] == 0x02 {
-                let pkt = synth_metis_packet(2, |_| Complex32::new(0.1, 0.1));
+                let pkt = synth_metis_packet(0, 2, |_| Complex32::new(0.1, 0.1));
                 sender_socket.send_to(&pkt, from).unwrap();
                 return buf;
             }

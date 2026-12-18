@@ -188,14 +188,27 @@ pub enum MetadataRecord {
     Header(RecordingHeader),
     /// `missing_samples` were lost immediately before stored frame
     /// `before_sample`; `before_sample == sample_count` is a terminal gap.
+    /// `spliced` (MAN-634) is `true` when the input spliced over the loss
+    /// (a short loss, MAN-305): a replay advances its sample clock by
+    /// `missing_samples` without closing tracks. Absent or `false`: a
+    /// break; the replay closes its tracks there, as before. The field is
+    /// serialized only when true, so a break record's line is unchanged.
     Gap {
         before_sample: u64,
         missing_samples: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        spliced: bool,
     },
     End {
         sample_count: u64,
         reason: EndReason,
     },
+}
+
+/// `spliced`'s serde guard: serialized only when true, so break records
+/// stay byte-identical and old readers never see the field.
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl MetadataRecord {
@@ -293,6 +306,7 @@ pub(crate) fn recoverable_metadata_len(
             MetadataRecord::Gap {
                 before_sample,
                 missing_samples,
+                ..
             } if header => {
                 if before_sample > sample_count {
                     break;
@@ -379,6 +393,7 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
             MetadataRecord::Gap {
                 before_sample,
                 missing_samples,
+                ..
             } => {
                 missing_total = missing_total
                     .checked_add(missing_samples)
@@ -448,8 +463,9 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
 }
 
 /// A finished manta IQ recording as an `IqSource`: the payload's samples,
-/// the recorded source's passband and guards, and each recorded gap once
-/// through `take_discontinuity`. A read never spans a gap.
+/// the recorded source's passband and guards, each recorded break once
+/// through `take_discontinuity` and each recorded splice once through
+/// `take_missing_samples` (MAN-634). A read never spans a gap.
 pub struct RecordedIqSource {
     raw: RawIqSource,
     summary: RecordingSummary,
@@ -458,9 +474,13 @@ pub struct RecordedIqSource {
     meta: BufReader<std::fs::File>,
     line: Vec<u8>,
     line_no: u64,
-    next_gap: Option<(u64, u64)>,
+    /// (before_sample, missing_samples, spliced); positions ascend.
+    next_gap: Option<(u64, u64, bool)>,
     pos: u64,
     pending: Option<u64>,
+    /// MAN-634: a spliced gap's count, pending for
+    /// `take_missing_samples`.
+    pending_missing: Option<u64>,
 }
 
 impl RecordedIqSource {
@@ -487,6 +507,7 @@ impl RecordedIqSource {
             next_gap: None,
             pos: 0,
             pending: None,
+            pending_missing: None,
         };
         src.advance_gap()?;
         Ok(src)
@@ -511,9 +532,10 @@ impl RecordedIqSource {
             if let MetadataRecord::Gap {
                 before_sample,
                 missing_samples,
+                spliced,
             } = parse_record(&self.line, &self.meta_path, self.line_no)?
             {
-                self.next_gap = Some((before_sample, missing_samples));
+                self.next_gap = Some((before_sample, missing_samples, spliced));
                 return Ok(());
             }
         }
@@ -544,11 +566,15 @@ impl IqSource for RecordedIqSource {
     }
 
     fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
-        if let Some((at, missing)) = self.next_gap {
+        if let Some((at, missing, spliced)) = self.next_gap {
             if at == self.pos {
-                self.pending = Some(
-                    self.pending
-                        .unwrap_or(0)
+                let slot = if spliced {
+                    &mut self.pending_missing
+                } else {
+                    &mut self.pending
+                };
+                *slot = Some(
+                    slot.unwrap_or(0)
                         .checked_add(missing)
                         .context("recorded gap length overflows")?,
                 );
@@ -556,7 +582,7 @@ impl IqSource for RecordedIqSource {
             }
         }
         let limit = match self.next_gap {
-            Some((at, _)) => buf
+            Some((at, _, _)) => buf
                 .len()
                 .min(usize::try_from(at - self.pos).unwrap_or(usize::MAX)),
             None => buf.len(),
@@ -568,5 +594,12 @@ impl IqSource for RecordedIqSource {
 
     fn take_discontinuity(&mut self) -> Option<u64> {
         self.pending.take()
+    }
+
+    /// MAN-634: a recorded splice, once: the replay advances its sample
+    /// clock by `missing_samples` without closing tracks, so timestamps
+    /// after it stay wall-clock-true.
+    fn take_missing_samples(&mut self) -> Option<u64> {
+        self.pending_missing.take()
     }
 }

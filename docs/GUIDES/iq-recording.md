@@ -241,18 +241,34 @@ not filled with zeros. A loss the input reports without a sample count
 (for example a SoapySDR overflow, `take_unknown_gap`, MAN-202) reaches the
 live engine, which drops the character the loss cut instead of decoding
 through it, but not the recording: a replay runs the samples on either
-side of it together. A loss the input splices over and counts instead
-(MAN-305: HPSDR protocol 2's lost datagrams; MAN-529: KiwiSDR's lost SND
-frames and ka9q-radio's lost RTP packets; `take_missing_samples`)
-moves the live engine's clock on without closing tracks, but the
-recording does not carry it: a replay runs the spliced samples together,
-so its timestamps after such a loss are early by the lost duration. A loss
-of 0.5 s or more on these inputs is reported as a discontinuity instead, and
-the recording writes it as a `gap` record. A stream
+side of it together.
+
+A loss the input splices over and counts instead (MAN-305: HPSDR
+protocol 2's lost datagrams; MAN-529: KiwiSDR's lost SND frames and
+ka9q-radio's lost RTP packets; MAN-634: HPSDR protocol 1's lost Metis
+packets; `take_missing_samples`) moves the live engine's clock on without
+closing tracks, and since MAN-634 the recording carries it too, as a
+`gap` record with `spliced: true` at the hole's position: a replay
+advances its sample clock by `missing_samples` without closing tracks,
+so timestamps after the loss are wall-clock-true. Before MAN-634 such a
+loss left no record, and a replay ran the spliced samples together, so
+its timestamps after the loss were early by the lost duration. A loss of
+0.5 s or more on these inputs is reported as a discontinuity instead, and
+the recording writes it as a plain `gap` record. A splice and a break at
+one position are one record: the break subsumes the splice, with the
+counts summed. A stream
 that stops long enough for the engine to close its tracks and then resumes
 with no reconnect (ka9q after 5 s, MAN-201) leaves a zero-length `gap` record,
 so a replay closes its tracks there too; its timestamps after the pause are
 early by the pause.
+
+A loss at the very tail of a stream counts -- in
+`manta_input_lost_samples_total`, the status line's `input_lost_samples=`
+field and the `recording finished:` line's lost clause -- but leaves no gap
+record: a report describes samples lost before the samples a `read()`
+returns, and after the last sample no such read exists. A loss reported on
+the source's last read is the exception: it lands as a terminal gap record
+at `sample_count`.
 
 `manta decode` handles them the same way: it closes its tracks at each
 gap, as a discontinuity rather than an end of signal, and starts a fresh
@@ -261,7 +277,8 @@ track ids follow on. The spot validator spans every segment, so a call
 repeated across a short outage is still a duplicate. A recording without
 gaps decodes exactly as before.
 
-Two limits apply to recordings with gaps:
+Two limits apply to recordings with gaps, spliced ones included -- a
+recording with any gap record still refuses decimation and `oracle`:
 
 - They replay only at their recorded rate, because the decimator does not
   carry gaps:
@@ -363,6 +380,7 @@ stored sample 192 000:
 | `analytic_guard_hz` | Spawn guard near DC and Nyquist, Hz; `600.0` for rig audio at 48 kHz, else `0.0`. |
 | `before_sample` | Stored samples before the gap (missing ones not counted). A gap at `sample_count` is an outage at the end. |
 | `missing_samples` | Samples lost, at `sample_rate_hz`. `0` is still a discontinuity. |
+| `spliced` | `true` when the input spliced over the loss (a short loss, MAN-305); a replay advances its sample clock by `missing_samples` without closing tracks. Absent or `false`: a break; the replay closes its tracks there, as before. Written only when true, so a break record's line is unchanged and an older manta still parses a new file (unknown fields are ignored). |
 | `sample_count` | Stored samples; the payload is exactly 8 × this many bytes. |
 | `reason` | `eof` (the input ended), `stopped` (the session stopped) or `backpressure` (the writer fell behind; a prefix). |
 
