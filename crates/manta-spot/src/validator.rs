@@ -374,6 +374,26 @@ fn split_word(
     else {
         return vec![word];
     };
+    split_at(word, ranges)
+}
+
+/// MAN-638: split a `K` or `E` trailer fused onto a US 1x1 call
+/// (`resegment::split_trailer`) into its own word, the way `split_word`
+/// splits a fused frame. Runs whatever the `resegment` profile.
+fn split_trailer_word(
+    word: Word,
+    ok_call: &impl Fn(&str) -> bool,
+    known: &impl Fn(&str) -> bool,
+) -> Vec<Word> {
+    match crate::resegment::split_trailer(&word.text, ok_call, known) {
+        Some(ranges) => split_at(word, ranges),
+        None => vec![word],
+    }
+}
+
+/// Cut `word` at `ranges` (byte ranges of its text, in order), as
+/// `split_word` documents.
+fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>) -> Vec<Word> {
     let n = word.text.len().max(1) as u64;
     let (s0, e0) = (word.start_ts, word.end_ts.max(word.start_ts));
     let at = |c: usize| s0 + (e0 - s0) * c as u64 / n;
@@ -2341,6 +2361,13 @@ impl Validator {
                     } else {
                         vec![word]
                     };
+                    // MAN-638: whatever the profile, a `K` or `E` fused onto
+                    // a 1x1 call becomes its own word before the ledger or a
+                    // role sees it.
+                    let pieces: Vec<Word> = pieces
+                        .into_iter()
+                        .flat_map(|p| split_trailer_word(p, &ok_call, &known))
+                        .collect();
                     for mut piece in pieces {
                         piece.seq = track.next_word_seq;
                         piece.decoded_wpm = track.wpm;

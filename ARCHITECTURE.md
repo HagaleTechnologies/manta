@@ -536,6 +536,15 @@ transmission may never produce again).
    built. **Neither gates any validation step, and neither crosses a track
    merge**: a merge loser's annotations end with its state, like its words.
    See `docs/DECISIONS/2026-10-16-man272-rst-and-qrl-on-spots.md`.
+
+   **1x1 trailers (MAN-638).** A sender who keys the go-ahead `K`, or a dit
+   `E`, a character gap after a US 1x1 call gets one decoded word (`W2TK`).
+   Whatever the `[spot] resegment` setting, the validator splits such a
+   completed word (`resegment::split_trailer`) before the ledger or a role
+   sees it, so the call spots and the `K` ends the turn. Only a 4-character
+   word whose first three are an accepted `K`/`N`/`W` digit-letter call is
+   split, never one MASTER.SCP lists. See
+   `docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md`.
 2. **Callsign plausibility**: structural grammar (prefix-digit-suffix, portable
    designators `/P /QRP /3`), which also rejects, by exact match, a fixed
    list of non-callsign CW conventions (`5NN`, `599`, `TEST`, `TU`, `QRZ`,

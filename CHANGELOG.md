@@ -96,6 +96,14 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-638: a `K` or `E` the decoder fused onto a US 1x1 special-event call
+  (`W2TK`, `W2TE`) is split off, so the call spots as sent (`W2T`) and the
+  `K` ends the turn. The split applies under every `[spot] resegment`
+  setting, only to a 4-character word whose first three characters are an
+  accepted `K`/`N`/`W` digit-letter call, and never to a word MASTER.SCP
+  lists (`K0IK` stays whole). An unlisted real 1x2 call ending in `K` or `E`
+  now spots as its 1x1 head. `<1x1>EE` (`W2TEE`) is not split. See
+  [docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md](docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md).
 - MAN-621: with `[spot] station_memory_unlisted_copies` set, an unlisted call
   now needs that many distinct tracks, the current one included. Each counted
   track supplies one non-overlapping transmission, so repeats on one track
