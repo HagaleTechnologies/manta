@@ -24,6 +24,10 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-642: `manta bench rbn-busts` groups public RBN archive spots by
+  skimmer program and reports bust rates. `manta grade --paired --per-node`
+  compares manta with each nearby node using the same independent RBN jury.
+  See [the RBN comparison runbook](docs/RUNBOOKS/rbn-comparison.md).
 - MAN-619: `[decode] tau_hi_decay_ms` (default unset, live: legacy only):
   `E_hi` rail's downward time constant. Unset keeps the symmetric rail and
   a bit-identical decode; setting it makes the keying threshold fall

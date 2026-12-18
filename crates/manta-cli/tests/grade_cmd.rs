@@ -6,6 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "common/json_keys.rs"]
+mod json_keys;
+use json_keys::wire_key_paths;
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rbn_grade")
 }
@@ -1165,6 +1169,7 @@ fn paired_needs_a_passband() {
 #[test]
 fn paired_only_flags_need_paired() {
     for extra in [
+        &["--per-node"][..],
         &["--passband-khz", "14000-14070"][..],
         &["--start", "2026-10-31T00:00:00Z"][..],
         &["--end", "2026-10-31T06:00:00Z"][..],
@@ -1178,6 +1183,155 @@ fn paired_only_flags_need_paired() {
             "{extra:?}: {err}"
         );
     }
+}
+
+fn nearby_fixture_with_flag(per_node: bool, extra: &[&str]) -> Output {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nearby_nodes");
+    let mut cmd = manta();
+    cmd.arg("grade").arg("--paired");
+    if per_node {
+        cmd.arg("--per-node");
+    }
+    cmd.arg("--spots")
+        .arg(root.join("spots-2026-12-17.jsonl"))
+        .arg("--rbn")
+        .arg(root.join("rbn-20261217.csv"))
+        .args([
+            "--spotter",
+            "K5TR",
+            "--spotter",
+            "N5RZ",
+            "--passband-khz",
+            "7000-7300",
+            "--start",
+            "2026-12-17T03:00:00Z",
+            "--end",
+            "2026-12-17T04:00:00Z",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn nearby_fixture(extra: &[&str]) -> Output {
+    nearby_fixture_with_flag(true, extra)
+}
+
+fn nearby_expected(name: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nearby_nodes");
+    std::fs::read_to_string(root.join(name)).unwrap()
+}
+
+#[test]
+fn per_node_text_matches_expected() {
+    let out = nearby_fixture(&[]);
+    assert_success(&out);
+    assert_eq!(stdout(&out), nearby_expected("expected-per-node.txt"));
+}
+
+#[test]
+fn per_node_json_matches_expected() {
+    let out = nearby_fixture(&["--json"]);
+    assert_success(&out);
+    assert_eq!(stdout(&out), nearby_expected("expected-per-node.json"));
+}
+
+#[test]
+fn per_node_counts_match_the_hand_worked_fixture() {
+    let out = nearby_fixture(&["--json"]);
+    let value = paired_json(&out);
+    let rows = value["perNode"]["nodes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (
+            rows[0]["node"].as_str(),
+            rows[0]["reports"].as_u64(),
+            rows[0]["bothCalls"].as_u64(),
+            rows[0]["mantaOnlyCalls"].as_u64(),
+            rows[0]["nodeOnlyCalls"].as_u64(),
+            rows[0]["mantaMatched"].as_u64(),
+            rows[0]["nodeMatched"].as_u64()
+        ),
+        (
+            Some("K5TR"),
+            Some(4),
+            Some(2),
+            Some(3),
+            Some(2),
+            Some(5),
+            Some(3)
+        )
+    );
+    assert_eq!(
+        (
+            rows[1]["node"].as_str(),
+            rows[1]["reports"].as_u64(),
+            rows[1]["bothCalls"].as_u64(),
+            rows[1]["mantaOnlyCalls"].as_u64(),
+            rows[1]["nodeOnlyCalls"].as_u64(),
+            rows[1]["mantaMatched"].as_u64(),
+            rows[1]["nodeMatched"].as_u64()
+        ),
+        (
+            Some("N5RZ"),
+            Some(5),
+            Some(3),
+            Some(2),
+            Some(2),
+            Some(3),
+            Some(3)
+        )
+    );
+    assert_eq!(
+        rows[0]["juryExcludes"],
+        serde_json::json!(["K5TR", "K5TR-1", "W5AU", "W5AU-1"])
+    );
+    assert_eq!(
+        rows[1]["juryExcludes"],
+        serde_json::json!(["N5RZ", "W5AU", "W5AU-1"])
+    );
+}
+
+#[test]
+fn per_node_output_starts_with_the_paired_report() {
+    let with = nearby_fixture(&[]);
+    assert_success(&with);
+    let without = nearby_fixture_with_flag(false, &[]);
+    assert_success(&without);
+    assert!(stdout(&with).starts_with(&stdout(&without)));
+    let plain = nearby_fixture(&["--json"]);
+    assert_success(&plain);
+    assert!(stdout(&with).contains("\nper node, each graded with manta"));
+    assert_eq!(plain.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+}
+
+#[test]
+fn per_node_needs_rbn_start_and_end() {
+    let out = paired_fixture(&["--per-node"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("--per-node needs --rbn"),
+        "{}",
+        stderr(&out)
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nearby_nodes");
+    let out = manta()
+        .arg("grade")
+        .arg("--paired")
+        .arg("--per-node")
+        .arg("--spots")
+        .arg(root.join("spots-2026-12-17.jsonl"))
+        .arg("--rbn")
+        .arg(root.join("rbn-20261217.csv"))
+        .args(["--spotter", "K5TR", "--passband-khz", "7000-7300"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("--per-node needs --start and --end"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -1335,92 +1489,6 @@ fn paired_ignores_manta_env_vars() {
     assert_eq!(stdout(&out), read_pair_fixture("expected-paired.txt"));
 }
 
-/// Every key of a JSON line, in wire order, as `a` and `a.b` for objects
-/// and `a[].b` for arrays of objects (each array's first element names its
-/// keys). Scans the raw text: `serde_json::Value` keeps no key order.
-fn wire_key_paths(text: &str) -> Vec<String> {
-    enum Frame {
-        Obj {
-            prefix: String,
-            emit: bool,
-            key: String,
-        },
-        Arr {
-            path: String,
-            index: usize,
-            emit: bool,
-        },
-    }
-    let mut out = Vec::new();
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut last_string: Option<String> = None;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                let mut s = String::new();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => s.extend(chars.next()),
-                        '"' => break,
-                        _ => s.push(c),
-                    }
-                }
-                last_string = Some(s);
-                continue;
-            }
-            ':' => {
-                if let (Some(Frame::Obj { prefix, emit, key }), Some(k)) =
-                    (stack.last_mut(), last_string.take())
-                {
-                    if *emit {
-                        out.push(format!("{prefix}{k}"));
-                    }
-                    *key = k;
-                }
-            }
-            '{' | '[' => {
-                let (path, emit) = match stack.last() {
-                    None => (String::new(), true),
-                    Some(Frame::Obj { prefix, emit, key }) => (format!("{prefix}{key}"), *emit),
-                    Some(Frame::Arr { path, index, emit }) => {
-                        (format!("{path}[]"), *emit && *index == 0)
-                    }
-                };
-                stack.push(if c == '{' {
-                    let prefix = if path.is_empty() {
-                        path
-                    } else {
-                        format!("{path}.")
-                    };
-                    Frame::Obj {
-                        prefix,
-                        emit,
-                        key: String::new(),
-                    }
-                } else {
-                    Frame::Arr {
-                        path,
-                        index: 0,
-                        emit,
-                    }
-                });
-            }
-            '}' | ']' => {
-                stack.pop();
-            }
-            ',' => {
-                if let Some(Frame::Arr { index, .. }) = stack.last_mut() {
-                    *index += 1;
-                }
-            }
-            _ => {}
-        }
-        last_string = None;
-    }
-    out
-}
-
 #[test]
 fn paired_json_keys_are_documented_in_the_runbook() {
     let out = paired_fixture(&["--json"]);
@@ -1453,4 +1521,31 @@ fn paired_json_keys_are_documented_in_the_runbook() {
         "the section must say \"all {} keys\"",
         keys.len()
     );
+}
+
+#[test]
+fn per_node_json_keys_are_documented_in_the_runbook() {
+    let out = nearby_fixture(&["--json"]);
+    assert_success(&out);
+    let keys: Vec<String> = wire_key_paths(&stdout(&out))
+        .into_iter()
+        .filter(|key| key.starts_with("perNode"))
+        .collect();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/RUNBOOKS/rbn-comparison.md"
+    );
+    let runbook = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let (_, rest) = runbook
+        .split_once("\n### The per-node JSON\n")
+        .expect("runbook has no per-node JSON section");
+    let section = rest.split("\n#").next().unwrap_or(rest);
+    let rows: Vec<&str> = section
+        .lines()
+        .filter_map(|l| l.strip_prefix("- `"))
+        .filter_map(|l| l.split_once("` ("))
+        .map(|(field, _)| field)
+        .collect();
+    assert_eq!(rows, keys);
+    assert!(section.contains(&format!("all {} keys", keys.len())));
 }

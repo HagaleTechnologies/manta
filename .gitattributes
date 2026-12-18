@@ -8,6 +8,8 @@
 crates/manta-cli/tests/fixtures/rbn_grade/** text eol=lf
 # MAN-97: the paired-report fixtures, compared byte for byte the same way.
 crates/manta-cli/tests/fixtures/skimsrv_pair/** text eol=lf
+crates/manta-cli/tests/fixtures/nearby_nodes/** text eol=lf
+crates/manta-cli/tests/fixtures/rbn_busts/** text eol=lf
 # Generated file a unit test compares byte for byte against derive_list()'s
 # LF output; a CRLF checkout on Windows would fail that test.
 crates/manta-spot/data/patterns.lst text eol=lf

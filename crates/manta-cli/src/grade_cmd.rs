@@ -96,6 +96,12 @@ pub(crate) struct Args {
     /// it, and --config's window_secs is not used.
     #[arg(long, requires = "passband_khz")]
     paired: bool,
+    /// With --paired and --rbn: also compare manta with each --spotter on its
+    /// own: the calls both heard, manta only and the node only, and each
+    /// side's matched spots per minute, both graded by every other RBN
+    /// skimmer. Needs --start and --end.
+    #[arg(long, requires = "paired")]
+    per_node: bool,
     /// With --paired: count only spots and reports inside this range, in
     /// kHz (for example 14000-14070). Repeatable. Spots and reports outside
     /// still match.
@@ -190,6 +196,14 @@ fn render(args: &Args, out: &mut String) -> Result<()> {
         );
     }
     if args.paired {
+        if args.per_node && transcript {
+            bail!("--per-node needs --rbn: a transcript holds one skimmer, so no other skimmer can grade manta and the node");
+        }
+        if args.per_node && (args.start.is_none() || args.end.is_none()) {
+            bail!(
+                "--per-node needs --start and --end: matched/min divides by the window's minutes"
+            );
+        }
         if !transcript && cfg.spotters.is_empty() {
             bail!(
                 "--paired with --rbn needs --spotter (the co-located skimmer): against every \
@@ -291,6 +305,7 @@ fn render_paired(args: &Args, l: &Loaded, out: &mut String) -> Result<()> {
         passbands: &args.passband_khz,
         start: args.start,
         end: args.end,
+        per_node: args.per_node,
     });
     if args.json {
         out.push_str(&grade_paired::render_json(&report)?);
@@ -904,7 +919,7 @@ fn load_reference(paths: &[PathBuf]) -> Result<(Vec<Vec<ReferenceReport>>, RbnSt
 
 /// One CSV line's fields, trimmed, with surrounding double quotes removed
 /// (RBN's dumps quote nothing, but a re-saved file may).
-fn split_csv(line: &str) -> Vec<String> {
+pub(crate) fn split_csv(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;

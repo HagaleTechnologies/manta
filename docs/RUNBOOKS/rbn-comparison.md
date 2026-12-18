@@ -571,6 +571,35 @@ of object `a`; `a[].b` is key `b` of each object in array `a`):
 - `candidateFalse[].grade` (`none` or `elsewhere`)
 - `candidateFalse[].referenceBands` (bands the reference reported the call on within the window)
 
+### Each nearby node on its own (MAN-642)
+
+For a W5AU 40 m hour, compare manta with each nearby RBN node:
+
+```sh
+manta grade --paired --per-node --spots spots-2026-12-17.jsonl --rbn rbn-20261217.csv --spotter K5TR --spotter N5RZ --passband-khz 7000-7300 --start 2026-12-17T03:00:00Z --end 2026-12-17T04:00:00Z
+```
+
+The existing paired report comes first. The per-node table adds distinct calls heard by both, by manta only, and by the node only, counted once per band. Matched/min counts each side's spots corroborated by the same jury of other RBN skimmers, divided by the window's minutes. Each jury excludes every SSID of the node and manta's own station, plus `--exclude-spotter` calls. `--per-node` requires `--paired`, `--rbn`, `--start`, and `--end`.
+
+### The per-node JSON
+
+With `--json`, the paired object gains `perNode`. It has all 14 keys below, in wire order:
+
+- `perNode` (per-node comparison)
+- `perNode.minutes` (window duration in minutes)
+- `perNode.mantaSpots` (counted manta spots)
+- `perNode.nodes` (one row per selected spotter)
+- `perNode.nodes[].node` (spotter callsign)
+- `perNode.nodes[].juryExcludes` (spotters excluded from the jury)
+- `perNode.nodes[].reports` (counted node reports)
+- `perNode.nodes[].bothCalls` (distinct call and band pairs both heard)
+- `perNode.nodes[].mantaOnlyCalls` (distinct pairs only manta heard)
+- `perNode.nodes[].nodeOnlyCalls` (distinct pairs only the node heard)
+- `perNode.nodes[].mantaMatched` (manta spots the jury corroborated)
+- `perNode.nodes[].mantaMatchedPerMin` (manta matched divided by minutes)
+- `perNode.nodes[].nodeMatched` (node spots the jury corroborated)
+- `perNode.nodes[].nodeMatchedPerMin` (node matched divided by minutes)
+
 ### A nightly run
 
 An example capture and cron line, not run against a live SkimSrv. Save the
@@ -703,3 +732,71 @@ Check `spotterFilter`. With `--rbn-spotter` or `spotters` set, only those
 skimmers count; a call they did not hear is `none`. Also check that
 `manta_rbn_compare_feed_reports_total` is rising: a feed that connects but
 delivers no CW reports grades everything `none`.
+
+## Skimmer programs' bust rates (MAN-642)
+
+### Running the bust benchmark
+
+Download the public files, unzip the day's archive, and run the offline command:
+
+```sh
+curl -sSO https://data.reversebeacon.net/rbn_history/20261217.zip
+unzip 20261217.zip
+curl -sS -o nodes-2026-12-18.json https://www.reversebeacon.net/nodes/detail_json.php
+manta bench rbn-busts --rbn 20261217.csv --nodes nodes-2026-12-18.json
+```
+
+The benchmark reports nodes, spots, busts, and bust rate for each skimmer program, plus a total. It never downloads files itself. Use `--json` for every bust's evidence.
+
+For the 2026-12-17 archive and the node list fetched on 2026-12-18, the command counted 378748 spots from 277 spotters. The largest program rows were:
+
+| Software | Nodes | Spots | Busts | Bust rate |
+|---|---:|---:|---:|---:|
+| Skimmer Server | 189 | 266881 | 1321 | 0.49% |
+| UberSDR Skimmer | 41 | 76955 | 82 | 0.11% |
+| CW Skimmer | 15 | 4567 | 11 | 0.24% |
+| total | 277 | 378748 | 1566 | 0.41% |
+
+### How a bust is counted
+
+A counted spot is a CW CQ or DX row. It is a bust when at most two distinct nodes heard its call across the day, while at least six distinct nodes heard a call exactly one edit away within 500 Hz and 300 seconds of that spot. Each spot, including a repeated report, contributes to the rate's denominator. The thresholds can be changed with `--few-nodes`, `--many-nodes`, `--within-hz`, and `--within-secs`.
+
+Software comes from the node list's current `sk_ver`, joined by exact spotter callsign. `(not on node list)` names a missing node; `(blank sk_ver)` names a listed node with an empty version. RBN publishes no software history, so an older spot is grouped by the program the node list names today.
+
+### The bust report's JSON
+
+One object per run, on one line. It has all 33 keys below, in wire order:
+
+- `kind` (always `rbnBusts`)
+- `from` (first counted spot time)
+- `to` (last counted spot time)
+- `nodeListDate` (date in node list filename)
+- `fewNodes` (rare-call threshold)
+- `manyNodes` (rival threshold)
+- `withinHz` (frequency distance)
+- `withinS` (time distance)
+- `spots` (counted spots)
+- `beaconRows` (other CW rows)
+- `nonCwRows` (non-CW rows)
+- `listedNodes` (entries in node list)
+- `spotters` (distinct counted spotters)
+- `unlistedSpotters` (counted spotters absent from node list)
+- `programs` (software rows)
+- `programs[].software` (program name)
+- `programs[].nodes` (distinct spotters)
+- `programs[].spots` (counted spots)
+- `programs[].busts` (bust spots)
+- `programs[].bustRate` (fraction of spots)
+- `total` (all software)
+- `total.nodes` (distinct spotters)
+- `total.spots` (counted spots)
+- `total.busts` (bust spots)
+- `total.bustRate` (fraction of spots)
+- `busts` (individual bust evidence)
+- `busts[].time` (spot time)
+- `busts[].spotter` (spotter callsign)
+- `busts[].software` (program name)
+- `busts[].call` (candidate call)
+- `busts[].rival` (nearby one-edit call)
+- `busts[].rivalNodes` (distinct nearby rival spotters)
+- `busts[].freqHz` (candidate frequency)

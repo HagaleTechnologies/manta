@@ -3,13 +3,15 @@
 //! false spots from `grade_batch`. Filters choose what is counted, never what
 //! can match. Pure: formats into a String; `grade_cmd::run` prints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::Result;
 use manta_server::rbn_compare::grade::{
-    grade_batch, grade_references, Grade, GradeConfig, GradeInput, RbnReport, Recall, SpotGrade,
+    grade_batch, grade_references, normalize_spotter, Grade, GradeConfig, GradeInput, RbnReport,
+    Recall, SpotGrade,
 };
+use manta_server::{band::band_for_freq_hz, config::strip_ssid};
 use serde::Serialize;
 
 use crate::grade_cmd::{band_rank, date_time, plural, utc_date_time, SpotExtra};
@@ -42,6 +44,8 @@ pub(crate) struct PairedInputs<'a> {
     pub start: Option<i64>,
     /// `--end`, exclusive.
     pub end: Option<i64>,
+    /// Append each requested RBN node's paired comparison.
+    pub per_node: bool,
 }
 
 /// The paired report: one JSON object, or the text form. Field order is
@@ -65,6 +69,31 @@ pub(crate) struct PairedReport {
     bands: Vec<BandCounts>,
     missed: Vec<MissedRow>,
     candidate_false: Vec<CandidateRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    per_node: Option<PerNode>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PerNode {
+    minutes: f64,
+    manta_spots: usize,
+    nodes: Vec<NodeRow>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeRow {
+    node: String,
+    jury_excludes: Vec<String>,
+    reports: usize,
+    both_calls: usize,
+    manta_only_calls: usize,
+    node_only_calls: usize,
+    manta_matched: usize,
+    manta_matched_per_min: f64,
+    node_matched: usize,
+    node_matched_per_min: f64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -190,6 +219,7 @@ pub(crate) fn build(inputs: PairedInputs<'_>) -> PairedReport {
         passbands,
         start,
         end,
+        per_node,
     } = inputs;
     let all_spots: Vec<GradeInput> = spots.iter().map(|(s, _)| s.clone()).collect();
     let extras: BTreeMap<&str, &SpotExtra> =
@@ -322,6 +352,19 @@ pub(crate) fn build(inputs: PairedInputs<'_>) -> PairedReport {
 
     let reference_span = reference_span(&admitted_times, start, end);
     let covered = manta.counted - manta.unknown;
+    let per_node = if per_node {
+        Some(build_per_node(
+            node,
+            cfg,
+            &counted_spots,
+            archives,
+            passbands,
+            start.expect("validated start"),
+            end.expect("validated end"),
+        ))
+    } else {
+        None
+    };
     PairedReport {
         kind: "pairedReport",
         node: node.to_string(),
@@ -339,6 +382,108 @@ pub(crate) fn build(inputs: PairedInputs<'_>) -> PairedReport {
         bands: bands.into_values().collect(),
         missed,
         candidate_false,
+        per_node,
+    }
+}
+
+fn build_per_node(
+    manta_node: &str,
+    cfg: &GradeConfig,
+    manta_spots: &[GradeInput],
+    archives: &[Vec<ReferenceReport>],
+    passbands: &[(f64, f64)],
+    start: i64,
+    end: i64,
+) -> PerNode {
+    let minutes = (end - start) as f64 / 60.0;
+    let manta_calls: BTreeSet<(String, &'static str)> = manta_spots
+        .iter()
+        .map(|s| {
+            (
+                s.call.trim().to_ascii_uppercase(),
+                band_for_freq_hz(s.freq_hz as f64),
+            )
+        })
+        .collect();
+    let raw: Vec<RbnReport> = archives
+        .iter()
+        .flatten()
+        .map(|r| r.report.clone())
+        .collect();
+    let mut nodes = Vec::new();
+    for node in &cfg.spotters {
+        let node_reports: Vec<&RbnReport> = raw
+            .iter()
+            .filter(|r| {
+                normalize_spotter(&r.spotter) == *node
+                    && in_passband(passbands, r.freq_hz)
+                    && in_window(Some(start), Some(end), r.time)
+                    && manta_spot::grammar::is_plausible(r.call.trim())
+            })
+            .collect();
+        let node_calls: BTreeSet<(String, &'static str)> = node_reports
+            .iter()
+            .map(|r| {
+                (
+                    r.call.trim().to_ascii_uppercase(),
+                    band_for_freq_hz(r.freq_hz),
+                )
+            })
+            .collect();
+        let mut jury = cfg.clone();
+        jury.spotters.clear();
+        let node_base = strip_ssid(node);
+        let manta_base = strip_ssid(manta_node);
+        for report in &raw {
+            let call = normalize_spotter(&report.spotter);
+            if strip_ssid(&call) == node_base || strip_ssid(&call) == manta_base {
+                jury.exclude_spotters.insert(call);
+            }
+        }
+        let jury_excludes = jury.exclude_spotters.iter().cloned().collect();
+        let node_spots: Vec<GradeInput> = node_reports
+            .iter()
+            .enumerate()
+            .map(|(i, r)| GradeInput {
+                spot_id: format!("{node}:{i}"),
+                call: r.call.clone(),
+                time: r.time,
+                freq_hz: r.freq_hz.round() as i64,
+                wpm: r.wpm.map(|v| v.round() as i32),
+                track_id: None,
+            })
+            .collect();
+        let all_archives = || {
+            archives
+                .iter()
+                .map(|a| a.iter().map(|r| r.report.clone()).collect())
+                .collect()
+        };
+        let matched = |spots: &[GradeInput]| {
+            grade_batch(spots, all_archives(), &jury)
+                .iter()
+                .filter(|g| matches!(g.grade, Grade::Match | Grade::Disagree))
+                .count()
+        };
+        let manta_matched = matched(manta_spots);
+        let node_matched = matched(&node_spots);
+        nodes.push(NodeRow {
+            node: node.clone(),
+            jury_excludes,
+            reports: node_reports.len(),
+            both_calls: manta_calls.intersection(&node_calls).count(),
+            manta_only_calls: manta_calls.difference(&node_calls).count(),
+            node_only_calls: node_calls.difference(&manta_calls).count(),
+            manta_matched,
+            manta_matched_per_min: manta_matched as f64 / minutes,
+            node_matched,
+            node_matched_per_min: node_matched as f64 / minutes,
+        });
+    }
+    PerNode {
+        minutes,
+        manta_spots: manta_spots.len(),
+        nodes,
     }
 }
 
@@ -633,6 +778,42 @@ pub(crate) fn render_text(r: &PairedReport, out: &mut String) -> Result<()> {
         out,
         "dB is the reference's own figure (500 Hz); snr is manta's stream snr (2500 Hz)."
     )?;
+    if let Some(per_node) = &r.per_node {
+        writeln!(out)?;
+        writeln!(out, "per node, each graded with manta by the same jury: every other RBN skimmer, less the node's station and manta's ({} min)", per_node.minutes)?;
+        let width = per_node
+            .nodes
+            .iter()
+            .map(|n| n.node.len() + 2)
+            .max()
+            .unwrap_or(8)
+            .max(8);
+        writeln!(
+            out,
+            "{:<width$}{:>9}{:>6}{:>12}{:>11}{:>19}{:>18}",
+            "node",
+            "reports",
+            "both",
+            "manta only",
+            "node only",
+            "manta matched/min",
+            "node matched/min"
+        )?;
+        for row in &per_node.nodes {
+            writeln!(
+                out,
+                "{:<width$}{:>9}{:>6}{:>12}{:>11}{:>19.2}{:>18.2}",
+                row.node,
+                row.reports,
+                row.both_calls,
+                row.manta_only_calls,
+                row.node_only_calls,
+                row.manta_matched_per_min,
+                row.node_matched_per_min
+            )?;
+        }
+        writeln!(out, "both, manta only and node only count distinct calls, once per band. matched counts spots a jury skimmer reported on the same band within {} s (match or disagree).", r.window_s)?;
+    }
     Ok(())
 }
 
@@ -711,6 +892,7 @@ mod tests {
             passbands: &[(14_000.0, 14_070.0)],
             start,
             end,
+            per_node: false,
         })
     }
 
@@ -719,6 +901,79 @@ mod tests {
             window_secs: PAIRED_WINDOW_SECS,
             ..GradeConfig::default()
         }
+    }
+
+    fn per_node_report(
+        spots: &[(GradeInput, SpotExtra)],
+        archives: &[Vec<ReferenceReport>],
+    ) -> PairedReport {
+        let cfg = GradeConfig {
+            spotters: BTreeSet::from(["K5TR".to_string()]),
+            exclude_spotters: BTreeSet::from(["W5AU".to_string()]),
+            window_secs: PAIRED_WINDOW_SECS,
+            ..GradeConfig::default()
+        };
+        build(PairedInputs {
+            node: "W5AU",
+            reference_source: "rbn",
+            cfg: &cfg,
+            spots,
+            archives,
+            passbands: &[(7000.0, 7300.0)],
+            start: Some(DAY),
+            end: Some(DAY + H),
+            per_node: true,
+        })
+    }
+
+    #[test]
+    fn per_node_jury_leaves_out_both_stations() {
+        let spots = [spot("a", "W1AW", 7_010_000, DAY + 300)];
+        let archive = [vec![
+            rep("K5TR", "W1AW", 7010.0, DAY + 300),
+            rep("K5TR-1", "W1AW", 7010.0, DAY + 300),
+            rep("W5AU-1", "W1AW", 7010.0, DAY + 300),
+        ]];
+        let r = per_node_report(&spots, &archive);
+        let row = &r.per_node.unwrap().nodes[0];
+        assert_eq!(row.jury_excludes, ["K5TR", "K5TR-1", "W5AU", "W5AU-1"]);
+        assert_eq!((row.manta_matched, row.node_matched), (0, 0));
+    }
+
+    #[test]
+    fn per_node_counts_calls_once_per_band() {
+        let spots = [
+            spot("a", "W1AW", 7_010_000, DAY + 300),
+            spot("b", "W1AW", 7_010_000, DAY + 400),
+        ];
+        let archive = [vec![
+            rep("K5TR", "W1AW", 7010.0, DAY + 300),
+            rep("K5TR", "W1AW", 7010.0, DAY + 400),
+        ]];
+        let r = per_node_report(&spots, &archive);
+        let row = &r.per_node.unwrap().nodes[0];
+        assert_eq!(
+            (
+                row.reports,
+                row.both_calls,
+                row.manta_only_calls,
+                row.node_only_calls
+            ),
+            (2, 1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn per_node_filters_choose_what_counts_not_what_matches() {
+        let spots = [spot("a", "W1AW", 7_010_000, DAY + H - 60)];
+        let archive = [vec![
+            rep("K5TR", "W1AW", 7010.0, DAY + H - 60),
+            rep("N1AA", "W1AW", 7010.0, DAY + H + 60),
+        ]];
+        let r = per_node_report(&spots, &archive);
+        let row = &r.per_node.unwrap().nodes[0];
+        assert_eq!(row.reports, 1);
+        assert_eq!((row.manta_matched, row.node_matched), (1, 1));
     }
 
     #[test]

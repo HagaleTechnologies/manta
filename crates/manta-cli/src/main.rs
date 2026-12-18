@@ -65,6 +65,7 @@ use std::path::{Path, PathBuf};
 
 mod band_streams;
 mod bench;
+mod bench_rbn;
 mod build_info;
 mod calibrate_cmd;
 mod callsign_lookup;
@@ -971,7 +972,7 @@ enum Command {
     /// Check or create a config file, without starting anything.
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Measure decode quality on synthetic signals, no radio needed.
+    /// Benchmark decoding offline, no radio needed.
     #[command(subcommand)]
     Bench(BenchCommand),
     /// Grade a node's spot log against RBN reports, offline.
@@ -983,7 +984,8 @@ enum Command {
     /// --json. --reference grades against a skimmer's saved `DX de` lines
     /// (a co-located CW Skimmer Server) instead of RBN CSVs, and --paired
     /// grades both ways: recall, the reports manta missed and its candidate
-    /// false spots. Never reads MANTA_* variables: the output depends only
+    /// false spots. --per-node adds each --spotter's calls and matched spots
+    /// per minute beside manta's. Never reads MANTA_* variables: the output depends only
     /// on the inputs and flags.
     Grade {
         #[command(flatten)]
@@ -1028,6 +1030,13 @@ enum BenchCommand {
     /// SNR is quoted the way RBN and CW Skimmer quote it: the transmitted
     /// carrier against the noise in a 500 Hz bandwidth.
     Sensitivity(bench::SensitivityArgs),
+    /// Measure each RBN skimmer program's bust rate from RBN's daily archive.
+    ///
+    /// Download rbn_history/YYYYMMDD.zip from data.reversebeacon.net and
+    /// nodes/detail_json.php from www.reversebeacon.net. Unzip the CSV first.
+    /// A bust is a rare call one edit away from a nearby call many nodes heard.
+    /// This command never downloads and never reads MANTA_* variables.
+    RbnBusts(bench_rbn::RbnBustsArgs),
 }
 
 // MAN-76: `manta config check` / `manta config init`; see config_cmd.rs and
@@ -4052,6 +4061,7 @@ fn run_command() -> Result<std::process::ExitCode> {
         Command::Config(ConfigCommand::Check { config }) => config_cmd::check(config)?,
         Command::Config(ConfigCommand::Init { out, force }) => config_cmd::init(&out, force)?,
         Command::Bench(BenchCommand::Sensitivity(args)) => bench::sensitivity(args)?,
+        Command::Bench(BenchCommand::RbnBusts(args)) => bench_rbn::run(args)?,
         Command::Grade { args } => grade_cmd::run(args)?,
         Command::Completions { shell } => {
             cli_docs::write_completions(shell, &mut Cli::command(), &mut std::io::stdout().lock())?
