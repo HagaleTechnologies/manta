@@ -1526,9 +1526,10 @@ docs/DECISIONS/2026-12-18-man653-word-boundaries.md.
 classification, two character gaps between letters that are each at least
 `4` dits and at least `1.30×` the character gaps beside them, within `1.20×`
 of each other and with exactly one word break between them within four
-glyphs of each, both become word breaks at their gap-start counters. Text
-is held only while such a pair is pending, for at most ten glyphs or three
-seconds of hops; an input loss, turn pause, regime change, garble, prosign
+glyphs of each, both become word breaks at their gap-start counters. While
+such a pair is pending, text and the events after it (key transitions
+excepted) are held in order, for at most ten glyphs or three seconds of
+hops; an input loss, turn pause, regime change, garble, prosign
 or end of track releases it as classified. Classification and learning are
 unchanged. The held-readings prior and HSMM bypass it.
 

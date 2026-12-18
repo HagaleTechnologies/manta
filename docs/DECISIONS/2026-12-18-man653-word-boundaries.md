@@ -87,6 +87,12 @@ the word threshold and 1.5 times it (and under the flush), now joins the
 next word. `S9` and `Q5` are excluded; `R5` or a `W1`-like token is not. No
 such sequence occurs in the fixtures.
 
+A gap the rule keeps inside a call is learned as a character gap, as the
+plan requires (one observation per closed gap, with its final class). In
+the prototype this moved NZ0T's learned character class (track 10828: 3.98
+to 4.70 dits) without changing any other decision in the fixtures. The B2
+and December 16 runs on aldebaran are the check that it does not spread.
+
 ## Decision 2: corroborated short word breaks
 
 Main reads the ragchew's `ANYWAY HAV A SKED` as `ANYWAYHAV ASKED`. The two
@@ -111,8 +117,9 @@ lead-in, and by `note_input_gap`, `finish` and `finish_speed_only`).
   flushed word break anchors once its closed length is known not to be a
   pause. Both become word breaks stamped at their gaps' start counters with
   the ordinary hard-boundary confidence.
-- Text is held only from the first plausible candidate. Other events go
-  out at once. The hold ends when the pair confirms or fails, or at ten
+- Nothing is held until a plausible candidate arrives. From then on, text
+  and the events after it are held in their original order; only key
+  transitions go out at once. The hold ends when the pair confirms or fails, or at ten
   glyphs (`SHORT_BREAK_MAX_GLYPHS`), three seconds of hops
   (`SHORT_BREAK_DEADLINE_HOPS`), an input loss, a turn pause, a tracker
   regime change, a garble or prosign, or the end of the track. An
@@ -134,7 +141,7 @@ give identical output.
 Unit tests: `paired_short_gaps_commit_at_original_timestamps` and
 `unconfirmed_short_gap_releases_original_events` (isolated candidate,
 mismatched pair, end of track, input loss, deadline, callsign-protected
-gap), fed one hop at a time.
+gap), fed one hop at a time, and `short_break_stage_keeps_event_order`.
 
 `storm_there_is_breaks` (`THERE | IS`) and `say_hi_to_hi_to_break`
 (`HI | TO`) stay ignored: neither break has a corroborating partner.

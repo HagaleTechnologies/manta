@@ -1467,6 +1467,7 @@ impl TrackDecoder {
             // never past the flush. The dit estimate is the pre-gap one;
             // `emit_char` does not move it. An element gap emits nothing.
             let unit = self.gap_unit_ms();
+            let ends_char = !self.cur_marks.is_empty();
             let (scale, flush_dits) = if dur_ms / unit >= self.gaps.char_gap_dits() {
                 self.emit_char(run.start_ts, events);
                 if self.word_tail_is_incomplete_call() {
@@ -1481,7 +1482,7 @@ impl TrackDecoder {
                 (1.0, f32::INFINITY)
             };
             let class = self.gaps.classify_scaled(dur_ms, unit, scale, flush_dits);
-            if class != GapClass::InterElement && self.short_breaks_active() {
+            if class != GapClass::InterElement && ends_char && self.short_breaks_active() {
                 self.gap_notes.push(GapNote {
                     ts: run.start_ts,
                     ms: dur_ms,
@@ -1582,6 +1583,7 @@ impl TrackDecoder {
         let Some(learned) = self.turn_recheck.take() else {
             return;
         };
+        self.gap_notes_break = true;
         let mut fresh = std::mem::replace(&mut self.tracker, learned);
         let learned_dit = self.tracker.mu_dit_ms();
         let (lo, hi) = TURN_CORROBORATE_RATIO;
@@ -1737,6 +1739,8 @@ impl TrackDecoder {
     /// primary's `regime()` may equal the old one's, so
     /// `sync_sender_regime` would not see the change).
     fn on_speed_switch(&mut self) {
+        // MAN-653: short-break evidence does not span a timing change.
+        self.gap_notes_break = true;
         self.gaps = GapClassifier::new();
         self.single_flush_gaps.clear();
         self.reset_sender_timing();
@@ -2147,13 +2151,19 @@ impl TrackDecoder {
             return;
         }
         let sb = &mut self.short_breaks;
+        if out.len() == start && notes.is_empty() && sb.held.is_empty() && !pause {
+            return;
+        }
+        // This call's events leave `out` before anything held is released,
+        // so released text keeps its place ahead of them.
+        let new: Vec<DecoderEvent> = out.drain(start..).collect();
         let regime = self.tracker.regime();
         if pause || regime != sb.regime {
             sb.release_all(out);
+            sb.prev_gap = HeldGap::Hard;
             sb.regime = regime;
         }
-        if out.len() > start {
-            let new: Vec<DecoderEvent> = out.drain(start..).collect();
+        if !new.is_empty() {
             let mut matched = 0;
             for ev in new {
                 match &ev {
@@ -2167,18 +2177,22 @@ impl TrackDecoder {
                         sb.push_char(ev, ts, glyph, note, out);
                     }
                     DecoderEvent::WordBoundary { .. } => sb.push_word(ev, out),
+                    // The live key diagnostic is not text: it goes out at once.
+                    DecoderEvent::KeyTransition { .. } => out.push(ev),
                     _ => {
                         sb.resolve(out);
-                        out.push(ev);
+                        sb.push_other(ev, out);
                     }
                 }
             }
             if matched < notes.len() {
                 // A classified gap with no decoded glyph: a garble.
                 sb.release_all(out);
+                sb.prev_gap = HeldGap::Hard;
             }
         } else if !notes.is_empty() {
             sb.release_all(out);
+            sb.prev_gap = HeldGap::Hard;
         }
         sb.resolve(out);
         if end
@@ -2214,7 +2228,8 @@ enum HeldGap {
     Hard,
 }
 
-/// MAN-653: one held glyph, its trailing gap and word event.
+/// MAN-653: one held glyph, its trailing gap and word event, the other
+/// events that followed it, and the stage hop it arrived at.
 #[derive(Debug, Clone)]
 struct HeldGlyph {
     char_ev: DecoderEvent,
@@ -2222,6 +2237,8 @@ struct HeldGlyph {
     letter: bool,
     gap: HeldGap,
     word_ev: Option<DecoderEvent>,
+    trailing: Vec<DecoderEvent>,
+    arrived: u64,
 }
 
 enum CandidateStatus {
@@ -2301,12 +2318,22 @@ impl ShortBreaks {
             letter: c.is_ascii_alphabetic(),
             gap,
             word_ev: None,
+            trailing: Vec::new(),
+            arrived: self.hops,
         });
+    }
+
+    /// A non-text event keeps its place behind any held text.
+    fn push_other(&mut self, ev: DecoderEvent, out: &mut Vec<DecoderEvent>) {
+        match self.held.back_mut() {
+            Some(last) => last.trailing.push(ev),
+            None => out.push(ev),
+        }
     }
 
     fn push_word(&mut self, ev: DecoderEvent, out: &mut Vec<DecoderEvent>) {
         match self.held.back_mut() {
-            Some(last) if last.word_ev.is_none() => {
+            Some(last) if last.word_ev.is_none() && last.trailing.is_empty() => {
                 last.gap = HeldGap::Word;
                 last.word_ev = Some(ev);
             }
@@ -2328,9 +2355,10 @@ impl ShortBreaks {
             if let Some(w) = g.word_ev {
                 out.push(w);
             }
+            out.extend(g.trailing);
             self.prev_gap = g.gap;
         }
-        self.since = self.hops;
+        self.since = self.held.front().map_or(self.hops, |g| g.arrived);
     }
 
     fn release_all(&mut self, out: &mut Vec<DecoderEvent>) {
@@ -3201,6 +3229,23 @@ mod tests {
             assert_eq!(text[at + 1], (None, starts[i]), "{text:?}");
         }
 
+        // Hop by hop: the first candidate's glyph is held until the pair
+        // confirms, so it and its added boundary arrive in the same batch
+        // as the `O` whose gap completes the second candidate's contrast.
+        let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+        assert!(dec.seed_speed_wpm(25.0));
+        let mut batch_of = Vec::new();
+        for (i, &a) in env.iter().enumerate() {
+            for t in text_events(&dec.push_envelope(a, i as u64 * 256)) {
+                batch_of.push((t, i));
+            }
+        }
+        let batch = |t: (Option<char>, u64)| batch_of.iter().find(|b| b.0 == t).unwrap().1;
+        let held = batch((Some('T'), starts[3]));
+        assert_eq!(batch((None, starts[3])), held);
+        assert_eq!(batch((Some('O'), starts[8])), held);
+        assert!(batch((Some('S'), starts[2])) < held);
+
         // Ordinary keying with no candidate is delivered as classified.
         let plain = [word("CQ", 10.0), word("DE", 10.0), word("TEST", 10.0)].concat();
         assert_eq!(keyed_text(&plain), "CQ DE TEST");
@@ -3316,6 +3361,53 @@ mod tests {
             None,
             "NZ0T SOK",
         );
+    }
+
+    /// MAN-653: an event that follows held text leaves after it, and the
+    /// hold deadline counts from the oldest glyph still held.
+    #[test]
+    fn short_break_stage_keeps_event_order() {
+        let mut sb = ShortBreaks::new(1);
+        let mut out = Vec::new();
+        let note = |ts: u64, ms: f32, word: bool| GapNote {
+            ts,
+            ms,
+            unit: 1.0,
+            word,
+            protected: false,
+        };
+        let a = Glyph::Char('A');
+        sb.push_char(
+            DecoderEvent::char_decoded(1, 0, a, 1.0),
+            0,
+            a,
+            Some(note(0, 9.0, true)),
+            &mut out,
+        );
+        sb.push_word(DecoderEvent::word_boundary(1, 0), &mut out);
+        sb.resolve(&mut out);
+        assert_eq!(out.len(), 2);
+        sb.hops = 5;
+        let t = Glyph::Char('T');
+        sb.push_char(
+            DecoderEvent::char_decoded(1, 10, t, 1.0),
+            10,
+            t,
+            Some(note(10, 4.5, false)),
+            &mut out,
+        );
+        sb.resolve(&mut out);
+        assert_eq!(sb.held.len(), 1, "a pending candidate is held");
+        assert_eq!(sb.since, 5);
+        let speed = DecoderEvent::SpeedUpdate {
+            track_id: 1,
+            wpm: 20.0,
+        };
+        sb.push_other(speed.clone(), &mut out);
+        assert_eq!(out.len(), 2, "the speed waits behind the held glyph");
+        sb.release_all(&mut out);
+        assert_eq!(out[2], DecoderEvent::char_decoded(1, 10, t, 1.0));
+        assert_eq!(out[3], speed);
     }
 
     #[test]
