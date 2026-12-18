@@ -60,6 +60,11 @@
 //! jump is treated as a reordered datagram and delivered, and a jump no
 //! wall clock can explain (or a large backward jump) resyncs as a restart:
 //! one gap event, no sample count, because the true count is unknown. The
+//! wall clock a jump is judged against survives draining a paused backlog
+//! (PR #700 review): a reader pause parks the stream, and the hole the
+//! pause's buffer overflow leaves is judged against the pause's elapsed
+//! budget, not the microsecond interval between the backlog packets
+//! drained back-to-back after it. The
 //! arrival-cadence estimator this used to rely on (`GapDetector`, retired
 //! by MAN-634) measured reader scheduling, not loss: a 40 ms reader stall
 //! with zero true loss reported 44,460 phantom samples. Because a dropped
@@ -366,15 +371,44 @@ const MAX_STALE_BEHIND: i32 = 64;
 /// `MAX_BUFFERED_DATAGRAMS`.
 const BUFFERED_DATAGRAMS: u64 = (RCVBUF_BYTES / METIS_PACKET_LEN) as u64;
 
+/// MAN-634 (PR #700 review): a consumer pause at least this long parks the
+/// stream: whichever consumer drives the pump stalled, so the radio's
+/// datagrams either waited in the kernel receive buffer or, once that
+/// filled, were dropped. Draining that backlog then returns its packets
+/// back-to-back, so the per-packet interval says nothing about how far the
+/// radio has moved on: the pause itself becomes the budget the hole it
+/// left is judged against (protocol 2's `PARKED_AFTER`, MAN-423). A decode
+/// loop keeping up pumps a packet every ~1.3 ms at 96 kS/s, and no pause
+/// under this bound approaches the buffer's capacity in datagrams.
+const PARKED_AFTER: Duration = Duration::from_millis(100);
+
+/// MAN-634 (PR #700 review): accepted datagrams a park window lasts --
+/// twice one full receive buffer (the kernel may double the `SO_RCVBUF`
+/// request, as proto 2's `MAX_BUFFERED_DATAGRAMS` documents) plus the
+/// first fresh packet after it, which is where the hole a pause leaves
+/// sits. Past the window the backlog is surely drained and only the
+/// per-packet wall clock is plausible again.
+const PARK_WINDOW: u64 = 2 * BUFFERED_DATAGRAMS + 1;
+
 /// Protocol-1 loss tracker on the Metis header counter (bytes 4-7),
 /// MAN-634. Classifies each valid packet's counter value against the
-/// expected next one; see [`MetisSeqEvent`] for the rules.
+/// expected next one; see [`MetisSeqEvent`] for the rules. A reader pause
+/// of [`PARKED_AFTER`] or more opens a park window whose elapsed budget
+/// carries the plausibility bound across the backlog drain (PR #700
+/// review), so a legitimate hole larger than one socket buffer is still
+/// reported with its exact count.
 #[derive(Debug, Clone)]
 pub(crate) struct MetisSeqTracker {
     /// The counter value the next in-order packet should carry.
     expected: Option<u32>,
     /// Datagrams per second at this device's rate and receiver count.
     datagrams_per_second: f64,
+    /// Datagrams of radio time the open park window has left unaccounted
+    /// (PR #700 review): the pause's traffic, minus every datagram and
+    /// proven loss accounted since. Zero with no window open.
+    park_budget: u64,
+    /// Accepted datagrams until the park window ends ([`PARK_WINDOW`]).
+    park_left: u64,
 }
 
 impl MetisSeqTracker {
@@ -389,55 +423,102 @@ impl MetisSeqTracker {
         MetisSeqTracker {
             expected: None,
             datagrams_per_second,
+            park_budget: 0,
+            park_left: 0,
         }
     }
 
     /// Forget everything seen so far: the next packet is the new baseline.
     pub(crate) fn reset(&mut self) {
         self.expected = None;
+        self.park_budget = 0;
+        self.park_left = 0;
     }
 
-    /// The most datagrams that can really have been lost between two valid
-    /// packets `since_last` apart: what the radio sent in that time (1% for
-    /// clock skew) plus one full socket buffer (proto 2's rule, with
-    /// protocol 1's own 4 MiB buffer size).
-    fn plausible_lost_datagrams(&self, since_last: Duration) -> u64 {
-        (since_last.as_secs_f64() * self.datagrams_per_second * 1.01).ceil() as u64
-            + BUFFERED_DATAGRAMS
+    /// Datagrams the radio plausibly sent in `elapsed` (1% for clock
+    /// skew): the wall-clock part of the plausibility budget.
+    fn sent_during(&self, elapsed: Duration) -> u64 {
+        (elapsed.as_secs_f64() * self.datagrams_per_second * 1.01).ceil() as u64
     }
 
     /// Classify `seq`, arriving `since_last` after the last valid packet,
     /// and advance the tracker.
     pub(crate) fn observe(&mut self, seq: u32, since_last: Duration) -> MetisSeqEvent {
-        let Some(expected) = self.expected else {
-            self.rebaseline(seq);
-            return MetisSeqEvent::InOrder;
-        };
-        let delta = seq.wrapping_sub(expected) as i32;
-        if delta == 0 {
-            // Includes the 0xFFFF_FFFF -> 0 wrap.
-            self.rebaseline(seq);
-            MetisSeqEvent::InOrder
-        } else if delta > 0 {
-            // A jump no wall clock allows is a restart, not a loss: a
-            // corrupt or spoofed counter must not move the spot clock by
-            // hours (the next real packet then resyncs).
-            if u64::from(delta as u32) > self.plausible_lost_datagrams(since_last) {
-                self.rebaseline(seq);
-                MetisSeqEvent::Restart
-            } else {
-                self.rebaseline(seq);
-                MetisSeqEvent::Gap(delta as u32)
-            }
-        } else if delta < -MAX_STALE_BEHIND {
-            // A large backward jump: the counter restarted.
-            self.rebaseline(seq);
-            MetisSeqEvent::Restart
-        } else {
-            // A reordered or repeated datagram (or an unnumbered radio's
-            // constant field): deliver it; `expected` does not move.
-            MetisSeqEvent::InOrder
+        // PR #700 review: a pause this long parks the stream. Open (or
+        // extend) the window before classifying, so the hole draining the
+        // pause's backlog leaves is judged against the pause's radio
+        // time, not the microsecond interval between back-to-back
+        // backlog packets. A pause while a window is still open extends
+        // it: the new pause's radio time is as unaccounted as the
+        // residue (protocol 2 keeps its park's anchor; this adds to the
+        // equivalent budget), and the window refills.
+        if since_last >= PARKED_AFTER {
+            self.park_budget = self
+                .park_budget
+                .saturating_add(self.sent_during(since_last));
+            self.park_left = PARK_WINDOW;
         }
+        // The plausibility budget: what the radio sent since the last
+        // valid packet, or -- while a parked pause's backlog drains --
+        // the pause's unaccounted radio time, whichever is larger. A
+        // datagram drained from the backlog may have waited the whole
+        // pause, so the interval since it says nothing about how far the
+        // radio has moved on.
+        let budget = self.sent_during(since_last).max(self.park_budget);
+        let event = match self.expected {
+            None => {
+                self.rebaseline(seq);
+                MetisSeqEvent::InOrder
+            }
+            Some(expected) => {
+                let delta = seq.wrapping_sub(expected) as i32;
+                if delta == 0 {
+                    // Includes the 0xFFFF_FFFF -> 0 wrap.
+                    self.rebaseline(seq);
+                    MetisSeqEvent::InOrder
+                } else if delta > 0 {
+                    // A jump beyond the budget plus one full socket
+                    // buffer (the allowance because the last valid packet
+                    // may itself have waited in the buffer while its
+                    // successors were dropped) is a restart, not a loss:
+                    // a corrupt or spoofed counter must not move the spot
+                    // clock by hours (the next real packet then resyncs).
+                    if u64::from(delta as u32) > budget + BUFFERED_DATAGRAMS {
+                        self.rebaseline(seq);
+                        MetisSeqEvent::Restart
+                    } else {
+                        self.rebaseline(seq);
+                        MetisSeqEvent::Gap(delta as u32)
+                    }
+                } else if delta < -MAX_STALE_BEHIND {
+                    // A large backward jump: the counter restarted.
+                    self.rebaseline(seq);
+                    MetisSeqEvent::Restart
+                } else {
+                    // A reordered or repeated datagram (or an unnumbered
+                    // radio's constant field): deliver it; `expected` does
+                    // not move.
+                    MetisSeqEvent::InOrder
+                }
+            }
+        };
+        // PR #700 review: this datagram, and any loss it proved, is radio
+        // time now accounted. Consume it from the park budget, and end
+        // the window once its buffer-plus-one datagrams are accepted: the
+        // pause's hole sits inside that window, and past it the budget is
+        // the per-packet wall clock again.
+        if self.park_left > 0 {
+            self.park_left -= 1;
+            let consumed = match event {
+                MetisSeqEvent::Gap(k) => 1 + u64::from(k),
+                _ => 1,
+            };
+            self.park_budget = self.park_budget.saturating_sub(consumed);
+            if self.park_left == 0 {
+                self.park_budget = 0;
+            }
+        }
+        event
     }
 
     fn rebaseline(&mut self, seq: u32) {
@@ -2102,6 +2183,73 @@ mod tests {
         );
     }
 
+    /// MAN-634 review (PR #700): a hole met while draining the backlog a
+    /// reader pause left is judged against the pause's elapsed budget, not
+    /// the latest drain interval, so a loss larger than one socket buffer
+    /// keeps its exact count instead of silently resyncing.
+    #[test]
+    fn a_parked_drain_judges_its_hole_by_the_pause_not_the_drain_interval() {
+        let mut t = tracker();
+        t.observe(0, Duration::ZERO);
+        // The reader pauses 300 ms (the load MAN-634 describes), so the
+        // radio streams on and the kernel drops past what its buffer
+        // holds. Draining the backlog then returns packets
+        // back-to-back: the per-packet interval collapses to zero.
+        t.observe(1, Duration::from_millis(300));
+        assert_eq!(t.observe(2, Duration::ZERO), MetisSeqEvent::InOrder);
+        assert_eq!(t.observe(3, Duration::ZERO), MetisSeqEvent::InOrder);
+        assert_eq!(t.observe(4, Duration::ZERO), MetisSeqEvent::InOrder);
+        // A hole past the no-pause bound (one socket buffer) but inside
+        // the pause's budget (ceil(0.3 s x 762/s x 1.01) = 231 datagrams,
+        // three drained) is a gap with its exact count.
+        let hole = BUFFERED_DATAGRAMS + 134;
+        assert_eq!(
+            t.observe(5 + hole as u32, Duration::ZERO),
+            MetisSeqEvent::Gap(hole as u32)
+        );
+    }
+
+    /// MAN-634 review (PR #700): a park window ends once its
+    /// buffer-plus-one datagrams are accepted, so the residual budget of a
+    /// long pause cannot keep vouching for jumps past it (protocol 2's
+    /// `a_park_window_ends_after_its_datagrams`).
+    #[test]
+    fn a_park_window_ends_after_its_datagrams() {
+        let mut t = tracker();
+        t.observe(0, Duration::ZERO);
+        // A 79 s pause (the ticket's own outage): ~60,793 datagrams of
+        // budget, far more than the window's 8,133 accepted datagrams.
+        t.observe(1, Duration::from_secs(79));
+        for seq in 2..=(1 + PARK_WINDOW as u32) {
+            assert_eq!(t.observe(seq, Duration::ZERO), MetisSeqEvent::InOrder);
+        }
+        // Past the window only the per-packet wall clock is plausible, so
+        // a jump the residual budget would still have allowed is a
+        // restart again.
+        let jump = 30_000;
+        let seq = 2 + PARK_WINDOW as u32 + jump;
+        assert_eq!(t.observe(seq, Duration::ZERO), MetisSeqEvent::Restart);
+    }
+
+    /// MAN-634 review (PR #700): a second pause while a window is still
+    /// open extends it: both pauses' radio time is unaccounted, exactly as
+    /// protocol 2 keeps one park anchor across re-pauses.
+    #[test]
+    fn a_second_pause_extends_the_open_window() {
+        let mut t = tracker();
+        t.observe(0, Duration::ZERO);
+        t.observe(1, Duration::from_millis(300));
+        t.observe(2, Duration::ZERO);
+        // A second 300 ms pause mid-drain: 231 + 231 datagrams of budget,
+        // two accepted.
+        t.observe(3, Duration::from_millis(300));
+        let hole = BUFFERED_DATAGRAMS + 300;
+        assert_eq!(
+            t.observe(4 + hole as u32, Duration::ZERO),
+            MetisSeqEvent::Gap(hole as u32)
+        );
+    }
+
     // ---- MAN-634: the loopback fake radio, device level ----
 
     /// One fake-radio protocol-1 IQ packet: `seq` in the Metis counter
@@ -2314,6 +2462,44 @@ mod tests {
         assert_eq!(counters.lost_samples(), 0);
         assert_eq!(counters.dropped_packets(), 0);
         assert_eq!(counters.gaps_detected(), 1, "the restart is one gap event");
+    }
+
+    /// MAN-634 review (PR #700): a hole larger than one socket buffer,
+    /// met while draining the backlog a reader pause left, is reported
+    /// with its exact count through the discontinuity hook and counted --
+    /// not resynced silently as a restart, which would lose the sample
+    /// clock correction exactly when the host is overloaded.
+    #[test]
+    fn a_backlog_drained_hole_larger_than_the_buffer_is_reported() {
+        let (mut src, device_socket, client_addr) = open_seq_test_ddc();
+        // Two packets delivered, then the reader stalls 300 ms while the
+        // radio streams on: the kernel buffer fills and overflows.
+        let head: Vec<(u32, u64)> = vec![(0, 0), (1, 126)];
+        let got = drive_seq_gap(&mut src, &device_socket, client_addr, &head, 2, 126);
+        assert_eq!(got[0], (0, 126, None, None));
+        assert_eq!(got[1], (126, 126, None, None));
+        std::thread::sleep(Duration::from_millis(300));
+        // On resume the backlog drains back-to-back (seq 2-4), and the
+        // hole the overflow left (4200 datagrams, past the one
+        // socket-buffer bound) meets the reader at a microsecond interval.
+        let lost_datagrams = 4_200u64;
+        let lost = lost_datagrams * SEQ_TEST_SAMPLES_PER_PACKET;
+        let hole_seq = (5 + lost_datagrams) as u32;
+        let after = u64::from(hole_seq) * SEQ_TEST_SAMPLES_PER_PACKET;
+        let tail: Vec<(u32, u64)> =
+            vec![(2, 2 * 126), (3, 3 * 126), (4, 4 * 126), (hole_seq, after)];
+        let got = drive_seq_gap(&mut src, &device_socket, client_addr, &tail, 4, 126);
+        assert_eq!(got[0], (252, 126, None, None));
+        assert_eq!(got[1], (378, 126, None, None));
+        assert_eq!(got[2], (504, 126, None, None));
+        // The exact count, once, through the discontinuity hook: 4200
+        // datagrams is 529,200 samples, past the 0.5 s splice split.
+        assert_eq!(got[3], (after, 126, None, Some(lost)));
+        assert_eq!(src.health_counters().unwrap().lost_samples(), lost);
+        assert_eq!(
+            src.health_counters().unwrap().dropped_packets(),
+            lost_datagrams
+        );
     }
 
     /// MAN-634 (AC3): wire loss and queue eviction together, no double
