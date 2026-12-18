@@ -196,7 +196,7 @@ enum Command {
         /// Diagnostic: add every track's raw key decisions (each key-down
         /// and key-up hop) to the report as `KeyTransition` events.
         ///
-        /// Timing numbers only, for replay fixtures (MAN-608); the legacy
+        /// Timing numbers only, for replay test fixtures; the legacy
         /// engine only. Requires --json.
         #[arg(long, requires = "json", help_heading = "Output")]
         key_transitions: bool,
