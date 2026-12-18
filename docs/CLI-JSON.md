@@ -154,6 +154,21 @@ the event object itself.
 | `charGap` | object or null | until observed | As in [`timing`](#timing). |
 | `wordGap` | object or null | until observed | As in [`timing`](#timing). |
 
+### `KeyTransition`
+
+Only with `decode --key-transitions`; never in a default report. The legacy
+engine's raw key decision (SPEC §3.3, before debounce) at one hop: the
+track's first decided hop, then every change (MAN-608). Timing numbers only,
+so a track's keying can be replayed in a test without the recording.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `event` | string | never | `"KeyTransition"`. |
+| `trackId` | integer | never | The track. |
+| `sampleTs` | integer | never | Input sample counter of the hop. |
+| `keyDown` | boolean | never | The decision from this hop on: `true` key down, `false` key up. |
+| `first` | boolean | never | `true` on a decoder's first decided hop. A track that wakes from DORMANT gets a fresh decoder, so one track can have several. |
+
 ### `TrackPromoted`
 
 | Field | JSON type | Null? | Meaning |

@@ -1902,6 +1902,13 @@ TimingUpdate   { track_id, sample_ts: u64, dit_ms: f32, dot, dash, element_gap,
                  with no new observation, wiped classes null, so a stale
                  update never stands as the track's last. Legacy/EdgeLegacy
                  only.)
+KeyTransition  { track_id, sample_ts: u64, key_down: bool, first: bool }  (added
+                 post-freeze, MAN-608 — diagnostic only, never emitted by
+                 default: with DecodeConfig::emit_key_transitions (`decode
+                 --key-transitions`) the Legacy demod's raw §3.3 key
+                 decision at its first decided hop (first = true; a DORMANT
+                 wake's fresh decoder has its own) and at every change.
+                 Off, the stream is byte-identical.)
 ```
 
 `manta decode --json` also reports the primary track's last `TimingUpdate`

@@ -118,6 +118,13 @@ pub struct Demod {
     /// and the key-down bound, and their sum (SPEC §3.2 fade re-anchor).
     fade_run: u32,
     fade_sum: f32,
+    /// MAN-608: when recording, the raw key decisions not yet taken --
+    /// `(sample_ts, key_down, first)` for the first decided hop (`first`
+    /// set) and every change after it (`record_key_transitions`). `None`:
+    /// not recording.
+    key_transitions: Option<Vec<(u64, bool, bool)>>,
+    /// MAN-608: whether `step` has decided any hop yet.
+    decided: bool,
 }
 
 impl Demod {
@@ -151,7 +158,25 @@ impl Demod {
             debounce_hops,
             fade_run: 0,
             fade_sum: 0.0,
+            key_transitions: None,
+            decided: false,
         }
+    }
+
+    /// MAN-608: start recording raw key decisions for
+    /// `take_key_transitions`. Diagnostic only: decisions are unchanged.
+    pub(crate) fn record_key_transitions(&mut self) {
+        self.key_transitions.get_or_insert_with(Vec::new);
+    }
+
+    /// MAN-608: the recorded key decisions since the last call, oldest
+    /// first: the first decided hop, then every change. Empty when not
+    /// recording.
+    pub(crate) fn take_key_transitions(&mut self) -> Vec<(u64, bool, bool)> {
+        self.key_transitions
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Whether the rails have initialized and key decisions are flowing.
@@ -428,6 +453,7 @@ impl Demod {
         // (4) key decision with hysteresis (SPEC §3.3), symmetric about the
         // midpoint (D3): recomputed from the (possibly just-rescaled) rails.
         let (mid, half) = self.decision_band();
+        let was_down = self.key_down;
         if self.key_down {
             if a < mid - half {
                 self.key_down = false;
@@ -435,6 +461,12 @@ impl Demod {
         } else if a > mid + half {
             self.key_down = true;
         }
+        if let Some(log) = self.key_transitions.as_mut() {
+            if !self.decided || was_down != self.key_down {
+                log.push((sample_ts, self.key_down, !self.decided));
+            }
+        }
+        self.decided = true;
         // Run bookkeeping with debounce (SPEC §3.3, pinned decision 5).
         match self.open {
             None => {

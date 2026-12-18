@@ -2533,6 +2533,9 @@ const CLI_ONLY: &[&str] = &[
     "center_freq_hz",
     // `decode --timing` (MAN-315): an output choice, like `json`.
     "timing",
+    // `decode --key-transitions` (MAN-608): a diagnostic output choice,
+    // like `timing`.
+    "key_transitions",
     // `decode --observations`/`--observation-text` (MAN-207): an output
     // choice, like `json`.
     "observations",

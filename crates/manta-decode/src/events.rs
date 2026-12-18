@@ -97,6 +97,21 @@ pub enum DecoderEvent {
         #[serde(flatten)]
         timing: TimingEstimates,
     },
+    /// MAN-608 diagnostic: the `Legacy` demod's raw key decision (SPEC
+    /// §3.3, before debounce) changed at the hop `sample_ts` names; the
+    /// first decided hop is reported too, whatever its state, with `first`
+    /// set (an engine track that wakes from DORMANT leases a fresh decoder,
+    /// whose first decision is `first` again). Emitted only
+    /// with `DecodeConfig::emit_key_transitions` (`decode
+    /// --key-transitions`), so a track's keying can be exported as timing
+    /// numbers alone and replayed without the recording. Never emitted by
+    /// default.
+    KeyTransition {
+        track_id: u32,
+        sample_ts: u64,
+        key_down: bool,
+        first: bool,
+    },
     /// A track has been promoted from CANDIDATE to ACTIVE (SPEC §2.1) --
     /// the detector decided this looks like a real signal worth
     /// demodulating, at the exact hop it made that decision. Unlike every

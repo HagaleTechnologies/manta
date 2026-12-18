@@ -24,6 +24,10 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-608: `manta decode --json --key-transitions` adds each track's raw key
+  decisions as `KeyTransition` events, timing numbers only, so a track's
+  keying can be replayed in a test without the recording. Off by default;
+  decoder output is unchanged.
 - MAN-642: `manta bench rbn-busts` groups public RBN archive spots by
   skimmer program and reports bust rates. `manta grade --paired --per-node`
   compares manta with each nearby node using the same independent RBN jury.
