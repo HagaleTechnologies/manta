@@ -1264,7 +1264,17 @@ async fn a_connecting_client_gets_the_cw_skimmer_shaped_banner_and_callsign_prom
 
     let mut l2 = String::new();
     reader.read_line(&mut l2).await.unwrap();
-    assert!(l2.starts_with("manta "), "operator line was: {l2:?}");
+    // MAN-646: RBN Aggregator 6.7 only registers a node whose line 2
+    // starts `CW Skimmer`, and forwards token index 2 as its software.
+    assert!(
+        l2.starts_with("CW Skimmer manta-"),
+        "operator line was: {l2:?}"
+    );
+    assert_eq!(
+        l2.split_whitespace().nth(2),
+        Some(format!("manta-{}", env!("CARGO_PKG_VERSION")).as_str()),
+        "operator line was: {l2:?}"
+    );
     assert!(l2.contains("is operated by"), "operator line was: {l2:?}");
     assert!(l2.contains(STATION_CALL), "operator line was: {l2:?}");
 
@@ -2613,9 +2623,15 @@ async fn aggregator_session_survives_banner_to_bye_on_one_connection() {
             .unwrap();
         if expected.is_empty() {
             assert!(
-                line.starts_with("manta ")
+                line.starts_with("CW Skimmer manta-")
                     && line.contains("is operated by")
-                    && line.contains(STATION_CALL)
+                    && line.contains(STATION_CALL),
+                "operator line was: {line:?}"
+            );
+            assert_eq!(
+                line.split_whitespace().nth(2),
+                Some(format!("manta-{}", env!("CARGO_PKG_VERSION")).as_str()),
+                "operator line was: {line:?}"
             );
         } else {
             assert_eq!(line, expected);

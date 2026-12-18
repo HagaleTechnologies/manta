@@ -389,12 +389,18 @@ pub(crate) fn start_spot_server(
             // never answers SKIMMER/SETT (Aggregator manual v6.0 §9.2) --
             // `profile` carries the operator identity for the greeting banner
             // and the live-passband segments for the SETT reply.
-            if cfg.operator_grid.is_none() || cfg.operator_qth.is_none() {
+            // MAN-646: Aggregator 6.7 reads `NAME, CALL in QTH (GRID)` by
+            // position from greeting line 2 before it registers the node and
+            // its software with RBN, so all three keys are needed.
+            if cfg.operator_name.is_none()
+                || cfg.operator_grid.is_none()
+                || cfg.operator_qth.is_none()
+            {
                 tracing::warn!(
                     target: "manta",
-                    "telnet greeting will omit QTH/grid -- set [server].operator_qth and \
-                 operator_grid so RBN Aggregator can record this node's location \
-                 (Aggregator manual v6.0 §9.2)"
+                    "telnet greeting will omit name/QTH/grid -- set [server].operator_name, \
+                 operator_qth and operator_grid so RBN Aggregator registers this node \
+                 and its software in RBN's node list (Aggregator manual v6.0 §9.2)"
                 );
             }
             // MAN-138: without a configured position every JSON spot's
@@ -737,7 +743,7 @@ pub(crate) fn start_spot_server(
                         receiver: manta_server::pskreporter::ipfix::Receiver {
                             callsign: call,
                             locator: grid,
-                            software: format!("manta {}", build_info::VERSION),
+                            software: manta_server::software::name_and_version(),
                             antenna: p.antenna.clone(),
                         },
                         spot_types: p.spot_types,

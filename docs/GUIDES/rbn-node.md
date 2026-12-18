@@ -148,17 +148,30 @@ manta run --config manta.toml
 ```
 
 From a second terminal, connect with telnet and enter your callsign at the prompt.
-The greeting below was captured live; the `DX de` line is a format example from a
+The greeting below was captured live with the three operator keys also set under
+`[server]`: `operator_name = "Art"`, `operator_qth = "Austin, TX"` and
+`operator_grid = "EM10ab"`. The `DX de` line is a format example from a
 separate 20 m replay. Your call, frequency, timestamp and stations will differ.
 
 ```console
 $ telnet localhost 7300
 Welcome to the manta Telnet cluster port!
-manta 0.1.0 is operated by W5AU
+CW Skimmer manta-0.1.0 is operated by Art, W5AU in Austin, TX (EM10ab)
 Please enter your callsign: N0CALL-9
 de W5AU-# >
 DX de W5AU-#:   14012.36  W1AW           CW    28 dB  20 WPM  CQ      0719Z
 ```
+
+The second greeting line is what RBN learns about your node. When an RBN
+Aggregator reads this node, it forwards the line's third word, `manta-0.1.0`, as
+the skimmer software and version that RBN's public node list shows. Aggregator
+reads your name, call, QTH and grid from that line by position, and registers the
+node only when the call and grid it reads are valid. Set all three of
+`[server].operator_name`, `operator_qth` and `operator_grid` before an
+Aggregator connects. manta warns at startup while any
+of them is unset. A node that uploads directly with step 5's uplink cannot yet
+show its software on RBN, because that registration exchange is unverified (see
+the [MAN-646 decision record](https://github.com/HagaleTechnologies/manta/blob/main/docs/DECISIONS/2026-12-18-man646-rbn-node-list-software-name.md)).
 
 To fill a logger's band map when it connects, add `sh/dx 30m` to its
 cluster connect commands. With the default `[server].history_minutes`,
