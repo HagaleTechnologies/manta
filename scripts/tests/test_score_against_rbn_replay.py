@@ -156,6 +156,20 @@ class ReplayTest(unittest.TestCase):
             self.assertIn("%s applies to decode-report scoring, not --node-log" % opt, out.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_node_log_rejects_peer_report(self):
+        """MAN-636: --also-heard-by grades a decode report; --node-log refuses it
+        before spawning `manta grade`."""
+        manta = self.stub(os.path.join(self.tmp, "bin", "manta"))
+        peer = os.path.join(self.tmp, "peer.json")
+        with open(peer, "w") as f:
+            json.dump({"spots": []}, f)
+        out = self.run_script(["--node-log", self.node, "--rbn", self.csv, "--manta", manta,
+                               "--also-heard-by", peer, "2026-10-11T00:00:00Z", "48000"])
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("--also-heard-by applies to decode-report scoring, not --node-log", out.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_positional_decode_report_mode_still_parses(self):
         report = os.path.join(self.tmp, "report.json")
         with open(report, "w") as f:
