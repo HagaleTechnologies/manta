@@ -1029,6 +1029,10 @@ impl Inner {
             // mark frontier by the evicted count keeps the next mark
             // reachable, and the eviction's own queue-gap report lands on
             // the same read, so both counts survive without overlap.
+            // `delivered` folds the marks an eviction passes into one (PR
+            // #700 review), so a DDC nobody reads holds that one folded
+            // mark plus at most one per packet its queue holds, however
+            // long a sibling pumps.
             self.marks[index].delivered(usize::try_from(dropped).unwrap_or(usize::MAX));
             self.counters[index].record_lost(dropped);
         }
