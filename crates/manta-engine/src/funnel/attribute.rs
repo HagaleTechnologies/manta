@@ -304,7 +304,8 @@ fn reason_effect(r: Reason) -> ReasonEffect {
         | Reason::BeaconPending
         | Reason::BeaconSpeed
         | Reason::BeaconOverflow
-        | Reason::BeaconDiscarded => ReasonEffect::LacksEvidence,
+        | Reason::BeaconDiscarded
+        | Reason::NoiseTrack => ReasonEffect::LacksEvidence,
         Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
         Reason::LookupPending | Reason::LookupNotFound | Reason::Bust => ReasonEffect::Withholds,
         Reason::Dedupe => ReasonEffect::Duplicate,
@@ -1260,26 +1261,7 @@ mod tests {
 
     #[test]
     fn every_reason_maps_to_a_stage() {
-        let all = [
-            Reason::Blocklist,
-            Reason::Notch,
-            Reason::Grammar,
-            Reason::Cty,
-            Reason::Repetition,
-            Reason::Variant,
-            Reason::Dedupe,
-            Reason::PowerStepGuard,
-            Reason::BeaconNoEvidence,
-            Reason::BeaconPending,
-            Reason::BeaconSpeed,
-            Reason::BeaconOverflow,
-            Reason::BeaconDiscarded,
-            Reason::NoEvidence,
-            Reason::LookupPending,
-            Reason::LookupNotFound,
-            Reason::Bust,
-        ];
-        for r in all {
+        for r in Reason::ALL {
             let expected = match r {
                 Reason::Grammar
                 | Reason::Cty
@@ -1291,7 +1273,8 @@ mod tests {
                 | Reason::BeaconPending
                 | Reason::BeaconSpeed
                 | Reason::BeaconOverflow
-                | Reason::BeaconDiscarded => ReasonEffect::LacksEvidence,
+                | Reason::BeaconDiscarded
+                | Reason::NoiseTrack => ReasonEffect::LacksEvidence,
                 Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
                 Reason::LookupPending | Reason::LookupNotFound | Reason::Bust => {
                     ReasonEffect::Withholds

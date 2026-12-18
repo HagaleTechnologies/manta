@@ -671,6 +671,17 @@ precedent: CW Skimmer's Watch List (Aggregator manual Appendix A2), which
 exists specifically for calls that wouldn't otherwise pass automatic
 validation (MAN-28). Dedupe (step 5) still applies.
 
+**Noise-track gate (MAN-639).** An allowlisted single copy, the one
+admission that publishes `tentative`, is withheld as `noiseTrack` when the
+track's retained 16-word window, excluding the candidate's own word, is
+dominated by E/T noise words: at least three words made only of `E` and
+`T`, and a strict majority of the window's words. The window is read when
+the candidate is decided, on the ordinary and the refinement paths alike,
+and each withhold is counted (`SuppressionCounts::noise_track`).
+Repetition, station memory, signoff, fusion and beacons carry their own
+evidence and do not consult it. See
+[MAN-639](docs/DECISIONS/2026-12-18-man639-noise-dominated-single-copy-suppression.md).
+
 **Observation record (MAN-207).** Every decision passes one boundary,
 `Validator::decide`, which counts it by reason in the validator's
 `ObservationLog` (`manta_spot::observation`); a settled call occurrence its

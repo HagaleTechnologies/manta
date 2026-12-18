@@ -66,6 +66,9 @@ pub enum Reason {
     /// One edit from a different call spotted within 100 Hz in the previous
     /// 300 s (`[spot] bust_suppression`).
     Bust,
+    /// A single-copy, tentative admission whose retained word window is
+    /// dominated by E/T noise words; not final (MAN-639).
+    NoiseTrack,
 }
 
 impl Reason {
@@ -92,11 +95,12 @@ impl Reason {
             Reason::LookupPending => "lookupPending",
             Reason::LookupNotFound => "lookupNotFound",
             Reason::Bust => "bust",
+            Reason::NoiseTrack => "noiseTrack",
         }
     }
 
     /// Every reason, in declaration order (MAN-207's counters index by it).
-    pub const ALL: [Reason; 17] = [
+    pub const ALL: [Reason; 18] = [
         Reason::Blocklist,
         Reason::Notch,
         Reason::Grammar,
@@ -114,6 +118,7 @@ impl Reason {
         Reason::LookupPending,
         Reason::LookupNotFound,
         Reason::Bust,
+        Reason::NoiseTrack,
     ];
 
     /// The verdict a decision with this reason carries: `Deferred` while a
@@ -148,6 +153,7 @@ impl Reason {
             Reason::LookupPending => 14,
             Reason::LookupNotFound => 15,
             Reason::Bust => 16,
+            Reason::NoiseTrack => 17,
         }
     }
 }
@@ -312,7 +318,9 @@ mod tests {
             (Reason::LookupPending, "lookupPending"),
             (Reason::LookupNotFound, "lookupNotFound"),
             (Reason::Bust, "bust"),
+            (Reason::NoiseTrack, "noiseTrack"),
         ];
+        assert_eq!(all.len(), Reason::ALL.len());
         for (r, label) in all {
             assert_eq!(r.label(), label);
         }

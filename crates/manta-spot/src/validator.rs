@@ -38,6 +38,17 @@ use std::sync::Arc;
 /// `dedupe.rs`).
 const WORD_WINDOW: usize = 16;
 
+/// MAN-639: the fewest E/T noise words (every character `E` or `T`) a
+/// track's retained window must hold, excluding the candidate's own word,
+/// before a single-copy, tentative admission there is withheld as
+/// `Reason::NoiseTrack`. The window must also be a strict majority of
+/// noise words. The floor keeps one or two stray noise words (a dit read
+/// as `E`, a cut-number `TTT` serial) from suppressing a first copy; the
+/// strict majority keeps a half-noise track with real framing (`CQ`, `DE`,
+/// `K`) spotting. See
+/// `docs/DECISIONS/2026-12-18-man639-noise-dominated-single-copy-suppression.md`.
+const MIN_NOISE_WORDS: usize = 3;
+
 /// A track reporting faster than this is treated as implausible for real
 /// hand-sent CW, not evaluated for a spot at all (see the call site in
 /// `evaluate_candidate` for the full real-hardware evidence). NOT a
@@ -713,6 +724,11 @@ pub struct SuppressionCounts {
     /// `[spot] bust_suppression`: spots withheld as one-edit busts of a
     /// different call spotted nearby moments earlier.
     pub bust: u64,
+    /// MAN-639: single-copy, tentative admissions (the allowlist
+    /// exemption) withheld because the track's retained word window was
+    /// dominated by E/T noise words (`Reason::NoiseTrack`). Counted once
+    /// per withheld decision (ARCHITECTURE §8).
+    pub noise_track: u64,
 }
 
 pub struct Validator {
@@ -1849,6 +1865,19 @@ impl Validator {
             // MAN-208: the refined reading is still below its repetition
             // requirement, so the episode stays a refinement candidate.
             self.note_refine_hint(track_id, word_seq, None);
+            return Vec::new();
+        }
+        // MAN-639: the refined reading can be a single copy even at reps
+        // zero, when its causal word had yet to enter the repetition gate.
+        if emission_state == EmissionState::Tentative
+            && reps <= 1
+            && spot_type != SpotType::Beacon
+            && self.noise_dominated_window(track_id, word_seq)
+        {
+            self.suppression_counts.noise_track += 1;
+            self.decide(at, Some(Reason::NoiseTrack), || {
+                withheld(Reason::NoiseTrack)
+            });
             return Vec::new();
         }
         let scp_exempt = self.scp.as_ref().is_some_and(|s| s.contains(&candidate));
@@ -3467,6 +3496,22 @@ impl Validator {
             }
             return self.try_fused(&fused_site, fused);
         }
+        // MAN-639: a single-copy, tentative admission (only the allowlist
+        // exemption reaches here as `Tentative`: memory and signoff
+        // confirm, and the repetition gate above withholds every other
+        // below-bar candidate) is withheld in a noise-dominated window.
+        // Two message-distinct copies skip this gate even
+        // when they are still below the pattern tier's confirmation bar.
+        if emission_state == EmissionState::Tentative
+            && reps <= 1
+            && spot_type != SpotType::Beacon
+            && self.noise_dominated_window(track_id, resolved_word_seq)
+        {
+            self.suppression_counts.noise_track += 1;
+            let reason = Reason::NoiseTrack;
+            self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
+            return None;
+        }
 
         // MAN-100 step 4b: cross-candidate arbitration. Allowlisted calls
         // are exempt (the Watch List already bypasses grammar/cty and the
@@ -3870,6 +3915,32 @@ impl Validator {
             }
         }
         current
+    }
+
+    /// MAN-639: whether `track_id`'s retained word window, minus the
+    /// candidate's own word (`skip_word_seq`), is dominated by E/T noise
+    /// words: at least `MIN_NOISE_WORDS` of them, and a strict majority of
+    /// the scored (non-empty) words. A noise word is one whose every
+    /// character is `E` or `T` (MAN-619's definition); no callsign is one,
+    /// since every callsign carries a digit, and prosigns never form word
+    /// text. Read when the candidate is decided, so only words the track
+    /// decoded by then count; later noise cannot retract a published spot.
+    fn noise_dominated_window(&self, track_id: u32, skip_word_seq: u64) -> bool {
+        let Some(track) = self.tracks.get(&track_id) else {
+            return false;
+        };
+        let mut noise = 0;
+        let mut scored = 0;
+        for word in track.words.iter().filter(|w| w.seq != skip_word_seq) {
+            if word.text.is_empty() {
+                continue;
+            }
+            scored += 1;
+            if word.text.chars().all(|c| c == 'E' || c == 'T') {
+                noise += 1;
+            }
+        }
+        noise >= MIN_NOISE_WORDS && 2 * noise > scored
     }
 
     /// MAN-272: the RST/QRL? annotations a spot emitted under `track_id`
