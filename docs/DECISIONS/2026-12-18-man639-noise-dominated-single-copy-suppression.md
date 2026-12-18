@@ -52,9 +52,11 @@ clean window, spots the call.
   completed words, `WORD_WINDOW`) minus the candidate's own word. Empty
   words are not scored.
 - The window is read **when the candidate is decided**: at its own word
-  boundary, or at the turn's end when its role settles. Noise decoded
-  after that cannot retract a published spot, and a later copy decides
-  on its own, fresher window.
+  boundary, or when its role settles (the next word, the turn's end or
+  the track's close). Words decoded between the copy and that moment
+  count, so the window covers the context around the copy, not only
+  before it. Noise decoded after the decision cannot retract a published
+  spot, and a later copy decides on its own, fresher window.
 
 ### The thresholds
 

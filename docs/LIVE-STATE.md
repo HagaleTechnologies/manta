@@ -215,7 +215,7 @@ always arrives first.
 | `spotType` | string | never | `cq`, `de`, `beacon` or `unknown`: the same labels as `manta_spots_by_band_total`'s `type`. |
 | `decision` | string | never | `spotted`, `withheld` or `deferred`. |
 | `reason` | string or null | when spotted | Why the candidate was withheld or deferred; `null` when `decision` is `spotted`. One of the eighteen strings below. |
-| `reps` | integer or null | when the gate did not run | The repetition gate's count for this decode: message-distinct decodes of the call near this frequency within the last 90 s, this one included, which can span nearby tracks. `null` when the decision came before the gate ran: reasons `blocklist`, `notch`, `grammar`, `cty`, `powerStepGuard`, `beaconPending`, `beaconSpeed`, `beaconOverflow` and `beaconDiscarded`. Set for `lookupPending` and `lookupNotFound`, which come after the gate. |
+| `reps` | integer or null | when the gate did not run | The repetition gate's count for this decode: message-distinct decodes of the call near this frequency within the last 90 s, this one included, which can span nearby tracks. `null` when the decision came before the gate ran: reasons `blocklist`, `notch`, `grammar`, `cty`, `powerStepGuard`, `beaconPending`, `beaconSpeed`, `beaconOverflow` and `beaconDiscarded`. Set for `lookupPending`, `lookupNotFound` and `noiseTrack`, which come after the gate. |
 | `requiredReps` | integer | never | Repetitions this candidate needs to spot: 1 for an allowlisted call or beacon; otherwise 2, 3 or 5 by pattern tier at `normal`, or 2 at `minimal`. |
 | `patternTier` | string or null | for an allowlisted call or beacon | `"common"`, `"listed"` or `"unlisted"`: the candidate's callsign-pattern tier. |
 | `rival` | object or null | unless variant | When `reason` is `variant`, the better-supported variant that wins on this track, as `{"call", "reps", "confSum"}`: its callsign, its message-distinct repetitions on this track within the last 90 s, and its `confSum`. `null` for every other reason. |
@@ -274,7 +274,7 @@ candidate's later decision can follow its track's closure.
 | `deferred` | `"lookupPending"` | `[callsign_lookup]` is on and QRZ.com has not answered for this call yet. A later decision settles it: `spotted`, or `withheld`/`lookupNotFound`. That later decision keeps the decode's `timestamp` and can arrive after the track's `trackClosed`. |
 | `withheld` | `"lookupNotFound"` | QRZ.com does not list the call (a fresh or a cached answer). |
 | `withheld` | `"bust"` | `[spot] bust_suppression` is on and the call is one character from a different call spotted within 100 Hz in the previous 300 s. |
-| `withheld` | `"noiseTrack"` | A single-copy spot (the `[spot].allowlist` exemption, still tentative) whose track's recent words were mostly E/T noise, so the one `DE <call>` decode is the only content the track produced (MAN-639). **Not final**: a repetition or a clean window spots it. |
+| `withheld` | `"noiseTrack"` | A single-copy spot (the `[spot].allowlist` exemption, still tentative) whose track's recent words were mostly E/T noise, so the one `DE <call>` decode is the only content the track produced (MAN-639). **Not final**: a later repetition, or a later copy decided on a clean window, spots the call. |
 
 The eighteen `reason` strings are `blocklist`, `notch`, `grammar`, `cty`,
 `repetition`, `variant`, `dedupe`, `powerStepGuard`, `beaconNoEvidence`,
