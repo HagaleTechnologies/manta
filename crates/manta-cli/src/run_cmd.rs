@@ -671,7 +671,12 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         )?;
     }
     let opening_at = std::time::SystemTime::now();
-    let first = spec.open(capture_rate_hz, dial_freq_hz)?;
+    // MAN-648: swapped at every open, so the passband `run` advertises
+    // (SETT coverage, crash-live channels, trusted band) and the recording
+    // both see the corrected orientation.
+    let iq_swap = cfg.conditioning.iq_swap;
+    let first =
+        crate::source_spec::apply_iq_swap_send(spec.open(capture_rate_hz, dial_freq_hz)?, iq_swap)?;
     let acquired_at = opening_at + first.acquisition_start_offset();
     let iq_warned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let iq_name = spectrum_input.to_string();
@@ -1070,7 +1075,10 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             name,
             first,
             Box::new(move || {
-                let src = reopen_spec.open(capture_rate_hz, dial_freq_hz)?;
+                let src = crate::source_spec::apply_iq_swap_send(
+                    reopen_spec.open(capture_rate_hz, dial_freq_hz)?,
+                    iq_swap,
+                )?;
                 warn_iq_mismatch(&iq_cfg, src.center_freq_hz(), Some(&iq_name), &iq_warned);
                 Ok(src)
             }),
@@ -1099,7 +1107,10 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             resolved.replay,
             label,
             Box::new(move || {
-                Ok(reopen_spec.open(capture_rate_hz, dial_freq_hz)? as Box<dyn IqSource>)
+                Ok(crate::source_spec::apply_iq_swap_send(
+                    reopen_spec.open(capture_rate_hz, dial_freq_hz)?,
+                    iq_swap,
+                )? as Box<dyn IqSource>)
             }),
             stop.clone(),
         )?
@@ -1202,8 +1213,6 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     // to the engine are recorded; the decoder never waits on the
     // writer. The recording starts at the session's epoch: a live
     // run's spot-server epoch, or a replay's own.
-    // MAN-648: before recording, so the file holds corrected samples.
-    let src = crate::source_spec::apply_iq_swap(src, cfg.conditioning.iq_swap)?;
     let (src, recording) = match &record_iq {
         Some(path) => {
             let start = match session_epoch {

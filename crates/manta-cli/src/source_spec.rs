@@ -530,6 +530,24 @@ pub(crate) fn apply_iq_swap(src: Box<dyn IqSource>, swap: bool) -> Result<Box<dy
     if !swap {
         return Ok(src);
     }
+    refuse_double_swap(src.as_ref())?;
+    Ok(Box::new(manta_input::IqSwapSource::new(src)))
+}
+
+/// [`apply_iq_swap`] for a source that must stay `Send` (a reconnect
+/// opener's product).
+pub(crate) fn apply_iq_swap_send(
+    src: Box<dyn IqSource + Send>,
+    swap: bool,
+) -> Result<Box<dyn IqSource + Send>> {
+    if !swap {
+        return Ok(src);
+    }
+    refuse_double_swap(src.as_ref())?;
+    Ok(Box::new(manta_input::IqSwapSource::new(src)))
+}
+
+fn refuse_double_swap(src: &(impl IqSource + ?Sized)) -> Result<()> {
     if src.iq_swapped() {
         bail!(
             "iq_swap is set, but this input's samples already have I and Q swapped \
@@ -537,7 +555,7 @@ pub(crate) fn apply_iq_swap(src: Box<dyn IqSource>, swap: bool) -> Result<Box<dy
              remove iq_swap for this input"
         );
     }
-    Ok(Box::new(manta_input::IqSwapSource::new(src)))
+    Ok(())
 }
 
 /// Overrides an inner source's `center_freq_hz()` with a fixed value.

@@ -240,6 +240,10 @@ pub(crate) struct ReconnectingSource<E: ReconnectEnv = RealEnv> {
     trusted_band_hz: Option<(f64, f64)>,
     /// MAN-273: the first connection's `analytic_guard_hz`.
     analytic_guard_hz: f64,
+    /// MAN-648: the first connection's `iq_swapped` (every reopen goes
+    /// through the same `iq_swap` setting), so a recording made through
+    /// this wrapper is marked as already swapped.
+    iq_swapped: bool,
     backoff: Duration,
     /// Whether the current `inner` has returned at least one real sample
     /// since it was (re)opened -- decides `Disconnected` vs
@@ -320,6 +324,7 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
         let rf_passband_hz = first.rf_passband_hz();
         let trusted_band_hz = first.trusted_band_hz();
         let analytic_guard_hz = first.analytic_guard_hz();
+        let iq_swapped = first.iq_swapped();
         let last_ok = env.now();
         let input_health = InputHealthTotals::for_source(first.as_ref());
         ReconnectingSource {
@@ -337,6 +342,7 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
             rf_passband_hz,
             trusted_band_hz,
             analytic_guard_hz,
+            iq_swapped,
             backoff: INITIAL_BACKOFF,
             productive: false,
             reopened: false,
@@ -506,6 +512,10 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
     /// `trusted_band_hz` above.
     fn analytic_guard_hz(&self) -> f64 {
         self.analytic_guard_hz
+    }
+
+    fn iq_swapped(&self) -> bool {
+        self.iq_swapped
     }
 
     fn read(&mut self, buf: &mut [Complex32]) -> anyhow::Result<usize> {
@@ -1382,6 +1392,46 @@ mod tests {
             FakeEnv::new(),
         );
         assert_eq!(src.rf_passband_hz(), (-5000.0, 5000.0));
+    }
+
+    /// MAN-648: a swapped source keeps its mirrored passband and its
+    /// already-swapped mark through the wrapper, so single-input `run`
+    /// advertises the corrected coverage and its recording is marked.
+    #[test]
+    fn reports_a_swapped_first_sources_band_and_mark() {
+        struct OneSided(ScriptedSource);
+        impl IqSource for OneSided {
+            fn sample_rate(&self) -> f64 {
+                self.0.sample_rate()
+            }
+            fn center_freq_hz(&self) -> f64 {
+                self.0.center_freq_hz()
+            }
+            fn rf_passband_hz(&self) -> (f64, f64) {
+                (300.0, 3000.0)
+            }
+            fn read(&mut self, buf: &mut [Complex32]) -> anyhow::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        let first = crate::source_spec::apply_iq_swap(
+            Box::new(OneSided(scripted(FS, CENTER, vec![ok_chunk(8)]))),
+            true,
+        )
+        .unwrap();
+        let (opener, _calls) = opener_from(VecDeque::new());
+        let (health, _log) = health_recorder();
+        let src = ReconnectingSource::with_env(
+            "test",
+            first,
+            opener,
+            no_stop(),
+            true,
+            health,
+            FakeEnv::new(),
+        );
+        assert_eq!(src.rf_passband_hz(), (-3000.0, -300.0));
+        assert!(src.iq_swapped());
     }
 
     #[test]
