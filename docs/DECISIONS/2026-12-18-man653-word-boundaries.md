@@ -1,4 +1,4 @@
-# MAN-653: a long gap after an incomplete callsign prefix stays inside the call
+# MAN-653: keep a call whole across a long prefix gap, and recover corroborated short word breaks
 
 Date: 2026-12-18. Ticket
 [MAN-653](https://linear.app/hagale/issue/MAN-653): per-sender word-gap
@@ -66,7 +66,7 @@ with the sender's spacing.
 | `say_hi_to_keeps_mains_breaks` | pass | pass |
 | `nz0t_t25371_copy_is_whole` | fails (`WA4QKV DE NZ0 T`) | pass, now enabled |
 | `nz0t_every_copy_is_whole` | 15 of 22 split | 2 of 22 split, still ignored |
-| `anyway_hav_a_sked_breaks` | fails | fails, still ignored |
+| `anyway_hav_a_sked_breaks` | fails | pass with decision 2, now enabled |
 | `storm_there_is_breaks`, `say_hi_to_hi_to_break` | fail | fail, still ignored |
 
 The two residual splits are `NZ 0 T` on track 290 at 211.09 s and track
@@ -87,18 +87,57 @@ the word threshold and 1.5 times it (and under the flush), now joins the
 next word. `S9` and `Q5` are excluded; `R5` or a `W1`-like token is not. No
 such sequence occurs in the fixtures.
 
-## Decision 2: the corroborated short-break stage is a follow-up
+## Decision 2: corroborated short word breaks
 
-The plan's second phase holds decoded text so that two similar, contrasting
-character gaps around one real word break can both become word breaks
-(`ANYWAY HAV A SKED`). It needs a bounded held-text buffer with a
-three-second hop deadline, release on input loss, turn pause, regime change
-and end of track, and the same decisions on every emission path. This
-change does not build it, so `anyway_hav_a_sked_breaks` stays ignored and
-the ticket's third scenario is only half met (NZ0T on track 25371). The
-offline probe parameters from the plan (contrast 1.30, agreement 1.20,
-reach four glyphs, four-dit floor) are the starting point for the
-follow-up.
+Main reads the ragchew's `ANYWAY HAV A SKED` as `ANYWAYHAV ASKED`. The two
+missed breaks (76 and 72 hops) are longer than the character gaps beside
+them (55 and 50 hops) but under the word threshold. An isolated-gap rule
+also breaks `COMING`; requiring two similar candidates around one real word
+break does not.
+
+`ShortBreaks` in `decoder.rs` sits between the shared Legacy and EdgeLegacy
+classification path and the event stream (`TrackDecoder::deliver_text`,
+called by `push_hop_into`, which serves `push_hop`, `push_envelope` and the
+lead-in, and by `note_input_gap`, `finish` and `finish_speed_only`).
+
+- A candidate is a closed character gap of at least 4 dits
+  (`SHORT_BREAK_MIN_DITS`) between two letters, at least 1.30 times
+  (`SHORT_BREAK_CONTRAST`) the following character gap, and the preceding
+  one too unless its left glyph started a word. A gap the callsign rule
+  kept inside a call is no candidate.
+- Two candidates confirm each other when their durations differ by a ratio
+  of at most 1.20 (`SHORT_BREAK_AGREEMENT`), with exactly one original word
+  break between them, within four glyphs (`SHORT_BREAK_REACH`) of each. A
+  flushed word break anchors once its closed length is known not to be a
+  pause. Both become word breaks stamped at their gaps' start counters with
+  the ordinary hard-boundary confidence.
+- Text is held only from the first plausible candidate. Other events go
+  out at once. The hold ends when the pair confirms or fails, or at ten
+  glyphs (`SHORT_BREAK_MAX_GLYPHS`), three seconds of hops
+  (`SHORT_BREAK_DEADLINE_HOPS`), an input loss, a turn pause, a tracker
+  regime change, a garble or prosign, or the end of the track. An
+  unconfirmed gap is released as it was classified. A pair whose last gap
+  closes in the same hop as the deadline still confirms.
+- Classification, timing learning, key transitions and timing diagnostics
+  are untouched: the stage only adds word events. The opt-in held-readings
+  prior and the HSMM engine bypass it.
+
+### Measured on the replay fixtures
+
+`anyway_hav_a_sked_breaks` passes and is enabled. Diffing the replayed text
+of all seven fixtures against the decision-1 decoder changes exactly one
+passage, `ANYWAYHAV ASKED` to `ANYWAY HAV A SKED`. A scratch build swept
+contrast 1.25/1.30/1.35, agreement 1.15/1.20/1.25 and reach 3/4/5: all 27
+points give the same text on all seven fixtures. Two runs of the replay
+give identical output.
+
+Unit tests: `paired_short_gaps_commit_at_original_timestamps` and
+`unconfirmed_short_gap_releases_original_events` (isolated candidate,
+mismatched pair, end of track, input loss, deadline, callsign-protected
+gap), fed one hop at a time.
+
+`storm_there_is_breaks` (`THERE | IS`) and `say_hi_to_hi_to_break`
+(`HI | TO`) stay ignored: neither break has a corroborating partner.
 
 ## Recording verification status
 

@@ -254,6 +254,22 @@ const CALLSIGN_PREFIX_WORD_SCALE: f32 = 1.5;
 /// MAN-653: the one-letter callsign prefixes the scale accepts (B, F, G, I,
 /// K, M, N, R, W). `S9`, `Q5` and other report shapes stay outside it.
 const CALLSIGN_SINGLE_PREFIX_LETTERS: &[u8] = b"BFGIKMNRW";
+/// MAN-653: a short-break candidate is a closed character gap of at least
+/// this many dits.
+const SHORT_BREAK_MIN_DITS: f32 = 4.0;
+/// MAN-653: a candidate is at least this many times the character gaps
+/// beside it (the one before only when its left glyph did not start a word).
+const SHORT_BREAK_CONTRAST: f32 = 1.30;
+/// MAN-653: the most two paired candidates may differ, as a duration ratio.
+const SHORT_BREAK_AGREEMENT: f32 = 1.20;
+/// MAN-653: the most glyphs between each candidate and the word break
+/// that anchors the pair.
+const SHORT_BREAK_REACH: usize = 4;
+/// MAN-653: the most glyphs the stage holds before releasing them as they
+/// were classified.
+const SHORT_BREAK_MAX_GLYPHS: usize = 10;
+/// MAN-653: the longest the stage holds text, in decoder hops (3 s).
+const SHORT_BREAK_DEADLINE_HOPS: u64 = 1125;
 
 /// Per-track decode glue: demod -> timing -> beam -> events. SPEC §3–§5.
 pub struct TrackDecoder {
@@ -291,6 +307,15 @@ pub struct TrackDecoder {
     /// to keep a long gap after an incomplete callsign prefix inside the
     /// call (`word_tail_is_incomplete_call`).
     word_tail: [u8; 3],
+    /// MAN-653: the corroborated short-break stage between the classifier
+    /// and the event stream (`deliver_text`).
+    short_breaks: ShortBreaks,
+    /// MAN-653: the closed gaps `process_run` classified since the last
+    /// `deliver_text`, for the short-break stage.
+    gap_notes: Vec<GapNote>,
+    /// MAN-653: a turn pause closed since the last `deliver_text`; the
+    /// short-break stage releases what it holds.
+    gap_notes_break: bool,
     /// Set by `check_flush` when its flush closed a one-character word: the
     /// gap's length at the flush, in ms. The rest of the gap arrives later
     /// as the space run `process_run` skips.
@@ -420,6 +445,9 @@ impl TrackDecoder {
             word_chars: 0,
             word_decoded: 0,
             word_tail: [0; 3],
+            short_breaks: ShortBreaks::new(track_id),
+            gap_notes: Vec::new(),
+            gap_notes_break: false,
             single_flush_ms: None,
             single_flush_gaps: Vec::new(),
             sender: SenderTiming::new(),
@@ -605,6 +633,7 @@ impl TrackDecoder {
                 self.continuity_epoch = self.continuity_epoch.wrapping_add(1);
             }
         }
+        self.deliver_text(&mut events, 0, true);
         events
     }
 
@@ -748,6 +777,7 @@ impl TrackDecoder {
         out: &mut Vec<DecoderEvent>,
     ) {
         self.last_ts = sample_ts;
+        let start = out.len();
         match self.cfg.engine {
             Engine::Legacy => self.push_envelope_legacy(amp, sample_ts, out),
             Engine::EdgeLegacy => {
@@ -770,6 +800,8 @@ impl TrackDecoder {
                 out.extend(self.push_hop_hsmm(amp, power, spectral_ref_power, sample_ts));
             }
         }
+        self.short_breaks.hops = self.short_breaks.hops.wrapping_add(1);
+        self.deliver_text(out, start, false);
     }
 
     /// Feed one envelope sample at 375 Hz; returns any events it produced. SPEC §3–§5.
@@ -1179,6 +1211,7 @@ impl TrackDecoder {
         self.settle_readings(self.last_ts, &mut events);
         self.flush_final_speed(&mut events);
         self.emit_timing(&mut events);
+        self.deliver_text(&mut events, 0, true);
         events
     }
 
@@ -1241,6 +1274,7 @@ impl TrackDecoder {
         self.resolve_turn_recheck(false, &mut events);
         self.flush_final_speed(&mut events);
         self.emit_timing(&mut events);
+        self.deliver_text(&mut events, 0, true);
         events
     }
 
@@ -1374,6 +1408,7 @@ impl TrackDecoder {
             if let Some(flushed_ms) = self.flushed_gap_ms.take() {
                 self.observe_gap(GapClass::InterWord, flushed_ms);
                 self.bank.on_gap(&self.tracker, flushed_ms);
+                self.note_flushed_close(flushed_ms);
             }
             if live {
                 self.tracker.on_mark(dur_ms);
@@ -1416,6 +1451,7 @@ impl TrackDecoder {
                 if let Some(flushed_ms) = self.flushed_gap_ms.take() {
                     self.observe_gap(GapClass::InterWord, flushed_ms + dur_ms);
                     self.bank.on_gap(&self.tracker, flushed_ms + dur_ms);
+                    self.note_flushed_close(flushed_ms + dur_ms);
                 }
                 if let Some(flushed_ms) = self.single_flush_ms.take() {
                     self.observe_single_flush(flushed_ms + dur_ms);
@@ -1445,6 +1481,15 @@ impl TrackDecoder {
                 (1.0, f32::INFINITY)
             };
             let class = self.gaps.classify_scaled(dur_ms, unit, scale, flush_dits);
+            if class != GapClass::InterElement && self.short_breaks_active() {
+                self.gap_notes.push(GapNote {
+                    ts: run.start_ts,
+                    ms: dur_ms,
+                    unit,
+                    word: class == GapClass::InterWord,
+                    protected: scale > 1.0,
+                });
+            }
             self.observe_gap(class, dur_ms);
             match class {
                 GapClass::InterElement => {
@@ -1503,6 +1548,7 @@ impl TrackDecoder {
             self.turn_recheck = Some(learned);
             self.pending.clear();
         }
+        self.gap_notes_break = true;
         true
     }
 
@@ -2073,6 +2119,338 @@ impl TrackDecoder {
         c.is_ascii_digit()
             && b.is_ascii_uppercase()
             && (a.is_ascii_uppercase() || CALLSIGN_SINGLE_PREFIX_LETTERS.contains(&b))
+    }
+
+    /// MAN-653: the short-break stage runs for Legacy and EdgeLegacy. The
+    /// opt-in held-readings prior settles on its own word boundaries and
+    /// bypasses it.
+    fn short_breaks_active(&self) -> bool {
+        self.cfg.engine != Engine::Hsmm && !self.cfg.prior_enabled
+    }
+
+    /// MAN-653: a flushed word gap closed at `closed_ms`. A turn pause ends
+    /// the short-break evidence; an ordinary word gap anchors it.
+    fn note_flushed_close(&mut self, closed_ms: f32) {
+        if closed_ms >= TURN_BOUNDARY_MS || self.sender.is_pause(closed_ms / self.gap_unit_ms()) {
+            self.gap_notes_break = true;
+        }
+    }
+
+    /// MAN-653: pass the events this call appended (`out[start..]`) through
+    /// the short-break stage. Non-text events go straight out; text is
+    /// held only while a candidate short break waits for its partner.
+    /// `end` (end of track, input loss) releases everything held.
+    fn deliver_text(&mut self, out: &mut Vec<DecoderEvent>, start: usize, end: bool) {
+        let notes = std::mem::take(&mut self.gap_notes);
+        let pause = std::mem::take(&mut self.gap_notes_break);
+        if !self.short_breaks_active() {
+            return;
+        }
+        let sb = &mut self.short_breaks;
+        let regime = self.tracker.regime();
+        if pause || regime != sb.regime {
+            sb.release_all(out);
+            sb.regime = regime;
+        }
+        if out.len() > start {
+            let new: Vec<DecoderEvent> = out.drain(start..).collect();
+            let mut matched = 0;
+            for ev in new {
+                match &ev {
+                    DecoderEvent::CharDecoded {
+                        glyph, sample_ts, ..
+                    } => {
+                        let ts = *sample_ts;
+                        let note = notes.iter().find(|n| n.ts == ts).copied();
+                        matched += usize::from(note.is_some());
+                        let glyph = *glyph;
+                        sb.push_char(ev, ts, glyph, note, out);
+                    }
+                    DecoderEvent::WordBoundary { .. } => sb.push_word(ev, out),
+                    _ => {
+                        sb.resolve(out);
+                        out.push(ev);
+                    }
+                }
+            }
+            if matched < notes.len() {
+                // A classified gap with no decoded glyph: a garble.
+                sb.release_all(out);
+            }
+        } else if !notes.is_empty() {
+            sb.release_all(out);
+        }
+        sb.resolve(out);
+        if end
+            || sb.held.len() > SHORT_BREAK_MAX_GLYPHS
+            || (!sb.held.is_empty() && sb.hops.wrapping_sub(sb.since) >= SHORT_BREAK_DEADLINE_HOPS)
+        {
+            sb.release_all(out);
+        }
+    }
+}
+
+/// MAN-653: one closed gap `process_run` classified, for the short-break
+/// stage: its start sample counter (the stamp of the glyph it ends), its
+/// length and dit unit, whether it was a word gap, and whether the callsign
+/// rule kept it inside the word.
+#[derive(Debug, Clone, Copy)]
+struct GapNote {
+    ts: u64,
+    ms: f32,
+    unit: f32,
+    word: bool,
+    protected: bool,
+}
+
+/// MAN-653: the gap after a held glyph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HeldGap {
+    /// A closed character gap: ms, dit unit, kept by the callsign rule.
+    Char { ms: f32, unit: f32, protected: bool },
+    /// A word break: classified, flushed, or added by this stage.
+    Word,
+    /// No usable evidence: a garble, prosign, end of input or unknown gap.
+    Hard,
+}
+
+/// MAN-653: one held glyph, its trailing gap and word event.
+#[derive(Debug, Clone)]
+struct HeldGlyph {
+    char_ev: DecoderEvent,
+    ts: u64,
+    letter: bool,
+    gap: HeldGap,
+    word_ev: Option<DecoderEvent>,
+}
+
+enum CandidateStatus {
+    No,
+    Pending,
+    Yes,
+}
+
+enum Partner {
+    Found(usize),
+    Waiting,
+    None,
+}
+
+/// MAN-653: the corroborated short-break stage. Two character gaps of
+/// similar length, each clearly longer than the character gaps beside it,
+/// around one existing word break (`ANYWAY HAV A SKED`) both become word
+/// breaks. Text is held only from the first plausible candidate until the
+/// pair confirms or fails, at most `SHORT_BREAK_MAX_GLYPHS` glyphs or
+/// `SHORT_BREAK_DEADLINE_HOPS`; unconfirmed gaps are released as they
+/// were classified. Events keep their sample counters; an added word
+/// break is stamped at its gap's start, as a classified one is.
+#[derive(Debug)]
+struct ShortBreaks {
+    track_id: u32,
+    held: VecDeque<HeldGlyph>,
+    /// The gap after the last released glyph; `Hard` at the start.
+    prev_gap: HeldGap,
+    /// Hops fed, and the hop the oldest held glyph arrived at.
+    hops: u64,
+    since: u64,
+    regime: u32,
+}
+
+impl ShortBreaks {
+    fn new(track_id: u32) -> Self {
+        ShortBreaks {
+            track_id,
+            held: VecDeque::new(),
+            prev_gap: HeldGap::Hard,
+            hops: 0,
+            since: 0,
+            regime: 0,
+        }
+    }
+
+    fn push_char(
+        &mut self,
+        ev: DecoderEvent,
+        ts: u64,
+        glyph: Glyph,
+        note: Option<GapNote>,
+        out: &mut Vec<DecoderEvent>,
+    ) {
+        let Glyph::Char(c) = glyph else {
+            self.release_all(out);
+            out.push(ev);
+            self.prev_gap = HeldGap::Hard;
+            return;
+        };
+        let gap = match note {
+            Some(n) if !n.word => HeldGap::Char {
+                ms: n.ms,
+                unit: n.unit,
+                protected: n.protected,
+            },
+            Some(_) => HeldGap::Word,
+            // Its word event, if any, follows (a flush); else no evidence.
+            None => HeldGap::Hard,
+        };
+        if self.held.is_empty() {
+            self.since = self.hops;
+        }
+        self.held.push_back(HeldGlyph {
+            char_ev: ev,
+            ts,
+            letter: c.is_ascii_alphabetic(),
+            gap,
+            word_ev: None,
+        });
+    }
+
+    fn push_word(&mut self, ev: DecoderEvent, out: &mut Vec<DecoderEvent>) {
+        match self.held.back_mut() {
+            Some(last) if last.word_ev.is_none() => {
+                last.gap = HeldGap::Word;
+                last.word_ev = Some(ev);
+            }
+            _ => {
+                self.release_all(out);
+                out.push(ev);
+                self.prev_gap = HeldGap::Word;
+            }
+        }
+    }
+
+    /// Release the first `n` held glyphs with their word events.
+    fn release(&mut self, n: usize, out: &mut Vec<DecoderEvent>) {
+        for _ in 0..n {
+            let Some(g) = self.held.pop_front() else {
+                return;
+            };
+            out.push(g.char_ev);
+            if let Some(w) = g.word_ev {
+                out.push(w);
+            }
+            self.prev_gap = g.gap;
+        }
+        self.since = self.hops;
+    }
+
+    fn release_all(&mut self, out: &mut Vec<DecoderEvent>) {
+        let n = self.held.len();
+        self.release(n, out);
+    }
+
+    /// The gap before held glyph `i`.
+    fn gap_before(&self, i: usize) -> HeldGap {
+        if i == 0 {
+            self.prev_gap
+        } else {
+            self.held[i - 1].gap
+        }
+    }
+
+    /// Whether the gap after held glyph `i` is a short-break candidate.
+    fn candidate(&self, i: usize) -> CandidateStatus {
+        let g = &self.held[i];
+        let HeldGap::Char {
+            ms,
+            unit,
+            protected: false,
+        } = g.gap
+        else {
+            return CandidateStatus::No;
+        };
+        if !g.letter || ms < SHORT_BREAK_MIN_DITS * unit {
+            return CandidateStatus::No;
+        }
+        match self.gap_before(i) {
+            HeldGap::Word => {}
+            HeldGap::Hard => return CandidateStatus::No,
+            HeldGap::Char { ms: before, .. } => {
+                if ms < SHORT_BREAK_CONTRAST * before {
+                    return CandidateStatus::No;
+                }
+            }
+        }
+        let Some(next) = self.held.get(i + 1) else {
+            return CandidateStatus::Pending;
+        };
+        match next.gap {
+            HeldGap::Char { ms: after, .. }
+                if next.letter && ms >= SHORT_BREAK_CONTRAST * after =>
+            {
+                CandidateStatus::Yes
+            }
+            _ => CandidateStatus::No,
+        }
+    }
+
+    /// A partner for the candidate after held glyph 0: one word break
+    /// within reach after it, then a candidate within reach after that.
+    fn partner(&self) -> Partner {
+        let HeldGap::Char { ms: first, .. } = self.held[0].gap else {
+            return Partner::None;
+        };
+        let mut anchor = None;
+        for k in 1..=SHORT_BREAK_REACH {
+            let Some(g) = self.held.get(k) else {
+                return Partner::Waiting;
+            };
+            match g.gap {
+                HeldGap::Word => {
+                    anchor = Some(k);
+                    break;
+                }
+                HeldGap::Hard => return Partner::None,
+                HeldGap::Char { .. } => {}
+            }
+        }
+        let Some(w) = anchor else {
+            return Partner::None;
+        };
+        for j in w + 1..=w + SHORT_BREAK_REACH {
+            if j >= self.held.len() {
+                return Partner::Waiting;
+            }
+            match self.candidate(j) {
+                CandidateStatus::Pending => return Partner::Waiting,
+                CandidateStatus::Yes => {
+                    if let HeldGap::Char { ms: second, .. } = self.held[j].gap {
+                        if first.max(second) <= SHORT_BREAK_AGREEMENT * first.min(second) {
+                            return Partner::Found(j);
+                        }
+                    }
+                }
+                CandidateStatus::No => {}
+            }
+            if !matches!(self.held[j].gap, HeldGap::Char { .. }) {
+                return Partner::None;
+            }
+        }
+        Partner::None
+    }
+
+    fn convert(&mut self, i: usize) {
+        let g = &mut self.held[i];
+        g.gap = HeldGap::Word;
+        g.word_ev = Some(DecoderEvent::word_boundary(self.track_id, g.ts));
+    }
+
+    /// Release what no pending candidate can still change.
+    fn resolve(&mut self, out: &mut Vec<DecoderEvent>) {
+        while !self.held.is_empty() {
+            match self.candidate(0) {
+                CandidateStatus::No => self.release(1, out),
+                CandidateStatus::Pending => break,
+                CandidateStatus::Yes => match self.partner() {
+                    Partner::Found(j) => {
+                        self.convert(0);
+                        self.convert(j);
+                        self.release(j + 1, out);
+                    }
+                    Partner::Waiting => break,
+                    Partner::None => self.release(1, out),
+                },
+            }
+        }
     }
 }
 
@@ -2756,6 +3134,188 @@ mod tests {
         assert_eq!(events_to_text(&events), "NZ 0 T");
         // Control: the same keying with no loss is one call (`ZE0`).
         assert_eq!(keyed_text(&glyphs), "NZE0T");
+    }
+
+    /// MAN-653: the text events of `events` as `(glyph, sample counter)`,
+    /// `None` for a word boundary.
+    fn text_events(events: &[DecoderEvent]) -> Vec<(Option<char>, u64)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                DecoderEvent::CharDecoded {
+                    glyph, sample_ts, ..
+                } => Some((glyph.text_char(), *sample_ts)),
+                DecoderEvent::WordBoundary { sample_ts, .. } => Some((None, *sample_ts)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// MAN-653: each glyph's character event appears once, in keying
+    /// order, stamped at its gap's start.
+    fn assert_glyphs_once(events: &[DecoderEvent], glyphs: &[(char, f32)], starts: &[u64]) {
+        let chars: Vec<(Option<char>, u64)> = text_events(events)
+            .into_iter()
+            .filter(|t| t.0.is_some())
+            .collect();
+        let want: Vec<(Option<char>, u64)> = glyphs
+            .iter()
+            .zip(starts)
+            .map(|(&(c, _), &ts)| (Some(c), ts))
+            .collect();
+        assert_eq!(chars, want);
+    }
+
+    /// MAN-653 AC8: two similar short breaks around one word break are both
+    /// committed, once each, at their gaps' original sample counters and
+    /// in character order. The keying is fed one hop at a time.
+    #[test]
+    fn paired_short_gaps_commit_at_original_timestamps() {
+        // `TEST RIG S OK` keyed as `TEST` 4.5 `RIG` 10 `S` 4.4 `OK`.
+        let glyphs = [
+            ('T', 3.0),
+            ('E', 3.0),
+            ('S', 3.0),
+            ('T', 4.5),
+            ('R', 3.0),
+            ('I', 3.0),
+            ('G', 10.0),
+            ('S', 4.4),
+            ('O', 3.0),
+            ('K', 10.0),
+        ];
+        let (env, starts) = keyed_gaps(&glyphs, 18);
+        let events = decode_seeded(&env, None);
+        assert_eq!(events_to_text(&events), "TEST RIG S OK");
+        assert_glyphs_once(&events, &glyphs, &starts);
+        let text = text_events(&events);
+        let words: Vec<u64> = text.iter().filter(|t| t.0.is_none()).map(|t| t.1).collect();
+        // One boundary per gap: the two added, the anchor and the end.
+        assert_eq!(words, vec![starts[3], starts[6], starts[7], starts[9]]);
+        // Each added boundary directly follows the glyph whose gap it is.
+        for i in [3, 7] {
+            let at = text
+                .iter()
+                .position(|t| t.0.is_some() && t.1 == starts[i])
+                .unwrap();
+            assert_eq!(text[at + 1], (None, starts[i]), "{text:?}");
+        }
+
+        // Ordinary keying with no candidate is delivered as classified.
+        let plain = [word("CQ", 10.0), word("DE", 10.0), word("TEST", 10.0)].concat();
+        assert_eq!(keyed_text(&plain), "CQ DE TEST");
+    }
+
+    /// MAN-653 AC8: a short-break candidate with no partner is released as
+    /// classified, once, at its original counters: isolated, protected by
+    /// the callsign rule, mismatched, timed out, cut by an input loss or by
+    /// the end of the track.
+    #[test]
+    fn unconfirmed_short_gap_releases_original_events() {
+        let check = |glyphs: &[(char, f32)], loss: Option<usize>, want: &str| {
+            let (env, starts) = keyed_gaps(glyphs, 18);
+            let events = decode_seeded(&env, loss.map(|g| (starts[g] / 256) as usize + 3 * 18));
+            assert_eq!(events_to_text(&events), want, "{glyphs:?}");
+            if loss.is_none() {
+                assert_glyphs_once(&events, glyphs, &starts);
+            }
+            let words: Vec<u64> = text_events(&events)
+                .iter()
+                .filter(|t| t.0.is_none())
+                .map(|t| t.1)
+                .collect();
+            let mut unique = words.clone();
+            unique.dedup();
+            assert_eq!(words, unique, "{glyphs:?}");
+        };
+        let c1 = [('T', 3.0), ('E', 3.0), ('S', 3.0), ('T', 4.5)];
+        let rig = [('R', 3.0), ('I', 3.0), ('G', 10.0)];
+        // An isolated candidate: no partner after the anchor.
+        check(
+            &[&c1[..], &rig[..], &word("OK", 10.0)].concat(),
+            None,
+            "TESTRIG OK",
+        );
+        // A partner too unlike the first, fed to the stage directly (the
+        // acoustic word threshold sits under 5 dits): 4.2 and 5.2 dits
+        // both contrast with their 3-dit neighbours but differ by 1.24.
+        // The same pair at 4.2 and 4.6 (1.10) commits.
+        let stage = |c2: f32| -> String {
+            let mut sb = ShortBreaks::new(1);
+            let mut out = Vec::new();
+            let keyed = [
+                ('T', Some(3.0)),
+                ('E', Some(3.0)),
+                ('S', Some(3.0)),
+                ('T', Some(4.2)),
+                ('R', Some(3.0)),
+                ('I', Some(3.0)),
+                ('G', None),
+                ('S', Some(c2)),
+                ('O', Some(3.0)),
+                ('K', None),
+            ];
+            for (i, (c, gap)) in keyed.into_iter().enumerate() {
+                let ts = i as u64 * 1000;
+                let note = GapNote {
+                    ts,
+                    ms: gap.unwrap_or(10.0),
+                    unit: 1.0,
+                    word: gap.is_none(),
+                    protected: false,
+                };
+                let glyph = Glyph::Char(c);
+                sb.push_char(
+                    DecoderEvent::char_decoded(1, ts, glyph, 1.0),
+                    ts,
+                    glyph,
+                    Some(note),
+                    &mut out,
+                );
+                if gap.is_none() {
+                    sb.push_word(DecoderEvent::word_boundary(1, ts), &mut out);
+                }
+                sb.resolve(&mut out);
+            }
+            sb.release_all(&mut out);
+            events_to_text(&out)
+        };
+        assert_eq!(stage(5.2), "TESTRIG SOK");
+        assert_eq!(stage(4.6), "TEST RIG S OK");
+        // The end of the track while the candidate waits.
+        check(&[&c1[..], &rig[..]].concat(), None, "TESTRIG");
+        // An input loss 3 dits into the anchor gap while the candidate
+        // waits: everything held is released as classified.
+        check(
+            &[&c1[..], &rig[..], &word("OK", 10.0)].concat(),
+            Some(6),
+            "TESTRIG OK",
+        );
+        // The three-second hold runs out before the partner arrives.
+        check(
+            &[
+                &c1[..],
+                &rig[..],
+                &word("JQY", 3.0)[..],
+                &[('S', 4.4)][..],
+                &word("OK", 10.0),
+            ]
+            .concat(),
+            None,
+            "TESTRIG JQYSOK",
+        );
+        // A gap the callsign rule kept inside `NZ0T` is no candidate.
+        check(
+            &[
+                &word("NZ0", 6.0)[..],
+                &word("T", 10.0),
+                &[('S', 4.4)][..],
+                &word("OK", 10.0),
+            ]
+            .concat(),
+            None,
+            "NZ0T SOK",
+        );
     }
 
     #[test]

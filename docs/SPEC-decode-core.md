@@ -1522,6 +1522,16 @@ loss clears it. Learning still sees one observation per closed gap with its
 final class. Decision record:
 docs/DECISIONS/2026-12-18-man653-word-boundaries.md.
 
+**Corroborated short breaks** — **[DEVIATION]** (MAN-653). After
+classification, two character gaps between letters that are each at least
+`4` dits and at least `1.30×` the character gaps beside them, within `1.20×`
+of each other and with exactly one word break between them within four
+glyphs of each, both become word breaks at their gap-start counters. Text
+is held only while such a pair is pending, for at most ten glyphs or three
+seconds of hops; an input loss, turn pause, regime change, garble, prosign
+or end of track releases it as classified. Classification and learning are
+unchanged. The held-readings prior and HSMM bypass it.
+
 A trailing space reaching `7·μ_dit` without a new mark forces character +
 word flush immediately (don't wait for the next mark to close a word —
 spots must not lag the transmission). **[DEVIATION]** (MAN-103 D8): this
