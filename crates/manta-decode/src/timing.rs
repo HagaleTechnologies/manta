@@ -80,6 +80,26 @@ const FARNS_MIN_RATIO: f32 = 1.8;
 /// element/character boundary; gaps past the flush are flushed anyway.
 /// SPEC §4.2 **\[DEVIATION\]** (MAN-315 D4).
 const SENDER_WORD_DITS_CLAMP: (f32, f32) = (3.0, 12.0);
+/// MAN-608: character gaps a track must have learned before its own gap
+/// clusters classify a completed gap (the ticket's adaptation gate).
+const SENDER_GAP_MIN_CHAR: u32 = 20;
+/// MAN-608: word gaps a track must have learned before its own gap
+/// clusters classify a completed gap.
+const SENDER_GAP_MIN_WORD: u32 = 5;
+/// MAN-608: floor on each gap class's log-space variance, `0.10²`, so a
+/// class of identical observations still has a width.
+const SENDER_GAP_LOG_VAR_FLOOR: f64 = 0.10 * 0.10;
+/// MAN-608: fixed prior probability that a completed gap is a word gap.
+/// Mildly character-favouring, and fixed rather than taken from the class
+/// counts, so a mislabelled gap cannot reinforce its own label through the
+/// prior.
+const SENDER_GAP_WORD_PRIOR: f64 = 0.40;
+/// MAN-608: a gap the sender's clusters call a character gap trains the
+/// char-gap class only at or below this word-gap posterior.
+pub(crate) const SENDER_GAP_TRAIN_CHAR_MAX: f32 = 0.30;
+/// MAN-608: a gap the sender's clusters call a word gap trains the
+/// word-gap class only at or above this word-gap posterior.
+pub(crate) const SENDER_GAP_TRAIN_WORD_MIN: f32 = 0.70;
 /// Observations both mark classes need before their mean ratio becomes
 /// `SpeedTracker`'s re-anchor target (MAN-315 D5).
 const RATIO_HINT_MIN_COUNT: u32 = 3;
@@ -742,6 +762,17 @@ pub enum GapClass {
     InterWord,
 }
 
+/// A completed gap's class and, when the sender's own gap clusters decided
+/// it, the posterior probability that it is a word gap (MAN-608). The
+/// posterior is `None` for an element gap and for every gap the hard
+/// boundaries decided: warm-up, unusable statistics, a provisional
+/// flush-built pair, and callers that pass no sender model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GapDecision {
+    pub(crate) class: GapClass,
+    pub(crate) word_posterior: Option<f32>,
+}
+
 /// Gap classifier with Farnsworth decoupling. SPEC §4.2.
 /// Long gaps are clustered in dit units (pinned decision 12).
 #[derive(Debug, Clone)]
@@ -954,7 +985,39 @@ impl GapClassifier {
     /// Classify one gap given the current dit estimate, incorporating it into the
     /// Farnsworth long-gap statistics if applicable. SPEC §4.2.
     pub fn classify(&mut self, gap_ms: f32, mu_dit_ms: f32) -> GapClass {
+        self.classify_scored(gap_ms, mu_dit_ms, None).class
+    }
+
+    /// `classify` for a completed gap on a track whose `sender` model may
+    /// have learned its own spacing (MAN-608). Once `sender` has
+    /// `SENDER_GAP_MIN_CHAR` character gaps and `SENDER_GAP_MIN_WORD` word
+    /// gaps, a gap past the element boundary is a word gap when its
+    /// posterior (`SenderTiming::word_gap_posterior`, scored before this
+    /// gap is learned) is at least 0.5, whatever the Farnsworth pair or the
+    /// nominal boundary says. Before that, with unusable statistics, or
+    /// while a flush-built pair is provisional or being disproved, the
+    /// hard boundaries of `classify` decide and the posterior is `None`.
+    /// The element boundary, the rebuild disproof and the long-gap pair
+    /// update are shared with `classify`.
+    pub(crate) fn classify_with_sender(
+        &mut self,
+        gap_ms: f32,
+        mu_dit_ms: f32,
+        sender: &SenderTiming,
+    ) -> GapDecision {
+        self.classify_scored(gap_ms, mu_dit_ms, Some(sender))
+    }
+
+    fn classify_scored(
+        &mut self,
+        gap_ms: f32,
+        mu_dit_ms: f32,
+        sender: Option<&SenderTiming>,
+    ) -> GapDecision {
         let u = gap_ms / mu_dit_ms;
+        // A flush-built pair still awaiting confirmation, including one
+        // this gap is about to disprove, keeps the hard boundaries.
+        let provisional = self.rebuilt;
         // A rebuild from flushed one-character words assumes every
         // character gap outran the flush. A character gap below
         // `rebuilt_disproof_dits` disproves it: the window held word gaps
@@ -973,8 +1036,21 @@ impl GapClassifier {
             // MAN-315 D4: the sender's own boundary when one is learned.
             self.sender_word_dits.unwrap_or(WORD_GAP_DITS)
         };
+        // MAN-608: the sender's own clusters, scored before this gap is
+        // learned. An element gap bypasses them.
+        let word_posterior = if u >= self.char_gap_dits && !provisional {
+            sender.and_then(|s| s.word_gap_posterior(u))
+        } else {
+            None
+        };
         let class = if u < self.char_gap_dits {
             GapClass::InterElement
+        } else if let Some(p) = word_posterior {
+            if p >= 0.5 {
+                GapClass::InterWord
+            } else {
+                GapClass::InterChar
+            }
         } else if u < word_thr {
             GapClass::InterChar
         } else {
@@ -984,8 +1060,80 @@ impl GapClassifier {
             self.pair.observe(u);
             self.long_seen += 1;
         }
-        class
+        GapDecision {
+            class,
+            word_posterior,
+        }
     }
+}
+
+/// MAN-608: the posterior probability that a completed gap of `gap_dits`
+/// is a word gap, from a sender's learned char-gap and word-gap classes.
+///
+/// Each class is a normal likelihood in log dits, with mean
+/// `m = ln(mean_dits)` and variance `v = max(0.10², ln(1 + var/mean²))`
+/// (the log-normal matching the class's mean and variance). The gap's log
+/// length is clamped to `[m_char, m_word]`, so the score is monotone and
+/// cannot reverse in either tail, and the log-odds
+/// `0.5 * (ln(v_char / v_word) + (x - m_char)²/v_char - (x - m_word)²/v_word) + ln(0.40 / 0.60)`
+/// go through a stable sigmoid. `None` for a
+/// non-positive or non-finite gap, non-positive, non-finite or unordered
+/// means, a negative or non-finite variance, or classes whose own centres
+/// do not score at most `SENDER_GAP_TRAIN_CHAR_MAX` (char) and at least
+/// `SENDER_GAP_TRAIN_WORD_MIN` (word): they cannot tell their centres
+/// apart well enough to keep training under the posterior gate.
+fn word_gap_posterior_from(
+    char_gap: ClassEstimate,
+    word_gap: ClassEstimate,
+    gap_dits: f32,
+) -> Option<f32> {
+    let class = |c: ClassEstimate| -> Option<(f64, f64)> {
+        let mean = f64::from(c.mean_dits);
+        let var = f64::from(c.var_dits2);
+        if !(mean.is_finite() && mean > 0.0 && var.is_finite() && var >= 0.0) {
+            return None;
+        }
+        let v = (var / (mean * mean)).ln_1p().max(SENDER_GAP_LOG_VAR_FLOOR);
+        v.is_finite().then_some((mean.ln(), v))
+    };
+    let gap = f64::from(gap_dits);
+    if !(gap.is_finite() && gap > 0.0) {
+        return None;
+    }
+    let (m_char, v_char) = class(char_gap)?;
+    let (m_word, v_word) = class(word_gap)?;
+    if m_char >= m_word {
+        return None;
+    }
+    let prior = (SENDER_GAP_WORD_PRIOR / (1.0 - SENDER_GAP_WORD_PRIOR)).ln();
+    let log_odds = |x: f64| {
+        0.5 * ((v_char / v_word).ln() + (x - m_char).powi(2) / v_char
+            - (x - m_word).powi(2) / v_word)
+            + prior
+    };
+    // Each class centre must clear its own training gate, or a class
+    // could never train again once this score decides (the clamp pins
+    // every gap past a centre to that centre's score) and the model
+    // would lock. Such classes fall back to the hard boundaries, whose
+    // labels train ungated.
+    let logit = |p: f32| {
+        let p = f64::from(p);
+        (p / (1.0 - p)).ln()
+    };
+    if !(log_odds(m_char) <= logit(SENDER_GAP_TRAIN_CHAR_MAX)
+        && log_odds(m_word) >= logit(SENDER_GAP_TRAIN_WORD_MIN))
+    {
+        return None;
+    }
+    let z = log_odds(gap.ln().clamp(m_char, m_word));
+    // Stable sigmoid: never exponentiates a large positive number.
+    let p = if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp();
+        e / (1.0 + e)
+    };
+    p.is_finite().then_some(p as f32)
 }
 
 /// One of the five per-sender duration classes `SenderTiming` learns.
@@ -1154,6 +1302,22 @@ impl SenderTiming {
         };
         b.is_finite()
             .then(|| b.clamp(SENDER_WORD_DITS_CLAMP.0, SENDER_WORD_DITS_CLAMP.1))
+    }
+
+    /// MAN-608: the posterior probability that a completed gap of
+    /// `gap_dits` is a word gap, from this sender's own char-gap and
+    /// word-gap classes (`word_gap_posterior_from`). `None` until both have
+    /// `SENDER_GAP_MIN_CHAR` and `SENDER_GAP_MIN_WORD` observations, and for
+    /// statistics that cannot separate the two classes. A reset (new speed
+    /// regime, bank switch) empties both classes, so it restarts the
+    /// warm-up.
+    pub(crate) fn word_gap_posterior(&self, gap_dits: f32) -> Option<f32> {
+        let cg = &self.stats[TimingClass::CharGap.index()];
+        let wg = &self.stats[TimingClass::WordGap.index()];
+        if cg.n < SENDER_GAP_MIN_CHAR || wg.n < SENDER_GAP_MIN_WORD {
+            return None;
+        }
+        word_gap_posterior_from(cg.estimate()?, wg.estimate()?, gap_dits)
     }
 
     /// Whether a closed word gap of `dits` is a pause rather than the
@@ -2275,5 +2439,182 @@ mod tests {
             !no_ceiling.placeholder_is_lo,
             "GapClassifier must always assume the low cluster is real"
         );
+    }
+
+    /// MAN-608: a sender model whose char-gap and word-gap classes hold
+    /// the given (mean, variance, count), in dits.
+    fn sender_with_gaps(char_gap: (f32, f32, u32), word_gap: (f32, f32, u32)) -> SenderTiming {
+        let mut s = SenderTiming::new();
+        for (class, (mean, var, n)) in [
+            (TimingClass::CharGap, char_gap),
+            (TimingClass::WordGap, word_gap),
+        ] {
+            s.stats[class.index()] = ClassStats { mean, var, n };
+        }
+        s
+    }
+
+    /// The ticket's measured senders (mean ± standard deviation, dits).
+    fn nz0t(char_n: u32, word_n: u32) -> SenderTiming {
+        sender_with_gaps((3.95, 1.02 * 1.02, char_n), (8.61, 2.03 * 2.03, word_n))
+    }
+
+    fn wb5nhh(char_n: u32, word_n: u32) -> SenderTiming {
+        sender_with_gaps((3.12, 0.34 * 0.34, char_n), (6.13, 2.32 * 2.32, word_n))
+    }
+
+    /// A classifier whose long-gap pair is confirmed and Farnsworth-active
+    /// at standard 3/7 spacing (boundary ~4.6 dits), so a fallback-only
+    /// path calls every 6-dit gap a word gap.
+    fn active_pair_classifier(mu: f32) -> GapClassifier {
+        let mut g = GapClassifier::new();
+        for _ in 0..5 {
+            g.classify(3.0 * mu, mu);
+            g.classify(7.0 * mu, mu);
+        }
+        assert!(g.farnsworth_active(), "pair not active");
+        assert_eq!(g.clone().classify(6.0 * mu, mu), GapClass::InterWord);
+        g
+    }
+
+    /// MAN-608 AC1: the same completed 6-dit gap ends a character on an
+    /// adapted NZ0T-like track and a word on an adapted WB5NHH-like track,
+    /// against one and the same Farnsworth-active pair.
+    #[test]
+    fn sender_gap_decision_uses_each_tracks_clusters() {
+        let mu = 48.0;
+        let g = active_pair_classifier(mu);
+        let nz = g.clone().classify_with_sender(
+            6.0 * mu,
+            mu,
+            &nz0t(SENDER_GAP_MIN_CHAR, SENDER_GAP_MIN_WORD),
+        );
+        assert_eq!(nz.class, GapClass::InterChar, "{nz:?}");
+        let p = nz.word_posterior.expect("NZ0T-like model is ready");
+        assert!(p < 0.5, "{p}");
+        let wb = g.clone().classify_with_sender(
+            6.0 * mu,
+            mu,
+            &wb5nhh(SENDER_GAP_MIN_CHAR, SENDER_GAP_MIN_WORD),
+        );
+        assert_eq!(wb.class, GapClass::InterWord, "{wb:?}");
+        assert!(wb.word_posterior.expect("WB5NHH-like model is ready") > 0.5);
+        // An element gap bypasses the model.
+        let el = g.clone().classify_with_sender(
+            1.0 * mu,
+            mu,
+            &nz0t(SENDER_GAP_MIN_CHAR, SENDER_GAP_MIN_WORD),
+        );
+        assert_eq!(
+            el,
+            GapDecision {
+                class: GapClass::InterElement,
+                word_posterior: None
+            }
+        );
+    }
+
+    /// MAN-608 AC1: one observation short of either warm-up count, the
+    /// hard boundaries decide (here the active pair's ~4.6 dits) and no
+    /// posterior is reported.
+    #[test]
+    fn sender_gap_posterior_requires_both_sample_counts() {
+        let mu = 48.0;
+        let g = active_pair_classifier(mu);
+        for (char_n, word_n) in [
+            (SENDER_GAP_MIN_CHAR - 1, SENDER_GAP_MIN_WORD),
+            (SENDER_GAP_MIN_CHAR, SENDER_GAP_MIN_WORD - 1),
+            (0, 0),
+        ] {
+            let sender = nz0t(char_n, word_n);
+            assert_eq!(sender.word_gap_posterior(6.0), None, "{char_n}/{word_n}");
+            let d = g.clone().classify_with_sender(6.0 * mu, mu, &sender);
+            assert_eq!(
+                d,
+                GapDecision {
+                    class: GapClass::InterWord,
+                    word_posterior: None
+                },
+                "{char_n}/{word_n}"
+            );
+        }
+        // At the counts, the model takes over.
+        let ready = nz0t(SENDER_GAP_MIN_CHAR, SENDER_GAP_MIN_WORD);
+        assert!(ready.word_gap_posterior(6.0).is_some());
+        // A flush-built pair still awaiting confirmation keeps the hard
+        // boundaries even with a ready model.
+        let mut rebuilt = GapClassifier::new();
+        assert!(rebuilt.reinit_from_flushed(&[7.5, 7.6, 16.0, 16.2], 7.0));
+        let d = rebuilt.classify_with_sender(13.0 * mu, mu, &ready);
+        assert_eq!(d.word_posterior, None);
+        assert_eq!(d.class, GapClass::InterWord);
+    }
+
+    /// MAN-608 AC2: inside the NZ0T-like overlap, gaps on either side of
+    /// the decision carry a posterior in [0.2, 0.8]; the score is finite and
+    /// monotone everywhere, including beyond both centroids.
+    #[test]
+    fn word_gap_posterior_resolves_overlap() {
+        let s = nz0t(SENDER_GAP_MIN_CHAR, SENDER_GAP_MIN_WORD);
+        let p6 = s.word_gap_posterior(6.0).unwrap();
+        let p65 = s.word_gap_posterior(6.5).unwrap();
+        assert!((p6 - 0.458).abs() < 0.005, "{p6}");
+        assert!((p65 - 0.706).abs() < 0.005, "{p65}");
+        for p in [p6, p65] {
+            assert!((0.2..=0.8).contains(&p), "{p}");
+        }
+        let mu = 48.0;
+        let mut g = active_pair_classifier(mu);
+        assert_eq!(
+            g.clone().classify_with_sender(6.0 * mu, mu, &s).class,
+            GapClass::InterChar
+        );
+        let d = g.classify_with_sender(6.5 * mu, mu, &s);
+        assert_eq!(d.class, GapClass::InterWord);
+        assert_eq!(d.word_posterior, Some(p65));
+
+        // Finite and monotone, from below the char centroid to far past
+        // the word centroid; the tails do not reverse.
+        for sender in [s.clone(), wb5nhh(20, 5)] {
+            let mut last = 0.0f32;
+            let mut u = 0.5f32;
+            while u <= 40.0 {
+                let p = sender.word_gap_posterior(u).unwrap();
+                assert!(p.is_finite() && (0.0..=1.0).contains(&p), "{u}: {p}");
+                assert!(p >= last, "not monotone at {u}: {p} < {last}");
+                last = p;
+                u += 0.25;
+            }
+            assert!(sender.word_gap_posterior(0.5).unwrap() < 0.2);
+            assert!(sender.word_gap_posterior(40.0).unwrap() > 0.8);
+        }
+
+        // Zero variance (identical observations) uses the floor.
+        let tight = sender_with_gaps((3.0, 0.0, 20), (7.0, 0.0, 5));
+        assert!(tight.word_gap_posterior(3.5).unwrap() < 0.01);
+        assert!(tight.word_gap_posterior(6.0).unwrap() > 0.99);
+
+        // Invalid or reversed clusters, and invalid gaps, decline.
+        for bad in [
+            sender_with_gaps((7.0, 1.0, 20), (3.0, 1.0, 5)),
+            sender_with_gaps((4.0, 1.0, 20), (4.0, 1.0, 5)),
+            sender_with_gaps((0.0, 1.0, 20), (7.0, 1.0, 5)),
+            sender_with_gaps((-3.0, 1.0, 20), (7.0, 1.0, 5)),
+            sender_with_gaps((3.0, -1.0, 20), (7.0, 1.0, 5)),
+            sender_with_gaps((3.0, f32::NAN, 20), (7.0, 1.0, 5)),
+            sender_with_gaps((3.0, 1.0, 20), (f32::INFINITY, 1.0, 5)),
+            // Classes that cannot tell their own centres apart: a wide
+            // char class over a word class only 10% longer.
+            sender_with_gaps((4.0, 16.0, 20), (4.4, 0.0, 5)),
+            // Centres on either side of 0.5 but inside the training
+            // gates (log variance 0.05 each): P(char centre) ~0.31,
+            // P(word centre) ~0.50, so neither class could train again.
+            sender_with_gaps((4.0, 0.820, 20), (4.9, 1.231, 5)),
+        ] {
+            assert_eq!(bad.word_gap_posterior(6.0), None, "{bad:?}");
+        }
+        for gap in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(s.word_gap_posterior(gap), None, "{gap}");
+        }
     }
 }

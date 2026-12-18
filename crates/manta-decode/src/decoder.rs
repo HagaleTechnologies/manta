@@ -10,7 +10,8 @@ use crate::noise::{NoiseConfig, NoiseTracker};
 use crate::prior::WordPrior;
 use crate::readings::ReadingsBeam;
 use crate::timing::{
-    GapClass, GapClassifier, SenderTiming, SpeedBankConfig, SpeedTracker, TimingBank, TimingClass,
+    GapClass, GapClassifier, GapDecision, SenderTiming, SpeedBankConfig, SpeedTracker, TimingBank,
+    TimingClass, SENDER_GAP_TRAIN_CHAR_MAX, SENDER_GAP_TRAIN_WORD_MIN,
 };
 use crate::tree::{pattern_for, Glyph};
 use crate::HOP_MS;
@@ -1329,7 +1330,7 @@ impl TrackDecoder {
             // The bank scores it here too: a flushed gap never reaches the
             // `classify` call below (MAN-544).
             if let Some(flushed_ms) = self.flushed_gap_ms.take() {
-                self.observe_gap(GapClass::InterWord, flushed_ms);
+                self.observe_flushed_gap(flushed_ms);
                 self.bank.on_gap(&self.tracker, flushed_ms);
             }
             if live {
@@ -1371,7 +1372,7 @@ impl TrackDecoder {
                 // closed length is the sender's word gap (MAN-315 D2), and
                 // the bank scores it at that length (MAN-544).
                 if let Some(flushed_ms) = self.flushed_gap_ms.take() {
-                    self.observe_gap(GapClass::InterWord, flushed_ms + dur_ms);
+                    self.observe_flushed_gap(flushed_ms + dur_ms);
                     self.bank.on_gap(&self.tracker, flushed_ms + dur_ms);
                 }
                 if let Some(flushed_ms) = self.single_flush_ms.take() {
@@ -1380,8 +1381,21 @@ impl TrackDecoder {
                 return;
             }
             self.bank.on_gap(&self.tracker, dur_ms);
-            let class = self.gaps.classify(dur_ms, self.gap_unit_ms());
-            self.observe_gap(class, dur_ms);
+            let unit = self.gap_unit_ms();
+            // MAN-608: a completed gap is scored against the sender's own
+            // gap clusters once they are learned. The truncated final
+            // space keeps the hard boundaries: its length is not the
+            // sender's gap.
+            let decision = if self.learn_gaps {
+                self.gaps.classify_with_sender(dur_ms, unit, &self.sender)
+            } else {
+                GapDecision {
+                    class: self.gaps.classify(dur_ms, unit),
+                    word_posterior: None,
+                }
+            };
+            let class = decision.class;
+            self.observe_gap(class, dur_ms, decision.word_posterior);
             match class {
                 GapClass::InterElement => {
                     // MAN-315 D3: also during the `pending` replay, whose
@@ -1392,7 +1406,16 @@ impl TrackDecoder {
                 GapClass::InterWord => {
                     self.emit_char(run.start_ts, events);
                     self.settle_readings(run.start_ts, events);
-                    events.push(DecoderEvent::word_boundary(self.track_id, run.start_ts));
+                    events.push(match decision.word_posterior {
+                        // MAN-608: the sender's clusters decided this
+                        // gap; carry their word-gap posterior.
+                        Some(confidence) => DecoderEvent::WordBoundary {
+                            track_id: self.track_id,
+                            sample_ts: run.start_ts,
+                            confidence,
+                        },
+                        None => DecoderEvent::word_boundary(self.track_id, run.start_ts),
+                    });
                     if self.word_decoded > 1 {
                         self.single_flush_gaps.clear();
                         self.gaps.confirm_rebuilt(dur_ms, self.gap_unit_ms(), None);
@@ -1585,17 +1608,29 @@ impl TrackDecoder {
     /// Fold one gap of `class`, `dur_ms` long, into the sender's timing and
     /// refresh the sender word boundary the classifier uses (MAN-315 D2,
     /// D4). A word gap of pause length is not the sender's spacing and is
-    /// not learned.
-    fn observe_gap(&mut self, class: GapClass, dur_ms: f32) {
+    /// not learned. `word_posterior` is the sender's own word-gap posterior
+    /// for the gap when its clusters were ready (MAN-608): then a character
+    /// gap trains only at or below `SENDER_GAP_TRAIN_CHAR_MAX` and a word
+    /// gap only at or above `SENDER_GAP_TRAIN_WORD_MIN`, so an ambiguous
+    /// decision cannot reinforce its own label. `None` (warm-up, or a hard
+    /// boundary decided) learns the label as before.
+    fn observe_gap(&mut self, class: GapClass, dur_ms: f32, word_posterior: Option<f32>) {
         if !self.learn_gaps {
             return;
         }
         let unit = self.gap_unit_ms();
         let class = match class {
             GapClass::InterElement => TimingClass::ElementGap,
-            GapClass::InterChar => TimingClass::CharGap,
+            GapClass::InterChar => {
+                if word_posterior.is_some_and(|p| p > SENDER_GAP_TRAIN_CHAR_MAX) {
+                    return;
+                }
+                TimingClass::CharGap
+            }
             GapClass::InterWord => {
-                if self.sender.is_pause(dur_ms / unit) {
+                if self.sender.is_pause(dur_ms / unit)
+                    || word_posterior.is_some_and(|p| p < SENDER_GAP_TRAIN_WORD_MIN)
+                {
                     return;
                 }
                 TimingClass::WordGap
@@ -1604,6 +1639,19 @@ impl TrackDecoder {
         self.sender.observe(class, dur_ms, unit);
         self.gaps
             .set_sender_word_dits(self.sender.sender_word_dits());
+    }
+
+    /// Learn the closed length of a gap `check_flush` already resolved as a
+    /// word gap. The flush emitted its boundary with confidence 1.0; the
+    /// closed length is scored against the sender's own clusters here
+    /// without passing through the classifier a second time, and trains
+    /// the word-gap class under the same posterior gate as a classified
+    /// gap (MAN-608).
+    fn observe_flushed_gap(&mut self, closed_ms: f32) {
+        let word_posterior = self
+            .sender
+            .word_gap_posterior(closed_ms / self.gap_unit_ms());
+        self.observe_gap(GapClass::InterWord, closed_ms, word_posterior);
     }
 
     /// Drop the sender's timing when the tracker has rebuilt its mark
@@ -5320,5 +5368,340 @@ mod tests {
             seeded_1, unseeded,
             "a seed off the true speed must change the timing reading"
         );
+    }
+
+    /// MAN-608: drives `process_run` directly on a legacy decoder seeded
+    /// at 25 WPM (dit 48 ms = 18 hops), so gap lengths are exact dits.
+    struct GapFeed {
+        dec: TrackDecoder,
+        events: Vec<DecoderEvent>,
+        ts: u64,
+    }
+
+    impl GapFeed {
+        fn new(track_id: u32) -> Self {
+            let mut dec = TrackDecoder::new(track_id, DecodeConfig::default());
+            assert!(dec.seed_speed_wpm(25.0));
+            let mut feed = GapFeed {
+                dec,
+                events: Vec::new(),
+                ts: 0,
+            };
+            // One letter adopts the tracker's regime before any seeding.
+            feed.letter('C');
+            feed
+        }
+
+        fn run(&mut self, mark: bool, hops: u32) -> u64 {
+            let start_ts = self.ts;
+            self.dec.process_run(
+                Run {
+                    mark,
+                    start_ts,
+                    hops,
+                },
+                true,
+                &mut self.events,
+            );
+            self.ts += u64::from(hops) * 256;
+            start_ts
+        }
+
+        fn letter(&mut self, c: char) {
+            for (i, e) in pattern_for(c).unwrap().chars().enumerate() {
+                if i > 0 {
+                    self.run(false, 18);
+                }
+                self.run(true, if e == '.' { 18 } else { 54 });
+            }
+        }
+
+        /// A gap of `dits` (to the nearest hop) followed by `next`, so the
+        /// gap is closed inside the transmission. Returns the gap's start.
+        fn gap_then(&mut self, dits: f32, next: char) -> u64 {
+            let ts = self.run(false, (dits * 18.0).round() as u32);
+            self.letter(next);
+            ts
+        }
+
+        /// Teach the sender NZ0T-like spacing (char gaps ~3.95 dits, word
+        /// gaps ~8.6), past the 20/5 warm-up.
+        fn seed_nz0t(&mut self) {
+            let unit = self.dec.gap_unit_ms();
+            for _ in 0..15 {
+                for d in [2.93f32, 4.97] {
+                    self.dec
+                        .sender
+                        .observe(TimingClass::CharGap, d * unit, unit);
+                }
+            }
+            for _ in 0..5 {
+                for d in [6.58f32, 10.64] {
+                    self.dec
+                        .sender
+                        .observe(TimingClass::WordGap, d * unit, unit);
+                }
+            }
+        }
+
+        fn posterior(&self, dits: f32) -> Option<f32> {
+            let u = (dits * 18.0).round() * HOP_MS as f32 / self.dec.gap_unit_ms();
+            self.dec.sender.word_gap_posterior(u)
+        }
+
+        fn word_boundaries(&self) -> Vec<(u64, f32)> {
+            self.events
+                .iter()
+                .filter_map(|e| match e {
+                    DecoderEvent::WordBoundary {
+                        sample_ts,
+                        confidence,
+                        ..
+                    } => Some((*sample_ts, *confidence)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn counts(&self) -> (u32, u32) {
+            (
+                self.dec.sender.count(TimingClass::CharGap),
+                self.dec.sender.count(TimingClass::WordGap),
+            )
+        }
+    }
+
+    /// MAN-608 AC2: a closed gap inside an NZ0T-like overlap, decided as
+    /// a word gap by the sender's clusters, emits its posterior in the
+    /// word event right after the word's last character, and JSON carries
+    /// it in `confidence`.
+    #[test]
+    fn learned_closed_word_boundary_preserves_posterior_in_json() {
+        let mut f = GapFeed::new(3);
+        f.seed_nz0t();
+        f.gap_then(3.0, 'Q');
+        let p = f.posterior(6.5).expect("model ready");
+        assert!((0.5..=0.8).contains(&p), "{p}");
+        // The default flush threshold sits above this gap.
+        assert!(6.5 < DecodeConfig::default().flush_gap_dits);
+        let before = f.events.len();
+        let ts = f.gap_then(6.5, 'N');
+        // Q, then the word event, then N is still being keyed.
+        let tail = &f.events[before..];
+        assert!(
+            matches!(
+                tail.first(),
+                Some(DecoderEvent::CharDecoded {
+                    glyph: Glyph::Char('Q'),
+                    ..
+                })
+            ),
+            "{tail:?}"
+        );
+        let wb = tail
+            .iter()
+            .find(|e| matches!(e, DecoderEvent::WordBoundary { .. }))
+            .expect("a word boundary");
+        assert_eq!(
+            wb,
+            &DecoderEvent::WordBoundary {
+                track_id: 3,
+                sample_ts: ts,
+                confidence: p
+            }
+        );
+        let json = serde_json::to_value(wb).unwrap();
+        assert_eq!(json["event"], "WordBoundary");
+        assert_eq!(json["trackId"], 3);
+        assert_eq!(json["sampleTs"], ts);
+        let c = json["confidence"].as_f64().unwrap();
+        assert!((0.2..=0.8).contains(&c), "{json}");
+        assert!((c - f64::from(p)).abs() < 1e-6, "{json}");
+        // One boundary so far; none forced at the end of the stream.
+        assert_eq!(f.word_boundaries(), vec![(ts, p)]);
+    }
+
+    /// MAN-608 AC5: once the sender's clusters decide, an ambiguous
+    /// character or word decision, a pause and the truncated final space
+    /// train nothing; a clear character gap still does.
+    #[test]
+    fn ambiguous_and_truncated_gaps_do_not_train_sender_spacing() {
+        let mut f = GapFeed::new(1);
+        f.seed_nz0t();
+        // Ambiguous, decided as a character gap.
+        let p_char = f.posterior(6.0).unwrap();
+        assert!(
+            p_char > SENDER_GAP_TRAIN_CHAR_MAX && p_char < 0.5,
+            "{p_char}"
+        );
+        let counts = f.counts();
+        f.gap_then(6.0, 'Q');
+        assert!(f.word_boundaries().is_empty());
+        assert_eq!(f.counts(), counts, "ambiguous char gap trained");
+        // Ambiguous, decided as a word gap.
+        let dits = (110..130)
+            .map(|h| h as f32 / 18.0)
+            .find(|&d| {
+                f.posterior(d)
+                    .is_some_and(|p| (0.5..SENDER_GAP_TRAIN_WORD_MIN).contains(&p))
+            })
+            .expect("an ambiguous word-side gap");
+        let p_word = f.posterior(dits).unwrap();
+        let ts = f.gap_then(dits, 'N');
+        assert_eq!(f.word_boundaries(), vec![(ts, p_word)]);
+        assert_eq!(f.counts(), counts, "ambiguous word gap trained");
+        // A pause is a word gap but not the sender's spacing.
+        f.gap_then(30.0, 'Z');
+        assert_eq!(f.word_boundaries().len(), 2);
+        assert_eq!(f.counts(), counts, "pause trained");
+        // A clear character gap trains.
+        assert!(f.posterior(3.0).unwrap() <= SENDER_GAP_TRAIN_CHAR_MAX);
+        f.gap_then(3.0, 'T');
+        assert_eq!(f.counts(), (counts.0 + 1, counts.1));
+        // The truncated final space, as `finish` feeds it: hard
+        // boundaries, nothing learned.
+        let counts = f.counts();
+        f.dec.learn_gaps = false;
+        let ts = f.run(false, (6.5 * 18.0) as u32);
+        f.dec.learn_gaps = true;
+        assert_eq!(f.word_boundaries().last(), Some(&(ts, 1.0)));
+        assert_eq!(f.counts(), counts, "truncated space trained");
+    }
+
+    /// MAN-608 AC5: an adopted timing regime (bank switch or drift
+    /// re-init) starts with no learned word probability; until it learns
+    /// again, word events carry the hard decision's 1.0.
+    #[test]
+    fn sender_gap_adaptation_restarts_after_speed_switch() {
+        let mut f = GapFeed::new(1);
+        f.seed_nz0t();
+        assert!(f.posterior(6.5).is_some());
+        f.dec.on_speed_switch();
+        assert_eq!(f.posterior(6.5), None);
+        let ts = f.gap_then(6.5, 'Q');
+        assert_eq!(f.word_boundaries(), vec![(ts, 1.0)]);
+
+        let mut f = GapFeed::new(1);
+        f.seed_nz0t();
+        assert!(f.posterior(6.5).is_some());
+        f.dec.reset_sender_timing();
+        assert_eq!(f.posterior(6.5), None);
+        let ts = f.gap_then(6.5, 'Q');
+        assert_eq!(f.word_boundaries(), vec![(ts, 1.0)]);
+    }
+
+    /// Decode `env` sample by sample with `cfg`, returning the events, the
+    /// decoder, and how many word events came out of calls made while
+    /// the sender's own gap clusters were ready (MAN-608).
+    fn decode_counting_adapted(
+        env: &[f32],
+        cfg: DecodeConfig,
+    ) -> (Vec<DecoderEvent>, TrackDecoder, usize) {
+        let mut dec = TrackDecoder::new(1, cfg);
+        let mut events = Vec::new();
+        let mut adapted = 0;
+        for (i, &a) in env.iter().enumerate() {
+            let ready = dec.sender.word_gap_posterior(7.0).is_some();
+            let out = dec.push_envelope(a, i as u64 * 256);
+            if ready {
+                adapted += out
+                    .iter()
+                    .filter(|e| matches!(e, DecoderEvent::WordBoundary { .. }))
+                    .count();
+            }
+            events.extend(out);
+        }
+        events.extend(dec.finish());
+        (events, dec, adapted)
+    }
+
+    fn flush_above_word_gaps() -> DecodeConfig {
+        DecodeConfig {
+            flush_gap_dits: 9.0,
+            ..DecodeConfig::default()
+        }
+    }
+
+    /// MAN-608 AC3: standard 3/7 spacing decodes exactly, through the
+    /// warm-up and then through decisions the sender's own clusters make
+    /// (the flush sits above the 7-dit word gaps, so they close first).
+    #[test]
+    fn standard_spacing_survives_sender_gap_adaptation() {
+        let text = ["CQ CQ DE W1AW W1AW K"; 4].join(" ");
+        let (events, dec, adapted) =
+            decode_counting_adapted(&rect_envelope(&text, 18), flush_above_word_gaps());
+        let got = events_to_text(&events);
+        assert_eq!(
+            got.split_whitespace().collect::<Vec<_>>(),
+            text.split_whitespace().collect::<Vec<_>>(),
+            "{got:?}"
+        );
+        assert!(dec.sender.count(TimingClass::CharGap) >= 24);
+        assert!(dec.sender.count(TimingClass::WordGap) >= 6);
+        assert!(adapted >= 6, "only {adapted} adapted word decisions");
+        let p = |d: f32| dec.sender.word_gap_posterior(d).unwrap();
+        assert!(p(3.0) < 0.01 && p(7.0) > 0.99);
+    }
+
+    /// MAN-608 AC4: on an adapted track, a forced flush of a clearly
+    /// separated 12-dit word gap emits one boundary at the gap's start
+    /// with confidence 1.0, and learns the gap's completed length once.
+    #[test]
+    fn adapted_flush_keeps_one_boundary_and_one_observation() {
+        let text = ["CQ CQ DE W1AW W1AW K"; 4].join(" ");
+        let mut head = rect_envelope(&text, 18);
+        while head.last() == Some(&0.0) {
+            head.pop();
+        }
+        let with_gap = |dits: usize| {
+            let mut env = head.clone();
+            env.extend(std::iter::repeat_n(0.0, dits * 18));
+            env.extend(rect_envelope("K", 18));
+            env
+        };
+        let (flushed, flushed_dec, _) =
+            decode_counting_adapted(&with_gap(12), flush_above_word_gaps());
+        let (closed, closed_dec, _) =
+            decode_counting_adapted(&with_gap(7), flush_above_word_gaps());
+        let boundaries = |events: &[DecoderEvent]| -> Vec<(u64, f32)> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    DecoderEvent::WordBoundary {
+                        sample_ts,
+                        confidence,
+                        ..
+                    } => Some((*sample_ts, *confidence)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (fb, cb) = (boundaries(&flushed), boundaries(&closed));
+        assert_eq!(fb.len(), cb.len(), "{fb:?} vs {cb:?}");
+        // The gap after `head`: flushed in one stream, closed in the
+        // other, one boundary at the same start in each.
+        let gap_ts = head.len() as u64 * 256;
+        assert_eq!(cb.iter().filter(|b| b.0 == gap_ts).count(), 1, "{cb:?}");
+        let at_gap: Vec<_> = fb.iter().filter(|b| b.0 == gap_ts).collect();
+        assert_eq!(at_gap, vec![&(gap_ts, 1.0)], "{fb:?}");
+        assert_eq!(
+            events_to_text(&flushed)
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            events_to_text(&closed)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+        );
+        // One word-gap observation each, the flushed one at its completed
+        // (not censored) length.
+        assert_eq!(
+            flushed_dec.sender.count(TimingClass::WordGap),
+            closed_dec.sender.count(TimingClass::WordGap)
+        );
+        let mean = |d: &TrackDecoder| d.sender.mean_dits(TimingClass::WordGap).unwrap();
+        // The flush fired below the gap's 12 dits, and the learned mean
+        // moved by the completed length's step, not the censored one.
+        assert!(flushed_dec.gaps.flush_threshold_dits(9.0) < 12.0);
+        assert!(mean(&flushed_dec) > mean(&closed_dec) + 0.5);
     }
 }
