@@ -311,7 +311,6 @@ fn nz0t_call_is_never_split_at_his_long_char_gap() {
 /// The one NZ0T copy on track 25371 is split `NZ0 T` on main and whole
 /// on 852be6ec: what a human reads is `NZ0T`.
 #[test]
-#[ignore = "MAN-608: main splits NZ0T @1241.72s as `NZ0 T` (852be6ec decodes it whole); target for the fix"]
 fn nz0t_t25371_copy_is_whole() {
     let all = copies(&replay("nz0t_t25371"), "NZ0T");
     let c = copy_at(&all, "NZ0T", 1241.72);

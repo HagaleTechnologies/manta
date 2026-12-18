@@ -246,6 +246,14 @@ const TURN_RECHECK_MAX_MARKS: usize = 16;
 /// MAN-612: the inclusive fresh/learned dit ratio band that keeps learned
 /// timing. A confirmed fresh estimate outside the band replaces it.
 const TURN_CORROBORATE_RATIO: (f32, f32) = (0.8, 1.25);
+/// MAN-653: the factor on the selected word threshold for a gap after an
+/// incomplete callsign prefix (`TrackDecoder::word_tail_is_incomplete_call`).
+/// The replay prototype gave the same fixture result for 1.3 to 2.0; 1.5
+/// keeps a Farnsworth-scaled sender proportional. The flush still caps it.
+const CALLSIGN_PREFIX_WORD_SCALE: f32 = 1.5;
+/// MAN-653: the one-letter callsign prefixes the scale accepts (B, F, G, I,
+/// K, M, N, R, W). `S9`, `Q5` and other report shapes stay outside it.
+const CALLSIGN_SINGLE_PREFIX_LETTERS: &[u8] = b"BFGIKMNRW";
 
 /// Per-track decode glue: demod -> timing -> beam -> events. SPEC §3–§5.
 pub struct TrackDecoder {
@@ -275,6 +283,14 @@ pub struct TrackDecoder {
     /// rebuild: a garble is no evidence the preceding gap was a character
     /// gap (MAN-264).
     word_decoded: u32,
+    /// MAN-653: the last three text glyphs of the current word, oldest
+    /// first, uppercased ASCII; 0 where there is none. Fed with the
+    /// acoustic winner by every `emit_char` path, cleared by a garble, a
+    /// prosign or a non-alphanumeric glyph, and with the word state at
+    /// every word boundary, flush and input loss. `process_run` reads it
+    /// to keep a long gap after an incomplete callsign prefix inside the
+    /// call (`word_tail_is_incomplete_call`).
+    word_tail: [u8; 3],
     /// Set by `check_flush` when its flush closed a one-character word: the
     /// gap's length at the flush, in ms. The rest of the gap arrives later
     /// as the space run `process_run` skips.
@@ -403,6 +419,7 @@ impl TrackDecoder {
             word_flushed: false,
             word_chars: 0,
             word_decoded: 0,
+            word_tail: [0; 3],
             single_flush_ms: None,
             single_flush_gaps: Vec::new(),
             sender: SenderTiming::new(),
@@ -628,6 +645,7 @@ impl TrackDecoder {
         }
         self.word_chars = 0;
         self.word_decoded = 0;
+        self.word_tail = [0; 3];
         self.flushed_gap_ms = None;
         self.single_flush_ms = None;
         self.pending.clear();
@@ -1405,7 +1423,28 @@ impl TrackDecoder {
                 return;
             }
             self.bank.on_gap(&self.tracker, dur_ms);
-            let class = self.gaps.classify(dur_ms, self.gap_unit_ms());
+            // MAN-653: a gap that reaches the character minimum ends the
+            // pending character whatever its class, so decode it first and
+            // read the word so far. After an incomplete callsign prefix
+            // (`NZ0`, fused `CQDENZ0`) the sender's long gap before the
+            // suffix is still inside the call: raise the word threshold,
+            // never past the flush. The dit estimate is the pre-gap one;
+            // `emit_char` does not move it. An element gap emits nothing.
+            let unit = self.gap_unit_ms();
+            let (scale, flush_dits) = if dur_ms / unit >= self.gaps.char_gap_dits() {
+                self.emit_char(run.start_ts, events);
+                if self.word_tail_is_incomplete_call() {
+                    (
+                        CALLSIGN_PREFIX_WORD_SCALE,
+                        self.gaps.flush_threshold_dits(self.cfg.flush_gap_dits),
+                    )
+                } else {
+                    (1.0, f32::INFINITY)
+                }
+            } else {
+                (1.0, f32::INFINITY)
+            };
+            let class = self.gaps.classify_scaled(dur_ms, unit, scale, flush_dits);
             self.observe_gap(class, dur_ms);
             match class {
                 GapClass::InterElement => {
@@ -1413,6 +1452,8 @@ impl TrackDecoder {
                     // element gaps were never fed (nothing double-counts).
                     self.tracker.on_element_gap(dur_ms);
                 }
+                // The character was emitted above; these calls are no-ops
+                // kept so each class still ends its character on its own.
                 GapClass::InterChar => self.emit_char(run.start_ts, events),
                 GapClass::InterWord => {
                     self.emit_char(run.start_ts, events);
@@ -1424,6 +1465,7 @@ impl TrackDecoder {
                     }
                     self.word_chars = 0;
                     self.word_decoded = 0;
+                    self.word_tail = [0; 3];
                 }
             }
         }
@@ -1587,6 +1629,7 @@ impl TrackDecoder {
         }
         self.word_chars = 0;
         self.word_decoded = 0;
+        self.word_tail = [0; 3];
         self.word_flushed = true;
         self.flushed_gap_ms = Some(gap_ms);
         let rest = Run {
@@ -1770,6 +1813,7 @@ impl TrackDecoder {
                 }
                 self.word_chars = 0;
                 self.word_decoded = 0;
+                self.word_tail = [0; 3];
                 self.word_flushed = true;
                 self.flushed_gap_ms = Some(gap_ms);
             }
@@ -1820,6 +1864,7 @@ impl TrackDecoder {
                 }
                 self.word_chars = 0;
                 self.word_decoded = 0;
+                self.word_tail = [0; 3];
                 self.word_flushed = true;
                 self.flushed_gap_ms = Some(gap_ms);
             }
@@ -1911,6 +1956,7 @@ impl TrackDecoder {
                         }
                     }
                     self.word_decoded = self.word_decoded.saturating_add(1);
+                    self.push_word_tail(candidates[0].glyph);
                     // Train from acoustic evidence only, never from the prior's winner.
                     self.observe_marks(candidates[0].glyph, &marks);
                     self.readings.push(
@@ -1933,6 +1979,7 @@ impl TrackDecoder {
                 }
                 None => {
                     self.garble_count += 1;
+                    self.word_tail = [0; 3];
                     // A garble must not join two unrelated fragments into a listed word.
                     self.settle_readings(sample_ts, events);
                 }
@@ -1956,6 +2003,7 @@ impl TrackDecoder {
                 Some(readings) => {
                     let cd = readings[0];
                     self.word_decoded = self.word_decoded.saturating_add(1);
+                    self.push_word_tail(cd.glyph);
                     self.observe_marks(cd.glyph, &marks);
                     events.push(DecoderEvent::CharDecoded {
                         track_id: self.track_id,
@@ -1968,7 +2016,10 @@ impl TrackDecoder {
                             .collect(),
                     });
                 }
-                None => self.garble_count += 1,
+                None => {
+                    self.garble_count += 1;
+                    self.word_tail = [0; 3];
+                }
             }
             return;
         }
@@ -1981,6 +2032,7 @@ impl TrackDecoder {
         ) {
             Some(cd) => {
                 self.word_decoded = self.word_decoded.saturating_add(1);
+                self.push_word_tail(cd.glyph);
                 self.observe_marks(cd.glyph, &marks);
                 events.push(DecoderEvent::char_decoded(
                     self.track_id,
@@ -1989,8 +2041,38 @@ impl TrackDecoder {
                     cd.confidence,
                 ));
             }
-            None => self.garble_count += 1,
+            None => {
+                self.garble_count += 1;
+                self.word_tail = [0; 3];
+            }
         }
+    }
+
+    /// MAN-653: shift one decoded glyph into `word_tail`. A prosign or a
+    /// glyph that is not an ASCII letter or digit ends any callsign shape.
+    fn push_word_tail(&mut self, glyph: Glyph) {
+        match glyph.text_char() {
+            Some(c) if c.is_ascii_alphanumeric() => {
+                self.word_tail = [
+                    self.word_tail[1],
+                    self.word_tail[2],
+                    c.to_ascii_uppercase() as u8,
+                ];
+            }
+            _ => self.word_tail = [0; 3],
+        }
+    }
+
+    /// MAN-653: whether the word so far ends in an incomplete callsign: a
+    /// digit right after two letters (`NZ0`, also the suffix of a fused
+    /// `CQDENZ0`), or right after one letter from `BFGIKMNRW` with no
+    /// letter before it (`K4`, `W1`). Single-letter shapes outside that
+    /// set (`S9`, `Q5`) are signal reports and Q-codes, not prefixes.
+    fn word_tail_is_incomplete_call(&self) -> bool {
+        let [a, b, c] = self.word_tail;
+        c.is_ascii_digit()
+            && b.is_ascii_uppercase()
+            && (a.is_ascii_uppercase() || CALLSIGN_SINGLE_PREFIX_LETTERS.contains(&b))
     }
 }
 
@@ -2521,6 +2603,159 @@ mod tests {
         }
         events.extend(dec.finish());
         events_to_text(&events)
+    }
+
+    /// MAN-653: an ideal envelope at `dit` hops per dit. Each `(c, gap)`
+    /// keys glyph `c` (`#` is a garble: eight dashes) and then `gap` dits
+    /// of key-up; the last gap is the tail. Also returns each gap's first
+    /// sample counter at 256 samples per hop.
+    fn keyed_gaps(glyphs: &[(char, f32)], dit: u32) -> (Vec<f32>, Vec<u64>) {
+        let mut env = Vec::new();
+        let mut starts = Vec::new();
+        for &(c, gap) in glyphs {
+            let pattern = if c == '#' {
+                "--------"
+            } else {
+                pattern_for(c).unwrap()
+            };
+            for (ei, e) in pattern.chars().enumerate() {
+                if ei > 0 {
+                    env.extend(std::iter::repeat_n(0.0, dit as usize));
+                }
+                let n = if e == '.' { dit } else { 3 * dit };
+                env.extend(std::iter::repeat_n(1.0, n as usize));
+            }
+            starts.push(env.len() as u64 * 256);
+            env.extend(std::iter::repeat_n(
+                0.0,
+                (gap * dit as f32).round() as usize,
+            ));
+        }
+        (env, starts)
+    }
+
+    /// MAN-653: decode `env` on a `Legacy` decoder seeded at 25 WPM (18
+    /// hops per dit), calling `note_input_gap` before sample `loss_at`.
+    fn decode_seeded(env: &[f32], loss_at: Option<usize>) -> Vec<DecoderEvent> {
+        let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+        assert!(dec.seed_speed_wpm(25.0));
+        let mut events = Vec::new();
+        for (i, &a) in env.iter().enumerate() {
+            if loss_at == Some(i) {
+                events.extend(dec.note_input_gap());
+            }
+            events.extend(dec.push_envelope(a, i as u64 * 256));
+        }
+        events.extend(dec.finish());
+        events
+    }
+
+    fn keyed_text(glyphs: &[(char, f32)]) -> String {
+        let (env, _) = keyed_gaps(glyphs, 18);
+        events_to_text(&decode_seeded(&env, None))
+    }
+
+    fn word(text: &str, gap: f32) -> Vec<(char, f32)> {
+        let n = text.chars().count();
+        text.chars()
+            .enumerate()
+            .map(|(i, c)| (c, if i + 1 == n { gap } else { 3.0 }))
+            .collect()
+    }
+
+    /// MAN-653 AC7: a closed character gap above the word threshold but
+    /// under the flush stays inside the word only after an incomplete
+    /// callsign prefix. Other words, element gaps and flushes keep their
+    /// classes, and every event keeps its gap-start sample counter.
+    #[test]
+    fn callsign_prefix_extends_closed_gap_only() {
+        let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {
+            parts.iter().flat_map(|&(w, g)| word(w, g)).collect()
+        };
+        // 6.0 dits: a word gap at the nominal 5.0, a character gap under
+        // the prefix scale (capped at the 7.0 flush).
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 6.0), ("T", 10.0)])), "NZ0T");
+        assert_eq!(
+            keyed_text(&keyed(&[("CQDENZ0", 6.0), ("T", 10.0)])),
+            "CQDENZ0T"
+        );
+        assert_eq!(keyed_text(&keyed(&[("K4", 6.0), ("X", 10.0)])), "K4X");
+        // No digit yet, an excluded one-letter shape, an ordinary word.
+        assert_eq!(keyed_text(&keyed(&[("NZE", 6.0), ("T", 10.0)])), "NZE T");
+        assert_eq!(keyed_text(&keyed(&[("S9", 6.0), ("T", 10.0)])), "S9 T");
+        assert_eq!(keyed_text(&keyed(&[("CQ", 6.0), ("DE", 10.0)])), "CQ DE");
+        // A genuine flush still ends the word after a prefix.
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 10.0), ("T", 10.0)])), "NZ0 T");
+        // An element gap after the prefix emits no character: `A` stays
+        // one glyph, not `E` then `T`.
+        assert_eq!(keyed_text(&keyed(&[("NZ0A", 10.0)])), "NZ0A");
+
+        // Timestamps: the `0` is stamped at its gap's start, with no word
+        // event between it and the `T`; without the prefix the word event
+        // shares the `E`'s gap-start counter.
+        let (env, starts) = keyed_gaps(&keyed(&[("NZ0", 6.0), ("T", 10.0)]), 18);
+        let events = decode_seeded(&env, None);
+        let texts: Vec<(Option<char>, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                DecoderEvent::CharDecoded {
+                    glyph, sample_ts, ..
+                } => Some((glyph.text_char(), *sample_ts)),
+                DecoderEvent::WordBoundary { sample_ts, .. } => Some((None, *sample_ts)),
+                _ => None,
+            })
+            .collect();
+        let zero = texts.iter().position(|t| t.0 == Some('0')).unwrap();
+        assert_eq!(texts[zero].1, starts[2], "{texts:?}");
+        assert_eq!(texts[zero + 1].0, Some('T'), "{texts:?}");
+        assert_eq!(texts[zero + 1].1, starts[3], "{texts:?}");
+
+        let (env, starts) = keyed_gaps(&keyed(&[("NZE", 6.0), ("T", 10.0)]), 18);
+        let events = decode_seeded(&env, None);
+        let e_ts = events
+            .iter()
+            .find_map(|e| match e {
+                DecoderEvent::CharDecoded {
+                    glyph: Glyph::Char('E'),
+                    sample_ts,
+                    ..
+                } => Some(*sample_ts),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(e_ts, starts[2]);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                DecoderEvent::WordBoundary { sample_ts, .. } if *sample_ts == starts[2]
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// MAN-653 AC7: the callsign context is the current word's. A word
+    /// boundary, a garble or a continuity break starts it over, so a digit
+    /// keyed after one is no prefix and its long gap stays a word gap.
+    #[test]
+    fn callsign_prefix_context_ends_at_discontinuity() {
+        // A classified word break between `NZ` and `0`.
+        let glyphs: Vec<(char, f32)> = [word("NZ", 6.0), word("0", 6.0), word("T", 10.0)].concat();
+        assert_eq!(keyed_text(&glyphs), "NZ 0 T");
+        // A garble between `NZ` and `0`: the tail starts over at `0`.
+        let glyphs = [('N', 3.0), ('Z', 3.0), ('#', 3.0), ('0', 6.0), ('T', 10.0)];
+        assert_eq!(keyed_text(&glyphs), "NZ0 T");
+        // An input loss inside the gap after `NZ`: the decoder breaks the
+        // word there and discards keying until a character gap resyncs it
+        // (MAN-202), so the `E` is dropped and the fresh `0` carries no
+        // prefix. A tail kept across the loss would read `NZ0` and join
+        // the `T`.
+        let glyphs = [('N', 3.0), ('Z', 3.0), ('E', 3.0), ('0', 6.0), ('T', 10.0)];
+        let (env, starts) = keyed_gaps(&glyphs, 18);
+        let loss_at = (starts[1] / 256) as usize + 2 * 18;
+        let events = decode_seeded(&env, Some(loss_at));
+        assert_eq!(events_to_text(&events), "NZ 0 T");
+        // Control: the same keying with no loss is one call (`ZE0`).
+        assert_eq!(keyed_text(&glyphs), "NZE0T");
     }
 
     #[test]
