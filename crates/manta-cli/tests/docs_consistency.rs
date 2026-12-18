@@ -3766,6 +3766,12 @@ fn cli_json_doc_lists_every_field_both_ways() {
             sample_ts: 102_656,
             timing: timing.clone(),
         },
+        DecoderEvent::KeyTransition {
+            track_id: 1,
+            sample_ts: 98_816,
+            key_down: true,
+            first: false,
+        },
         DecoderEvent::TrackPromoted {
             track_id: 1,
             sample_ts: 6_912,
@@ -3788,6 +3794,7 @@ fn cli_json_doc_lists_every_field_both_ways() {
             | DecoderEvent::TrackMeta { .. }
             | DecoderEvent::ReadingsHeld { .. }
             | DecoderEvent::TimingUpdate { .. }
+            | DecoderEvent::KeyTransition { .. }
             | DecoderEvent::TrackPromoted { .. }
             | DecoderEvent::TrackClosed { .. } => {}
         }

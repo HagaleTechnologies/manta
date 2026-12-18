@@ -1523,7 +1523,8 @@ impl<'a> Back<'a> {
                 | DecoderEvent::SpeedUpdate { track_id, .. }
                 | DecoderEvent::TrackMeta { track_id, .. }
                 | DecoderEvent::ReadingsHeld { track_id, .. }
-                | DecoderEvent::TimingUpdate { track_id, .. } => {
+                | DecoderEvent::TimingUpdate { track_id, .. }
+                | DecoderEvent::KeyTransition { track_id, .. } => {
                     self.open.insert(*track_id);
                 }
             }
@@ -1645,6 +1646,7 @@ fn to_common(
                 | DecoderEvent::WordBoundary { sample_ts, .. }
                 | DecoderEvent::ReadingsHeld { sample_ts, .. }
                 | DecoderEvent::TimingUpdate { sample_ts, .. }
+                | DecoderEvent::KeyTransition { sample_ts, .. }
                 | DecoderEvent::TrackPromoted { sample_ts, .. } => {
                     *sample_ts = clock.to_common(*sample_ts);
                 }

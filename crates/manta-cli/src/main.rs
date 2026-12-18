@@ -193,6 +193,13 @@ enum Command {
         /// (in dits) on stderr. `--json` always includes them.
         #[arg(long, help_heading = "Output")]
         timing: bool,
+        /// Diagnostic: add every track's raw key decisions (each key-down
+        /// and key-up hop) to the report as `KeyTransition` events.
+        ///
+        /// Timing numbers only, for replay fixtures (MAN-608); the legacy
+        /// engine only. Requires --json.
+        #[arg(long, requires = "json", help_heading = "Output")]
+        key_transitions: bool,
         /// Write why each callsign candidate was or was not spotted to PATH as
         /// JSON Lines (schema manta-observations.v1, see docs/OBSERVATIONS.md).
         ///
@@ -3196,6 +3203,7 @@ fn run_command() -> Result<std::process::ExitCode> {
             sample_rate_hz,
             json,
             timing,
+            key_transitions,
             observations,
             observation_text,
             filters,
@@ -3351,6 +3359,7 @@ fn run_command() -> Result<std::process::ExitCode> {
                 loaded.inputs.first().map_or("file", |i| i.name.as_str()),
             )?;
             cfg.decode = decode_cfg;
+            cfg.decode.emit_key_transitions = key_transitions;
             attach_language_prior(&mut cfg, &spot, None)?;
             // MAN-207: the observation file is created before decoding, so an
             // existing path fails fast and is never truncated.

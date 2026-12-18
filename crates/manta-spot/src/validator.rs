@@ -2459,7 +2459,10 @@ impl Validator {
                 Vec::new()
             }
             // Sender-timing diagnostics (MAN-315): nothing to validate.
-            DecoderEvent::ReadingsHeld { .. } | DecoderEvent::TimingUpdate { .. } => Vec::new(),
+            // MAN-608: a diagnostic keying run carries no text.
+            DecoderEvent::ReadingsHeld { .. }
+            | DecoderEvent::TimingUpdate { .. }
+            | DecoderEvent::KeyTransition { .. } => Vec::new(),
             DecoderEvent::TrackClosed { track_id, closure } => {
                 // Round 7 redesign (PR #154): `SignalEnded` is the ONE point where
                 // every captured non-allowlisted Beacon candidate for

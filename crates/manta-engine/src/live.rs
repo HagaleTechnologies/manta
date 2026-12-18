@@ -212,7 +212,9 @@ impl LiveTap {
             }
             // MAN-315: the live-state stream carries no sender timing; it
             // stays on the event stream and `decode --json`.
-            DecoderEvent::ReadingsHeld { .. } | DecoderEvent::TimingUpdate { .. } => {}
+            DecoderEvent::ReadingsHeld { .. }
+            | DecoderEvent::TimingUpdate { .. }
+            | DecoderEvent::KeyTransition { .. } => {}
             DecoderEvent::TrackClosed { track_id, .. } => {
                 if self.dirty.remove(track_id) {
                     self.publish_track(*track_id, validator);

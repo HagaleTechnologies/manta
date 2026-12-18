@@ -111,6 +111,7 @@ fn track_of(e: &DecoderEvent) -> u32 {
         | DecoderEvent::SpeedUpdate { track_id, .. }
         | DecoderEvent::TrackMeta { track_id, .. }
         | DecoderEvent::TimingUpdate { track_id, .. }
+        | DecoderEvent::KeyTransition { track_id, .. }
         | DecoderEvent::TrackPromoted { track_id, .. }
         | DecoderEvent::TrackClosed { track_id, .. } => *track_id,
     }

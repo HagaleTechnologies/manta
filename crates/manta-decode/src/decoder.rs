@@ -86,6 +86,15 @@ pub struct DecodeConfig {
     /// match the switch-off run only with refinement and repetition fusion
     /// off, as the MAN-545 measurement runs them.
     pub legacy_alternatives: bool,
+    /// MAN-608 diagnostic switch: when `true`, the `Legacy` engine emits
+    /// its demod's raw key decisions (SPEC §3.3, before debounce) as
+    /// `DecoderEvent::KeyTransition`s -- the first decided hop and every
+    /// change after it -- so a track's keying can be exported as timing
+    /// numbers alone and replayed through `TrackDecoder::push_envelope`
+    /// without the recording. Rust-only and default off (`decode
+    /// --key-transitions` sets it); off is byte-identical to the historical
+    /// stream, and on adds those events and changes nothing else.
+    pub emit_key_transitions: bool,
     /// MAN-208: the `[decode.refine]` table -- the deterministic,
     /// budget-bounded delayed-refinement scheduler's tunables. Carried on
     /// `DecodeConfig` so every consumer of a decoded `[decode]` table (the
@@ -191,6 +200,7 @@ impl Default for DecodeConfig {
             refine_bw_hz: 0.0,
             steered_frontend: false,
             legacy_alternatives: false,
+            emit_key_transitions: false,
             refine: RefineConfig::default(),
             speed_bank: SpeedBankConfig::default(),
         }
@@ -360,7 +370,10 @@ pub struct TrackDecoder {
 impl TrackDecoder {
     /// A decoder for one track, awaiting its first samples. SPEC §5.
     pub fn new(track_id: u32, cfg: DecodeConfig) -> Self {
-        let demod = Demod::new(cfg.demod.clone());
+        let mut demod = Demod::new(cfg.demod.clone());
+        if cfg.emit_key_transitions {
+            demod.record_key_transitions();
+        }
         let evidence = Evidence::new(cfg.evidence.clone());
         let noise = NoiseTracker::new(cfg.noise.clone());
         let edge = EdgeDemod::new(cfg.demod.debounce_ms);
@@ -753,6 +766,18 @@ impl TrackDecoder {
         self.last_ts = sample_ts;
         let mut runs = std::mem::take(&mut self.runs);
         self.demod.push_into(a, sample_ts, &mut runs);
+        if self.cfg.emit_key_transitions {
+            // MAN-608: before this hop's runs, so a replay reads each
+            // transition ahead of the decode it causes.
+            for (ts, key_down, first) in self.demod.take_key_transitions() {
+                events.push(DecoderEvent::KeyTransition {
+                    track_id: self.track_id,
+                    sample_ts: ts,
+                    key_down,
+                    first,
+                });
+            }
+        }
         for run in runs.drain(..) {
             self.on_run(run, events);
         }
@@ -2264,6 +2289,86 @@ mod tests {
     #[test]
     fn legacy_alternatives_defaults_off() {
         assert!(!DecodeConfig::default().legacy_alternatives);
+    }
+
+    fn key_transitions_cfg(on: bool) -> DecodeConfig {
+        DecodeConfig {
+            emit_key_transitions: on,
+            ..DecodeConfig::default()
+        }
+    }
+
+    /// MAN-608: the export is off by default, and on it adds
+    /// `KeyTransition`s and changes no other event.
+    #[test]
+    fn key_transitions_off_by_default_and_change_nothing_else() {
+        assert!(!DecodeConfig::default().emit_key_transitions);
+        let off = alternatives_events("CQ W1AW", 23, DecodeConfig::default());
+        assert!(!off
+            .iter()
+            .any(|e| matches!(e, DecoderEvent::KeyTransition { .. })));
+        let on = alternatives_events("CQ W1AW", 23, key_transitions_cfg(true));
+        let rest: Vec<DecoderEvent> = on
+            .iter()
+            .filter(|e| !matches!(e, DecoderEvent::KeyTransition { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            serde_json::to_vec(&rest).unwrap(),
+            serde_json::to_vec(&off).unwrap()
+        );
+    }
+
+    /// MAN-608: the export is the clean envelope's own keying -- the first
+    /// decided hop (`first`, key down at hop 0), then a change at every
+    /// element edge -- and replaying it as a two-level envelope reproduces
+    /// both the decisions and the decode.
+    #[test]
+    fn key_transitions_record_and_replay_the_keying() {
+        let env = rect_envelope("CQ W1AW", 23);
+        let on = alternatives_events("CQ W1AW", 23, key_transitions_cfg(true));
+        let kt: Vec<(u64, bool, bool)> = on
+            .iter()
+            .filter_map(|e| match e {
+                DecoderEvent::KeyTransition {
+                    sample_ts,
+                    key_down,
+                    first,
+                    ..
+                } => Some((sample_ts / 256, *key_down, *first)),
+                _ => None,
+            })
+            .collect();
+        let mut want = vec![(0, true, true)];
+        for (i, w) in env.windows(2).enumerate() {
+            if (w[0] > 0.5) != (w[1] > 0.5) {
+                want.push((i as u64 + 1, w[1] > 0.5, false));
+            }
+        }
+        assert_eq!(kt, want);
+        // Replay the export at other levels: same decisions, same text.
+        let mut dec = TrackDecoder::new(7, key_transitions_cfg(true));
+        let mut replayed = Vec::new();
+        let mut next = 0;
+        let mut down = false;
+        for hop in 0..env.len() as u64 {
+            while next < kt.len() && kt[next].0 <= hop {
+                down = kt[next].1;
+                next += 1;
+            }
+            replayed.extend(dec.push_envelope(if down { 0.7 } else { 0.01 }, hop * 256));
+        }
+        replayed.extend(dec.finish());
+        let text = |ev: &[DecoderEvent]| events_to_text(ev);
+        assert_eq!(text(&replayed), text(&on));
+        assert_eq!(text(&on), "CQ W1AW");
+        assert_eq!(
+            replayed
+                .iter()
+                .filter(|e| matches!(e, DecoderEvent::KeyTransition { .. }))
+                .count(),
+            kt.len()
+        );
     }
 
     #[test]
