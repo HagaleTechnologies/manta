@@ -316,8 +316,9 @@ pub struct KiwiIqSource {
     last_keepalive: Instant,
     /// MAN-128: shared packet-loss/malformed counters, fed from each SND
     /// frame's `seq` field by `account_snd_frame`. Surfaced via
-    /// `health_counters()`, same as HPSDR's `GapDetector` handle. MAN-529:
-    /// a `seq` gap also reaches the sample clock, through `losses`.
+    /// `health_counters()`, same as HPSDR's device-level health handle
+    /// (MAN-634). MAN-529: a `seq` gap also reaches the sample clock,
+    /// through `losses`.
     health: Arc<InputHealthCounters>,
     seq: SndSeqTracker,
     /// MAN-529: the negotiated input rate, as rounded for the resampler.
@@ -639,6 +640,9 @@ impl KiwiIqSource {
         );
         self.lost_carry = carry;
         self.losses.mark(at, lost);
+        // MAN-634: the same count in `lost_samples`, so the series means
+        // the same thing for every loss-reporting source.
+        self.health.record_lost(lost);
     }
 
     fn send_keepalive_if_due(&mut self) -> Result<()> {
@@ -1589,6 +1593,8 @@ mod tests {
             delivered += n;
         }
         assert_eq!(reports, vec![4_096]);
+        // MAN-634: the same count in lost_samples.
+        assert_eq!(health.lost_samples(), 4_096);
         drop(tx);
         drop(src);
         server.join().unwrap();

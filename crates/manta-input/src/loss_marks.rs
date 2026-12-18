@@ -23,7 +23,8 @@ use std::collections::VecDeque;
 pub(crate) struct LossMarks {
     /// (output position, samples lost immediately before it); positions ascend.
     marks: VecDeque<(u64, u64)>,
-    /// Output samples returned by `read()` so far.
+    /// Output samples that have left the buffer so far: returned by
+    /// `read()`, or dropped unread (see [`LossMarks::delivered`]).
     delivered: u64,
     /// `sample_rate / 2` samples: MAN-305 D10's splice limit.
     splice_below: u64,
@@ -113,9 +114,20 @@ impl LossMarks {
         }
     }
 
-    /// Record that the read returned `n` samples.
+    /// Record that `n` samples left the buffer: returned by a read, or
+    /// dropped unread (protocol 1's bounded per-DDC queue evicting).
+    ///
+    /// MAN-634 (PR #700 review): dropped samples can carry the position
+    /// past several marks with no read to promote them, so every passed
+    /// mark folds into the first. The next `begin_read` sums them all into
+    /// one report either way; folding keeps an unread receiver's marks
+    /// bounded by its queue instead of growing with every loss.
     pub(crate) fn delivered(&mut self, n: usize) {
         self.delivered = self.delivered.saturating_add(n as u64);
+        while self.marks.len() >= 2 && self.marks[1].0 <= self.delivered {
+            let (_, lost) = self.marks.remove(1).expect("len checked above");
+            self.marks[0].1 = self.marks[0].1.saturating_add(lost);
+        }
     }
 
     /// The pending spliced loss, once.
@@ -229,6 +241,43 @@ mod tests {
         assert_eq!(m.begin_read(100), 100);
         m.delivered(100);
         m.mark(40, 360);
+    }
+
+    /// MAN-634 (PR #700 review): protocol 1's bounded per-DDC queue drops
+    /// samples unread while a sibling DDC pumps, so the position passes
+    /// marks no read promotes. They fold into one as they are passed: an
+    /// unread receiver's marks stay bounded by its queue, and the next
+    /// read still reports their total once, classified on the total.
+    #[test]
+    fn marks_passed_without_a_read_fold_into_one() {
+        const PER: u64 = 38; // one Metis packet at four DDCs
+        let mut m = LossMarks::new(96_000.0);
+        // A 2-packet queue nobody reads, a 1-packet hole before every
+        // packet: mark at the enqueue frontier, push, evict the overflow.
+        let mut enqueued = 0u64;
+        for _ in 0..10_000 {
+            m.mark(enqueued, PER);
+            enqueued += PER;
+            if enqueued - m.delivered > 2 * PER {
+                m.delivered(PER as usize);
+            }
+        }
+        assert!(
+            m.marks.len() <= 2,
+            "an unread receiver kept {} marks for a 2-packet queue",
+            m.marks.len()
+        );
+        assert_eq!((m.take_missing(), m.take_discontinuity()), (None, None));
+        // The read stops at the one mark still inside the queue and
+        // reports every passed loss once, as one break.
+        assert_eq!(m.begin_read(2 * PER as usize), PER as usize);
+        m.delivered(PER as usize);
+        assert_eq!(m.take_missing(), None);
+        assert_eq!(m.take_discontinuity(), Some(9_999 * PER));
+        assert_eq!(m.begin_read(PER as usize), PER as usize);
+        m.delivered(PER as usize);
+        assert_eq!(m.take_missing(), Some(PER));
+        assert_eq!(m.take_discontinuity(), None);
     }
 
     #[test]

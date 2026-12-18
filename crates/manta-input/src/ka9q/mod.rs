@@ -668,6 +668,10 @@ impl Ka9qIqSource {
                 if let Some((last_ts, last_len)) = self.last_rtp {
                     let lost = lost_samples(h.timestamp, last_ts, last_len, missing, fs);
                     self.losses.mark(self.queued_total, lost);
+                    // MAN-634: the same count in `lost_samples`, so the
+                    // series means the same thing for every loss-reporting
+                    // source.
+                    self.counters.record_lost(lost);
                 }
             }
             SeqObservation::Baseline | SeqObservation::InOrder | SeqObservation::Resync => {}
@@ -2133,6 +2137,8 @@ mod tests {
             assert_eq!(out, want);
             let c = src.health_counters().unwrap();
             assert_eq!((c.gaps_detected(), c.dropped_packets()), (1, 2));
+            // MAN-634: the RTP-timestamp count is the lost-sample count.
+            assert_eq!(c.lost_samples(), 360);
         }
 
         /// The startup stash replay goes through `accept_rtp`, so a gap

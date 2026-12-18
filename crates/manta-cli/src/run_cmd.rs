@@ -83,6 +83,7 @@ use anyhow::{anyhow, bail, Result};
 use manta_decode::decoder::Engine;
 use manta_input::IqSource;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 // MAN-89 (PR #131 review, round 7): the "would `from_spot` emit the
 // `UNKNOWN_*` sentinels?" predicate that
@@ -1135,12 +1136,16 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         let metrics = server.metrics.clone();
         // Published once eagerly so the series exists (at 0) from
         // the very first scrape rather than only after one poll
-        // interval.
+        // interval. MAN-634: the same poller warns on new lost samples,
+        // rate-limited per input.
         metrics.set_input_health(source_name, counters.snapshot());
+        let counters = counters.clone();
+        let name = source_name.to_string();
         rt.spawn(async move {
+            let mut warn = LostSampleWarning::new();
             loop {
                 tokio::time::sleep(INPUT_HEALTH_POLL_INTERVAL).await;
-                metrics.set_input_health(source_name, counters.snapshot());
+                poll_input_health(&metrics, &name, &counters, &mut warn);
             }
         });
     }
@@ -1663,3 +1668,75 @@ pub(crate) fn publish_conditioned(
 
 #[cfg(test)]
 mod tests;
+
+/// MAN-634: one input's lost-sample warning state. The pollers already
+/// hold each input's name and counters every second; this rate-limits the
+/// warning in the MAN-530 audio-overrun shape: fires on the input's first
+/// loss, then at most once per 60 s, and stays silent for a second loss
+/// inside that window.
+pub(crate) struct LostSampleWarning {
+    /// The count at the last warning (or 0): a new warning needs new loss.
+    last_seen: u64,
+    /// When the last warning fired; `None` before the first.
+    last_warn: Option<Instant>,
+}
+
+/// MAN-634: the minimum spacing between one input's loss warnings.
+pub(crate) const LOST_SAMPLE_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+impl LostSampleWarning {
+    pub(crate) fn new() -> Self {
+        LostSampleWarning {
+            last_seen: 0,
+            last_warn: None,
+        }
+    }
+
+    /// Whether a warning is due for `lost` observed at `now`.
+    fn due(&mut self, lost: u64, now: Instant) -> bool {
+        if lost == self.last_seen {
+            // No new loss since the last observation: nothing to say, even
+            // past the interval.
+            return false;
+        }
+        self.last_seen = lost;
+        match self.last_warn {
+            Some(t) if now.duration_since(t) < LOST_SAMPLE_WARN_INTERVAL => false,
+            _ => {
+                self.last_warn = Some(now);
+                true
+            }
+        }
+    }
+
+    /// The warning line for `input` having lost `lost` samples (MAN-634's
+    /// review design), in the MAN-530 shape.
+    pub(crate) fn line(input: &str, lost: u64) -> String {
+        format!(
+            "warning: input {input} lost {lost} samples before the decoder (dropped packets or \
+             capture-queue overrun); counted in manta_input_lost_samples_total and marked as \
+             gaps in its recording metadata (warning limited to once per 60 s)"
+        )
+    }
+}
+
+impl Default for LostSampleWarning {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// MAN-634: the pollers' shared step -- publish the counters and warn on
+/// new loss, rate-limited per input.
+pub(crate) fn poll_input_health(
+    metrics: &manta_server::metrics::Metrics,
+    input: &str,
+    counters: &reconnect::InputHealthTotals,
+    warn: &mut LostSampleWarning,
+) {
+    let health = counters.snapshot();
+    if warn.due(health.lost_samples, Instant::now()) {
+        logging::warning(&LostSampleWarning::line(input, health.lost_samples));
+    }
+    metrics.set_input_health(input, health);
+}

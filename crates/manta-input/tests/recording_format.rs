@@ -29,8 +29,25 @@ fn samples(n: usize) -> Vec<Complex32> {
         .collect()
 }
 
-/// Writes a recording pair: `gaps` are `(before_sample, missing)`.
+/// Writes a recording pair: `gaps` are `(before_sample, missing)`, never
+/// spliced -- exactly the pre-MAN-634 shape, byte for byte.
 fn write_pair(dir: &Path, h: &RecordingHeader, data: &[Complex32], gaps: &[(u64, u64)]) -> PathBuf {
+    write_pair_of(
+        dir,
+        h,
+        data,
+        &gaps.iter().map(|&(b, m)| (b, m, false)).collect::<Vec<_>>(),
+    )
+}
+
+/// Writes a recording pair whose gaps may be spliced:
+/// `(before_sample, missing, spliced)`.
+fn write_pair_of(
+    dir: &Path,
+    h: &RecordingHeader,
+    data: &[Complex32],
+    gaps: &[(u64, u64, bool)],
+) -> PathBuf {
     let path = dir.join("rec.cf32");
     let mut bytes = Vec::new();
     for s in data {
@@ -39,10 +56,11 @@ fn write_pair(dir: &Path, h: &RecordingHeader, data: &[Complex32], gaps: &[(u64,
     }
     std::fs::write(&path, bytes).unwrap();
     let mut meta = MetadataRecord::Header(h.clone()).to_line();
-    for &(before_sample, missing_samples) in gaps {
+    for &(before_sample, missing_samples, spliced) in gaps {
         meta += &MetadataRecord::Gap {
             before_sample,
             missing_samples,
+            spliced,
         }
         .to_line();
     }
@@ -334,6 +352,7 @@ fn a_sparse_payload_above_4_gib_opens_without_reading_it() {
         meta += &MetadataRecord::Gap {
             before_sample: i * 1000,
             missing_samples: 1,
+            spliced: false,
         }
         .to_line();
     }
@@ -351,4 +370,118 @@ fn a_sparse_payload_above_4_gib_opens_without_reading_it() {
     let mut buf = vec![Complex32::new(1.0, 1.0); 1500];
     assert_eq!(src.read(&mut buf).unwrap(), 1000);
     assert_eq!(src.take_discontinuity(), Some(1));
+}
+
+/// MAN-634: every read as `(splice taken after it, break taken after it,
+/// samples)` -- the replay-shape twin of `trace`.
+fn trace_both(
+    src: &mut dyn IqSource,
+    size: usize,
+) -> Vec<(Option<u64>, Option<u64>, Vec<Complex32>)> {
+    let mut out = Vec::new();
+    let mut buf = vec![Complex32::new(0.0, 0.0); size];
+    loop {
+        let n = src.read(&mut buf).unwrap();
+        out.push((
+            src.take_missing_samples(),
+            src.take_discontinuity(),
+            buf[..n].to_vec(),
+        ));
+        if n == 0 {
+            return out;
+        }
+    }
+}
+
+/// MAN-634 (AC5): a spliced gap replays through `take_missing_samples`,
+/// advances the sample clock by `missing_samples` without closing tracks,
+/// and no read spans it; a break in the same file behaves exactly as
+/// today.
+#[test]
+fn a_spliced_gap_replays_through_take_missing_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = samples(10_000);
+    let gaps: Vec<(u64, u64, bool)> = vec![
+        (0, 5, true),
+        (4097, 96_000, false),
+        (7000, 12, true),
+        (10_000, 480, true),
+    ];
+    let path = write_pair_of(dir.path(), &header(96_000.0), &data, &gaps);
+    for size in [1, 7, 4095, 4096, 4097, 20_000] {
+        let mut src = RecordedIqSource::open(&path).unwrap();
+        let t = trace_both(&mut src, size);
+        // Every sample arrives in order, once.
+        let mut all = Vec::new();
+        for (_, _, s) in &t {
+            all.extend_from_slice(s);
+        }
+        assert_eq!(all, data, "size {size}");
+        // Spliced gaps ride the read after them as missing samples; the
+        // break rides its read as a discontinuity.
+        let mut spliced = Vec::new();
+        let mut breaks = Vec::new();
+        let mut pos = 0u64;
+        for (missing, brk, s) in &t {
+            pos += s.len() as u64;
+            if let Some(m) = missing {
+                spliced.push((pos - s.len() as u64, *m));
+            }
+            if let Some(b) = brk {
+                breaks.push((pos - s.len() as u64, *b));
+            }
+        }
+        assert_eq!(
+            spliced,
+            vec![(0, 5), (7000, 12), (10_000, 480)],
+            "size {size}"
+        );
+        assert_eq!(breaks, vec![(4097, 96_000)], "size {size}");
+        // The terminal splice rides the EOF read.
+        assert_eq!(t.last().unwrap(), &(Some(480), None, Vec::new()));
+    }
+}
+
+/// MAN-634 (AC5): a metadata file whose gap records carry no `spliced`
+/// field (the format's documented shape, written before this change)
+/// parses and replays as discontinuities, byte-identical behaviour to
+/// today; and serializing a break record produces the same line as before
+/// the change.
+#[test]
+fn an_old_gap_record_without_the_field_replays_as_a_discontinuity() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = samples(10_000);
+    let path = write_pair(dir.path(), &header(96_000.0), &data, &[(4097, 96_000)]);
+    // The written line is exactly today's: no `spliced` field.
+    let meta = std::fs::read_to_string(metadata_path(&path)).unwrap();
+    assert!(
+        meta.contains("{\"type\":\"gap\",\"before_sample\":4097,\"missing_samples\":96000}\n"),
+        "{meta}"
+    );
+    // Serializing a break record still produces that line.
+    assert_eq!(
+        MetadataRecord::Gap {
+            before_sample: 4097,
+            missing_samples: 96_000,
+            spliced: false,
+        }
+        .to_line(),
+        "{\"type\":\"gap\",\"before_sample\":4097,\"missing_samples\":96000}\n"
+    );
+    // And a spliced record carries the field only when true.
+    assert_eq!(
+        MetadataRecord::Gap {
+            before_sample: 7,
+            missing_samples: 12,
+            spliced: true,
+        }
+        .to_line(),
+        "{\"type\":\"gap\",\"before_sample\":7,\"missing_samples\":12,\"spliced\":true}\n"
+    );
+    // The old-shape file replays every gap as a discontinuity.
+    let mut src = RecordedIqSource::open(&path).unwrap();
+    let (gaps, all) = gaps_and_samples(&trace(&mut src, 4096));
+    assert_eq!(all, data);
+    assert_eq!(gaps, vec![(4097, 96_000)]);
+    assert_eq!(src.take_missing_samples(), None);
 }

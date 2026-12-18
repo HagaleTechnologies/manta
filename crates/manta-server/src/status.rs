@@ -213,6 +213,11 @@ pub struct StatusSnapshot {
     /// MAN-14: each input's hearing in config order, set only with two or
     /// more inputs, so a one-input line is unchanged.
     pub hearing: Option<Vec<InputHearing>>,
+    /// MAN-634: each input's lost samples, `(name, count)` in the order
+    /// `Metrics` holds them. Appended as `input_lost_samples=` when any
+    /// input has lost samples; omitted while every count is zero, so a
+    /// quiet run's line is byte-identical to before.
+    pub lost_samples: Vec<(String, u64)>,
 }
 
 pub fn format_status_line(s: &StatusSnapshot) -> String {
@@ -236,9 +241,22 @@ pub fn format_status_line(s: &StatusSnapshot) -> String {
         }
         None => String::new(),
     };
+    // MAN-634: `name:count` per input, only when some input has lost
+    // samples -- one input included, so the field is not tied to the
+    // two-or-more rule `inputs=`/`hearing=` follow.
+    let lost = if s.lost_samples.iter().any(|&(_, n)| n > 0) {
+        let rows: Vec<String> = s
+            .lost_samples
+            .iter()
+            .map(|(name, n)| format!("{name}:{n}"))
+            .collect();
+        format!(" input_lost_samples={}", rows.join(","))
+    } else {
+        String::new()
+    };
     format!(
         "manta status: uptime_s={} pipeline={} tracks={} spots_per_min={:.1} spots_total={} \
-         clients={} (telnet={} json={} ws={}) uplink={}{inputs}{hearing}",
+         clients={} (telnet={} json={} ws={}) uplink={}{inputs}{hearing}{lost}",
         s.uptime_s,
         s.pipeline.as_str(),
         s.active_tracks,
@@ -362,6 +380,7 @@ pub fn spawn_status_line(
                     _ => None,
                 },
                 hearing: hearing_of(&metrics),
+                lost_samples: metrics.input_lost_samples(),
             };
             last_sample = now;
             last_spots = spots_total;
@@ -503,6 +522,7 @@ mod tests {
             pipeline: PipelineState::Decoding,
             inputs: None,
             hearing: None,
+            lost_samples: Vec::new(),
         });
         for needle in [
             "pipeline=decoding",
@@ -529,6 +549,7 @@ mod tests {
             pipeline: PipelineState::Decoding,
             inputs: None,
             hearing: None,
+            lost_samples: Vec::new(),
         };
         assert!(format_status_line(&snapshot).ends_with(" uplink=connected"));
         snapshot.inputs = Some((2, 3));
@@ -562,6 +583,7 @@ mod tests {
             pipeline: PipelineState::Decoding,
             inputs: Some((2, 2)),
             hearing: Some(vec![row("live", 1, 1, 0), row("deaf", 0, 0, 0)]),
+            lost_samples: Vec::new(),
         });
         assert!(
             line.ends_with(" inputs=2/2 hearing=live:1/1/0,deaf:0/0/0"),
@@ -578,6 +600,89 @@ mod tests {
         assert_eq!(hearing_of(&m), None);
         m.register_input_hearing(&["only".to_string(), "second".to_string()]);
         assert_eq!(hearing_of(&m).map(|rows| rows.len()), Some(2));
+    }
+
+    /// MAN-634 (AC7): the status line names each input's lost samples when
+    /// any is nonzero and hides the field while every count is zero.
+    #[test]
+    fn the_status_line_names_each_inputs_lost_samples_and_hides_them_when_zero() {
+        let row = |name: &str, spots, distinct_calls, cross_input_dupes| InputHearing {
+            name: name.to_string(),
+            spots,
+            distinct_calls,
+            cross_input_dupes,
+            ..InputHearing::default()
+        };
+        let snapshot = |lost| StatusSnapshot {
+            uptime_s: 3600,
+            active_tracks: 42,
+            spots_per_min: 3.1,
+            spots_total: 11_200,
+            telnet_clients: 1,
+            json_clients: 0,
+            ws_clients: 0,
+            uplink: UplinkState::Connected,
+            pipeline: PipelineState::Decoding,
+            inputs: Some((4, 4)),
+            hearing: Some(vec![
+                row("40m", 30, 11, 1),
+                row("20m", 30, 11, 1),
+                row("15m", 28, 10, 0),
+                row("10m", 27, 9, 0),
+            ]),
+            lost_samples: lost,
+        };
+        // All zero: the line is byte-identical to before.
+        let quiet = format_status_line(&snapshot(vec![
+            ("40m".to_string(), 0),
+            ("20m".to_string(), 0),
+            ("15m".to_string(), 0),
+            ("10m".to_string(), 0),
+        ]));
+        assert!(
+            quiet.ends_with(" hearing=40m:30/11/1,20m:30/11/1,15m:28/10/0,10m:27/9/0"),
+            "{quiet}"
+        );
+        assert!(!quiet.contains("input_lost_samples"), "{quiet}");
+        // Any input count: the field appears, every input listed.
+        let busy = format_status_line(&snapshot(vec![
+            ("40m".to_string(), 185_022),
+            ("20m".to_string(), 185_022),
+            ("15m".to_string(), 185_022),
+            ("10m".to_string(), 185_022),
+        ]));
+        assert!(
+            busy.ends_with(" input_lost_samples=40m:185022,20m:185022,15m:185022,10m:185022"),
+            "{busy}"
+        );
+        // One input included, and one loss included.
+        let one = format_status_line(&snapshot(vec![
+            ("40m".to_string(), 0),
+            ("20m".to_string(), 12),
+            ("15m".to_string(), 0),
+            ("10m".to_string(), 0),
+        ]));
+        assert!(
+            one.ends_with(" input_lost_samples=40m:0,20m:12,15m:0,10m:0"),
+            "{one}"
+        );
+        // A single input's line gains the field too: it is not tied to the
+        // two-or-more rule `inputs=`/`hearing=` follow.
+        let single = format_status_line(&StatusSnapshot {
+            lost_samples: vec![("20m".to_string(), 5)],
+            inputs: None,
+            hearing: None,
+            uptime_s: 60,
+            active_tracks: 1,
+            spots_per_min: 0.0,
+            spots_total: 0,
+            telnet_clients: 0,
+            json_clients: 0,
+            ws_clients: 0,
+            uplink: UplinkState::NotConfigured,
+            pipeline: PipelineState::Decoding,
+        });
+        assert!(single.ends_with(" input_lost_samples=20m:5"), "{single}");
     }
 
     #[test]

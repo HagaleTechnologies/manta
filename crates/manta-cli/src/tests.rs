@@ -2141,10 +2141,12 @@ fn input_health_of_snapshots_all_three_counters_without_transposing_them() {
     c.record_gap();
     c.record_gap();
     c.record_malformed();
+    c.record_lost(1_850_227);
     let h = input_health_of(&c);
     assert_eq!(h.dropped_packets, 7);
     assert_eq!(h.gaps_detected, 2);
     assert_eq!(h.malformed_packets, 1);
+    assert_eq!(h.lost_samples, 1_850_227);
 }
 
 /// MAN-128: `daemon_build_info` must never fail or panic (it feeds a
@@ -2264,12 +2266,16 @@ fn kiwi_like_source_counters_reach_metrics_under_kiwi_label() {
     let counters = manta_input::InputHealthCounters::new();
     counters.record_gap();
     counters.record_dropped(3);
+    counters.record_lost(9);
 
     let m = manta_server::metrics::Metrics::new();
     m.set_input_health("kiwi", input_health_of(&counters));
     let text = m.render_prometheus_text();
     assert!(text.contains(r#"manta_input_gaps_detected_total{source="kiwi"} 1"#));
     assert!(text.contains(r#"manta_input_dropped_packets_total{source="kiwi"} 3"#));
+    // MAN-634: the lost-samples series reaches /metrics under the same
+    // label, no CLI change.
+    assert!(text.contains(r#"manta_input_lost_samples_total{source="kiwi"} 9"#));
 }
 
 // MAN-136 round-1 validate code-review finding 1: the increment

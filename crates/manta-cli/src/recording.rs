@@ -281,6 +281,7 @@ fn report_recording(recorded: &Path, outcome: manta_input::RecordingOutcome) -> 
             path,
             samples,
             reason,
+            lost_samples,
         } => {
             if reason == manta_input::EndReason::Backpressure {
                 bail!(
@@ -289,10 +290,7 @@ fn report_recording(recorded: &Path, outcome: manta_input::RecordingOutcome) -> 
                     path.display()
                 );
             }
-            logging::note(&format!(
-                "recording finished: {}, {samples} samples",
-                path.display()
-            ));
+            logging::note(&finished_line(&path, samples, lost_samples));
             Ok(())
         }
         // Its cause was reported once, as a warning, when it happened.
@@ -316,6 +314,17 @@ fn report_recording(recorded: &Path, outcome: manta_input::RecordingOutcome) -> 
             ))
         }
     }
+}
+
+/// MAN-634: the `recording finished:` line, with the lost-sample clause
+/// exactly when the recording's marked loss is nonzero -- a quiet
+/// recording's line is byte-identical to before.
+fn finished_line(path: &Path, samples: u64, lost_samples: u64) -> String {
+    let mut line = format!("recording finished: {}, {samples} samples", path.display());
+    if lost_samples > 0 {
+        line.push_str(&format!(", {lost_samples} samples lost"));
+    }
+    line
 }
 
 /// MAN-617: the final error of a required recording that stopped: its

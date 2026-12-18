@@ -207,6 +207,9 @@ pub struct InputHealth {
     pub dropped_packets: u64,
     pub gaps_detected: u64,
     pub malformed_packets: u64,
+    /// MAN-634: complex hardware-rate samples the source lost before the
+    /// decoder, wire or kernel-buffer loss plus queue eviction together.
+    pub lost_samples: u64,
 }
 
 /// MAN-308: one input's automatic attenuation, translated by `manta-cli`
@@ -2393,6 +2396,18 @@ impl Metrics {
             .clone()
     }
 
+    /// MAN-634: each input's lost-sample total, `(name, count)` in the
+    /// order the health map holds them. Only nonzero counts reach the
+    /// status line, so a quiet run's line is unchanged.
+    pub fn input_lost_samples(&self) -> Vec<(String, u64)> {
+        self.input_health
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(source, h)| (source.clone(), h.lost_samples))
+            .collect()
+    }
+
     /// MAN-316: the reference lists' entries, tolerating a poisoned lock --
     /// a panic elsewhere must not take `/metrics` down with it.
     fn list_metrics(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, ListMetrics>> {
@@ -3136,6 +3151,17 @@ impl Metrics {
             out.push_str(&format!(
                 "manta_input_queue_dropped_samples_total{{source=\"{source}\"}} {}\n",
                 h.queue_dropped_samples
+            ));
+        }
+
+        // MAN-634: samples the source lost before the decoder, whatever
+        // lost them -- the series that makes silent loss visible.
+        out.push_str("# HELP manta_input_lost_samples_total Input samples the source lost before the decoder: wire or kernel-buffer loss counted by the input, plus samples evicted from its bounded queue. Per source, summed across reconnects.\n");
+        out.push_str("# TYPE manta_input_lost_samples_total counter\n");
+        for (source, h) in input_health.iter() {
+            out.push_str(&format!(
+                "manta_input_lost_samples_total{{source=\"{source}\"}} {}\n",
+                h.lost_samples
             ));
         }
         drop(input_health);
@@ -4544,6 +4570,7 @@ mod tests {
                 dropped_packets: 12,
                 gaps_detected: 3,
                 malformed_packets: 4,
+                lost_samples: 185_022,
             },
         );
         let text = m.render_prometheus_text();
@@ -4552,6 +4579,36 @@ mod tests {
         assert!(text.contains(r#"manta_input_dropped_packets_total{source="hpsdr"} 12"#));
         assert!(text.contains(r#"manta_input_gaps_detected_total{source="hpsdr"} 3"#));
         assert!(text.contains(r#"manta_input_malformed_packets_total{source="hpsdr"} 4"#));
+        assert!(text.contains(r#"manta_input_lost_samples_total{source="hpsdr"} 185022"#));
+    }
+
+    /// MAN-634: the lost-samples series renders per source with its HELP
+    /// and TYPE lines, zero included, and every source that reports input
+    /// health gets a sample.
+    #[test]
+    fn a_lost_samples_series_renders_per_source() {
+        let m = Metrics::new();
+        m.set_input_health("40m", InputHealth::default());
+        m.set_input_health(
+            "20m",
+            InputHealth {
+                lost_samples: 185_022,
+                ..Default::default()
+            },
+        );
+        let text = m.render_prometheus_text();
+        assert!(text.contains(
+            "# HELP manta_input_lost_samples_total Input samples the source lost before the \
+             decoder: wire or kernel-buffer loss counted by the input, plus samples evicted \
+             from its bounded queue. Per source, summed across reconnects.\n"
+        ));
+        assert!(text.contains("# TYPE manta_input_lost_samples_total counter\n"));
+        assert!(text.contains(r#"manta_input_lost_samples_total{source="40m"} 0"#));
+        assert!(text.contains(r#"manta_input_lost_samples_total{source="20m"} 185022"#));
+        assert_eq!(
+            m.input_lost_samples(),
+            vec![("20m".to_string(), 185_022), ("40m".to_string(), 0)]
+        );
     }
 
     #[test]
@@ -4606,6 +4663,7 @@ mod tests {
                 dropped_packets: 1,
                 gaps_detected: 1,
                 malformed_packets: 1,
+                ..Default::default()
             },
         );
         let text = m.render_prometheus_text();

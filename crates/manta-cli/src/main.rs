@@ -2466,6 +2466,7 @@ fn input_health_of(
         dropped_packets: counters.dropped_packets(),
         gaps_detected: counters.gaps_detected(),
         malformed_packets: counters.malformed_packets(),
+        lost_samples: counters.lost_samples(),
     }
 }
 

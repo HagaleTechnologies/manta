@@ -99,3 +99,48 @@ fn a_required_recording_without_a_destination_is_refused() {
         "input \"west\": record_required needs record_iq"
     );
 }
+
+/// MAN-634 (AC9): the finished line gains `, M samples lost` exactly when
+/// the recording's marked loss is nonzero, and no other outcome line
+/// changes.
+#[test]
+fn the_finished_line_reports_lost_samples_only_when_nonzero() {
+    let path = Path::new("/data/manta-rec/20261217/rp20m_20.cf32");
+    assert_eq!(
+        finished_line(path, 337_056_000, 0),
+        "recording finished: /data/manta-rec/20261217/rp20m_20.cf32, 337056000 samples"
+    );
+    assert_eq!(
+        finished_line(path, 337_056_000, 7_584_000),
+        "recording finished: /data/manta-rec/20261217/rp20m_20.cf32, 337056000 samples, \
+         7584000 samples lost"
+    );
+    // A quiet recording reports Ok; a marked loss still does (the loss is
+    // in the line, not an error).
+    assert!(report_recording(
+        path,
+        manta_input::RecordingOutcome::Finished {
+            path: path.to_path_buf(),
+            samples: 100,
+            reason: manta_input::EndReason::Stopped,
+            lost_samples: 0,
+        }
+    )
+    .is_ok());
+    // Backpressure keeps its existing failure line.
+    let err = report_recording(
+        path,
+        manta_input::RecordingOutcome::Finished {
+            path: path.to_path_buf(),
+            samples: 100,
+            reason: manta_input::EndReason::Backpressure,
+            lost_samples: 7,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "IQ recording /data/manta-rec/20261217/rp20m_20.cf32 holds only the first 100 samples: \
+         the writer fell behind"
+    );
+}

@@ -134,6 +134,9 @@ fn a_recorded_source_reads_exactly_like_the_bare_one_and_replays_its_trace() {
             path: path.clone(),
             samples: 13_109,
             reason: EndReason::Eof,
+            // MAN-634: the marked loss total, every gap record's count --
+            // 5 + 96_000 + 0 + 480 here.
+            lost_samples: 96_485,
         }
     );
     assert!(!partial_metadata_path(&path).exists());
@@ -460,33 +463,53 @@ fn the_recorder_forwards_every_live_hook_and_records_a_gap_before_a_multi_block_
     let rec_counters = rec.health_counters().expect("health_counters forwarded");
     assert!(std::sync::Arc::ptr_eq(&rec_counters, &counters));
     assert_eq!(rec.acquisition_start_offset(), Duration::from_millis(250));
+    // MAN-634: the spliced loss is forwarded on the read it precedes (the
+    // `IqSource` contract), not before one.
+    assert_eq!(rec.take_missing_samples(), None);
+    let mut buf = vec![Complex32::new(0.0, 0.0); 20_000];
+    assert_eq!(rec.read(&mut buf).unwrap(), 100);
+    assert_eq!(rec.take_discontinuity(), None);
     assert_eq!(rec.take_missing_samples(), Some(11));
     assert_eq!(rec.take_missing_samples(), None);
-    let t = trace(&mut rec);
-    assert_eq!(t[0].0, Ok(100));
-    assert_eq!(t[0].1, None);
-    assert_eq!(t[1].0, Ok(13_000));
-    assert_eq!(t[1].1, Some(4_800));
-    assert_eq!(t[1].2, bits(&block(100, 13_000)));
+    assert_eq!(bits(&buf[..100]), bits(&block(0, 100)));
+    // The second read carries the break.
+    assert_eq!(rec.read(&mut buf).unwrap(), 13_000);
+    assert_eq!(rec.take_discontinuity(), Some(4_800));
+    assert_eq!(rec.take_missing_samples(), None);
+    assert_eq!(bits(&buf[..13_000]), bits(&block(100, 13_000)));
     drop(rec);
     match handle.finish(Duration::from_secs(5), Duration::ZERO) {
-        RecordingOutcome::Finished { samples, .. } => assert_eq!(samples, 13_100),
+        RecordingOutcome::Finished {
+            samples,
+            lost_samples,
+            ..
+        } => {
+            assert_eq!(samples, 13_100);
+            assert_eq!(lost_samples, 4_811, "the splice and the break together");
+        }
         other => panic!("{other:?}"),
     }
     let meta = std::fs::read_to_string(metadata_path(&path)).unwrap();
     let gaps: Vec<&str> = meta.lines().filter(|l| l.contains("\"gap\"")).collect();
     assert_eq!(
         gaps,
-        [r#"{"type":"gap","before_sample":100,"missing_samples":4800}"#]
+        [
+            r#"{"type":"gap","before_sample":0,"missing_samples":11,"spliced":true}"#,
+            r#"{"type":"gap","before_sample":100,"missing_samples":4800}"#,
+        ]
     );
     let mut replay = RecordedIqSource::open(&path).unwrap();
     let mut buf = vec![Complex32::new(0.0, 0.0); 20_000];
     let mut all = Vec::new();
     let mut gap_at = Vec::new();
+    let mut splice_at = Vec::new();
     loop {
         let n = replay.read(&mut buf).unwrap();
         if let Some(g) = replay.take_discontinuity() {
             gap_at.push((all.len(), g));
+        }
+        if let Some(m) = replay.take_missing_samples() {
+            splice_at.push((all.len(), m));
         }
         if n == 0 {
             break;
@@ -494,5 +517,6 @@ fn the_recorder_forwards_every_live_hook_and_records_a_gap_before_a_multi_block_
         all.extend_from_slice(&buf[..n]);
     }
     assert_eq!(gap_at, [(100, 4_800)]);
+    assert_eq!(splice_at, [(0, 11)]);
     assert_eq!(bits(&all), bits(&block(0, 13_100)));
 }

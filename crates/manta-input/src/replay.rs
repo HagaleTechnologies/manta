@@ -32,11 +32,16 @@ pub type Reopen = Box<dyn FnMut() -> Result<Box<dyn IqSource>>>;
 pub struct PacedSource {
     inner: Box<dyn IqSource>,
     fs: f64,
-    /// Samples delivered plus samples a recorded gap skipped (MAN-309): an
-    /// outage takes its own time in a paced replay, as it did live.
+    /// Samples delivered plus samples a recorded gap or splice skipped
+    /// (MAN-309, PR #700 review): an outage takes its own time in a paced
+    /// replay, as it did live.
     delivered: u64,
     /// A gap taken from `inner` after a read, for the caller to take.
     pending_gap: Option<u64>,
+    /// MAN-634 (PR #700 review): a spliced loss taken from `inner` after a
+    /// read, for the caller to take; counted into `delivered` like a gap,
+    /// so its interval also takes its own time in a paced replay.
+    pending_missing: Option<u64>,
     /// Started on the first `read`, not at construction: the CLI binds its
     /// listeners and hashes the file for the session nonce in between, and
     /// charging that to the recording would shorten the window a client has
@@ -59,6 +64,7 @@ impl PacedSource {
             fs,
             delivered: 0,
             pending_gap: None,
+            pending_missing: None,
             start: None,
             stop: None,
         })
@@ -150,6 +156,14 @@ impl IqSource for PacedSource {
             self.pending_gap = Some(add_gap(self.pending_gap, gap)?);
             self.delivered = add_gap(Some(self.delivered), gap)?;
         }
+        // MAN-634 (PR #700 review): a recorded splice is paced the same
+        // way -- the lost interval is part of the recording's own
+        // duration -- then handed on for the decoder to advance its own
+        // clock, so replay stays on the recording's wall clock.
+        if let Some(missing) = self.inner.take_missing_samples() {
+            self.pending_missing = Some(add_gap(self.pending_missing, missing)?);
+            self.delivered = add_gap(Some(self.delivered), missing)?;
+        }
         self.delivered += n as u64;
         // Sleep after the read, against the count that includes this buffer,
         // so even `listen`'s first read (the whole 2 s calibration buffer)
@@ -170,9 +184,12 @@ impl IqSource for PacedSource {
             .or_else(|| self.inner.take_discontinuity())
     }
 
-    /// MAN-305: forwarded as `take_discontinuity` is.
+    /// MAN-305: forwarded as `take_discontinuity` is; a splice `read`
+    /// already took for pacing is handed back from here, once.
     fn take_missing_samples(&mut self) -> Option<u64> {
-        self.inner.take_missing_samples()
+        self.pending_missing
+            .take()
+            .or_else(|| self.inner.take_missing_samples())
     }
 
     /// MAN-202: forwarded; an unknown-length loss has no count to pace.
@@ -714,13 +731,16 @@ mod tests {
     }
 
     /// MAN-309: scripted reads, each `(gap before it, sample count)`;
-    /// MAN-202: `unknown_at` names the reads (0-based) with an unknown gap.
+    /// MAN-202: `unknown_at` names the reads (0-based) with an unknown gap;
+    /// MAN-634 review: `missing_at` names them as `(read, spliced loss)`.
     struct GapSource {
         reads: std::collections::VecDeque<(Option<u64>, usize)>,
         pending: Option<u64>,
+        pending_missing: Option<u64>,
         fs: f64,
         served: usize,
         unknown_at: Vec<usize>,
+        missing_at: Vec<(usize, u64)>,
         pending_unknown: bool,
     }
 
@@ -728,9 +748,11 @@ mod tests {
         GapSource {
             reads: reads.iter().copied().collect(),
             pending: None,
+            pending_missing: None,
             fs,
             served: 0,
             unknown_at: Vec::new(),
+            missing_at: Vec::new(),
             pending_unknown: false,
         }
     }
@@ -746,6 +768,9 @@ mod tests {
             let i = self.served;
             self.served += 1;
             self.pending_unknown |= self.unknown_at.contains(&i);
+            if let Some(&(_, missing)) = self.missing_at.iter().find(|(at, _)| *at == i) {
+                self.pending_missing = Some(self.pending_missing.unwrap_or(0) + missing);
+            }
             let Some((gap, n)) = self.reads.pop_front() else {
                 return Ok(0);
             };
@@ -755,6 +780,9 @@ mod tests {
         }
         fn take_discontinuity(&mut self) -> Option<u64> {
             self.pending.take()
+        }
+        fn take_missing_samples(&mut self) -> Option<u64> {
+            self.pending_missing.take()
         }
         fn take_unknown_gap(&mut self) -> bool {
             std::mem::take(&mut self.pending_unknown)
@@ -815,6 +843,51 @@ mod tests {
         );
         assert_eq!(paced.delivered, 4 + 1_000 + 8 + 5);
         assert_eq!(paced.take_discontinuity(), None);
+    }
+
+    /// MAN-634 review (PR #700): a recorded splice is paced like a
+    /// recorded gap -- its lost samples join `delivered`, so the replay
+    /// waits out the interval -- and the report still reaches the caller
+    /// once, for the decoder to advance its own clock.
+    #[test]
+    fn pacing_counts_a_recorded_splice_once_and_still_forwards_it() {
+        // A huge rate keeps the sleeps at nanoseconds.
+        let mut inner = gap_source(&[(None, 4), (None, 8), (None, 0)], 1e12);
+        inner.missing_at.push((1, 1_000));
+        let mut paced = PacedSource::new(Box::new(inner)).unwrap();
+        let mut buf = vec![Complex32::new(0.0, 0.0); 64];
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let n = paced.read(&mut buf).unwrap();
+            seen.push((n, paced.take_missing_samples()));
+        }
+        assert_eq!(seen, vec![(4, None), (8, Some(1_000)), (0, None)]);
+        assert_eq!(
+            paced.delivered,
+            4 + 1_000 + 8,
+            "the splice's samples must advance the pacing clock"
+        );
+    }
+
+    /// MAN-634 review (PR #700): a recorded splice takes its own
+    /// wall-clock time in a paced replay, as a break does; without it the
+    /// replay runs ahead of its recorded clock by the lost duration.
+    #[test]
+    fn a_recorded_splice_takes_its_own_time_in_a_paced_replay() {
+        // 8 kS/s: each read is 800 samples = 100 ms, the splice 1,600
+        // samples = 200 ms, so two reads plus the splice take >= 400 ms.
+        let mut inner = gap_source(&[(None, 800), (None, 800)], 8000.0);
+        inner.missing_at.push((1, 1_600));
+        let mut paced = PacedSource::new(Box::new(inner)).unwrap();
+        let mut buf = vec![Complex32::new(0.0, 0.0); 800];
+        let start = Instant::now();
+        assert_eq!(paced.read(&mut buf).unwrap(), 800);
+        assert_eq!(paced.read(&mut buf).unwrap(), 800);
+        assert!(
+            start.elapsed() >= Duration::from_millis(380),
+            "a 400 ms replay-with-splice took only {:?}",
+            start.elapsed()
+        );
     }
 
     /// MAN-453: a stop during a recorded outage's wait ends it within a

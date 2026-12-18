@@ -202,10 +202,11 @@ pub(crate) fn check_dial_freq_hz(name: &str, hz: f64) -> std::result::Result<f64
 }
 
 /// Lower bound for `--hpsdr-rate-hz`: comfortably below every real HPSDR/
-/// Hermes sample rate (48 kHz-1.536 MHz) while still guaranteeing
-/// `GapDetector::new`'s `Duration::from_secs_f64(126.0 / sample_rate_hz)`
-/// (126 = `USB_FRAMES_PER_PACKET * samples_per_usb_frame(1)`, this CLI's
-/// fixed single-DDC case) stays far inside `Duration`'s representable range
+/// Hermes sample rate (48 kHz-1.536 MHz) while still guaranteeing the
+/// receive path's rate-derived timings (MAN-634's `MetisSeqTracker` and
+/// its `126.0 / sample_rate_hz` datagrams-per-second math; 126 =
+/// `USB_FRAMES_PER_PACKET * samples_per_usb_frame(1)`, this CLI's fixed
+/// single-DDC case) stay far inside `Duration`'s representable range
 /// -- a finite, positive but tiny rate like `1e-20` still overflows it and
 /// panics (round-2 review finding: the round-1 fix rejected NaN/inf/<=0 but
 /// not an unrealistically small positive value).
@@ -227,8 +228,8 @@ const _: () = assert!(HPSDR_CONTROL_PORT == manta_input::hpsdr::CONTROL_PORT);
 /// and out-of-range values at CLI-parse time. `HpsdrConfig::validate`'s own
 /// `validate_ddc_config` bandwidth check silently passes a NaN rate
 /// (comparisons against NaN are always false), and the value then reaches
-/// `GapDetector::new`'s `Duration::from_secs_f64(samples_per_packet as f64
-/// / sample_rate_hz)`, which panics on NaN or an unrepresentable Duration
+/// `MetisSeqTracker::new`'s rate-derived timings (MAN-634), which panic on
+/// NaN or an unrepresentable Duration
 /// -- caught here instead, before any source is opened, matching
 /// `parse_dial_freq_hz`'s pattern.
 pub(crate) fn parse_hpsdr_rate_hz(s: &str) -> std::result::Result<f64, String> {

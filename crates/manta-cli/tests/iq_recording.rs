@@ -395,6 +395,7 @@ fn recorded_gaps_replay_through_run_and_decode_without_splicing() {
             meta += &MetadataRecord::Gap {
                 before_sample,
                 missing_samples,
+                spliced: false,
             }
             .to_line();
         }
@@ -1340,6 +1341,7 @@ fn a_stop_signal_during_a_recorded_gap_ends_a_realtime_replay_promptly() {
     let gap = MetadataRecord::Gap {
         before_sample: 3 * fs,
         missing_samples: 600 * fs,
+        spliced: false,
     };
     let header = RecordingHeader {
         schema: "manta-iq.v1".into(),
