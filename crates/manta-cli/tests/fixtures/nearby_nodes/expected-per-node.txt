@@ -1,0 +1,37 @@
+spots: 8 from 1 file (0 grade records skipped, 0 torn lines)
+rbn: 17 CW reports from 1 file (0 non-CW rows skipped), 2026-12-17 03:06:00Z to 04:02:00Z
+spotters: K5TR, N5RZ (excluding W5AU)
+window: 600 s; frequency disagreement over 500 Hz; speed disagreement over 3 WPM and 20% of RBN's median
+paired: node W5AU, 2026-12-17 03:00:00Z to 04:00:00Z, passband 7000-7300 kHz
+manta spots: 6 counted (1 out of passband, 1 out of window)
+reference reports: 9 counted (6 other spotters, 0 out of passband, 1 out of window, 1 not a plausible callsign)
+reference silence: longest 0:14:00 from 2026-12-17 03:31:00Z
+
+recall: 5 / 9 reference reports that manta also spotted (55.6%)
+missed: 4 reference reports (0 of them spotted by manta on another band)
+confirmed: 5 manta spots the reference also reported (match 5, disagree 0)
+candidate false: 1 / 6 manta spots the reference's span covered (16.7%): none 1, elsewhere 0
+unknown: 0 manta spots whose window the reference's span did not cover
+
+band   reports  found  missed  recall  spots  confirmed  none  elsewhere  unknown
+40m          9      5       4   55.6%      6          5     1          0        0
+total        9      5       4   55.6%      6          5     1          0        0
+
+missed by manta (no manta spot of the call on the report's band within 600 s):
+time                  call        freq kHz  dB  WPM  manta heard it on
+2026-12-17 03:25:00Z  K1EEE         7060.0  15   25  -
+2026-12-17 03:45:00Z  K1FFF         7080.0  15   25  -
+2026-12-17 03:50:00Z  K1HHH         7090.0  15   25  -
+2026-12-17 03:58:00Z  K1JJJ         7095.0  15   25  -
+
+candidate false spots (no reference report of the call on the spot's band within 600 s):
+time                  call        freq kHz  snr  conf  grade      reference heard it on
+2026-12-17 03:40:00Z  W1BUST        7050.0   12  0.80  none       -
+
+dB is the reference's own figure (500 Hz); snr is manta's stream snr (2500 Hz).
+
+per node, each graded with manta by the same jury: every other RBN skimmer, less the node's station and manta's (60 min)
+node      reports  both  manta only  node only  manta matched/min  node matched/min
+K5TR            4     2           3          2               0.08              0.05
+N5RZ            5     3           2          2               0.05              0.05
+both, manta only and node only count distinct calls, once per band. matched counts spots a jury skimmer reported on the same band within 600 s (match or disagree).

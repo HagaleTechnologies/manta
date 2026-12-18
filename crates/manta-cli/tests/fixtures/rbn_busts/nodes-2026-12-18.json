@@ -1,0 +1,13 @@
+[
+{"id": "1", "call": "N1AA", "sk_ver": "v.1.6.0.145", "lst": 1},
+{"id": "2", "call": "N1AB", "sk_ver": "v.1.6.0.145", "lst": 1},
+{"id": "3", "call": "N1AC", "sk_ver": "v.1.6.0.145", "lst": 1},
+{"id": "4", "call": "N1AD", "sk_ver": "v.1.6.0.145", "lst": "935"},
+{"id": "5", "call": "N1AE", "sk_ver": "1.6.0.145", "lst": 1},
+{"id": "6", "call": "N1AF", "sk_ver": "1.6", "lst": 1},
+{"id": "7", "call": "K5TR", "sk_ver": "UberSDR Skimmer v2026.12.14", "lst": 1},
+{"id": "8", "call": "K5TR-1", "sk_ver": "UberSDR-v2026.12.14", "lst": 1},
+{"id": "9", "call": "W1CW", "sk_ver": "2.1", "lst": 1},
+{"id": "10", "call": "B1ANK", "sk_ver": "", "lst": 1},
+{"id": "11", "call": "Z1ZZ", "sk_ver": "Wave Owl 1.19.0", "lst": "1517"}
+]
