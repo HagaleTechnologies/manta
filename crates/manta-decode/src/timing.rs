@@ -1071,17 +1071,15 @@ impl GapClassifier {
 /// is a word gap, from a sender's learned char-gap and word-gap classes.
 ///
 /// Each class is a normal likelihood in log dits, with mean
-/// `m = ln(mean_dits)` and variance `v = max(0.10², ln(1 + var/mean²))`
-/// (the log-normal matching the class's mean and variance). The gap's log
+/// `m = ln(mean_dits)` and variance `v = max(0.10², ln(1 + var/mean²))`.
+/// The gap's log
 /// length is clamped to `[m_char, m_word]`, so the score is monotone and
 /// cannot reverse in either tail, and the log-odds
 /// `0.5 * (ln(v_char / v_word) + (x - m_char)²/v_char - (x - m_word)²/v_word) + ln(0.40 / 0.60)`
 /// go through a stable sigmoid. `None` for a
 /// non-positive or non-finite gap, non-positive, non-finite or unordered
-/// means, a negative or non-finite variance, or classes whose own centres
-/// do not score at most `SENDER_GAP_TRAIN_CHAR_MAX` (char) and at least
-/// `SENDER_GAP_TRAIN_WORD_MIN` (word): they cannot tell their centres
-/// apart well enough to keep training under the posterior gate.
+/// means, a negative or non-finite variance, or a model that cannot
+/// classify each centroid as its own class at the 0.5 decision threshold.
 fn word_gap_posterior_from(
     char_gap: ClassEstimate,
     word_gap: ClassEstimate,
@@ -1111,18 +1109,9 @@ fn word_gap_posterior_from(
             - (x - m_word).powi(2) / v_word)
             + prior
     };
-    // Each class centre must clear its own training gate, or a class
-    // could never train again once this score decides (the clamp pins
-    // every gap past a centre to that centre's score) and the model
-    // would lock. Such classes fall back to the hard boundaries, whose
-    // labels train ungated.
-    let logit = |p: f32| {
-        let p = f64::from(p);
-        (p / (1.0 - p)).ln()
-    };
-    if !(log_odds(m_char) <= logit(SENDER_GAP_TRAIN_CHAR_MAX)
-        && log_odds(m_word) >= logit(SENDER_GAP_TRAIN_WORD_MIN))
-    {
+    // The likelihoods must distinguish the two centres at the decision
+    // threshold. Training eligibility is checked separately for each gap.
+    if log_odds(m_char) >= 0.0 || log_odds(m_word) < 0.0 {
         return None;
     }
     let z = log_odds(gap.ln().clamp(m_char, m_word));
@@ -1240,9 +1229,9 @@ impl TimingEstimates {
 ///
 /// Values are stored in dits of the dit period at observation time (the
 /// caller passes `SpeedTracker::dit_estimate_ms`), so ratios survive slow
-/// speed drift. MAN-111 (scored boundaries) reads `estimates()`; this
-/// model itself uses only the means. The MAN-544 speed hypothesis bank
-/// (`timing::bank`) reads neither and resets it on a switch.
+/// speed drift. MAN-111 (scored boundaries) reads `estimates()`, and the
+/// MAN-608 gap posterior uses both gap means and variances. The MAN-544
+/// speed hypothesis bank (`timing::bank`) resets this model on a switch.
 #[derive(Debug, Clone, Default)]
 pub struct SenderTiming {
     stats: [ClassStats; 5],
@@ -2606,10 +2595,6 @@ mod tests {
             // Classes that cannot tell their own centres apart: a wide
             // char class over a word class only 10% longer.
             sender_with_gaps((4.0, 16.0, 20), (4.4, 0.0, 5)),
-            // Centres on either side of 0.5 but inside the training
-            // gates (log variance 0.05 each): P(char centre) ~0.31,
-            // P(word centre) ~0.50, so neither class could train again.
-            sender_with_gaps((4.0, 0.820, 20), (4.9, 1.231, 5)),
         ] {
             assert_eq!(bad.word_gap_posterior(6.0), None, "{bad:?}");
         }

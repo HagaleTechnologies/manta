@@ -1444,11 +1444,10 @@ there) train their label as before. The posterior gate keeps an ambiguous
 decision from reinforcing its own label. The trailing space at `finish()`
 trains nothing.
 
-Uses: §4.1's ratio re-anchor target, §4.2's sender word boundary and §4.2's
-sender gap posterior.
-MAN-111 (scored boundaries) reads the means and variances; this section
-uses only the means. The MAN-544 speed hypothesis bank (§4.1) reads neither
-and resets this model when it switches the primary. A §4.1 drift re-init
+The ratio re-anchor target (§4.1) and geometric word boundary (§4.2) use
+the means. The sender gap posterior (§4.2) and MAN-111 scored boundaries
+use both means and variances. The MAN-544 speed hypothesis bank (§4.1)
+resets this model when it switches the primary. A §4.1 drift re-init
 resets every class. Legacy and EdgeLegacy only; the HSMM engine (SPEC v2)
 keeps its own per-token speed and learns none of this.
 
@@ -1525,22 +1524,22 @@ The gap is inter-word when `P(word) ≥ 0.5`, and the `WordBoundary` event
 carries `P(word)` as its `confidence` (§5). The prior is fixed at 0.40 so the
 class counts, which follow the classifier's own labels, cannot reinforce a
 mistaken label. The clamp keeps the score monotone in both tails. The
-thresholds above still decide, and the event carries `1.0`, for an element
-gap, during warm-up, when the means are not positive and ordered or a
-variance is invalid, when the char centre scores above 0.30 or the word
-centre below 0.70 (§4.1b's training gates; a centre that misses its gate
-could never train its class again), while a flush-built pair awaits
-confirmation or is disproved by this gap, for the trailing space at
-`finish()`, and for every gap the safety-net flush below resolves. A §4.1b
-reset (drift re-init, bank switch) empties both classes, so the warm-up
-restarts. Measured on synthetic gap streams drawn from the 2026-12-16 40 m
-senders' moments (seed `0x5EED1234`), the NZ0T-like sender's false splits
+element boundary always applies. The hard boundaries decide during
+warm-up, when statistics are invalid or the model cannot classify each
+centroid as its own class, while a flush-built pair awaits confirmation or
+is disproved by this gap, and for the trailing space at `finish()`. Word
+boundaries in those cases and those forced by the safety-net flush carry
+`1.0`. The 0.30 and 0.70 thresholds in §4.1b govern training. A §4.1b
+reset (drift re-init, bank switch) empties both classes and restarts
+warm-up. In the original implementation's synthetic gap streams drawn
+from the 2026-12-16 40 m senders' moments (seed `0x5EED1234`), the NZ0T-like
+sender's false splits
 fall from 10.0% to 3.0% of char gaps and its merges rise from 3.8% to 5.7% of
 word gaps; WB5NHH-like merges stay at 22.6%; standard 3/7 spacing has no
-errors either way. Because each class trains only from its confident side,
-the learned word class narrows and drifts upward on a long irregular track
-(NZ0T-like merges 6.1% to 14.7% over 600 words), and a sender who changes
-spacing mid-track is followed only after a §4.1b reset (decision record).
+errors either way. In that replay the learned word class narrowed and
+drifted upward (NZ0T-like merges rose from 6.1% to 14.7% over 600 words).
+Gaps that clear the training gate update the model in place. Convergence can
+stall when new gaps fail the training gate (see the decision record).
 
 A trailing space reaching `7·μ_dit` without a new mark forces character +
 word flush immediately (don't wait for the next mark to close a word —

@@ -5521,6 +5521,39 @@ mod tests {
         assert_eq!(f.word_boundaries(), vec![(ts, p)]);
     }
 
+    #[test]
+    fn overlapping_gap_keeps_posterior_when_word_centre_cannot_train() {
+        let mut f = GapFeed::new(1);
+        // Seed 613 of the Appendix A generator, quantized to hops.
+        for hops in [
+            73, 19, 105, 50, 76, 97, 96, 71, 76, 119, 74, 59, 68, 94, 84, 103, 51, 93, 85, 119, 88,
+            64, 59, 68, 50, 118, 101, 88, 75, 116,
+        ] {
+            f.run(false, hops);
+            f.letter('C');
+        }
+        let counts = f.counts();
+        assert_eq!(counts, (24, 5));
+        let boundaries = f.word_boundaries().len();
+        f.gap_then(85.0 / 18.0, 'C');
+        assert_eq!(f.word_boundaries().len(), boundaries);
+        assert_eq!(f.counts(), counts);
+        let p = f.posterior(85.0 / 18.0).unwrap();
+        assert!((p - 0.4875).abs() < 0.001, "{p}");
+
+        // A slightly longer gap ends a word, but still cannot train.
+        let ts = f.gap_then(90.0 / 18.0, 'C');
+        let scored = f.word_boundaries();
+        assert_eq!(scored.len(), boundaries + 1);
+        let (boundary_ts, confidence) = scored[boundaries];
+        assert_eq!(boundary_ts, ts);
+        assert!(
+            (0.5..SENDER_GAP_TRAIN_WORD_MIN).contains(&confidence),
+            "{confidence}"
+        );
+        assert_eq!(f.counts(), counts);
+    }
+
     /// MAN-608 AC5: once the sender's clusters decide, an ambiguous
     /// character or word decision, a pause and the truncated final space
     /// train nothing; a clear character gap still does.

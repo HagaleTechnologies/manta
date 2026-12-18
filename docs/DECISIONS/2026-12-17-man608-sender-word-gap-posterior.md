@@ -2,8 +2,8 @@
 
 Date: 2026-12-17. Ticket: MAN-608.
 
-**Status:** accepted. The B2 corpus leg and the 2026-12-16 40 m recording
-bench are not yet measured (see Benches).
+**Status:** accepted. MAN-649 supplied both recording comparisons for
+`54cb87ed`, the revision before the posterior eligibility fix below.
 
 ## Problem
 
@@ -46,12 +46,12 @@ this overrides the active Farnsworth pair. The code is
 - The clamp makes the score monotone and stops either tail from reversing.
   The variance floor gives a class of identical observations a width.
 - The function declines non-finite or non-positive gaps, non-positive or
-  unordered means, negative or non-finite variances, and classes whose own
-  centres do not clear the D4 training gates (at most 0.30 at the char
-  centre, at least 0.70 at the word centre). The plan asked only that the
-  log-odds change sign between the centres; self-review found that a pair
-  passing that test but not the gates could never train either class again,
-  because the clamp pins every gap past a centre to that centre's score.
+  unordered means, negative or non-finite variances, and models that cannot
+  classify each centre as its own class. The character centre must have
+  negative log-odds and the word centre must have nonnegative log-odds.
+  A replay showed why D4's training gates cannot determine score
+  eligibility. The original 0.70 minimum at the word centre discarded
+  a usable 0.4875 posterior and emitted a hard word boundary instead.
 
 D2. **When the hard boundaries still decide.** The old precedence (active
 pair, sender boundary, 5 dits) decides, and the word event keeps `1.0`, for an
@@ -73,7 +73,10 @@ Hard-boundary decisions train as before, so warm-up bootstraps. The pause
 rule and the truncated-space rule are unchanged. The long-gap pair, the speed
 bank and the rebuild bookkeeping see every gap exactly as before.
 `timing.charGap.n` and `timing.wordGap.n` count accepted observations, so an
-ambiguous gap is decoded but not counted.
+ambiguous gap is decoded but not counted. Clamping can keep every score
+below the word class's training threshold or above the character class's
+training threshold. Learning for that class can resume if updates to the
+other class restore separation or a timing reset restarts warm-up.
 
 D5. **Resets.** The posterior reads the track's `SenderTiming` directly. A
 drift re-init or a bank switch empties it and restarts the warm-up, with no
@@ -81,7 +84,7 @@ second cache. A same-sender turn restore (MAN-612) keeps it.
 
 ## Benches
 
-**Synthetic gap streams (measured).** The research phase's Appendix A
+**Synthetic gap streams (original implementation).** The research phase's Appendix A
 generator (xorshift64*, Box-Muller, 60 words of 2 to 5 characters) drew gaps
 from each sender's moments. A temporary in-crate test ran the production
 `GapClassifier`, `SenderTiming`, flush threshold and training in decoder
@@ -118,12 +121,9 @@ WB5NHH-like (130 to 113) senders and rise slightly for K4EWG-like (63 to
 its splits fall from 202/2090 (9.7%) to 42/2090 (2.0%). The D4 gate trains
 each class only from its confident side, so the learned word class narrows
 and moves up (9.14 ± 1.52 dits against a true 8.61 ± 2.03), and more short
-word gaps score as characters over time. A gap that trains nothing also
-cannot pull a class toward a sender who changes spacing mid-track; only a
-§4.1b reset restarts the warm-up. Posterior-weighted training would remove
-the bias but would let ambiguous gaps train, which D4 rules out. That
-trade-off is left to a follow-up, measured on the 2026-12-16 recording once
-it is a corpus entry.
+word gaps score as characters over time. New gaps that pass D4 update the
+model in place. When changed spacing puts new gaps outside the training
+gate, those gaps cannot move the estimates. A timing reset restarts warm-up.
 
 WB5NHH-like merges are mostly unchanged. Its learned word class is wide
 (± 2.32 dits) and centred well above the gaps it merges, and the 0.40 prior
@@ -143,25 +143,29 @@ fists), replayed through both binaries, needs NumPy, which this worker does
 not have (`import numpy` fails). It stays a follow-up comparison, distinct
 from B2 and the recording.
 
-**B2 (not measured).** The ticket's third scenario needs
-`B2_20251129_000000_7080kHz.source.wav` and its regenerated RBN truth. The
-corpus base URL is not available in this worker, and fetching B2 returned
-`no base URL` in the planning phase. The floors stay those in
-`crates/manta-testkit/audio-corpus/manifest.json` (50 spots, precision 0.20,
-recall 0.02). The nightly corpus job, or a local run with the fixture, grades
-it with:
+**B2 (MAN-649, before this fix).** The owner's run on the manifest-pinned
+`B2_20251129_000000_7080kHz.source.wav` with regenerated RBN truth
+reported 326 spots, 99.1% all-RBN precision and 11.45% recall on
+`54cb87ed`. Base `2c02883a` scored 306 spots, 99.0% precision and
+11.45% recall. Both pass the manifest floors of 50 spots, 0.20 precision
+and 0.02 recall. The owner also reported a separate passing comparison
+on a PCM16 conversion. The fixtures were unavailable for a replay of
+this fix.
 
 ```sh
 cargo build --release --locked -p manta-cli
 python3 scripts/corpus.py score --corpus-dir "$corpus_dir" --manta target/release/manta --json-out "$bench_dir/corpus-results.json"
 ```
 
-**2026-12-16 40 m recording (not measured).** It is not a corpus entry. Adding
-it needs the file bytes, its verified sample rate, bit depth, centre
-frequency, capture start and RBN truth for the capture window, none of which
-are in this worker. The manifest is left unchanged rather than filled with
-guessed metadata. The NZ0T, WB5NHH and K4EWG comparison stays pending until
-the entry exists.
+**2026-12-16 40 m recording (MAN-649, before this fix).** On the clean
+capture, the owner's all-RBN spot precision rose from 85.7% to 100% and
+recall held at 3.23%. Both revisions scored 100% precision and 0.79%
+recall on the capture with FT8 gaps. The owner used known callsign copies
+as a segmentation proxy because independent boundary labels were
+unavailable. NZ0T had fewer clean copies (five to two) and more splits.
+WB5NHH and K4EWG showed no gain. These comparisons cover `54cb87ed`.
+The capture bytes were unavailable for a corpus entry or a replay of
+this fix.
 
 ## Consequences
 
