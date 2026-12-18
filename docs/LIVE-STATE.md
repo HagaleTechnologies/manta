@@ -274,7 +274,7 @@ candidate's later decision can follow its track's closure.
 | `deferred` | `"lookupPending"` | `[callsign_lookup]` is on and QRZ.com has not answered for this call yet. A later decision settles it: `spotted`, or `withheld`/`lookupNotFound`. That later decision keeps the decode's `timestamp` and can arrive after the track's `trackClosed`. |
 | `withheld` | `"lookupNotFound"` | QRZ.com does not list the call (a fresh or a cached answer). |
 | `withheld` | `"bust"` | `[spot] bust_suppression` is on and the call is one character from a different call spotted within 100 Hz in the previous 300 s. |
-| `withheld` | `"noiseTrack"` | A single-copy spot (the `[spot].allowlist` exemption, still tentative) whose track's recent words were mostly E/T noise, so the one `DE <call>` decode is the only content the track produced (MAN-639). **Not final**: a later repetition, or a later copy decided on a clean window, spots the call. |
+| `withheld` | `"noiseTrack"` | A tentative, non-beacon allowlist candidate with at most one counted copy. At least three retained words are made entirely of E and T, and they form a strict majority after excluding the candidate's own word (MAN-639). A later copy can pass this gate with repetition support or a window below the noise threshold. |
 
 The eighteen `reason` strings are `blocklist`, `notch`, `grammar`, `cty`,
 `repetition`, `variant`, `dedupe`, `powerStepGuard`, `beaconNoEvidence`,

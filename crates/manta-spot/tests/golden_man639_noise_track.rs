@@ -5,8 +5,11 @@
 //! (0.20-0.72 across the audit) does not separate it from good spots. The
 //! track's E/T noise ratio around the copy is the discriminator.
 
+use std::sync::Arc;
+
 use manta_decode::events::{ClosureKind, DecoderEvent};
 use manta_decode::tree::Glyph;
+use manta_spot::pattern;
 use manta_spot::{EmissionState, Reason, Spot, SpotPolicy, SpotType, Validator, Verdict};
 
 const FS: f64 = 96_000.0;
@@ -14,6 +17,8 @@ const CTY_FIXTURE: &str = "\
 United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
     K,W,N,AA,AB,AC;
 ";
+const FIRST_NOISY_TURN: &[&str] = &["UTTTT", "TTT", "TTTT", "TTT", "TET", "DE", "K8UDH", "K"];
+const SECOND_NOISY_TURN: &[&str] = &["TTT", "TTT", "TTT", "DE", "K8UDH", "K"];
 
 fn word_events(track_id: u32, text: &str, start_ts: u64) -> (Vec<DecoderEvent>, u64) {
     let mut events = Vec::new();
@@ -80,13 +85,15 @@ fn man639_single_copy_in_noise_track_is_not_spotted() {
         spots.iter().all(|s| s.callsign != "K8UDH"),
         "a single DE K8UDH copy in a T/E-noise track must not spot, got {spots:?}"
     );
-    let d = v
+    let decisions: Vec<_> = v
         .take_decisions()
         .into_iter()
-        .find(|d| d.call == "K8UDH")
-        .expect("a decision for K8UDH");
-    assert_eq!(d.verdict, Verdict::Withheld);
-    assert_eq!(d.reason, Some(Reason::NoiseTrack));
+        .filter(|d| d.call == "K8UDH")
+        .collect();
+    assert_eq!(decisions.len(), 1, "got {decisions:?}");
+    assert_eq!(decisions[0].verdict, Verdict::Withheld);
+    assert_eq!(decisions[0].reason, Some(Reason::NoiseTrack));
+    assert_eq!(decisions[0].reps, Some(1));
     assert_eq!(v.suppression_counts().noise_track, 1);
 }
 
@@ -128,35 +135,89 @@ fn man639_single_copy_in_clean_track_still_spots() {
     assert_eq!(v.suppression_counts().noise_track, 0);
 }
 
-/// Control: repetition is evidence. A listed call that meets its
-/// repetition bar inside the SAME noise track still spots (confirmed).
-/// The first copy is withheld (`noiseTrack`), the repeated second copy is
-/// confirmed and emitted.
+/// Two copies of a Common-tier call confirm even in a noise-dominated window.
 #[test]
 fn man639_repeated_copy_in_noise_track_still_spots() {
-    let mut v = Validator::new(FS, CTY_FIXTURE, None);
+    let patterns = Arc::new(pattern::Table::parse("+K8@@@").unwrap());
+    let mut v = Validator::new(FS, CTY_FIXTURE, None).with_patterns(patterns);
     v.allowlist("K8UDH");
     seed_meta(&mut v, 1, 14_037_880.0);
-    // Two turns: the trailing `K` ends each, so the copies are
-    // message-distinct (>= MIN_MESSAGE_WORD_GAP apart) and reps reaches
-    // the Common-tier bar (2).
-    let mut events = transmission_events(
-        1,
-        &["UTTTT", "TTT", "TTTT", "TTT", "TET", "DE", "K8UDH", "K"],
-        0,
-    );
-    events.extend(transmission_events(
-        1,
-        &["TTT", "DE", "K8UDH", "K"],
-        100_000,
-    ));
-    let spots = spots_from(&mut v, &events);
-    let hits: Vec<&Spot> = spots.iter().filter(|s| s.callsign == "K8UDH").collect();
-    assert!(!hits.is_empty(), "a repeated copy must spot, got {spots:?}");
-    assert!(hits
+    let first = spots_from(&mut v, &transmission_events(1, FIRST_NOISY_TURN, 0));
+    assert!(first.iter().all(|s| s.callsign != "K8UDH"), "got {first:?}");
+    assert_eq!(v.suppression_counts().noise_track, 1);
+
+    // The K words end separate turns. Seven of the thirteen scored words
+    // at the second turn's settlement are E/T-only.
+    let second = spots_from(&mut v, &transmission_events(1, SECOND_NOISY_TURN, 100_000));
+    assert!(second
         .iter()
-        .any(|s| s.emission_state == EmissionState::Confirmed));
-    // The first, single copy in the noise window was withheld on the way.
+        .any(|s| s.callsign == "K8UDH" && s.emission_state == EmissionState::Confirmed));
+    assert_eq!(v.suppression_counts().noise_track, 1);
+}
+
+fn listed_call_after_first_noise_withhold() -> Validator {
+    let patterns = Arc::new(pattern::Table::parse("K8@@@").unwrap());
+    let mut v = Validator::new(FS, CTY_FIXTURE, None).with_patterns(patterns);
+    v.record_decisions(true);
+    v.allowlist("K8UDH");
+    seed_meta(&mut v, 1, 14_037_880.0);
+    let spots = spots_from(&mut v, &transmission_events(1, FIRST_NOISY_TURN, 0));
+    assert!(spots.iter().all(|s| s.callsign != "K8UDH"), "got {spots:?}");
+    assert_eq!(v.suppression_counts().noise_track, 1);
+    v.take_decisions();
+    v
+}
+
+/// The Listed tier needs three copies for confirmation at Normal, but the
+/// allowlist still admits the second copy as tentative.
+#[test]
+fn man639_listed_second_copy_in_noise_track_still_spots() {
+    let mut v = listed_call_after_first_noise_withhold();
+    let spots = spots_from(&mut v, &transmission_events(1, SECOND_NOISY_TURN, 100_000));
+    assert!(
+        spots.iter().any(|s| s.callsign == "K8UDH"
+            && s.emission_state == EmissionState::Tentative
+            && s.policy_level == SpotPolicy::Canonical),
+        "got {spots:?}"
+    );
+    let decisions = v.take_decisions();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.call == "K8UDH" && d.verdict == Verdict::Spotted && d.reps == Some(2)),
+        "got {decisions:?}"
+    );
+    assert_eq!(v.suppression_counts().noise_track, 1);
+}
+
+/// Refining a recorded garble moves the second turn's support to K8UDH.
+#[test]
+fn man639_listed_refined_second_copy_in_noise_track_still_spots() {
+    let mut v = listed_call_after_first_noise_withhold();
+    let words = ["TTT", "TTT", "TTT", "DE", "K8UDX", "K"];
+    let spots = spots_from(&mut v, &transmission_events(1, &words, 100_000));
+    assert!(spots.iter().all(|s| s.callsign != "K8UDX"), "got {spots:?}");
+    let refined = manta_spot::RefinedWord {
+        call: "K8UDH".into(),
+        confidences: vec![0.95; 5],
+        span: (101_500, 102_000),
+        word_confidence: 0.95,
+        hypothesis: "test",
+    };
+    let spots = v.apply_refinement(1, 12, refined, 105_000);
+    assert!(
+        spots.iter().any(|s| s.callsign == "K8UDH"
+            && s.emission_state == EmissionState::Tentative
+            && s.policy_level == SpotPolicy::Canonical),
+        "got {spots:?}"
+    );
+    let decisions = v.take_decisions();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.call == "K8UDH" && d.verdict == Verdict::Spotted && d.reps == Some(2)),
+        "got {decisions:?}"
+    );
     assert_eq!(v.suppression_counts().noise_track, 1);
 }
 
@@ -250,5 +311,6 @@ fn man639_refined_reading_in_noise_track_is_not_spotted() {
         .find(|d| d.call == "K8UDH" && d.verdict == Verdict::Withheld)
         .expect("a noiseTrack decision for the refined K8UDH reading");
     assert_eq!(d.reason, Some(Reason::NoiseTrack));
+    assert_eq!(d.reps, Some(0));
     assert_eq!(v.suppression_counts().noise_track, 1);
 }

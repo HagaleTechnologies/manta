@@ -21,8 +21,8 @@ memory and the signoff self-ID confirm, and every other below-bar
 candidate is withheld as `repetition`.
 
 The audit's spots had confidence from 0.20 to 0.72. Good spots span the
-same range, so confidence cannot separate them. What separates them is
-the track around the copy: it decoded nothing but E/T noise.
+same range, so confidence cannot separate them. The quoted K8UDH and
+N6NT examples have a majority of E/T noise words around the call.
 
 ## Decision
 
@@ -30,15 +30,17 @@ Both of the validator's tentative admission paths, the ordinary path and
 the refinement path, gain one gate after the repetition gate. A candidate
 is withheld with the new reason `noiseTrack` when all of these hold:
 
-- it would publish as `tentative` (a single copy admitted by an
-  exemption);
-- it is not `Beacon`-typed;
+- it would publish as `tentative` under the allowlist exemption;
+- it has at most one message-distinct copy counted by the repetition
+  gate. A refinement can have zero counted copies when its causal word
+  has yet to enter that gate;
+- it has a non-beacon spot type;
 - the track's retained word window is noise-dominated.
 
 The withhold is counted in `SuppressionCounts::noise_track` and recorded
-as a `withheld`/`noiseTrack` decision with the candidate's reps. The
-reason is not final: a later repetition, or a later copy decided on a
-clean window, spots the call.
+as a `withheld`/`noiseTrack` decision with the candidate's reps. A
+later copy can pass this gate with repetition support or a window
+below the noise threshold.
 
 ### The counting definition
 
@@ -100,8 +102,8 @@ reading.
 
 ### What does not consult the gate
 
-- Repetition: a call that meets its repetition bar inside the same noise
-  track still spots, `confirmed`.
+- Repetition: two message-distinct copies pass this gate even when an
+  allowlisted call still falls below its pattern tier's confirmation bar.
 - Station memory and the signoff self-ID: they confirm, so they are never
   `tentative`.
 - Fusion (`[spot] repetition_fusion`): a fused spot is always
@@ -142,11 +144,10 @@ the same recordings.
 
 ## Consequences
 
-- MAN-610 D1's canonical set loses exactly this class: an exempt
-  single copy inside a noise-dominated window. With MAN-624 unlanded,
-  nothing publishes below the canonical bar, so the withheld copy is
-  published nowhere. Its retained decision record (reason, reps,
-  evidence) is what a future permissive output reads.
+- This refines MAN-610 D1's canonical admission by withholding tentative
+  non-beacon candidates that meet the copy-count and noise bounds above.
+  With MAN-624 unlanded, the validator retains the withheld copy as a
+  decision record (reason, reps, evidence) for future permissive output.
 - `Reason` gains its eighteenth variant, `noiseTrack`, on the live-state
   wire ([docs/LIVE-STATE.md](../LIVE-STATE.md)). The loss funnel charges
   it to the "lacks evidence" stage: the call passed self-ID and lacked

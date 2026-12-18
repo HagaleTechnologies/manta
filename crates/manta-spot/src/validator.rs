@@ -1867,9 +1867,10 @@ impl Validator {
             self.note_refine_hint(track_id, word_seq, None);
             return Vec::new();
         }
-        // MAN-639: the ordinary path's noise-track gate, on the refined
-        // reading of the same occurrence.
+        // MAN-639: the refined reading can be a single copy even at reps
+        // zero, when its causal word had yet to enter the repetition gate.
         if emission_state == EmissionState::Tentative
+            && reps <= 1
             && spot_type != SpotType::Beacon
             && self.noise_dominated_window(track_id, word_seq)
         {
@@ -3495,11 +3496,11 @@ impl Validator {
         // MAN-639: a single-copy, tentative admission (only the allowlist
         // exemption reaches here as `Tentative`: memory and signoff
         // confirm, and the repetition gate above withholds every other
-        // below-bar candidate) does not spot from a track whose retained
-        // window is otherwise E/T noise. The one `DE <call>` decode there
-        // is as likely a noise read as a copy. Repetition, memory, signoff,
-        // fusion and beacons carry their own evidence and skip this gate.
+        // below-bar candidate) is withheld in a noise-dominated window.
+        // Two message-distinct copies skip this gate even
+        // when they are still below the pattern tier's confirmation bar.
         if emission_state == EmissionState::Tentative
+            && reps <= 1
             && spot_type != SpotType::Beacon
             && self.noise_dominated_window(track_id, resolved_word_seq)
         {
