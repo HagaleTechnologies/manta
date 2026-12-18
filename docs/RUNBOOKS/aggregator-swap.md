@@ -20,6 +20,9 @@ cat > /tmp/v1/demo.toml <<'CONFIG'
 [server]
 station_callsign = "W5AU"
 bind_addr = "127.0.0.1"
+operator_name = "Art"
+operator_qth = "Austin, TX"
+operator_grid = "EM10ab"
 CONFIG
 manta run --source /tmp/v1/v1.wav --source-iq --realtime --loop --config /tmp/v1/demo.toml
 ```
@@ -30,11 +33,11 @@ In another terminal, connect within 20 seconds. Enter your callsign, then the ha
 telnet localhost 7300
 ```
 
-Captured on 2026-11-19 with the generated V1 file and manta 0.1.0. The container run used a free local port instead of 7300; the exchange and spot bytes are the same. The test suite pins the wire layout.
+Captured on 2026-11-19 with the generated V1 file and manta 0.1.0. The greeting was recaptured on 2026-12-18 (MAN-646) with the three operator keys in the config above. The container runs used a free local port instead of 7300; the exchange and spot bytes are the same. The test suite pins the wire layout.
 
 ```text
 Welcome to the manta Telnet cluster port!
-manta 0.1.0 is operated by W5AU
+CW Skimmer manta-0.1.0 is operated by Art, W5AU in Austin, TX (EM10ab)
 Please enter your callsign: 
 N0CALL
 de W5AU-# >
@@ -68,6 +71,8 @@ From the Aggregator host, connect with `telnet <manta-host> 7300` and confirm th
 ## Stage C. Evidence to record
 
 Record UTC dates and the cutover time, manta and Aggregator versions, SDR and band, and exact SETT reply bytes. Keep paired samples from before and after cutover, including the Skimmer Traffic source number and `+` marker, the raw `DX de` line, and the matching public RBN row. Record how long the swap ran, the old feed's status and the rollback result if applicable. Redact credentials and private addresses.
+
+After cutover, find the node's row in [RBN's detailed node list](https://www.reversebeacon.net/nodes/detail.php) and record its `skimmer` and `agg` cells. The `skimmer` cell should read `manta-` and the manta version, taken from greeting line 2; `agg` is Aggregator's own version. A row that is missing, or still names the old Skimmer, is an incompatibility to record below. See the [MAN-646 decision record](https://github.com/HagaleTechnologies/manta/blob/main/docs/DECISIONS/2026-12-18-man646-rbn-node-list-software-name.md).
 
 ## Incompatibilities found
 
