@@ -86,6 +86,11 @@ fn event_track(e: &DecoderEvent) -> (u32, Option<u64>) {
             sample_ts,
             ..
         }
+        | DecoderEvent::KeyTransition {
+            track_id,
+            sample_ts,
+            ..
+        }
         | DecoderEvent::TrackPromoted {
             track_id,
             sample_ts,

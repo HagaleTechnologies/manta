@@ -24,6 +24,10 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-608: `manta decode --json --key-transitions` adds each track's raw key
+  decisions as `KeyTransition` events, timing numbers only, so a track's
+  keying can be replayed in a test without the recording. Off by default;
+  decoder output is unchanged.
 - MAN-642: `manta bench rbn-busts` groups public RBN archive spots by
   skimmer program and reports bust rates. `manta grade --paired --per-node`
   compares manta with each nearby node using the same independent RBN jury.
@@ -96,6 +100,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+<<<<<<< HEAD
 - MAN-638: a `K` or `E` the decoder fused onto a US 1x1 special-event call
   (`W2TK`, `W2TE`) is split off, so the call spots as sent (`W2T`) and the
   `K` ends the turn. The split applies under every `[spot] resegment`
@@ -104,6 +109,17 @@ the git history and `docs/DECISIONS/`.
   lists (`K0IK` stays whole). An unlisted real 1x2 call ending in `K` or `E`
   now spots as its 1x1 head. `<1x1>EE` (`W2TEE`) is not split. See
   [docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md](docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md).
+=======
+- MAN-639: a single-copy `tentative` spot (the `[spot].allowlist`
+  exemption) is now withheld as `noiseTrack` when the track's recent word
+  window, the call's own word excluded, holds at least three E/T noise words
+  forming a strict majority. The audit's K8UDH copy inside
+  `UTTTT TTT TTTT TTT TET DE K8UDH` no longer spots. Repeated, station
+  memory, signoff, fused and beacon admissions do not change, and a first
+  copy in a clean track still spots. Not yet graded on the live-RBN
+  recordings. See
+  [docs/DECISIONS/2026-12-18-man639-noise-dominated-single-copy-suppression.md](docs/DECISIONS/2026-12-18-man639-noise-dominated-single-copy-suppression.md).
+>>>>>>> e09830857f9b27ab133044536f7c98fd0eaa0cb6
 - MAN-621: with `[spot] station_memory_unlisted_copies` set, an unlisted call
   now needs that many distinct tracks, the current one included. Each counted
   track supplies one non-overlapping transmission, so repeats on one track

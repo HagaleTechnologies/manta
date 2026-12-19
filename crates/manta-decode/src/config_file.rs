@@ -350,6 +350,7 @@ impl DecodeConfigToml {
             refine_bw_hz: self.refine_bw_hz,
             steered_frontend: false,
             legacy_alternatives: false,
+            emit_key_transitions: false,
             refine: self.refine.into_refine_config(),
             // MAN-544: not a TOML option; a config file keeps the runtime
             // default, never a literal off value.

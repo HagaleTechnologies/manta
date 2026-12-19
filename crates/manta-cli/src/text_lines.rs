@@ -34,7 +34,8 @@ impl TrackLines {
             // has_emitted filter), so an entry made here would never be freed.
             DecoderEvent::TrackPromoted { .. } => None,
             // Sender-timing diagnostics (MAN-315) stay out of text mode.
-            DecoderEvent::TimingUpdate { .. } => None,
+            // So do diagnostic key transitions (MAN-608, `--key-transitions`).
+            DecoderEvent::TimingUpdate { .. } | DecoderEvent::KeyTransition { .. } => None,
             DecoderEvent::ReadingsHeld { readings, .. } => Some(readings_line(readings)),
             DecoderEvent::TrackClosed { track_id, .. } => {
                 let line = self.tracks.remove(track_id)?;

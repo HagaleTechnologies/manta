@@ -336,6 +336,7 @@ fn event_track(e: &DecoderEvent) -> u32 {
         | DecoderEvent::TrackMeta { track_id, .. }
         | DecoderEvent::ReadingsHeld { track_id, .. }
         | DecoderEvent::TimingUpdate { track_id, .. }
+        | DecoderEvent::KeyTransition { track_id, .. }
         | DecoderEvent::TrackPromoted { track_id, .. }
         | DecoderEvent::TrackClosed { track_id, .. } => *track_id,
     }
