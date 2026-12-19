@@ -951,9 +951,34 @@ impl GapClassifier {
         }
     }
 
+    /// The shortest gap, in dits, that classifies as more than an element
+    /// gap. SPEC §9 `decode.char_gap_dits`.
+    pub fn char_gap_dits(&self) -> f32 {
+        self.char_gap_dits
+    }
+
     /// Classify one gap given the current dit estimate, incorporating it into the
     /// Farnsworth long-gap statistics if applicable. SPEC §4.2.
     pub fn classify(&mut self, gap_ms: f32, mu_dit_ms: f32) -> GapClass {
+        self.classify_scaled(gap_ms, mu_dit_ms, 1.0, f32::INFINITY)
+    }
+
+    /// `classify` with the selected word threshold (Farnsworth pair
+    /// boundary, sender boundary or nominal `WORD_GAP_DITS`) raised by
+    /// `word_scale`, never above `flush_dits`, the effective flush limit
+    /// in dits: a gap that reaches the flush stays a word gap. The decoder
+    /// passes a scale above 1.0 only after an incomplete callsign prefix
+    /// such as `NZ0`, where a sender's long gap before the suffix is still
+    /// inside the call (MAN-653). A scale of 1.0 is `classify` exactly.
+    /// The element threshold, the rebuild disproof and the long-gap
+    /// statistics are unaffected by the scale.
+    pub fn classify_scaled(
+        &mut self,
+        gap_ms: f32,
+        mu_dit_ms: f32,
+        word_scale: f32,
+        flush_dits: f32,
+    ) -> GapClass {
         let u = gap_ms / mu_dit_ms;
         // A rebuild from flushed one-character words assumes every
         // character gap outran the flush. A character gap below
@@ -972,6 +997,11 @@ impl GapClassifier {
         } else {
             // MAN-315 D4: the sender's own boundary when one is learned.
             self.sender_word_dits.unwrap_or(WORD_GAP_DITS)
+        };
+        let word_thr = if word_scale > 1.0 {
+            (word_thr * word_scale).min(flush_dits.max(word_thr))
+        } else {
+            word_thr
         };
         let class = if u < self.char_gap_dits {
             GapClass::InterElement
@@ -1520,6 +1550,89 @@ mod tests {
         // Farnsworth active: the pair's ~9.2-dit boundary wins over 5.0.
         assert_eq!(g.classify(6.0 * mu, mu), GapClass::InterChar);
         assert_eq!(g.classify(14.0 * mu, mu), GapClass::InterWord);
+    }
+
+    /// MAN-653: the callsign-prefix scale raises whichever word threshold
+    /// `classify` would select (nominal, sender or active Farnsworth), never
+    /// past the flush limit, and leaves the element threshold alone. A
+    /// scale of 1.0 is `classify`.
+    #[test]
+    fn callsign_scale_uses_existing_word_threshold() {
+        let mu = 48.0;
+        let flush = 7.0;
+        // Nominal 5.0: 6.0 dits is a word gap unscaled, a character gap
+        // at 1.5x (7.5, capped at the 7.0 flush), and the flush itself
+        // stays a word gap.
+        let mut g = GapClassifier::new();
+        assert_eq!(g.classify(6.0 * mu, mu), GapClass::InterWord);
+        assert_eq!(
+            g.classify_scaled(6.0 * mu, mu, 1.0, flush),
+            GapClass::InterWord
+        );
+        assert_eq!(
+            g.classify_scaled(6.0 * mu, mu, 1.5, flush),
+            GapClass::InterChar
+        );
+        assert_eq!(
+            g.classify_scaled(7.0 * mu, mu, 1.5, flush),
+            GapClass::InterWord
+        );
+        assert_eq!(
+            g.classify_scaled(1.5 * mu, mu, 1.5, flush),
+            GapClass::InterElement
+        );
+        assert_eq!(
+            g.classify_scaled(3.0 * mu, mu, 1.5, flush),
+            GapClass::InterChar
+        );
+
+        // Sender boundary 4.0: scaled to 6.0, under the flush.
+        let mut g = GapClassifier::new();
+        g.set_sender_word_dits(Some(4.0));
+        assert_eq!(g.classify(5.0 * mu, mu), GapClass::InterWord);
+        assert_eq!(
+            g.classify_scaled(5.0 * mu, mu, 1.5, flush),
+            GapClass::InterChar
+        );
+        assert_eq!(
+            g.classify_scaled(6.0 * mu, mu, 1.5, flush),
+            GapClass::InterWord
+        );
+
+        // Active Farnsworth pair (~9.2-dit boundary): the scale applies to
+        // the pair boundary, capped at a Farnsworth-scaled flush.
+        let mut g = GapClassifier::new();
+        for _ in 0..5 {
+            g.classify(6.0 * mu, mu);
+            g.classify(14.0 * mu, mu);
+        }
+        g.set_sender_word_dits(Some(5.0));
+        assert_eq!(g.classify(10.0 * mu, mu), GapClass::InterWord);
+        let farns_flush = g.flush_threshold_dits(flush);
+        assert!(farns_flush > 10.5, "flush {farns_flush}");
+        assert_eq!(
+            g.classify_scaled(10.0 * mu, mu, 1.5, farns_flush),
+            GapClass::InterChar
+        );
+        assert_eq!(
+            g.classify_scaled(10.0 * mu, mu, 1.0, farns_flush),
+            GapClass::InterWord
+        );
+        assert_eq!(
+            g.classify_scaled(1.5 * mu, mu, 1.5, farns_flush),
+            GapClass::InterElement
+        );
+
+        // A flush limit under the unscaled threshold never lowers it.
+        let mut g = GapClassifier::new();
+        assert_eq!(
+            g.classify_scaled(4.5 * mu, mu, 1.5, 3.0),
+            GapClass::InterChar
+        );
+        assert_eq!(
+            g.classify_scaled(5.5 * mu, mu, 1.5, 3.0),
+            GapClass::InterWord
+        );
     }
 
     #[test]
