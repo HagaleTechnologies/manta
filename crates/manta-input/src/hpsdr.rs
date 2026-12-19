@@ -2748,7 +2748,11 @@ mod tests {
                     "DDC {ddc}: a read starts where the last ended plus its reported loss"
                 );
                 for (k, s) in buf[..n].iter().enumerate() {
-                    assert_eq!(sample_index(s), first + k as u64, "DDC {ddc}: no read spans a hole");
+                    assert_eq!(
+                        sample_index(s),
+                        first + k as u64,
+                        "DDC {ddc}: no read spans a hole"
+                    );
                 }
                 tally.next_index = first + n as u64;
                 tally.delivered += n as u64;
@@ -2848,7 +2852,8 @@ mod tests {
     /// stream are exactly 100 dropped packets, one gap, and 100 x 20 =
     /// 2,000 lost samples marked at the hole in each DDC.
     #[test]
-    fn a_hundred_lost_packets_in_a_red_pitaya_burst_stream_mark_two_thousand_samples_in_every_ddc() {
+    fn a_hundred_lost_packets_in_a_red_pitaya_burst_stream_mark_two_thousand_samples_in_every_ddc()
+    {
         let (mut sources, device_socket, client_addr) = open_red_pitaya_ddcs();
         // 12 batches (300 packets); counters 110..209 never arrive: the
         // hole starts mid-batch and swallows four whole batches.
