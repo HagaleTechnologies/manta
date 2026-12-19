@@ -208,20 +208,40 @@ pub struct StationProfile {
     pub sett: crate::sett::SettSettings,
 }
 
+/// The start of greeting line 2 for a listener serving `mode`.
+///
+/// MAN-646: the CW listener's line starts with the literal `CW Skimmer`
+/// because RBN Aggregator 6.7 only registers a node whose line 2 starts with
+/// one of its known skimmer prefixes, and forwards whitespace token index 2
+/// -- here `manta-<version>` ([`crate::software::token`]) -- as the software
+/// string RBN's node list shows. The same match sets Aggregator's mode to CW,
+/// so the opt-in RTTY listener keeps the pre-MAN-646 `manta <version>` shape
+/// until Aggregator's separate `RTTY Skimmer Server` branch is read
+/// (docs/DECISIONS/2026-12-18-man646-rbn-node-list-software-name.md).
+fn greeting_identity(mode: SpotMode) -> String {
+    match mode {
+        SpotMode::Cw => format!("CW Skimmer {}", crate::software::token()),
+        SpotMode::Rtty => crate::software::name_and_version(),
+    }
+}
+
 /// Greeting line 2. Shape taken from the CW Skimmer manual's own banner --
 /// "CW Skimmer 1.3 is operated by Alex, VE3NEA in Richmond Hill, ON
 /// (FN03GW)" -- which is where Aggregator learns this node's operator and
 /// location (Aggregator manual v6.0 §3.1/§9.2; the SETT reply itself
 /// carries neither). Every optional part is dropped cleanly when absent
 /// rather than rendering an empty placeholder.
+///
+/// `identity` is everything before ` is operated by `; see
+/// [`greeting_identity`].
 fn operator_line(
-    version: &str,
+    identity: &str,
     name: Option<&str>,
     call: &str,
     qth: Option<&str>,
     grid: Option<&str>,
 ) -> String {
-    let mut s = format!("manta {version} is operated by ");
+    let mut s = format!("{identity} is operated by ");
     match name {
         Some(n) => s.push_str(&format!("{n}, {call}")),
         None => s.push_str(call),
@@ -478,7 +498,7 @@ async fn handle_client(
     let greeting = format!(
         "Welcome to the manta Telnet cluster port!\r\n{}\r\nPlease enter your callsign: \r\n",
         operator_line(
-            env!("CARGO_PKG_VERSION"),
+            &greeting_identity(mode),
             profile.operator_name.as_deref(),
             &profile.call,
             profile.operator_qth.as_deref(),
@@ -1007,11 +1027,12 @@ async fn handle_client(
                     }
                     Command::ShowVersion => {
                         // MAN-92: the same compiled version the greeting
-                        // banner reports. Same control-write accounting as
-                        // SETT above.
+                        // banner reports (MAN-646: both from
+                        // `crate::software`). Same control-write accounting
+                        // as SETT above.
                         if write_with_timeout(
                             &mut wr,
-                            format!("manta {}\r\n", env!("CARGO_PKG_VERSION")).as_bytes(),
+                            format!("{}\r\n", crate::software::name_and_version()).as_bytes(),
                         )
                         .await
                         .is_err()
@@ -1993,29 +2014,152 @@ mod tests {
         //   "CW Skimmer 1.3 is operated by Alex, VE3NEA in Richmond Hill, ON (FN03GW)"
         assert_eq!(
             operator_line(
-                "0.1.0",
+                "CW Skimmer manta-0.1.0",
                 Some("Art"),
                 "HB9H",
                 Some("Switzerland"),
                 Some("JN46la")
             ),
-            "manta 0.1.0 is operated by Art, HB9H in Switzerland (JN46la)"
+            "CW Skimmer manta-0.1.0 is operated by Art, HB9H in Switzerland (JN46la)"
         );
     }
 
     #[test]
     fn banner_line_degrades_gracefully_when_optional_fields_are_absent() {
         assert_eq!(
-            operator_line("0.1.0", None, "HB9H", Some("Switzerland"), Some("JN46la")),
-            "manta 0.1.0 is operated by HB9H in Switzerland (JN46la)"
+            operator_line(
+                "CW Skimmer manta-0.1.0",
+                None,
+                "HB9H",
+                Some("Switzerland"),
+                Some("JN46la")
+            ),
+            "CW Skimmer manta-0.1.0 is operated by HB9H in Switzerland (JN46la)"
         );
         assert_eq!(
-            operator_line("0.1.0", Some("Art"), "HB9H", None, Some("JN46la")),
-            "manta 0.1.0 is operated by Art, HB9H (JN46la)"
+            operator_line(
+                "CW Skimmer manta-0.1.0",
+                Some("Art"),
+                "HB9H",
+                None,
+                Some("JN46la")
+            ),
+            "CW Skimmer manta-0.1.0 is operated by Art, HB9H (JN46la)"
         );
         assert_eq!(
-            operator_line("0.1.0", None, "HB9H", None, None),
-            "manta 0.1.0 is operated by HB9H"
+            operator_line("CW Skimmer manta-0.1.0", None, "HB9H", None, None),
+            "CW Skimmer manta-0.1.0 is operated by HB9H"
+        );
+    }
+
+    /// What RBN Aggregator 6.7's `CW Skimmer` branch extracts from greeting
+    /// line 2. A TRANSCRIPTION, not Aggregator output: derived from a static
+    /// reading (IL disassembly of
+    /// `backgroundWorkerStartSkimmerConnection_RunWorkerCompleted`, never
+    /// executed) recorded in the MAN-646 research §4 and
+    /// docs/DECISIONS/2026-12-18-man646-rbn-node-list-software-name.md.
+    #[derive(Debug, PartialEq)]
+    struct Aggregator67Id {
+        sv: String,
+        n: String,
+        c: String,
+        q: String,
+        g: String,
+    }
+
+    /// `StartsWith("CW Skimmer")`, split on spaces, `SkimVersion` is token
+    /// index 2, the last token (parentheses stripped) is the grid, and the
+    /// rest reads by position as `NAME, CALL in QTH (GRID)`. `None` when the
+    /// prefix does not match -- Aggregator builds no ID message then.
+    fn aggregator_6_7_cw_skimmer_parse(line2: &str) -> Option<Aggregator67Id> {
+        if !line2.starts_with("CW Skimmer") {
+            return None;
+        }
+        let tokens: Vec<&str> = line2.split(' ').collect();
+        let sv = (*tokens.get(2)?).to_string();
+        let g = tokens.last()?.trim_matches(|c| c == '(' || c == ')');
+        let rest = line2.split_once(" is operated by ")?.1;
+        let (n, rest) = rest.split_once(", ")?;
+        let (c, rest) = rest.split_once(" in ")?;
+        let q = rest.rsplit_once(" (")?.0;
+        Some(Aggregator67Id {
+            sv,
+            n: n.to_string(),
+            c: c.to_string(),
+            q: q.to_string(),
+            g: g.to_string(),
+        })
+    }
+
+    #[test]
+    fn only_the_cw_listener_claims_the_cw_skimmer_prefix() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            greeting_identity(SpotMode::Cw),
+            format!("CW Skimmer manta-{version}")
+        );
+        // Not recognised by Aggregator 6.7's CW branch, so an RTTY feed is
+        // never registered as a CW skimmer.
+        assert_eq!(
+            greeting_identity(SpotMode::Rtty),
+            format!("manta {version}")
+        );
+        assert!(aggregator_6_7_cw_skimmer_parse(&operator_line(
+            &greeting_identity(SpotMode::Rtty),
+            Some("Art"),
+            "W5AU",
+            Some("Austin, TX"),
+            Some("EM10ab"),
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn banner_line_parses_under_aggregator_6_7_cw_skimmer_branch() {
+        // The transcription reproduces the CW Skimmer manual's own banner.
+        assert_eq!(
+            aggregator_6_7_cw_skimmer_parse(
+                "CW Skimmer 1.3 is operated by Alex, VE3NEA in Richmond Hill, ON (FN03GW)"
+            ),
+            Some(Aggregator67Id {
+                sv: "1.3".into(),
+                n: "Alex".into(),
+                c: "VE3NEA".into(),
+                q: "Richmond Hill, ON".into(),
+                g: "FN03GW".into(),
+            })
+        );
+        // Today's real banner, all operator fields set: the node-list
+        // software string is exactly `manta-<workspace version>`.
+        let line2 = operator_line(
+            &greeting_identity(SpotMode::Cw),
+            Some("Art"),
+            "W5AU",
+            Some("Austin, TX"),
+            Some("EM10ab"),
+        );
+        assert!(line2.starts_with("CW Skimmer"), "{line2}");
+        assert_eq!(
+            line2.split_whitespace().nth(2),
+            Some(format!("manta-{}", env!("CARGO_PKG_VERSION")).as_str())
+        );
+        assert_eq!(
+            aggregator_6_7_cw_skimmer_parse(&line2),
+            Some(Aggregator67Id {
+                sv: format!("manta-{}", env!("CARGO_PKG_VERSION")),
+                n: "Art".into(),
+                c: "W5AU".into(),
+                q: "Austin, TX".into(),
+                g: "EM10ab".into(),
+            })
+        );
+        // The pre-MAN-646 shape is not recognised: no ID message, no
+        // node-list entry.
+        assert_eq!(
+            aggregator_6_7_cw_skimmer_parse(
+                "manta 0.1.0 is operated by Art, W5AU in Austin, TX (EM10ab)"
+            ),
+            None
         );
     }
 

@@ -121,6 +121,15 @@ Currently, the RBN recommends a value of "1".
    manta Telnet cluster port!`, then an operator line (`manta <version> is operated by [<name>, ]
    <call>[ in <qth>][ (<grid>)]`, each optional field cleanly dropped when absent), then
    `Please enter your callsign: `.
+   **Amended (MAN-646, 2026-12-18):** the operator line now starts `CW Skimmer
+   manta-<version> is operated by ...` instead of `manta <version> is operated by ...`. A static
+   reading of RBN Aggregator 6.7 shows it registers a node with RBN only when login line 2 starts
+   with `Skimmer Server`, `CW Skimmer`, `RCKskimmer Server` or `RTTY Skimmer Server`, and forwards
+   whitespace token index 2 of that line as the software string RBN's node list shows. The old
+   line matched no prefix, so Aggregator would not have registered a manta node at all. This
+   applies to the CW listener; the opt-in RTTY listener keeps the old line. Lines 1 and 3 and the
+   optional-field dropping are unchanged. See
+   [the MAN-646 record](https://github.com/HagaleTechnologies/manta/blob/main/docs/DECISIONS/2026-12-18-man646-rbn-node-list-software-name.md).
 3. **Validation level is a fixed `vlNormal`, no config key.** manta's validator (`manta-spot`) has
    no notion of CW Skimmer's four-level scale; a configurable key would invite operators to set a
    level manta doesn't actually honor. `vlNormal` is both the Aggregator-expected token and the

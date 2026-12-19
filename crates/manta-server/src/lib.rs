@@ -25,6 +25,7 @@ pub mod rbn;
 pub mod rbn_compare;
 pub mod relay;
 pub mod sett;
+pub mod software;
 pub mod spectrum;
 pub mod spot_message;
 pub mod status;

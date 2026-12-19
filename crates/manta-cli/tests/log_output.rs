@@ -82,7 +82,7 @@ fn stderr_of(out: &Output) -> String {
 }
 
 const READY: &str = "manta: listening; send SIGINT or SIGTERM to stop";
-const GREETING_WARN: &str = " WARN manta: telnet greeting will omit QTH/grid";
+const GREETING_WARN: &str = " WARN manta: telnet greeting will omit name/QTH/grid";
 
 /// The banner line: `INFO manta: manta <version> listening: ...`.
 fn has_banner(stderr: &str) -> bool {
@@ -372,10 +372,8 @@ fn json_format_makes_every_stderr_line_a_json_object() {
         "no readiness record: {stderr}"
     );
     assert!(
-        records
-            .iter()
-            .any(|v| v["level"] == "WARN"
-                && message(v).contains("telnet greeting will omit QTH/grid")),
+        records.iter().any(|v| v["level"] == "WARN"
+            && message(v).contains("telnet greeting will omit name/QTH/grid")),
         "no greeting warning record: {stderr}"
     );
     // MAN-123: spots are stdout product output in either log format.
