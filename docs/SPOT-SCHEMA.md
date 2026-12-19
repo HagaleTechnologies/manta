@@ -92,10 +92,12 @@ the quality of what it publishes. Publish only canonical spots (MAN-610):
   validator, and carry no policy level.
 - Relayed spots (`[[skimmer_relay]]`, `[[wsjtx_relay]]`) go only to the RBN
   uplink and never reach this stream.
-- Planned, not in this release: MAN-624 will publish a call's first copy at
-  `permissive` and add `[server].json_spot_policy`, planned to default to
-  `permissive`. Once it ships, a node that feeds cqdx must set
+- `[server].json_spot_policy` already ships (MAN-635) and defaults to
+  `"canonical"`, which keeps every `permissive` spot off this stream. A
+  node that feeds cqdx must keep that default: leave the key out or set
   `json_spot_policy = "canonical"` in `[server]`.
+- Planned, not in this release: MAN-624 will publish a call's first copy at
+  `permissive`.
 
 `man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonical`
 in [`crates/manta-spot/tests/golden_v52_zero_evidence.rs`](../crates/manta-spot/tests/golden_v52_zero_evidence.rs)

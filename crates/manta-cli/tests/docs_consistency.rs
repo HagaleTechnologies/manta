@@ -3656,6 +3656,28 @@ fn spot_schema_names_the_cqdx_delivery_route() {
             "missing {phrase} in Delivery to cqdx"
         );
     }
+    // MAN-635: `[server].json_spot_policy` ships, and the section states the
+    // default a `[server]` table without the key resolves to. Only
+    // first-copy publication is still planned (MAN-624).
+    let server: manta_server::config::ServerConfig =
+        toml::from_str("station_callsign = \"K1AW\"").unwrap();
+    let default = serde_json::to_string(&server.json_spot_policy).unwrap();
+    assert!(
+        delivery.contains(&format!(
+            "json_spot_policy` already ships (MAN-635) and defaults to `{default}`"
+        )),
+        "Delivery to cqdx must state json_spot_policy's shipped default, {default}"
+    );
+    for planned in section(&md, "Delivery to cqdx")
+        .split("\n- ")
+        .filter(|item| item.starts_with("Planned"))
+    {
+        let planned = planned.split("\n\n").next().unwrap();
+        assert!(
+            !planned.contains("json_spot_policy"),
+            "a planned Delivery to cqdx bullet names json_spot_policy, which ships: {planned}"
+        );
+    }
     assert!(
         doc("crates/manta-spot/tests/golden_v52_zero_evidence.rs").contains(
             "fn man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonical"
