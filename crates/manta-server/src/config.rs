@@ -572,6 +572,13 @@ pub struct ServerConfig {
     /// See `docs/DECISIONS/2026-10-11-man93-sh-dx-history-window.md`.
     #[serde(default, deserialize_with = "deserialize_optional_history_minutes")]
     pub history_minutes: Option<u32>,
+    /// MAN-635: the lowest admission level the local JSON Lines and
+    /// WebSocket stream carries, `"canonical"` (the default, for nodes
+    /// feeding cqdx) or `"permissive"`. An unknown value fails config load.
+    /// Telnet, the RBN uplink, live RBN comparison and PSKReporter stay
+    /// canonical whatever this says. Changes need a restart.
+    #[serde(default)]
+    pub json_spot_policy: manta_spot::SpotPolicy,
     /// MAN-14: seconds an input of a multi-input daemon may decode no
     /// spots -- while another input does -- before manta warns and sets
     /// `manta_input_silent{source}` to 1. `None` (field omitted) uses
@@ -2665,6 +2672,29 @@ mod tests {
              reports would never count"
         );
         assert_eq!(cfg.excluded_spotter(), None);
+    }
+
+    #[test]
+    fn man635_json_policy_defaults_to_canonical_and_validates() {
+        assert_eq!(
+            server_with("").json_spot_policy,
+            manta_spot::SpotPolicy::Canonical
+        );
+        assert_eq!(
+            server_with("json_spot_policy = \"canonical\"").json_spot_policy,
+            manta_spot::SpotPolicy::Canonical
+        );
+        assert_eq!(
+            server_with("json_spot_policy = \"permissive\"").json_spot_policy,
+            manta_spot::SpotPolicy::Permissive
+        );
+        for invalid in ["\"loose\"", "\"Canonical\"", "1"] {
+            let error = toml::from_str::<ServerConfig>(&format!(
+                "station_callsign = \"W1AW\"\njson_spot_policy = {invalid}"
+            ))
+            .expect_err(invalid);
+            assert!(error.to_string().contains("json_spot_policy"), "{error}");
+        }
     }
 
     #[test]

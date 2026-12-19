@@ -80,11 +80,15 @@ fn server_toml(dir: &Path, status_interval_secs: u64) -> PathBuf {
 }
 
 /// `dir/v1.wav` (+ sidecar, centre 14 MHz): V1 rendered for `duration_s`.
+///
+/// MAN-635: V1's W1AW is replaced by K1AW, because the CW telnet port is
+/// canonical and never spots W1AW.
 fn v1_fixture(dir: &Path, duration_s: f64) -> (PathBuf, manta_testkit::vectors::Manifest) {
-    let spec = manta_testkit::vectors::VectorSpec {
+    let mut spec = manta_testkit::vectors::VectorSpec {
         duration_s,
         ..manta_testkit::vectors::v1()
     };
+    spec.signals[0].text = "CQ CQ DE K1AW K1AW K".into();
     let manifest = manta_testkit::vectors::write_fixture_set(&spec, dir).unwrap();
     (dir.join("v1.wav"), manifest)
 }
@@ -193,7 +197,7 @@ fn sleep_until(t: Instant) {
 #[test]
 fn a_client_connecting_five_seconds_into_a_paced_replay_receives_a_well_formed_spot() {
     let dir = tempfile::tempdir().unwrap();
-    // 30 s of V1: its W1AW CQ spot lands about 21 s in, ~9 s before EOF.
+    // 30 s of V1: its K1AW CQ spot lands about 21 s in, ~9 s before EOF.
     let (wav, manifest) = v1_fixture(dir.path(), 30.0);
     let spot_s = first_spot_seconds(&wav, manifest.fs);
     assert!(
@@ -227,7 +231,7 @@ fn a_client_connecting_five_seconds_into_a_paced_replay_receives_a_well_formed_s
     let arrived = spawned.elapsed();
 
     let re = regex::Regex::new(
-        r"^DX de W5AU-#:\s+(\d+\.\d{2})\s+W1AW\s+CW\s+-?\d+ dB\s+\d+ WPM\s+CQ\s+(\d{4}Z)$",
+        r"^DX de W5AU-#:\s+(\d+\.\d{2})\s+K1AW\s+CW\s+-?\d+ dB\s+\d+ WPM\s+CQ\s+(\d{4}Z)$",
     )
     .unwrap();
     let caps = re
@@ -343,7 +347,7 @@ fn a_looped_replay_shorter_than_the_connect_time_keeps_the_server_up_until_stopp
 #[test]
 fn the_rtty_telnet_port_serves_no_cw_spot() {
     let dir = tempfile::tempdir().unwrap();
-    // As scenario 1 above: V1's W1AW CQ spot lands about 21 s in.
+    // As scenario 1 above: V1's K1AW CQ spot lands about 21 s in.
     let (wav, _) = v1_fixture(dir.path(), 30.0);
     let cfg = dir.path().join("rtty.toml");
     std::fs::write(

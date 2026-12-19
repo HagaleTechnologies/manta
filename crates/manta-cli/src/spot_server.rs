@@ -778,7 +778,8 @@ pub(crate) fn start_spot_server(
                     },
                     socket,
                     bus.clone(),
-                    bus.subscribe(),
+                    // MAN-635: local WSJT-X keeps permissive spots too.
+                    bus.subscribe_permissive(),
                     stats,
                     shutdown_rx.clone(),
                 );

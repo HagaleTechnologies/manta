@@ -307,7 +307,11 @@ fn reason_effect(r: Reason) -> ReasonEffect {
         | Reason::BeaconDiscarded
         | Reason::NoiseTrack => ReasonEffect::LacksEvidence,
         Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
-        Reason::LookupPending | Reason::LookupNotFound | Reason::Bust => ReasonEffect::Withholds,
+        // MAN-635: W1AW passed self-ID and evidence; only canonical output
+        // withholds it.
+        Reason::LookupPending | Reason::LookupNotFound | Reason::Bust | Reason::W1aw => {
+            ReasonEffect::Withholds
+        }
         Reason::Dedupe => ReasonEffect::Duplicate,
     }
 }
@@ -1276,7 +1280,7 @@ mod tests {
                 | Reason::BeaconDiscarded
                 | Reason::NoiseTrack => ReasonEffect::LacksEvidence,
                 Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
-                Reason::LookupPending | Reason::LookupNotFound | Reason::Bust => {
+                Reason::LookupPending | Reason::LookupNotFound | Reason::Bust | Reason::W1aw => {
                     ReasonEffect::Withholds
                 }
                 Reason::Dedupe => ReasonEffect::Duplicate,

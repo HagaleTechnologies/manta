@@ -69,6 +69,11 @@ pub enum Reason {
     /// A single-copy, tentative admission whose retained word window is
     /// dominated by E/T noise words; not final (MAN-639).
     NoiseTrack,
+    /// An otherwise admissible spot of exactly W1AW, capped at permissive:
+    /// RBN does not spot W1AW's scheduled code-practice and bulletin
+    /// broadcasts, so canonical outputs omit it while permissive (local)
+    /// outputs still carry the spot (MAN-635).
+    W1aw,
 }
 
 impl Reason {
@@ -96,11 +101,12 @@ impl Reason {
             Reason::LookupNotFound => "lookupNotFound",
             Reason::Bust => "bust",
             Reason::NoiseTrack => "noiseTrack",
+            Reason::W1aw => "w1aw",
         }
     }
 
     /// Every reason, in declaration order (MAN-207's counters index by it).
-    pub const ALL: [Reason; 18] = [
+    pub const ALL: [Reason; 19] = [
         Reason::Blocklist,
         Reason::Notch,
         Reason::Grammar,
@@ -119,6 +125,7 @@ impl Reason {
         Reason::LookupNotFound,
         Reason::Bust,
         Reason::NoiseTrack,
+        Reason::W1aw,
     ];
 
     /// The verdict a decision with this reason carries: `Deferred` while a
@@ -154,6 +161,7 @@ impl Reason {
             Reason::LookupNotFound => 15,
             Reason::Bust => 16,
             Reason::NoiseTrack => 17,
+            Reason::W1aw => 18,
         }
     }
 }
@@ -319,6 +327,7 @@ mod tests {
             (Reason::LookupNotFound, "lookupNotFound"),
             (Reason::Bust, "bust"),
             (Reason::NoiseTrack, "noiseTrack"),
+            (Reason::W1aw, "w1aw"),
         ];
         assert_eq!(all.len(), Reason::ALL.len());
         for (r, label) in all {

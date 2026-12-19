@@ -37,7 +37,7 @@ ambiguous observations under bounded budgets. `[decode.refine] enabled = false` 
 $ telnet manta.example.org 7300
 login: W1XYZ
 de W5AU-# >
-DX de W5AU-#:   14000.70  W1AW           CW     7 dB  20 WPM  CQ      1533Z
+DX de W5AU-#:   14000.70  K5ARH          CW     7 dB  20 WPM  CQ      1533Z
 ```
 
 ## Why
@@ -457,16 +457,18 @@ cat > /tmp/v1/demo.toml <<'EOF'
 [server]
 station_callsign = "W5AU"   # your call; becomes `DX de W5AU-#:`
 bind_addr = "127.0.0.1"     # this machine only
+json_spot_policy = "permissive"  # the local JSON stream keeps W1AW
 EOF
 manta run --source /tmp/v1/v1.wav --source-iq --realtime --config /tmp/v1/demo.toml
 ```
 
-In a second terminal, within about 20 seconds, run `telnet localhost 7300`
-and enter any callsign at the prompt: W1AW's CQ arrives as a `DX de` line
-about 21 seconds into the replay, and the server stays up for the full 120
-seconds. Connected later than that? Type `sh/dx` to list the spots already
-sent. Add `--loop` to keep a recording playing until you press Ctrl-C (a
-station is spotted again at most every 10 minutes).
+In a second terminal, within about 20 seconds, run `nc localhost 7301`:
+after the stream's `hello`, W1AW's CQ arrives as a JSON spot about 21
+seconds into the replay, and the server stays up for the full 120 seconds.
+The telnet server on port 7300 is canonical and never spots W1AW, whose
+scheduled broadcasts RBN does not spot (MAN-635), so this demo uses the
+permissive JSON stream. Add `--loop` to keep a recording playing until you
+press Ctrl-C (a station is spotted again at most every 10 minutes).
 
 `manta --help` lists every subcommand and flag.
 

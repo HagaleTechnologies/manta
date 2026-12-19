@@ -275,11 +275,17 @@ candidate's later decision can follow its track's closure.
 | `withheld` | `"lookupNotFound"` | QRZ.com does not list the call (a fresh or a cached answer). |
 | `withheld` | `"bust"` | `[spot] bust_suppression` is on and the call is one character from a different call spotted within 100 Hz in the previous 300 s. |
 | `withheld` | `"noiseTrack"` | A tentative, non-beacon allowlist candidate with at most one counted copy. At least three retained words are made entirely of E and T, and they form a strict majority after excluding the candidate's own word (MAN-639). A later copy can pass this gate with repetition support or a window below the noise threshold. |
+| `withheld` | `"w1aw"` | The candidate passed every other gate, but its call is exactly W1AW (any case, any frequency). RBN does not spot W1AW's scheduled code-practice and bulletin broadcasts, so canonical outputs omit it. The spot still reaches permissive outputs: CLI output, local WSJT-X, and the JSON stream with `[server] json_spot_policy = "permissive"`. A portable form such as `W1AW/4` is an ordinary call. Decided once per admission, after the lookup settles when `[callsign_lookup]` is on (MAN-635). |
 
-The eighteen `reason` strings are `blocklist`, `notch`, `grammar`, `cty`,
+The nineteen `reason` strings are `blocklist`, `notch`, `grammar`, `cty`,
 `repetition`, `variant`, `dedupe`, `powerStepGuard`, `beaconNoEvidence`,
 `beaconPending`, `beaconSpeed`, `beaconOverflow`, `beaconDiscarded`,
-`noEvidence`, `lookupPending`, `lookupNotFound`, `bust` and `noiseTrack`.
+`noEvidence`, `lookupPending`, `lookupNotFound`, `bust`, `noiseTrack` and
+`w1aw`.
+
+`spotted` means published to canonical outputs (telnet, the RBN uplink and
+the default JSON stream). A W1AW admission is `withheld`/`w1aw` instead, even
+though permissive outputs still carry its spot (MAN-635).
 
 With `[callsign_lookup]` on (MAN-318), `spotted` still means published: a
 candidate held for its lookup first gets `deferred`/`lookupPending`, and its

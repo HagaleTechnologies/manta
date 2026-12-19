@@ -308,7 +308,9 @@ impl Drop for ChildGuard {
 
 /// A minimal valid `[server]` table -- loopback only, every port 0
 /// (multi-agent hygiene: never bind a fixed port), as in tests/cli.rs.
-const SERVER_TOML: &str = "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n";
+/// Permissive JSON: V1's only call is W1AW, which canonical outputs omit
+/// (MAN-635).
+const SERVER_TOML: &str = "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\njson_spot_policy = \"permissive\"\n";
 
 /// Scenario 2, end to end: a real `manta run` over a synthetic recording,
 /// read off the JSON stream's wire. Raw TCP does not replay for late

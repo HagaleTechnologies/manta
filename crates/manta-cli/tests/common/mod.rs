@@ -55,32 +55,52 @@ pub const FIXTURE_SECONDS: f64 = 300.0;
 /// observe a half-written WAV.
 pub fn fixture_wav() -> &'static Path {
     static WAV: OnceLock<PathBuf> = OnceLock::new();
-    WAV.get_or_init(|| {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("man85-signal-fixture");
-        let wav = root.join("v1.wav");
-        if wav.exists() {
-            return wav;
-        }
-        let staging = root.with_extension(format!("staging.{}", std::process::id()));
-        std::fs::create_dir_all(&staging).unwrap();
-        let spec = manta_testkit::vectors::VectorSpec {
-            fs: 48_000.0,
-            duration_s: FIXTURE_SECONDS,
-            ..manta_testkit::vectors::v1()
-        };
-        manta_testkit::vectors::write_fixture_set(&spec, &staging).unwrap();
-        // Loser of a rename race: another process already published one.
-        if std::fs::rename(&staging, &root).is_err() {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
-        assert!(
-            wav.exists(),
-            "fixture missing after publish: {}",
-            wav.display()
-        );
-        wav
-    })
-    .as_path()
+    WAV.get_or_init(|| shared_fixture("man85-signal-fixture", None))
+        .as_path()
+}
+
+/// The call `control_fixture_wav` sends in place of W1AW, which canonical
+/// outputs (telnet, the RBN uplink, the default JSON stream) never spot
+/// (MAN-635).
+pub const CONTROL_CALL: &str = "K1AW";
+
+/// `fixture_wav` with V1's W1AW replaced by `CONTROL_CALL`: for a daemon
+/// test that needs a canonical spot (MAN-635).
+pub fn control_fixture_wav() -> &'static Path {
+    static WAV: OnceLock<PathBuf> = OnceLock::new();
+    WAV.get_or_init(|| shared_fixture("man635-control-fixture", Some(CONTROL_CALL)))
+        .as_path()
+}
+
+/// Renders (once per target dir) the shared 300 s V1 fixture under
+/// `name`, with `call` in place of W1AW when given.
+fn shared_fixture(name: &str, call: Option<&str>) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let wav = root.join("v1.wav");
+    if wav.exists() {
+        return wav;
+    }
+    let staging = root.with_extension(format!("staging.{}", std::process::id()));
+    std::fs::create_dir_all(&staging).unwrap();
+    let mut spec = manta_testkit::vectors::VectorSpec {
+        fs: 48_000.0,
+        duration_s: FIXTURE_SECONDS,
+        ..manta_testkit::vectors::v1()
+    };
+    if let Some(call) = call {
+        spec.signals[0].text = format!("CQ CQ DE {call} {call} K");
+    }
+    manta_testkit::vectors::write_fixture_set(&spec, &staging).unwrap();
+    // Loser of a rename race: another process already published one.
+    if std::fs::rename(&staging, &root).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    assert!(
+        wav.exists(),
+        "fixture missing after publish: {}",
+        wav.display()
+    );
+    wav
 }
 
 pub fn wait_bounded(child: &mut Child, budget: Duration) -> Option<ExitStatus> {

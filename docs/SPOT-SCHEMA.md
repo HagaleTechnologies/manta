@@ -79,8 +79,11 @@ documentation covers installing, linking and running the node program.
 cqdx cannot see this node's decoder settings, so the node is responsible for
 the quality of what it publishes. Publish only canonical spots (MAN-610):
 
-- Today every CW and RTTY spot on this stream is `canonical`, and no setting
-  is needed. The validator withholds a call's first copy below its tier's
+- By default every CW and RTTY spot on this stream is `canonical`. W1AW is
+  admissible at `permissive` only (MAN-635): RBN does not spot its scheduled
+  broadcasts, so the stream omits it unless `[server] json_spot_policy =
+  "permissive"` is set. Telnet, the RBN uplink and PSKReporter always omit
+  it. The validator withholds a call's first copy below its tier's
   repetition bar (`[spot] validation_level`) unless the allowlist or beacon
   exemption applies. The call reaches the stream only when a later copy
   meets the bar, and that spot is stamped `canonical`. This stream does not
@@ -89,10 +92,12 @@ the quality of what it publishes. Publish only canonical spots (MAN-610):
   validator, and carry no policy level.
 - Relayed spots (`[[skimmer_relay]]`, `[[wsjtx_relay]]`) go only to the RBN
   uplink and never reach this stream.
-- Planned, not in this release: MAN-624 will publish a call's first copy at
-  `permissive` and add `[server].json_spot_policy`, planned to default to
-  `permissive`. Once it ships, a node that feeds cqdx must set
+- `[server].json_spot_policy` already ships (MAN-635) and defaults to
+  `"canonical"`, which keeps every `permissive` spot off this stream. A
+  node that feeds cqdx must keep that default: leave the key out or set
   `json_spot_policy = "canonical"` in `[server]`.
+- Planned, not in this release: MAN-624 will publish a call's first copy at
+  `permissive`.
 
 `man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonical`
 in [`crates/manta-spot/tests/golden_v52_zero_evidence.rs`](../crates/manta-spot/tests/golden_v52_zero_evidence.rs)
@@ -154,7 +159,8 @@ CLI `--json` additionally carries `emissionState`, either `confirmed` or
 `tentative`, according to whether the pattern tier's repetition requirement
 was met. Both states publish. It also carries `policyLevel`, `canonical` or
 `permissive` (MAN-610): the admission level the spot was published at. Every
-spot is `canonical` for now, an exempt single-copy `tentative` spot included.
+spot is `canonical`, an exempt single-copy `tentative` spot included, except
+W1AW, which is `permissive` (MAN-635).
 Both fields are absent from the :7301 stream. Candidates with no finite
 positive character confidence never emit a spot; their live-state decision
 has reason `noEvidence` (MAN-106).
