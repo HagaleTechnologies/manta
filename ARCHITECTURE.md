@@ -543,7 +543,9 @@ transmission may never produce again).
    completed word (`resegment::split_trailer`) before the ledger or a role
    sees it, so the call spots and the `K` ends the turn. Only a 4-character
    word whose first three are an accepted `K`/`N`/`W` digit-letter call is
-   split, never one MASTER.SCP lists. See
+   split, never one MASTER.SCP lists. An unlisted US 1x1 call (`K`, `N` or
+   `W`, a digit, a letter) needs the listed tier's 3 repetitions, not 5
+   (`pattern::Table::admission_tier`, step 4). See
    `docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md`.
 2. **Callsign plausibility**: structural grammar (prefix-digit-suffix, portable
    designators `/P /QRP /3`), which also rejects, by exact match, a fixed
@@ -563,7 +565,9 @@ transmission may never produce again).
    `--scp` / `[spot] scp_path` supplies a replacement known-callsign list.
 4. **Repetition requirement** (MAN-95): within 90 s a call needs 2 distinct
    messages for a common pattern, 3 for a listed pattern and 5 for an
-   unlisted pattern. `[spot].validation_level = "minimal"` restores flat 2;
+   unlisted pattern. An unlisted US 1x1 call (`K`, `N` or `W`, a digit, a
+   letter) counts as listed (MAN-638): MASTER.SCP does not carry these
+   special-event calls. `[spot].validation_level = "minimal"` restores flat 2;
    the default is `"normal"`. Patterns keep the first 3 characters literal
    (2 for letter-digit-letter, 4 for digit-letter-letter), then replace
    later letters with `@` and digits with `#`. Portable suffixes are ignored.

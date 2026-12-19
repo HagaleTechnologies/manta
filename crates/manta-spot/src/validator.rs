@@ -1866,7 +1866,7 @@ impl Validator {
         }
         let memory_ok = !is_allowlisted
             && self.station_memory_confirms(&candidate, spot_type, freq_hz, track_id, span);
-        let tier = self.patterns.tier(&candidate);
+        let tier = self.patterns.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&refined.confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
@@ -2002,9 +2002,12 @@ impl Validator {
         // One boundary covers early refusals, reclassification and every
         // deferred-beacon path, without doing pattern lookups when logging is off.
         if decision.spot_type != SpotType::Beacon && !self.allowlist.contains(&decision.call) {
-            let tier = self.patterns.tier(&decision.call);
-            decision.required_reps = self.level.required_reps(tier);
-            decision.pattern_tier = Some(tier);
+            // MAN-638: the log keeps the list's own tier; the requirement
+            // uses the admission tier.
+            decision.required_reps = self
+                .level
+                .required_reps(self.patterns.admission_tier(&decision.call));
+            decision.pattern_tier = Some(self.patterns.tier(&decision.call));
         }
         let for_log = if keep {
             let for_log = self.decisions.is_some().then(|| decision.clone());
@@ -3486,7 +3489,7 @@ impl Validator {
         let signoff_ok = !is_allowlisted
             && spot_type == SpotType::Cq
             && self.signoff_confirms(&candidate, freq_hz, sample_ts);
-        let tier = self.patterns.tier(&candidate);
+        let tier = self.patterns.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&char_confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
@@ -3658,7 +3661,9 @@ impl Validator {
         let lattice::Verdict::Confirmed(fused) = lattice.evaluate(key, site.sample_ts, 1) else {
             return None;
         };
-        let required = self.level.required_reps(self.patterns.tier(&fused.call));
+        let required = self
+            .level
+            .required_reps(self.patterns.admission_tier(&fused.call));
         if fused.reps < required {
             return None;
         }
@@ -4147,7 +4152,7 @@ impl Validator {
                     });
                     return None;
                 }
-                let tier = self.patterns.tier(&pb.candidate);
+                let tier = self.patterns.admission_tier(&pb.candidate);
                 let mut confidence = confidence::c_call(&pb.char_confidences, reps);
                 if let Some(scp) = &self.scp {
                     confidence =

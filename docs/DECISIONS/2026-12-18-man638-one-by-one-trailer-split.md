@@ -3,8 +3,11 @@
 Date: 2026-12-18. Ticket: MAN-638 (2026-12-17 audit of canonical false
 spots).
 
-**Status:** accepted. Not yet graded on the 2026-12-17 recordings, which
-were not available where this was built (see Consequences).
+**Status:** accepted. The owner replayed the first version (PR #708 at
+`70a2525f`) on two 2026-12-17 clips (MAN-668): it removed the false `W2TK`
+but spotted no `W2T` in either clip. D6 below fixes the cause for the
+cleanly copied clip. The revised version is not yet graded on the
+recordings (see Consequences).
 
 ## Problem
 
@@ -42,9 +45,35 @@ Every spot above is `spotType Cq`, `policyLevel canonical`, at 14052.0 kHz.
 `crates/manta-engine/tests/man638_one_by_one_trailer.rs` pins the 2.5-dit
 `K`, the 2.5-dit `E` and the mixed-habit rows under both profiles.
 
-MASTER.SCP (`crates/manta-spot/data/master.scp`, 50,001 calls): 121 calls
+MASTER.SCP (`crates/manta-spot/data/master.scp`, 50,000 calls): 121 calls
 match `[KNW][0-9][A-Z]K`, 103 match `[KNW][0-9][A-Z]E` and 19 match
 `[KNW][0-9][A-Z]EE`. `W2T`, `W2TK`, `W2TE` and `W2TEE` are absent.
+
+### The owner's replay of the first version (MAN-668)
+
+The owner decoded two 2026-12-17 clips on their bench host with PR #708 at
+`70a2525f` and with main at `e0983085`, canonical profile (`resegment`,
+`repetition_fusion` and `neighbour_mask` on). The comment on MAN-638
+holds the commands and outputs; the IQ is not in this repository.
+
+| Clip | main | first version |
+|---|---|---|
+| rp20m_23 22:47–22:52Z, `W2T` at 14051.0 kHz | `W2TK` (canonical CQ, 22:51:17Z) | none |
+| rp20m_22 21:10–21:17Z, `W2T` at 14052.0 kHz | none | none |
+
+Neither binary spotted `W2TEE`. The decoder copied `CQ DE W2T K` as
+separate words in rp20m_22, so the missing `W2T` was not a trailer
+problem. Replaying the owner's timestamped words through the validator
+(`crates/manta-spot/tests/golden_man638_trailer.rs`) found two causes:
+
+- `W2T`'s pattern `W2@` is not in `patterns.lst`, so it needed 5
+  repetitions within 90 s (MAN-95). `W2TK`'s pattern `W2@@` is common and
+  needed 2, which is why main spotted the fused form. A station that sends
+  its call once per CQ, 44 to 81 s apart, cannot reach 5 in 90 s. In
+  rp20m_22 `W2T` reached 3, the third from `CQDEW2TK` after the split.
+- In rp20m_23 `CQCQSEW2TK` stays whole (`SE` is not a frame), so `W2T` has
+  2 copies. Even at 2 it loses variant arbitration to the two unsplit
+  `W2TEE` words (`Rival { call: "W2TEE", reps: 1 }`).
 
 ## Decision
 
@@ -80,21 +109,46 @@ match `[KNW][0-9][A-Z]K`, 103 match `[KNW][0-9][A-Z]E` and 19 match
   neither on MASTER.SCP. The unit test pins `N1AE` splitting, so the
   support-based follow-up (D3, MAN-657) has a baseline to change: it should split
   only when the 1x1 head is also heard alone, and keep a whole word the
-  track or station memory already confirmed.
+  track or station memory already confirmed. D6 makes this more likely:
+  the split head now spots after 3 copies within 90 s instead of 5.
 - **D5. Unchanged.** `join_len` still refuses to rejoin `W2T` + `K` (`K` is
   a keyword) and `W2T` + `E` (the extension guard needs the joined call on
   the reference list). Leading-`E` head glue (`EW2T`, which is on
   MASTER.SCP) is a separate defect and is not handled here. Gap
   classification in `manta-decode` is not changed.
+- **D6. US 1x1 calls get the listed repetition tier**
+  (`pattern::Table::admission_tier`, used for every repetition requirement
+  in the validator). A call that is exactly `K`, `N` or `W`, a digit and a
+  letter (a portable suffix is ignored, as in `pattern_of`), whose pattern
+  `patterns.lst` does not hold, needs 3 repetitions at
+  `validation_level = "normal"` instead of 5. Its decision still reports
+  `patternTier` `unlisted`, with `requiredReps` 3. The FCC issues these calls for special events,
+  and MASTER.SCP does not carry them, so the missing pattern is not
+  evidence that the shape is rare. 3 is the tier `N8@`, the one US 1x1
+  pattern the list holds, already has. MAN-95's decision 4 (absence makes
+  a pattern unlisted) still holds for every other shape. The common tier
+  (2) would have spotted rp20m_22 at its second copy, but it doubles the
+  loosening for a 3-character shape that call fragments and noise produce
+  more easily, so it waits for a graded run. `patterns.lst` and
+  `Table::tier` are unchanged, so list refresh checks still see the raw
+  tier.
 
 ## Consequences
 
 - Decoder output changes (CHANGELOG `### Decoder output`): a fused
   `<1x1>K` or `<1x1>E` the reference list does not hold spots as the 1x1
-  call, under every profile.
+  call, under every profile. An unlisted US 1x1 call spots after 3
+  repetitions within 90 s instead of 5 (D6).
+- On the owner's rp20m_22 words this version spots `W2T` as a canonical
+  CQ at 14052.0 kHz, on its third copy (21:14:38Z). On the rp20m_23 words
+  it spots neither `W2TK` nor `W2TEE`, and still no `W2T`: the `W2TEE`
+  rival and the unsplit `SEW2TK` hold it back. That window needs the
+  support-based follow-up (MAN-657). Both clips are pinned in
+  `golden_man638_trailer.rs`.
 - `crates/manta-spot/tests/golden_man638_trailer.rs` pins the validator
   behaviour with hand-built events, with `resegment` off and on, and checks
   that a listed `K0IK` still spots whole with the bundled tables.
-- Grading against the 2026-12-17 recordings
-  (`/Volumes/data/manta-rec/20261217/`) is outstanding; the recordings were
-  not available in the build environment.
+- Grading this version against the 2026-12-17 recordings
+  (`/Volumes/data/manta-rec/20261217/`) is outstanding, for the `W2T`
+  spots and for false spots D6 may add on other 1x1-shaped words; the
+  recordings were not available in the build environment.

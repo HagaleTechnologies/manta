@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use manta_decode::events::{ClosureKind, DecoderEvent};
 use manta_decode::tree::Glyph;
-use manta_spot::{cty, scp, Spot, SpotPolicy, SpotType, Validator};
+use manta_spot::{cty, scp, EmissionState, Spot, SpotPolicy, SpotType, Validator};
 
 const FS: f64 = 96_000.0;
 const CTY_FIXTURE: &str = "\
@@ -58,8 +58,8 @@ fn seed_meta(v: &mut Validator, track_id: u32) {
     });
 }
 
-/// Eight repeats of `words` on track 1, then the track closes. An
-/// unlisted 1x1 call needs five repetitions before it spots.
+/// Eight repeats of `words` on track 1, then the track closes. Eight
+/// covers the three repetitions an unlisted US 1x1 call needs.
 fn spots_for(mut v: Validator, words: &[&str]) -> Vec<Spot> {
     seed_meta(&mut v, 1);
     let mut spots = Vec::new();
@@ -146,4 +146,122 @@ fn a_listed_one_by_one_plus_k_call_stays_whole() {
             calls(&spots)
         );
     }
+}
+
+/// Seconds since midnight for an `HH:MM:SS` clock time.
+fn clock(hms: &str) -> f64 {
+    hms.split(':')
+        .map(|part| part.parse::<f64>().unwrap())
+        .fold(0.0, |acc, part| acc * 60.0 + part)
+}
+
+/// Replays one track's raw decoder words at their clock times, about 0.25 s
+/// per character, through the canonical profile with the bundled tables.
+fn replay_words(words: &[(&str, &str)], freq_hz: f64) -> Vec<Spot> {
+    let mut v = Validator::from_tables(
+        FS,
+        Arc::new(cty::Table::bundled()),
+        Some(Arc::new(scp::Set::bundled())),
+    )
+    .with_resegment(true)
+    .with_repetition_fusion(true);
+    let start = clock(words[0].0) - 5.0;
+    let meta = |sample_ts: u64| DecoderEvent::TrackMeta {
+        track_id: 1,
+        sample_ts,
+        snr_2500_db: 19.0,
+        freq_hz,
+        last_char_ts: sample_ts,
+    };
+    let mut spots = v.ingest(&meta(0));
+    spots.extend(v.ingest(&DecoderEvent::SpeedUpdate {
+        track_id: 1,
+        wpm: 19.4,
+    }));
+    for (at, word) in words {
+        let mut ts = ((clock(at) - start) * FS) as u64;
+        for c in word.chars() {
+            spots.extend(v.ingest(&DecoderEvent::char_decoded(1, ts, Glyph::Char(c), 0.8)));
+            spots.extend(v.ingest(&meta(ts)));
+            ts += 24_000;
+        }
+        spots.extend(v.ingest(&DecoderEvent::word_boundary(1, ts)));
+    }
+    spots.extend(v.ingest(&DecoderEvent::TrackClosed {
+        track_id: 1,
+        closure: ClosureKind::SignalEnded,
+    }));
+    spots
+}
+
+/// The owner's MAN-668 replay of PR #708 on the 2026-12-17 audit clip
+/// rp20m_22 (track 497, 14052.0 kHz): raw decoder words with their times.
+/// `W2T` is copied three times within 90 s (the third from `CQDEW2TK`
+/// after the trailer split). Before MAN-638's admission tier it needed five
+/// and never spotted.
+#[test]
+fn rp20m_22_word_stream_spots_w2t_as_a_canonical_cq() {
+    let words = [
+        ("21:12:13", "CQPOTA"),
+        ("21:12:18", "CQ"),
+        ("21:12:20", "12D"),
+        ("21:12:23", "DE"),
+        ("21:12:24", "W2T"),
+        ("21:12:27", "K"),
+        ("21:13:42", "CQ"),
+        ("21:13:44", "DE"),
+        ("21:13:45", "W2T"),
+        ("21:13:48", "K"),
+        ("21:13:50", "W1GRL"),
+        ("21:14:27", "DE"),
+        ("21:14:29", "W2T"),
+        ("21:14:31", "MC"),
+        ("21:14:32", "EE"),
+        ("21:14:34", "EE"),
+        ("21:14:38", "CQDEW2TK"),
+        ("21:14:46", "N0LUF"),
+    ];
+    let spots = replay_words(&words, 14_052_000.0);
+    let hit = spots
+        .iter()
+        .find(|s| s.callsign == "W2T" && s.spot_type == SpotType::Cq)
+        .unwrap_or_else(|| panic!("no W2T CQ spot, got {:?}", calls(&spots)));
+    assert_eq!(hit.policy_level, SpotPolicy::Canonical);
+    assert_eq!(hit.emission_state, EmissionState::Confirmed);
+    assert!(
+        (hit.freq_hz - 14_052_000.0).abs() <= 100.0,
+        "{}",
+        hit.freq_hz
+    );
+    assert!(
+        spots
+            .iter()
+            .all(|s| s.callsign != "W2TK" && s.callsign != "W2TEE"),
+        "a fused trailer was spotted: {:?}",
+        calls(&spots)
+    );
+}
+
+/// The owner's MAN-668 replay clip rp20m_23 (track 1, 14051.0 kHz), where
+/// main spotted `W2TK`. The trailer split removes it. `W2T` itself is still
+/// withheld here: `CQCQSEW2TK` stays whole, so it has two copies, and the
+/// unsplit `W2TEE` words rival it (the MAN-657 follow-up).
+#[test]
+fn rp20m_23_word_stream_does_not_spot_the_fused_call() {
+    let words = [
+        ("22:49:57", "73ESMCDEW2TEE"),
+        ("22:50:33", "TU73MCDEW2TEE"),
+        ("22:50:47", "CQCQSEW2TK"),
+        ("22:50:58", "CQCQDEW2TK"),
+        ("22:51:09", "CQCQDEW2TK"),
+        ("22:51:23", "WA6C"),
+    ];
+    let spots = replay_words(&words, 14_051_000.0);
+    assert!(
+        spots
+            .iter()
+            .all(|s| s.callsign != "W2TK" && s.callsign != "W2TEE"),
+        "a fused trailer was spotted: {:?}",
+        calls(&spots)
+    );
 }
