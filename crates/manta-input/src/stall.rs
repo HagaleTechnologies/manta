@@ -96,6 +96,12 @@ impl UsableSampleBudget {
         self.spent >= self.limit
     }
 
+    /// Active read time spent since the last delivery (MAN-682: the clock
+    /// HPSDR protocol 1 judges a stopped stream by).
+    pub(crate) fn spent(&self) -> Duration {
+        self.spent
+    }
+
     /// The window this budget enforces, for the source's error message.
     pub(crate) fn limit(&self) -> Duration {
         self.limit
