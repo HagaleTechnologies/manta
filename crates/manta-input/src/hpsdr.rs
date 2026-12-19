@@ -2593,6 +2593,291 @@ mod tests {
         assert_eq!(sources[1].take_discontinuity(), None);
     }
 
+    // ---- MAN-669: Red Pitaya SDRlab 122-16 burst pacing ----
+    //
+    // The Red Pitaya HPSDR server (red-pitaya-notes,
+    // `sdr_receiver_hpsdr_122_88/server/sdr-receiver-hpsdr.c`, `handler_ep6`)
+    // does not pace one datagram per 208 us. With 8 receivers a USB frame
+    // slot is 8 x 6 + 2 = 50 bytes, so a frame carries 504 / 50 = 10
+    // samples, and a batch is 256 / 10 = 25 packets: it waits until the
+    // FPGA holds 25 x 10 x 2 = 500 samples (~5.2 ms at 96 kS/s), then sends
+    // all 25 back-to-back. Bytes 4-7 are `htonl(counter++)` once per
+    // packet, from 0 every time a start command spawns a fresh EP6 thread.
+    // The retired arrival-cadence `GapDetector` read every burst pause as
+    // ~24 lost packets (~3,500 phantom drops/s on the live station); these
+    // tests prove the Metis sequence tracker does not.
+
+    const RP_DDCS: usize = 8;
+    /// Samples per DDC in one packet at 8 receivers: 2 USB frames x 10.
+    const RP_SAMPLES_PER_PACKET: u64 = 20;
+    const RP_PACKETS_PER_BURST: u32 = 25;
+    /// 500 samples at 96 kS/s.
+    const RP_BURST_PAUSE: Duration = Duration::from_micros(5_208);
+    /// One 1032-byte datagram's wire time inside a burst, ~1 GbE.
+    const RP_IN_BURST_INTERVAL: Duration = Duration::from_micros(9);
+
+    #[test]
+    fn red_pitaya_packet_geometry_is_twenty_samples_per_ddc_at_eight_receivers() {
+        assert_eq!(samples_per_usb_frame(RP_DDCS), 10);
+        assert_eq!(
+            (USB_FRAMES_PER_PACKET * samples_per_usb_frame(RP_DDCS)) as u64,
+            RP_SAMPLES_PER_PACKET
+        );
+    }
+
+    /// Feeds a Red Pitaya-shaped stream to a tracker: `bursts` batches of
+    /// 25 packets from counter 0, the first of each batch arriving
+    /// `RP_BURST_PAUSE` after the previous batch's last, with every counter
+    /// in `lost` never arriving. Returns every non-in-order event.
+    fn feed_red_pitaya_bursts(
+        t: &mut MetisSeqTracker,
+        bursts: u32,
+        lost: std::ops::Range<u32>,
+    ) -> Vec<(u32, MetisSeqEvent)> {
+        let mut events = Vec::new();
+        // Time since the last packet that actually arrived.
+        let mut since_last = Duration::ZERO;
+        for burst in 0..bursts {
+            for i in 0..RP_PACKETS_PER_BURST {
+                let seq = burst * RP_PACKETS_PER_BURST + i;
+                since_last += if i == 0 && burst > 0 {
+                    RP_BURST_PAUSE
+                } else {
+                    RP_IN_BURST_INTERVAL
+                };
+                if lost.contains(&seq) {
+                    continue;
+                }
+                let event = t.observe(seq, since_last);
+                since_last = Duration::ZERO;
+                if event != MetisSeqEvent::InOrder {
+                    events.push((seq, event));
+                }
+            }
+        }
+        events
+    }
+
+    /// MAN-669 (a), tracker level: 10 s of radio time (1,920 batches,
+    /// 48,000 packets) of 25-packet bursts and 5.2 ms pauses classifies
+    /// every packet in order.
+    #[test]
+    fn ten_seconds_of_red_pitaya_burst_pacing_at_eight_ddcs_reports_no_loss() {
+        let mut t = MetisSeqTracker::new(96_000.0, RP_DDCS);
+        let bursts = 1_920;
+        assert_eq!(bursts * RP_PACKETS_PER_BURST, 48_000);
+        let events = feed_red_pitaya_bursts(&mut t, bursts, 0..0);
+        assert_eq!(events, vec![], "a burst pause is not loss");
+    }
+
+    /// MAN-669 (c), tracker level: 100 packets lost mid-stream in the same
+    /// 10 s burst stream are exactly one `Gap(100)`, and nothing else.
+    #[test]
+    fn a_hundred_lost_packets_in_ten_seconds_of_red_pitaya_bursts_are_one_gap_of_a_hundred() {
+        let mut t = MetisSeqTracker::new(96_000.0, RP_DDCS);
+        // Starts mid-batch (counter 20_010) and spans five batches.
+        let events = feed_red_pitaya_bursts(&mut t, 1_920, 20_010..20_110);
+        assert_eq!(events, vec![(20_110, MetisSeqEvent::Gap(100))]);
+    }
+
+    /// Open `RP_DDCS` DDCs at 96 kS/s against a loopback device socket,
+    /// drain the open burst, and return the sources, the device socket and
+    /// the client's address.
+    fn open_red_pitaya_ddcs() -> (Vec<HpsdrIqSource>, StdUdpSocket, std::net::SocketAddr) {
+        let device_socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        device_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: device_addr.ip().to_string(),
+            port: device_addr.port(),
+            ddc_count: RP_DDCS,
+            sample_rate_hz: 96_000.0,
+            center_freq_hz: (0..RP_DDCS)
+                .map(|i| 14_000_000.0 + 25_000.0 * i as f64)
+                .collect(),
+            auto_attenuation: None,
+        };
+        let sources = HpsdrDevice::open(cfg).unwrap();
+        assert_eq!(sources.len(), RP_DDCS);
+        let client_addr = drain_initial_open_packets(&device_socket, RP_DDCS);
+        (sources, device_socket, client_addr)
+    }
+
+    /// One DDC's view of the stream so far.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct RpTally {
+        /// Ground-truth index the next delivered sample should carry,
+        /// before any reported loss.
+        next_index: u64,
+        delivered: u64,
+        missing: u64,
+        discontinuity: u64,
+    }
+
+    /// Sends `packets` (counter, absolute index of the packet's first
+    /// sample) back-to-back, as one Red Pitaya batch, then has every DDC
+    /// read exactly the samples that batch carried, checking each read is
+    /// contiguous and starts exactly where the previous one ended plus any
+    /// loss reported with it.
+    fn send_red_pitaya_burst(
+        sources: &mut [HpsdrIqSource],
+        device_socket: &StdUdpSocket,
+        client_addr: std::net::SocketAddr,
+        packets: &[(u32, u64)],
+        tallies: &mut [RpTally],
+    ) {
+        for &(seq, first) in packets {
+            let (pkt, _) = fake_iq_packet(RP_DDCS, seq, first);
+            device_socket.send_to(&pkt, client_addr).unwrap();
+        }
+        let want = packets.len() as u64 * RP_SAMPLES_PER_PACKET;
+        let mut buf = vec![Complex32::new(0.0, 0.0); 512];
+        for (ddc, (src, tally)) in sources.iter_mut().zip(tallies.iter_mut()).enumerate() {
+            let mut got = 0u64;
+            while got < want {
+                let n = src.read(&mut buf).unwrap();
+                assert!(n > 0, "DDC {ddc} stalled with {got}/{want} samples");
+                let missing = src.take_missing_samples().unwrap_or(0);
+                let discontinuity = src.take_discontinuity().unwrap_or(0);
+                let first = sample_index(&buf[0]);
+                assert_eq!(
+                    first,
+                    tally.next_index + missing + discontinuity,
+                    "DDC {ddc}: a read starts where the last ended plus its reported loss"
+                );
+                for (k, s) in buf[..n].iter().enumerate() {
+                    assert_eq!(sample_index(s), first + k as u64, "DDC {ddc}: no read spans a hole");
+                }
+                tally.next_index = first + n as u64;
+                tally.delivered += n as u64;
+                tally.missing += missing;
+                tally.discontinuity += discontinuity;
+                got += n as u64;
+            }
+            assert_eq!(got, want, "DDC {ddc} read past its batch");
+        }
+    }
+
+    /// Streams `bursts` Red Pitaya batches, packet `n` carrying counter
+    /// `seq_of(n)`, skipping packets in `lost`, pausing
+    /// `RP_BURST_PAUSE` between batches. Sample indices run on regardless
+    /// of the counter (the radio's sample clock never stops).
+    fn stream_red_pitaya_bursts(
+        sources: &mut [HpsdrIqSource],
+        device_socket: &StdUdpSocket,
+        client_addr: std::net::SocketAddr,
+        bursts: u32,
+        seq_of: impl Fn(u32) -> u32,
+        lost: std::ops::Range<u32>,
+    ) -> Vec<RpTally> {
+        let mut tallies = vec![RpTally::default(); RP_DDCS];
+        for burst in 0..bursts {
+            let packets: Vec<(u32, u64)> = (0..RP_PACKETS_PER_BURST)
+                .map(|i| burst * RP_PACKETS_PER_BURST + i)
+                .filter(|n| !lost.contains(n))
+                .map(|n| (seq_of(n), u64::from(n) * RP_SAMPLES_PER_PACKET))
+                .collect();
+            if !packets.is_empty() {
+                send_red_pitaya_burst(sources, device_socket, client_addr, &packets, &mut tallies);
+            }
+            std::thread::sleep(RP_BURST_PAUSE);
+        }
+        tallies
+    }
+
+    /// MAN-669 (a), socket level: real datagrams in Red Pitaya batches
+    /// through an 8-DDC device deliver every sample to every DDC, and the
+    /// device reports no dropped packets and no gap.
+    #[test]
+    fn a_red_pitaya_burst_paced_stream_delivers_every_sample_to_all_eight_ddcs_with_no_loss() {
+        let (mut sources, device_socket, client_addr) = open_red_pitaya_ddcs();
+        let bursts = 40;
+        let tallies = stream_red_pitaya_bursts(
+            &mut sources,
+            &device_socket,
+            client_addr,
+            bursts,
+            |n| n,
+            0..0,
+        );
+        let total = u64::from(bursts * RP_PACKETS_PER_BURST) * RP_SAMPLES_PER_PACKET;
+        for (ddc, tally) in tallies.iter().enumerate() {
+            assert_eq!(tally.delivered, total, "DDC {ddc} delivered every sample");
+            assert_eq!(tally.next_index, total);
+            assert_eq!((tally.missing, tally.discontinuity), (0, 0), "DDC {ddc}");
+            assert_eq!(sources[ddc].health_counters().unwrap().lost_samples(), 0);
+        }
+        let stats = sources[0].gap_stats();
+        assert_eq!(stats.dropped_packets, 0);
+        assert_eq!(stats.gaps_detected, 0);
+        assert_eq!(stats.malformed_packets, 0);
+    }
+
+    /// MAN-669 (b): a second start command restarts the Red Pitaya counter
+    /// at 0 mid-stream. That is one gap event, no dropped packets and no
+    /// lost samples, and delivery stays contiguous on every DDC.
+    #[test]
+    fn a_red_pitaya_counter_restart_mid_stream_is_one_gap_event_with_no_loss() {
+        let (mut sources, device_socket, client_addr) = open_red_pitaya_ddcs();
+        // 12 batches (counter 0..299), then the EP6 thread restarts and
+        // the next 8 batches count 0..199 again.
+        let restart_at = 12 * RP_PACKETS_PER_BURST;
+        let bursts = 20;
+        let tallies = stream_red_pitaya_bursts(
+            &mut sources,
+            &device_socket,
+            client_addr,
+            bursts,
+            |n| if n < restart_at { n } else { n - restart_at },
+            0..0,
+        );
+        let total = u64::from(bursts * RP_PACKETS_PER_BURST) * RP_SAMPLES_PER_PACKET;
+        for (ddc, tally) in tallies.iter().enumerate() {
+            assert_eq!(tally.delivered, total, "DDC {ddc} delivered every sample");
+            assert_eq!((tally.missing, tally.discontinuity), (0, 0), "DDC {ddc}");
+            assert_eq!(sources[ddc].health_counters().unwrap().lost_samples(), 0);
+        }
+        let stats = sources[0].gap_stats();
+        assert_eq!(stats.dropped_packets, 0, "a restart is not loss");
+        assert_eq!(stats.gaps_detected, 1, "the restart is one gap event");
+    }
+
+    /// MAN-669 (c): 100 consecutive packets lost from the 8-DDC burst
+    /// stream are exactly 100 dropped packets, one gap, and 100 x 20 =
+    /// 2,000 lost samples marked at the hole in each DDC.
+    #[test]
+    fn a_hundred_lost_packets_in_a_red_pitaya_burst_stream_mark_two_thousand_samples_in_every_ddc() {
+        let (mut sources, device_socket, client_addr) = open_red_pitaya_ddcs();
+        // 12 batches (300 packets); counters 110..209 never arrive: the
+        // hole starts mid-batch and swallows four whole batches.
+        let bursts = 12;
+        let lost = 110..210;
+        let tallies = stream_red_pitaya_bursts(
+            &mut sources,
+            &device_socket,
+            client_addr,
+            bursts,
+            |n| n,
+            lost.clone(),
+        );
+        let sent = u64::from(bursts * RP_PACKETS_PER_BURST - lost.len() as u32);
+        for (ddc, tally) in tallies.iter().enumerate() {
+            assert_eq!(tally.delivered, sent * RP_SAMPLES_PER_PACKET, "DDC {ddc}");
+            assert_eq!(tally.missing, 2_000, "DDC {ddc}: the hole, spliced, once");
+            assert_eq!(tally.discontinuity, 0, "DDC {ddc}: under 0.5 s is a splice");
+            assert_eq!(
+                sources[ddc].health_counters().unwrap().lost_samples(),
+                2_000,
+                "DDC {ddc}"
+            );
+        }
+        let stats = sources[0].gap_stats();
+        assert_eq!(stats.dropped_packets, 100);
+        assert_eq!(stats.gaps_detected, 1);
+    }
+
     #[test]
     fn bad_usb_sync_is_a_clean_error() {
         let mut pkt = synth_metis_packet(0, 1, |_| Complex32::new(0.0, 0.0));
