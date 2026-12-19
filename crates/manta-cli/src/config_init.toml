@@ -99,6 +99,12 @@
 # at least the newest 50 records and at most 10,000. Raw TCP never replays.
 #history_minutes = 30
 
+# Lowest admission level the local JSON Lines/WebSocket stream carries:
+# "canonical" (the default, what cqdx expects) or "permissive", which adds
+# spots canonical outputs omit, such as W1AW's scheduled broadcasts.
+# Telnet, the RBN uplink and PSKReporter stay canonical. Restart to apply.
+#json_spot_policy = "canonical"
+
 # Limits per client IP address; 0 removes a limit. Raise them when clients
 # reach manta through a reverse proxy, where they all share its address.
 #telnet_max_connections_per_ip = 16  # open telnet connections

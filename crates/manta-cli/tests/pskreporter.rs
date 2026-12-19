@@ -236,14 +236,16 @@ mod manta_run {
     use std::path::{Path, PathBuf};
     use std::process::Output;
 
-    /// A 30 s V1 IQ WAV at 48 kS/s, centred on 14 MHz: W1AW's CQ spot is
-    /// decoded about 21 s in.
+    /// A 30 s V1 IQ WAV at 48 kS/s, centred on 14 MHz, with V1's W1AW
+    /// replaced by K1AW: PSKReporter is canonical and never reports W1AW
+    /// (MAN-635). K1AW's CQ spot is decoded about 21 s in.
     fn v1_48k(dir: &Path) -> PathBuf {
-        let spec = manta_testkit::vectors::VectorSpec {
+        let mut spec = manta_testkit::vectors::VectorSpec {
             fs: 48_000.0,
             duration_s: 30.0,
             ..manta_testkit::vectors::v1()
         };
+        spec.signals[0].text = "CQ CQ DE K1AW K1AW K".into();
         manta_testkit::vectors::write_fixture_set(&spec, dir).unwrap();
         dir.join(format!("{}.wav", spec.name))
     }
@@ -306,7 +308,7 @@ mod manta_run {
         );
         assert_eq!(d.senders.len(), 1, "{:?}", d.senders);
         let s = &d.senders[0];
-        assert_eq!(s[&Element::psk(element::SENDER_CALLSIGN)].str(), "W1AW");
+        assert_eq!(s[&Element::psk(element::SENDER_CALLSIGN)].str(), "K1AW");
         let freq = s[&Element::psk(element::FREQUENCY)].uint();
         assert!(freq.abs_diff(14_012_340) <= 50, "frequency {freq}");
         assert_eq!(s[&Element::psk(element::MODE)].str(), "CW");
@@ -336,7 +338,7 @@ mod manta_run {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{off:?}: {stderr}");
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("SPOT: W1AW"), "{off:?}: {stdout}\n{stderr}");
+            assert!(stdout.contains("SPOT: K1AW"), "{off:?}: {stdout}\n{stderr}");
             assert!(
                 !stderr.contains(&format!(
                     "pskreporter: reporting cq_beacon spots to 127.0.0.1:{}",

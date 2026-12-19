@@ -2862,11 +2862,17 @@ mod tests {
         assert_eq!(decisions[0].verdict, manta_spot::Verdict::Withheld);
         assert_eq!(decisions[0].reason, Some(manta_spot::Reason::Repetition));
         assert_eq!(decisions[0].reps, Some(1));
-        let spotted = decisions
+        // MAN-635: the admission is withheld from canonical output by the
+        // W1AW rule; the spot itself still reaches permissive outputs.
+        let admitted = decisions
             .iter()
-            .find(|d| d.verdict == manta_spot::Verdict::Spotted)
-            .expect("a spotted decision");
-        assert_eq!(spotted.spot.as_ref(), Some(w1aw));
+            .find(|d| d.reason == Some(manta_spot::Reason::W1aw))
+            .expect("a w1aw decision");
+        assert_eq!(admitted.verdict, manta_spot::Verdict::Withheld);
+        assert!(decisions
+            .iter()
+            .all(|d| d.verdict != manta_spot::Verdict::Spotted));
+        assert_eq!(w1aw.policy_level, manta_spot::SpotPolicy::Permissive);
     }
 
     #[test]
@@ -6521,13 +6527,15 @@ mod tests {
         );
 
         // MAN-207: emit stores the validator's decision counts; every spot
-        // is one `spotted` decision.
-        let spotted = snap
+        // is one `spotted` decision, or (MAN-635) one `withheld`/`w1aw`
+        // decision for V1's W1AW, which only permissive outputs carry.
+        let admitted: u64 = snap
             .decisions
             .iter()
-            .find(|&&(_, reason, _)| reason.is_none())
-            .map(|&(_, _, n)| n);
-        assert_eq!(spotted, Some(spots_observed.len() as u64));
+            .filter(|&&(_, reason, _)| reason.is_none() || reason == Some(manta_spot::Reason::W1aw))
+            .map(|&(_, _, n)| n)
+            .sum();
+        assert_eq!(admitted, spots_observed.len() as u64);
 
         let (_, spots_plain) = run(ListenObservers::default());
         assert!(!spots_plain.is_empty(), "V1 must spot");
@@ -6574,10 +6582,11 @@ mod tests {
         }
         let expected: Vec<_> = replay.observation_counts().iter().collect();
         assert_eq!(obs.snapshot().decisions, expected);
+        // MAN-635: V1's W1AW spot is admitted at permissive, decided `w1aw`.
         assert!(
             expected
                 .iter()
-                .any(|&(_, reason, n)| reason.is_none() && n > 0),
+                .any(|&(_, reason, n)| reason == Some(manta_spot::Reason::W1aw) && n > 0),
             "V1 must spot"
         );
         assert!(

@@ -26,7 +26,9 @@ type IqSamples = Arc<Vec<Vec<Complex32>>>;
 const RATE: f64 = 192000.0;
 const NAMES: [&str; 4] = ["80m", "40m", "20m", "15m"];
 const FREQUENCIES: [u32; 4] = [3525000, 7025000, 14025000, 21025000];
-const CALLS: [&str; 4] = ["W1AW", "JA1ABC", "DL1ABC", "VK2ABC"];
+/// K1AW, not W1AW: the shared JSON listener is canonical and never carries
+/// W1AW (MAN-635).
+const CALLS: [&str; 4] = ["K1AW", "JA1ABC", "DL1ABC", "VK2ABC"];
 
 fn config(
     path: &Path,

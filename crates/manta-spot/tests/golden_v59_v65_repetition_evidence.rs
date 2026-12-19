@@ -1,7 +1,9 @@
 //! SPEC-decode-core.md §7.1 V59 to V65 (MAN-200): the same samples count
 //! once, and with `[spot] repetition_fusion` damaged copies of one
 //! station's self-ID can together confirm its call. Event-level vectors at
-//! the `Validator::ingest` contract, like V53 to V57.
+//! the `Validator::ingest` contract, like V53 to V57. V59 to V61 spell the
+//! station K1AW: W1AW is admissible at permissive only and is decided
+//! `w1aw`, never `spotted` (MAN-635).
 
 use manta_decode::events::{ClosureKind, DecoderEvent};
 use manta_decode::tree::Glyph;
@@ -143,31 +145,31 @@ const ALT_W: Option<(usize, char)> = Some((3, 'W'));
 fn v59_a_replay_of_the_same_samples_is_not_a_repetition() {
     let first = [
         word_at(1, "CQ", &[10, 20], 30, None),
-        word_at(1, "W1AW", &[100, 200, 300, 350], 400, None),
+        word_at(1, "K1AW", &[100, 200, 300, 350], 400, None),
         word_at(1, "K", &[405], 408, None),
     ]
     .concat();
     let replay = [
         word_at(1, "CQ", &[110, 120], 130, None),
-        word_at(1, "W1AW", &[150, 250, 350, 400], 420, None),
+        word_at(1, "K1AW", &[150, 250, 350, 400], 420, None),
         word_at(1, "K", &[425], 430, None),
     ]
     .concat();
     for fusion in [false, true] {
         let (spots, decisions) = scenario(fusion, &[first.clone(), replay.clone()]);
         assert!(spots.is_empty(), "fusion {fusion}: {spots:?}");
-        let w1aw = named(&decisions, "W1AW");
-        assert_eq!(w1aw.len(), 2, "{w1aw:?}");
-        for d in w1aw {
+        let k1aw = named(&decisions, "K1AW");
+        assert_eq!(k1aw.len(), 2, "{k1aw:?}");
+        for d in k1aw {
             assert_eq!((d.reason, d.reps), (Some(Reason::Repetition), Some(1)));
         }
     }
     // Control: the same second message 100 000 samples later is a repetition.
-    let later = cq(1, "W1AW", 100_000, None);
+    let later = cq(1, "K1AW", 100_000, None);
     let (spots, decisions) = scenario(false, &[first, later]);
-    assert_eq!(calls(&spots), vec!["W1AW"]);
+    assert_eq!(calls(&spots), vec!["K1AW"]);
     assert_eq!(spots[0].emission_state, EmissionState::Confirmed);
-    let spotted = named(&decisions, "W1AW")
+    let spotted = named(&decisions, "K1AW")
         .into_iter()
         .find(|d| d.verdict == Verdict::Spotted)
         .expect("spotted");
@@ -177,25 +179,25 @@ fn v59_a_replay_of_the_same_samples_is_not_a_repetition() {
 
 #[test]
 fn v60_complementary_copies_confirm_the_call_both_list() {
-    let messages = [cq(1, "W1AV", 0, ALT_W), cq(1, "W1AQ", 100_000, ALT_W)];
+    let messages = [cq(1, "K1AV", 0, ALT_W), cq(1, "K1AQ", 100_000, ALT_W)];
     let (spots, decisions) = scenario(true, &messages);
-    assert_eq!(calls(&spots), vec!["W1AW"]);
+    assert_eq!(calls(&spots), vec!["K1AW"]);
     let spot = &spots[0];
     assert_eq!(spot.spot_type, SpotType::Cq);
     assert_eq!(spot.emission_state, EmissionState::Confirmed);
-    // CQ (300) then W1AQ's boundary 400 samples after its first character.
+    // CQ (300) then K1AQ's boundary 400 samples after its first character.
     assert_eq!(spot.sample_ts, 100_000 + 300 + 400);
     let order: Vec<(&str, Verdict, Option<u32>, Option<Confirmation>)> = decisions
         .iter()
-        .filter(|d| ["W1AV", "W1AQ", "W1AW"].contains(&d.call.as_str()))
+        .filter(|d| ["K1AV", "K1AQ", "K1AW"].contains(&d.call.as_str()))
         .map(|d| (d.call.as_str(), d.verdict, d.reps, d.confirmation))
         .collect();
     assert_eq!(
         order,
         vec![
-            ("W1AV", Verdict::Withheld, Some(1), None),
-            ("W1AQ", Verdict::Withheld, Some(1), None),
-            ("W1AW", Verdict::Spotted, Some(2), Some(Confirmation::Fused)),
+            ("K1AV", Verdict::Withheld, Some(1), None),
+            ("K1AQ", Verdict::Withheld, Some(1), None),
+            ("K1AW", Verdict::Spotted, Some(2), Some(Confirmation::Fused)),
         ]
     );
 
@@ -205,42 +207,42 @@ fn v60_complementary_copies_confirm_the_call_both_list() {
 
 #[test]
 fn v61_top1_copies_fuse_by_majority_and_align_indels() {
-    let two = [cq(1, "W1AV", 0, None), cq(1, "W1EW", 100_000, None)];
+    let two = [cq(1, "K1AV", 0, None), cq(1, "K1EW", 100_000, None)];
     let (spots, _) = scenario(true, &two);
     assert!(spots.is_empty(), "{spots:?}");
 
     let three = [
-        cq(1, "W1AV", 0, None),
-        cq(1, "W1EW", 100_000, None),
+        cq(1, "K1AV", 0, None),
+        cq(1, "K1EW", 100_000, None),
         cq(1, "M1AW", 200_000, None),
     ];
     let (spots, decisions) = scenario(true, &three);
-    assert_eq!(calls(&spots), vec!["W1AW"]);
+    assert_eq!(calls(&spots), vec!["K1AW"]);
     let m1aw = named(&decisions, "M1AW");
     assert_eq!(m1aw.len(), 1);
     assert_eq!(m1aw[0].reason, Some(Reason::Cty));
-    let w1aw = named(&decisions, "W1AW");
-    assert_eq!(w1aw.len(), 1);
-    assert_eq!(w1aw[0].confirmation, Some(Confirmation::Fused));
-    assert_eq!(w1aw[0].reps, Some(3));
+    let k1aw = named(&decisions, "K1AW");
+    assert_eq!(k1aw.len(), 1);
+    assert_eq!(k1aw[0].confirmation, Some(Confirmation::Fused));
+    assert_eq!(k1aw[0].reps, Some(3));
     let (spots, _) = scenario(false, &three);
     assert!(spots.is_empty(), "{spots:?}");
 
     let indels = [
-        cq(1, "W1A", 0, None),
-        cq(1, "W1AWE", 100_000, None),
-        cq(1, "W1AW", 200_000, None),
+        cq(1, "K1A", 0, None),
+        cq(1, "K1AWE", 100_000, None),
+        cq(1, "K1AW", 200_000, None),
     ];
     let (spots, decisions) = scenario(true, &indels);
-    assert_eq!(calls(&spots), vec!["W1AW"]);
-    let w1aw = named(&decisions, "W1AW");
+    assert_eq!(calls(&spots), vec!["K1AW"]);
+    let k1aw = named(&decisions, "K1AW");
     assert_eq!(
-        w1aw.len(),
+        k1aw.len(),
         1,
-        "no Repetition decision for the third word: {w1aw:?}"
+        "no Repetition decision for the third word: {k1aw:?}"
     );
-    assert_eq!(w1aw[0].verdict, Verdict::Spotted);
-    assert_eq!(w1aw[0].confirmation, Some(Confirmation::Fused));
+    assert_eq!(k1aw[0].verdict, Verdict::Spotted);
+    assert_eq!(k1aw[0].confirmation, Some(Confirmation::Fused));
 }
 
 #[test]

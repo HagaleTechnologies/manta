@@ -93,6 +93,14 @@ fn cq_words() -> [&'static str; 6] {
     ["CQ", "CQ", "DE", "W1AW", "W1AW", "K"]
 }
 
+/// The control call for a test that needs a canonical spot: W1AW is
+/// admissible at permissive only (MAN-635).
+const CONTROL: &str = "K1AW";
+
+fn control_cq_words() -> [&'static str; 6] {
+    ["CQ", "CQ", "DE", CONTROL, CONTROL, "K"]
+}
+
 /// MAN-631: the canonical-only rule docs/SPOT-SCHEMA.md "Delivery to cqdx"
 /// states. A first copy below the repetition bar never publishes, so it never
 /// reaches the :7301 stream; the copy that meets the bar publishes canonical.
@@ -101,7 +109,7 @@ fn man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonica
     let mut v = Validator::new(FS, CTY_FIXTURE, None);
     v.record_decisions(true);
     seed_meta(&mut v, 1);
-    let first: Vec<Spot> = transmission_events_at(1, &cq_words(), 0, 0.95)
+    let first: Vec<Spot> = transmission_events_at(1, &control_cq_words(), 0, 0.95)
         .iter()
         .flat_map(|e| v.ingest(e))
         .collect();
@@ -111,17 +119,17 @@ fn man631_below_bar_first_copy_never_publishes_and_the_promoted_spot_is_canonica
     );
     let decisions = v.take_decisions();
     assert!(
-        decisions.iter().any(|d| d.call == "W1AW"
+        decisions.iter().any(|d| d.call == CONTROL
             && d.verdict == Verdict::Withheld
             && d.reason == Some(Reason::Repetition)),
         "{decisions:?}"
     );
-    let second: Vec<Spot> = transmission_events_at(1, &cq_words(), 100_000, 0.95)
+    let second: Vec<Spot> = transmission_events_at(1, &control_cq_words(), 100_000, 0.95)
         .iter()
         .flat_map(|e| v.ingest(e))
         .collect();
     assert_eq!(second.len(), 1, "{second:?}");
-    assert_eq!(second[0].callsign, "W1AW");
+    assert_eq!(second[0].callsign, CONTROL);
     assert_eq!(second[0].emission_state, EmissionState::Confirmed);
     assert_eq!(second[0].policy_level, SpotPolicy::Canonical);
 }
@@ -220,9 +228,9 @@ fn v52_two_repetition_cq_spot_is_confirmed() {
 fn v52_single_repetition_allowlisted_spot_is_tentative() {
     // Exemption permits publication before the normal repetition requirement.
     let mut v = Validator::new(FS, CTY_FIXTURE, None);
-    v.allowlist("W1AW");
+    v.allowlist(CONTROL);
     seed_meta(&mut v, 1);
-    let spots: Vec<Spot> = transmission_events_at(1, &cq_words(), 0, 0.95)
+    let spots: Vec<Spot> = transmission_events_at(1, &control_cq_words(), 0, 0.95)
         .iter()
         .flat_map(|e| v.ingest(e))
         .collect();

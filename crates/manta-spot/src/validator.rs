@@ -1216,6 +1216,26 @@ impl Validator {
         self.lookup = Some(lookup);
     }
 
+    /// The final bookkeeping of an accepted spot, shared by immediate
+    /// admission and lookup release. MAN-635: a spot of exactly W1AW is
+    /// capped at permissive and decided as withheld by the W1AW rule, once,
+    /// so canonical outputs omit it and the counters say why; the spot is
+    /// still returned for permissive (local) outputs with its text,
+    /// timestamp, evidence and emission state unchanged.
+    fn accept(&mut self, mut spot: Spot, reps: u32, confirmation: Confirmation, at: At) -> Spot {
+        if is_w1aw(&spot.callsign) {
+            spot.policy_level = spot.policy_level.min(SpotPolicy::Permissive);
+            let reason = Reason::W1aw;
+            self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
+        } else {
+            self.decide(at, None, || {
+                Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
+            });
+        }
+        self.note_emitted(&spot);
+        spot
+    }
+
     /// MAN-318: validation's last step. With a lookup set and the call not
     /// allowlisted, a call the lookup does not list is withheld, and one it
     /// has not answered yet is held until `poll_lookups`/`finish_lookups`.
@@ -1231,13 +1251,7 @@ impl Validator {
         let at = at.with_call_confidence(spot.confidence);
         let lookup = match &self.lookup {
             Some(l) if !allowlisted => l.clone(),
-            _ => {
-                self.decide(at, None, || {
-                    Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
-                });
-                self.note_emitted(&spot);
-                return Some(spot);
-            }
+            _ => return Some(self.accept(spot, reps, confirmation, at)),
         };
         let key = lookup_key(&spot.callsign).to_string();
         match lookup.check(&key) {
@@ -1247,11 +1261,7 @@ impl Validator {
                 None
             }
             LookupStatus::Known(Existence::Exists | Existence::Unknown) => {
-                self.decide(at, None, || {
-                    Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
-                });
-                self.note_emitted(&spot);
-                Some(spot)
+                Some(self.accept(spot, reps, confirmation, at))
             }
             LookupStatus::Pending => {
                 let id = at.id;
@@ -1338,11 +1348,7 @@ impl Validator {
                     let reason = Reason::Bust;
                     self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
                 } else {
-                    self.decide(at, None, || {
-                        Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
-                    });
-                    self.note_emitted(&spot);
-                    spots.push(spot);
+                    spots.push(self.accept(spot, reps, confirmation, at));
                 }
             }
         }
@@ -1920,9 +1926,16 @@ impl Validator {
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
             return Vec::new();
         }
-        let outcome = self
-            .dedupe
-            .assess(&candidate, freq_hz, snr_db, spot_type, sample_ts, input);
+        let policy_level = cw_policy_ceiling(&candidate);
+        let outcome = self.dedupe.assess_at(
+            &candidate,
+            freq_hz,
+            snr_db,
+            spot_type,
+            sample_ts,
+            input,
+            policy_level,
+        );
         if outcome != DedupeOutcome::Emit {
             self.count_cross_input_dedupe(outcome, input);
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
@@ -1937,7 +1950,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
-            policy_level: SpotPolicy::Canonical,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -3585,9 +3598,16 @@ impl Validator {
             self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
             return None;
         }
-        let outcome = self
-            .dedupe
-            .assess(&candidate, freq_hz, snr_db, spot_type, sample_ts, input);
+        let policy_level = cw_policy_ceiling(&candidate);
+        let outcome = self.dedupe.assess_at(
+            &candidate,
+            freq_hz,
+            snr_db,
+            spot_type,
+            sample_ts,
+            input,
+            policy_level,
+        );
         if outcome != DedupeOutcome::Emit {
             self.count_cross_input_dedupe(outcome, input);
             let reason = Reason::Dedupe;
@@ -3604,7 +3624,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state,
-            policy_level: SpotPolicy::Canonical,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -3750,9 +3770,16 @@ impl Validator {
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
             return None;
         }
-        let outcome = self
-            .dedupe
-            .assess(&call, freq_hz, site.snr_db, spot_type, sample_ts, input);
+        let policy_level = cw_policy_ceiling(&call);
+        let outcome = self.dedupe.assess_at(
+            &call,
+            freq_hz,
+            site.snr_db,
+            spot_type,
+            sample_ts,
+            input,
+            policy_level,
+        );
         if outcome != DedupeOutcome::Emit {
             self.count_cross_input_dedupe(outcome, input);
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
@@ -3767,7 +3794,7 @@ impl Validator {
             spot_type,
             confidence,
             emission_state: EmissionState::Confirmed,
-            policy_level: SpotPolicy::Canonical,
+            policy_level,
             track_id,
             sample_ts,
             rst,
@@ -4164,6 +4191,7 @@ impl Validator {
                         return None;
                     }
                 }
+                let policy_level = cw_policy_ceiling(&pb.candidate);
                 let outcome = self.dedupe.assess_at(
                     &pb.candidate,
                     pb.freq_hz,
@@ -4171,7 +4199,7 @@ impl Validator {
                     SpotType::Beacon,
                     pb.sample_ts,
                     input,
-                    SpotPolicy::Canonical,
+                    policy_level,
                 );
                 if outcome != DedupeOutcome::Emit {
                     self.count_cross_input_dedupe(outcome, input);
@@ -4189,7 +4217,7 @@ impl Validator {
                     spot_type: SpotType::Beacon,
                     confidence,
                     emission_state,
-                    policy_level: SpotPolicy::Canonical,
+                    policy_level,
                     track_id,
                     sample_ts: pb.sample_ts,
                     rst: rst.clone(),
@@ -4245,7 +4273,25 @@ fn lookup_key(call: &str) -> &str {
     }
 }
 
-/// MAN-318: a lookup decision (`LookupPending`/`LookupNotFound`) about `spot`.
+/// MAN-635: W1AW's scheduled code-practice and bulletin broadcasts decode
+/// cleanly but RBN does not spot them, so the exact call (ASCII
+/// case-insensitive, at any frequency) is admissible at permissive only.
+/// A portable form such as `W1AW/4` is a different call and is untouched.
+fn is_w1aw(call: &str) -> bool {
+    call.eq_ignore_ascii_case("W1AW")
+}
+
+/// MAN-635: the highest level a CW spot of `call` may be admitted at.
+fn cw_policy_ceiling(call: &str) -> SpotPolicy {
+    if is_w1aw(call) {
+        SpotPolicy::Permissive
+    } else {
+        SpotPolicy::Canonical
+    }
+}
+
+/// MAN-318: a lookup decision (`LookupPending`/`LookupNotFound`) about `spot`;
+/// MAN-635 reuses it for the `w1aw` decision.
 fn lookup_decision(spot: &Spot, reason: Reason, reps: u32) -> Decision {
     Decision::withheld(
         spot.track_id,
@@ -4554,8 +4600,18 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
     /// MAN-200: V60's two damaged copies, `W1AV` and `W1AQ`, whose fourth
     /// character lists `W` as an alternative.
     fn complementary_copies() -> Vec<DecoderEvent> {
+        complementary_copies_with('W')
+    }
+
+    /// `complementary_copies` with `first` as the calls' first letter: `'K'`
+    /// fuses to K1AW, a canonical control for W1AW (MAN-635).
+    fn complementary_copies_with(first: char) -> Vec<DecoderEvent> {
         let mut events = Vec::new();
-        for (call, start) in [("W1AV", 0u64), ("W1AQ", 100_000)] {
+        for (call, start) in [
+            (format!("{first}1AV"), 0u64),
+            (format!("{first}1AQ"), 100_000),
+        ] {
+            let call = call.as_str();
             let mut ts = start;
             for word in ["CQ", call, "K"] {
                 for (i, c) in word.chars().enumerate() {
@@ -4633,16 +4689,17 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         let mut v = recording(CTY_FIXTURE).with_repetition_fusion(true);
         let lookup = Arc::new(ScriptedLookup::default());
         v.set_callsign_lookup(lookup.clone());
-        assert!(run(&complementary_copies(), &mut v).is_empty());
+        // MAN-635: a canonical control call; a fused W1AW is decided `w1aw`.
+        assert!(run(&complementary_copies_with('K'), &mut v).is_empty());
         let held = v.take_decisions();
         assert_eq!(
             held.last().map(|d| (d.call.as_str(), d.reason)),
-            Some(("W1AW", Some(Reason::LookupPending)))
+            Some(("K1AW", Some(Reason::LookupPending)))
         );
-        lookup.settle("W1AW", Existence::Exists);
+        lookup.settle("K1AW", Existence::Exists);
         let released = v.poll_lookups();
         assert_eq!(released.len(), 1);
-        assert_eq!(released[0].callsign, "W1AW");
+        assert_eq!(released[0].callsign, "K1AW");
         let d = v.take_decisions().pop().expect("released decision");
         assert_eq!(d.verdict, Verdict::Spotted);
         assert_eq!(d.confirmation, Some(Confirmation::Fused));
@@ -4655,9 +4712,9 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
     fn an_episode_copy_does_not_mask_another_rival() {
         let fused = |with_rival: bool| {
             let mut v = recording(CTY_FIXTURE).with_repetition_fusion(true);
-            let mut events = complementary_copies();
+            let mut events = complementary_copies_with('K');
             if with_rival {
-                // A bare W1AX, never a self-ID copy, weaker than both copies.
+                // A bare K1AX, never a self-ID copy, weaker than both copies.
                 let at = events
                     .iter()
                     .position(|e| {
@@ -4670,7 +4727,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
                         )
                     })
                     .unwrap();
-                let rival = "W1AX".chars().enumerate().map(|(i, c)| {
+                let rival = "K1AX".chars().enumerate().map(|(i, c)| {
                     DecoderEvent::char_decoded(1, 50_000 + i as u64 * 100, Glyph::Char(c), 0.5)
                 });
                 let mut words: Vec<_> = rival.collect();
@@ -4679,7 +4736,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             }
             let spots = run(&events, &mut v);
             let log = v.take_decisions();
-            let last = decisions_for(&log, "W1AW").last().map(|d| (*d).clone());
+            let last = decisions_for(&log, "K1AW").last().map(|d| (*d).clone());
             (spots, last)
         };
         let (spots, d) = fused(false);
@@ -4687,9 +4744,9 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         assert_eq!(d.unwrap().confirmation, Some(Confirmation::Fused));
         let (spots, d) = fused(true);
         assert!(spots.is_empty(), "{spots:?}");
-        let d = d.expect("a W1AW decision");
+        let d = d.expect("a K1AW decision");
         assert_eq!(d.reason, Some(Reason::Variant));
-        assert_eq!(d.rival.map(|r| r.call), Some("W1AX".to_string()));
+        assert_eq!(d.rival.map(|r| r.call), Some("K1AX".to_string()));
     }
 
     #[test]
@@ -4890,6 +4947,213 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         v.replace_operator_lists(&[], Blocklist::parse("K5ARH\n"), NotchList::default());
         assert!(v.finish_lookups().is_empty());
         assert_eq!(v.suppression_counts().blocklist, 1);
+    }
+
+    // ---- MAN-635: W1AW is admissible at permissive only ----
+
+    /// A track at `freq_hz`, with telemetry so `try_spot` is not held back.
+    fn man635_meta(v: &mut Validator, track_id: u32, freq_hz: f64) {
+        v.ingest(&DecoderEvent::TrackMeta {
+            track_id,
+            sample_ts: 0,
+            snr_2500_db: 20.0,
+            freq_hz,
+            last_char_ts: 0,
+        });
+    }
+
+    /// Two self-ID copies of `call` on `track_id`: an exact repeat.
+    fn man635_repeat(v: &mut Validator, track_id: u32, call: &str, start: u64) -> Vec<Spot> {
+        let words = ["DE", call, "K"];
+        let mut spots = run(&transmission_events(track_id, &words, start), v);
+        spots.extend(run(
+            &transmission_events(track_id, &words, start + 100_000),
+            v,
+        ));
+        spots
+    }
+
+    #[test]
+    fn man635_exact_call_stays_permissive_on_admission() {
+        // The match is the whole call, ASCII case-insensitive.
+        for call in ["W1AW", "w1aw", "W1aw"] {
+            assert!(is_w1aw(call), "{call}");
+            assert_eq!(cw_policy_ceiling(call), SpotPolicy::Permissive, "{call}");
+        }
+        for call in ["W1AW/4", "W1AW/P", "W1AWX", "KW1AW", "W1AX"] {
+            assert!(!is_w1aw(call), "{call}");
+            assert_eq!(cw_policy_ceiling(call), SpotPolicy::Canonical, "{call}");
+        }
+
+        // A repeated W1AW near 18.0975 MHz, a portable W1AW and an ordinary
+        // control call, each on its own track.
+        let mut v = recording(CTY_FIXTURE);
+        man635_meta(&mut v, 1, 18_097_500.0);
+        man635_meta(&mut v, 2, 14_020_000.0);
+        man635_meta(&mut v, 3, 7_030_000.0);
+        let w1aw = man635_repeat(&mut v, 1, "W1AW", 0);
+        let portable = man635_repeat(&mut v, 2, "W1AW/P", 0);
+        let control = man635_repeat(&mut v, 3, "K5ARH", 0);
+        assert_eq!(w1aw.len(), 1, "{w1aw:?}");
+        assert_eq!(w1aw[0].callsign, "W1AW");
+        assert_eq!(w1aw[0].policy_level, SpotPolicy::Permissive);
+        assert!((w1aw[0].freq_hz - 18_097_500.0).abs() < 1_000.0);
+        assert_eq!(portable.len(), 1, "{portable:?}");
+        assert_eq!(portable[0].policy_level, SpotPolicy::Canonical);
+        assert_eq!(control.len(), 1, "{control:?}");
+        assert_eq!(control[0].policy_level, SpotPolicy::Canonical);
+
+        let log = v.take_decisions();
+        let w1aw_final: Vec<_> = decisions_for(&log, "W1AW")
+            .into_iter()
+            .filter(|d| d.reason == Some(Reason::W1aw))
+            .collect();
+        assert_eq!(w1aw_final.len(), 1, "decided once: {log:?}");
+        assert_eq!(w1aw_final[0].verdict, Verdict::Withheld);
+        assert!(w1aw_final[0].spot.is_none());
+        assert!(decisions_for(&log, "W1AW")
+            .iter()
+            .all(|d| d.verdict != Verdict::Spotted));
+        assert!(decisions_for(&log, "W1AW/P")
+            .iter()
+            .any(|d| d.verdict == Verdict::Spotted));
+        assert!(decisions_for(&log, "K5ARH")
+            .iter()
+            .any(|d| d.verdict == Verdict::Spotted));
+        let counts = v.observation_counts();
+        assert_eq!(counts.decided(Verdict::Withheld, Some(Reason::W1aw)), 1);
+        assert_eq!(counts.decided(Verdict::Spotted, None), 2);
+
+        // A later copy inside the dedupe window stays a duplicate: W1AW is
+        // never promoted to canonical.
+        let again = run(
+            &transmission_events(1, &["DE", "W1AW", "K"], 300_000),
+            &mut v,
+        );
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(
+            v.observation_counts()
+                .decided(Verdict::Withheld, Some(Reason::W1aw)),
+            1
+        );
+
+        // An allowlisted W1AW (single copy) is capped the same way.
+        let mut v = recording(CTY_FIXTURE);
+        v.allowlist("w1aw");
+        let spots = run(&transmission_events(1, &["W1AW", "K"], 0), &mut v);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].policy_level, SpotPolicy::Permissive);
+        assert_eq!(
+            v.observation_counts()
+                .decided(Verdict::Withheld, Some(Reason::W1aw)),
+            1
+        );
+
+        // A fused W1AW (MAN-200) is capped the same way.
+        let mut v = recording(CTY_FIXTURE).with_repetition_fusion(true);
+        let spots = run(&complementary_copies(), &mut v);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "W1AW");
+        assert_eq!(spots[0].policy_level, SpotPolicy::Permissive);
+        assert_eq!(
+            v.observation_counts()
+                .decided(Verdict::Withheld, Some(Reason::W1aw)),
+            1
+        );
+
+        // So is a W1AW beacon, admitted when its track closes.
+        let mut v = recording(CTY_FIXTURE);
+        run(
+            &transmission_events(1, &["V", "V", "V", "W1AW", "K"], 0),
+            &mut v,
+        );
+        v.ingest(&DecoderEvent::SpeedUpdate {
+            track_id: 1,
+            wpm: 22.0,
+        });
+        let spots = v.ingest(&DecoderEvent::TrackClosed {
+            track_id: 1,
+            closure: ClosureKind::SignalEnded,
+        });
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].spot_type, SpotType::Beacon);
+        assert_eq!(spots[0].policy_level, SpotPolicy::Permissive);
+        assert_eq!(
+            v.observation_counts()
+                .decided(Verdict::Withheld, Some(Reason::W1aw)),
+            1
+        );
+
+        // The operator's blocklist and notch still win, with their reasons.
+        let mut v = recording(CTY_FIXTURE).with_blocklist(Blocklist::parse("W1AW\n"));
+        assert!(man635_repeat(&mut v, 1, "W1AW", 0).is_empty());
+        let counts = v.observation_counts();
+        assert!(counts.decided(Verdict::Withheld, Some(Reason::Blocklist)) > 0);
+        assert_eq!(counts.decided(Verdict::Withheld, Some(Reason::W1aw)), 0);
+        let mut v = recording(CTY_FIXTURE);
+        v.replace_operator_lists(
+            &[],
+            Blocklist::default(),
+            NotchList::parse("13999900-14000100\n"),
+        );
+        assert!(man635_repeat(&mut v, 1, "W1AW", 0).is_empty());
+        let counts = v.observation_counts();
+        assert!(counts.decided(Verdict::Withheld, Some(Reason::Notch)) > 0);
+        assert_eq!(counts.decided(Verdict::Withheld, Some(Reason::W1aw)), 0);
+    }
+
+    #[test]
+    fn man635_lookup_release_keeps_the_w1aw_policy() {
+        for existence in [Existence::Exists, Existence::Unknown] {
+            let lookup = Arc::new(ScriptedLookup::default());
+            let mut v = recording(CTY_FIXTURE);
+            v.set_callsign_lookup(lookup.clone());
+            man635_meta(&mut v, 2, 14_020_000.0);
+            assert!(man635_repeat(&mut v, 1, "W1AW", 0).is_empty());
+            assert!(man635_repeat(&mut v, 2, "K5ARH", 0).is_empty());
+            let held = v.take_decisions();
+            assert_eq!(
+                decisions_for(&held, "W1AW").last().map(|d| d.reason),
+                Some(Some(Reason::LookupPending))
+            );
+            lookup.settle("W1AW", existence);
+            lookup.settle("K5ARH", existence);
+            let released = v.poll_lookups();
+            assert_eq!(released.len(), 2, "{existence:?}: {released:?}");
+            let by_call = |call: &str| {
+                released
+                    .iter()
+                    .find(|s| s.callsign == call)
+                    .unwrap_or_else(|| panic!("{call} released: {released:?}"))
+            };
+            assert_eq!(by_call("W1AW").policy_level, SpotPolicy::Permissive);
+            assert_eq!(by_call("K5ARH").policy_level, SpotPolicy::Canonical);
+            let log = v.take_decisions();
+            let w1aw = decisions_for(&log, "W1AW");
+            assert_eq!(w1aw.len(), 1, "{log:?}");
+            assert_eq!(w1aw[0].verdict, Verdict::Withheld);
+            assert_eq!(w1aw[0].reason, Some(Reason::W1aw));
+            assert_eq!(
+                decisions_for(&log, "K5ARH").last().map(|d| d.verdict),
+                Some(Verdict::Spotted)
+            );
+            assert!(v.poll_lookups().is_empty(), "released once");
+        }
+
+        // A blocklist installed while W1AW is held still wins on release.
+        let lookup = Arc::new(ScriptedLookup::default());
+        let mut v = recording(CTY_FIXTURE);
+        v.set_callsign_lookup(lookup.clone());
+        assert!(man635_repeat(&mut v, 1, "W1AW", 0).is_empty());
+        v.take_decisions();
+        v.replace_operator_lists(&[], Blocklist::parse("W1AW\n"), NotchList::default());
+        lookup.settle("W1AW", Existence::Exists);
+        assert!(v.poll_lookups().is_empty());
+        let log = v.take_decisions();
+        assert_eq!(
+            decisions_for(&log, "W1AW").last().map(|d| d.reason),
+            Some(Some(Reason::Blocklist))
+        );
     }
 
     #[test]
@@ -5132,18 +5396,18 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         for (scp_member, blocked) in [(false, false), (true, false), (true, true)] {
             let mut v = recording(CTY_FIXTURE).with_repetition_fusion(true);
             v.scp = Some(Arc::new(scp::Set::parse(if scp_member {
-                "W1AW"
+                "K1AW"
             } else {
                 ""
             })));
             if blocked {
-                v = v.with_blocklist(Blocklist::parse("W1AW"));
+                v = v.with_blocklist(Blocklist::parse("K1AW"));
             }
-            man531_seed_rival(&mut v, 1, "W1AX", 4);
-            assert_eq!(v.ledger.support(1, "W1AX", 100_000).reps, 4);
-            let spots = run(&complementary_copies(), &mut v);
+            man531_seed_rival(&mut v, 1, "K1AX", 4);
+            assert_eq!(v.ledger.support(1, "K1AX", 100_000).reps, 4);
+            let spots = run(&complementary_copies_with('K'), &mut v);
             let log = v.take_decisions();
-            let d = decisions_for(&log, "W1AW").last().copied().unwrap();
+            let d = decisions_for(&log, "K1AW").last().copied().unwrap();
             if blocked {
                 assert!(spots.is_empty());
                 assert_eq!(d.reason, Some(Reason::Blocklist));
@@ -5155,7 +5419,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             } else {
                 assert!(spots.is_empty());
                 assert_eq!(d.reason, Some(Reason::Variant));
-                assert_eq!(d.rival.as_ref().unwrap().call, "W1AX");
+                assert_eq!(d.rival.as_ref().unwrap().call, "K1AX");
             }
         }
     }
@@ -5333,12 +5597,12 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         for blocked in [false, true] {
             let mut v = recording(CTY_FIXTURE).with_repetition_fusion(true);
             if blocked {
-                v = v.with_blocklist(Blocklist::parse("W1AX"));
+                v = v.with_blocklist(Blocklist::parse("K1AX"));
             }
-            man531_seed_rival(&mut v, 1, "W1AX", 4);
-            let spots = run(&complementary_copies(), &mut v);
+            man531_seed_rival(&mut v, 1, "K1AX", 4);
+            let spots = run(&complementary_copies_with('K'), &mut v);
             let log = v.take_decisions();
-            let d = decisions_for(&log, "W1AW").last().copied().unwrap();
+            let d = decisions_for(&log, "K1AW").last().copied().unwrap();
             if blocked {
                 assert_eq!(spots.len(), 1, "{log:?}");
                 assert_eq!(d.confirmation, Some(Confirmation::Fused));
@@ -5346,7 +5610,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             } else {
                 assert!(spots.is_empty());
                 assert_eq!(d.reason, Some(Reason::Variant));
-                assert_eq!(d.rival.as_ref().unwrap().call, "W1AX");
+                assert_eq!(d.rival.as_ref().unwrap().call, "K1AX");
             }
         }
     }

@@ -20,10 +20,16 @@
 //! [`SpotBus::publish_relay`] / [`SpotBus::subscribe_relay`]. Telnet, the
 //! JSON stream and the live-state stream never read it, so another local
 //! program's spots never appear on manta's own outputs.
+//!
+//! MAN-635: CW spots carry an admission level ([`SpotPolicy`]). Telnet,
+//! the RBN uplink, live RBN comparison and PSKReporter read canonical spots
+//! only; the JSON stream carries spots at or above `[server]
+//! json_spot_policy` (canonical by default); local WSJT-X reads every
+//! admitted spot through [`SpotBus::subscribe_permissive`].
 
 use crate::relay::RelaySpot;
 use crate::spot_message::FtxSpot;
-use manta_spot::{Spot, SpotMode};
+use manta_spot::{Spot, SpotMode, SpotPolicy};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -266,7 +272,14 @@ impl<T: Aged> History<T> {
 }
 
 pub struct SpotBus {
+    /// Canonical spots: telnet, RBN uplink, live RBN comparison and
+    /// PSKReporter (MAN-635).
     tx: broadcast::Sender<BusSpot>,
+    /// MAN-635: every admitted spot, canonical or permissive: local WSJT-X.
+    permissive_tx: broadcast::Sender<BusSpot>,
+    /// MAN-635: the lowest admission level the JSON stream carries
+    /// (`[server] json_spot_policy`). Canonical by default.
+    json_policy: SpotPolicy,
     json_tx: broadcast::Sender<JsonItem>,
     /// MAN-324: the live-state stream's own channel.
     live_tx: broadcast::Sender<JsonItem>,
@@ -299,11 +312,14 @@ impl SpotBus {
     /// reconflate them.
     pub fn new(sample_rate_hz: f64, epoch: SystemTime, session_nonce: u128) -> Self {
         let (tx, _rx) = broadcast::channel(CHANNEL_CAPACITY);
+        let (permissive_tx, _permissive_rx) = broadcast::channel(CHANNEL_CAPACITY);
         let (json_tx, _json_rx) = broadcast::channel(CHANNEL_CAPACITY);
         let (live_tx, _live_rx) = broadcast::channel(LIVE_CHANNEL_CAPACITY);
         let (relay_tx, _relay_rx) = broadcast::channel(CHANNEL_CAPACITY);
         Self {
             tx,
+            permissive_tx,
+            json_policy: SpotPolicy::Canonical,
             json_tx,
             live_tx,
             relay_tx,
@@ -341,12 +357,26 @@ impl SpotBus {
         self.history_minutes
     }
 
+    /// MAN-635: the lowest admission level the JSON stream (raw TCP,
+    /// WebSocket and resume alike) carries. A spot below it takes no
+    /// sequence number and no JSON history slot.
+    pub fn with_json_policy(mut self, policy: SpotPolicy) -> Self {
+        self.json_policy = policy;
+        self
+    }
+
     /// Publishes one validated spot to every current subscriber. No-op
     /// (not an error) when there are zero subscribers -- a spot server
     /// with no connected clients is the common case, not a failure.
     /// Returns ceiling evictions still inside the window, for the caller to count.
     /// Ordinary window ageing and zero-minute count-only eviction are not loss.
     pub fn publish(&self, spot: Spot) -> PublishOutcome {
+        // MAN-635: canonical outputs (telnet live and `sh/dx` history, the
+        // RBN uplink, live RBN comparison, PSKReporter) see canonical spots
+        // only; the JSON stream applies its configured policy; the
+        // permissive subscription (local WSJT-X) sees every admitted spot.
+        let canonical = spot.policy_level >= SpotPolicy::Canonical;
+        let to_json = spot.policy_level >= self.json_policy;
         // Increment and read back under one lock acquisition -- this *is*
         // the fix: the occurrence count a spot carries is fixed at the
         // instant of this publish, before any subscriber can observe it.
@@ -361,7 +391,7 @@ impl SpotBus {
             spot,
             occurrence_count,
         };
-        let truncated = {
+        let truncated = if canonical {
             let mut recent = self.recent.lock().expect("recent lock poisoned");
             // `recent` retains the SAME occurrence_count as the live
             // broadcast, not just the bare Spot -- otherwise a caller
@@ -370,11 +400,13 @@ impl SpotBus {
             // a spot suppressed live could leak through history replay,
             // uncounted (round-11 review finding).
             recent.push(bus_spot.clone(), self.window_samples)
+        } else {
+            0
         };
         // Seq assignment, history push and nonblocking send share one lock.
         // Subscribe snapshots under this same lock: replay ends exactly where
         // the receiver starts. No other lock is acquired while this is held.
-        let stream_history_truncated = {
+        let stream_history_truncated = if to_json {
             let mut stream = self.stream.lock().expect("stream lock poisoned");
             stream.last_seq += 1;
             let item = JsonItem::Spot {
@@ -391,8 +423,13 @@ impl SpotBus {
             );
             let _ = self.json_tx.send(item);
             n
+        } else {
+            0
         };
-        let _ = self.tx.send(bus_spot);
+        let _ = self.permissive_tx.send(bus_spot.clone());
+        if canonical {
+            let _ = self.tx.send(bus_spot);
+        }
         PublishOutcome {
             history_truncated: truncated,
             stream_history_truncated,
@@ -526,6 +563,12 @@ impl SpotBus {
         self.tx.subscribe()
     }
 
+    /// MAN-635: every admitted spot, canonical or permissive, for local
+    /// outputs (WSJT-X). Canonical outputs use [`SpotBus::subscribe`].
+    pub fn subscribe_permissive(&self) -> broadcast::Receiver<BusSpot> {
+        self.permissive_tx.subscribe()
+    }
+
     /// MAN-320: publishes one relayed spot to the RBN uplink's relay
     /// receivers. No history, no occurrence count, no sequence number: a
     /// relayed spot is another decoder's output and touches none of manta's
@@ -630,6 +673,89 @@ mod tests {
         for seq in 1..=3 {
             assert_eq!(rx.try_recv().unwrap().seq(), Some(seq));
         }
+    }
+
+    fn w1aw_permissive(sample_ts: u64) -> Spot {
+        Spot {
+            callsign: "W1AW".to_string(),
+            freq_hz: 18_097_502.0,
+            policy_level: SpotPolicy::Permissive,
+            ..sample_spot(sample_ts)
+        }
+    }
+
+    /// MAN-635: canonical outputs (telnet live and `sh/dx`, the uplink)
+    /// never see a permissive spot; the JSON stream follows its policy,
+    /// live and on resume, and an excluded spot takes no `seq`; the
+    /// permissive subscription (local WSJT-X) sees every spot.
+    #[test]
+    fn man635_policy_applies_to_live_and_replay() {
+        // Canonical JSON (the default).
+        let bus = live_bus();
+        let mut spots = bus.subscribe();
+        let mut json = bus.subscribe_json();
+        let mut local = bus.subscribe_permissive();
+        bus.publish(sample_spot(0));
+        bus.publish(w1aw_permissive(1));
+        bus.publish(sample_spot(2));
+        let calls = |rx: &mut broadcast::Receiver<BusSpot>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|b| b.spot.callsign)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(calls(&mut spots), ["K5ARH", "K5ARH"]);
+        assert_eq!(calls(&mut local), ["K5ARH", "W1AW", "K5ARH"]);
+        let live: Vec<_> = std::iter::from_fn(|| json.try_recv().ok())
+            .map(|item| match item {
+                JsonItem::Spot { seq, spot, .. } => (seq, spot.spot.callsign),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            live,
+            [(1, "K5ARH".to_string()), (2, "K5ARH".to_string())],
+            "W1AW consumes no seq"
+        );
+        let history: Vec<_> = bus
+            .recent(10)
+            .into_iter()
+            .map(|b| b.spot.callsign)
+            .collect();
+        assert_eq!(history, ["K5ARH", "K5ARH"], "sh/dx history");
+        let (_, upto) = bus.subscribe_json_with_seq();
+        assert_eq!(upto, 2);
+        let resumed = bus.json_resume(Some(&bus.session_id()), Some(0), upto);
+        assert_eq!(resumed.outcome, ResumeOutcome::Resumed);
+        assert_eq!(resumed.records.len(), 2);
+
+        // Permissive JSON keeps W1AW live and on resume; canonical outputs
+        // still omit it.
+        let bus = live_bus().with_json_policy(SpotPolicy::Permissive);
+        let mut spots = bus.subscribe();
+        let mut json = bus.subscribe_json();
+        bus.publish(sample_spot(0));
+        bus.publish(w1aw_permissive(1));
+        assert_eq!(calls(&mut spots), ["K5ARH"]);
+        let live: Vec<_> = std::iter::from_fn(|| json.try_recv().ok())
+            .filter_map(|item| match item {
+                JsonItem::Spot { seq, spot, .. } => Some((seq, spot.spot.callsign)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live, [(1, "K5ARH".to_string()), (2, "W1AW".to_string())]);
+        let resumed = bus.json_resume(Some(&bus.session_id()), Some(1), 2);
+        assert_eq!(resumed.records.len(), 1);
+        assert!(matches!(
+            &resumed.records[0],
+            JsonItem::Spot { seq: 2, spot, .. } if spot.spot.callsign == "W1AW"
+        ));
+        assert_eq!(
+            bus.recent(10)
+                .into_iter()
+                .map(|b| b.spot.callsign)
+                .collect::<Vec<_>>(),
+            ["K5ARH"]
+        );
     }
 
     #[test]

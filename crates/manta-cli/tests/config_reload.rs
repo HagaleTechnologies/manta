@@ -11,17 +11,18 @@
 //!     When manta processes the reload
 //!     Then it logs the error and keeps running on the previous configuration
 //!
-//! The fixture (`common::fixture_wav`, v1: "CQ CQ DE W1AW W1AW K" on a loop)
-//! makes W1AW spottable every few seconds of audio, and file replay is not
+//! The fixture (`common::control_fixture_wav`, v1 with W1AW replaced by
+//! K1AW, which canonical telnet spots -- MAN-635: "CQ CQ DE K1AW K1AW K" on a
+//! loop) makes K1AW spottable every few seconds of audio, and file replay is not
 //! paced, so the test window is the replay's wall time after `ready:
 //! decoding` (~5 s on a fast machine; slower machines only widen it).
-//! Starting with W1AW blocklisted means a W1AW `DX de` line can only appear
+//! Starting with K1AW blocklisted means a K1AW `DX de` line can only appear
 //! once a reload has replaced the blocklist.
 #![cfg(unix)]
 
 mod common;
 
-use common::{expect_line, fake_kiwi, fixture_wav, line_channel, wait_bounded, KillOnDrop};
+use common::{control_fixture_wav, expect_line, fake_kiwi, line_channel, wait_bounded, KillOnDrop};
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -74,7 +75,7 @@ impl Daemon {
     fn start(dir: &Path) -> Daemon {
         let mut child = Command::new(env!("CARGO_BIN_EXE_manta"))
             .args(["run", "--source"])
-            .arg(fixture_wav())
+            .arg(control_fixture_wav())
             .args(["--dial-freq-hz", "14060000", "--config"])
             .arg(dir.join("manta.toml"))
             .arg("--json")
@@ -145,15 +146,15 @@ impl Daemon {
         }
     }
 
-    /// Asserts no `DX de ... W1AW` line arrives for `window`, with the
+    /// Asserts no `DX de ... K1AW` line arrives for `window`, with the
     /// daemon running and the socket open throughout.
     fn assert_no_w1aw_spot_for(&mut self, window: Duration) {
         let deadline = Instant::now() + window;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.telnet_lines.recv_timeout(left) {
                 Ok(line) => assert!(
-                    !(line.contains("DX de") && line.contains("W1AW")),
-                    "W1AW was spotted while still blocklisted: {line:?}"
+                    !(line.contains("DX de") && line.contains("K1AW")),
+                    "K1AW was spotted while still blocklisted: {line:?}"
                 ),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -161,7 +162,7 @@ impl Daemon {
                 }
             }
         }
-        self.assert_still_running("while W1AW was meant to stay blocklisted");
+        self.assert_still_running("while K1AW was meant to stay blocklisted");
     }
 
     /// SIGTERM, then a clean drain and exit 0.
@@ -180,7 +181,7 @@ fn sighup_applies_a_new_blocklist_without_dropping_clients_or_history() {
     let config = dir.path().join("manta.toml");
     let blocklist = dir.path().join("bl.txt");
     std::fs::write(&config, server_toml("", "")).unwrap();
-    std::fs::write(&blocklist, "W1AW\n").unwrap();
+    std::fs::write(&blocklist, "K1AW\n").unwrap();
     let mut daemon = Daemon::start(dir.path());
 
     // The edit + SIGHUP under test.
@@ -191,14 +192,14 @@ fn sighup_applies_a_new_blocklist_without_dropping_clients_or_history() {
         &["reload: applied", "blocklist_calls=1"],
         LINE_TIMEOUT,
     );
-    // The new blocklist took effect end to end: W1AW, blocked at startup,
+    // The new blocklist took effect end to end: K1AW, blocked at startup,
     // now reaches the connected client.
-    expect_line(&daemon.telnet_lines, &["DX de", "W1AW"], LINE_TIMEOUT);
+    expect_line(&daemon.telnet_lines, &["DX de", "K1AW"], LINE_TIMEOUT);
     daemon.assert_still_running("after the first reload");
 
     // A second reload that also changes a restart-only key: the lists
-    // still apply (W1AW blocked again), and the key is named.
-    std::fs::write(&blocklist, "W1AW\n").unwrap();
+    // still apply (K1AW blocked again), and the key is named.
+    std::fs::write(&blocklist, "K1AW\n").unwrap();
     let cty = dir.path().join("cty.dat");
     std::fs::copy(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../manta-spot/data/cty.dat"),
@@ -235,11 +236,11 @@ fn sighup_applies_a_new_blocklist_without_dropping_clients_or_history() {
     );
 
     // Same socket: the client was never dropped, and the history survived
-    // both reloads. W1AW is blocklisted again, so a W1AW line from here on
+    // both reloads. K1AW is blocklisted again, so a K1AW line from here on
     // can only be the `sh/dx` replay.
     daemon.drain_telnet();
     daemon.telnet.write_all(b"sh/dx\r\n").unwrap();
-    expect_line(&daemon.telnet_lines, &["DX de", "W1AW"], LINE_TIMEOUT);
+    expect_line(&daemon.telnet_lines, &["DX de", "K1AW"], LINE_TIMEOUT);
     if let Err(TryRecvError::Disconnected) = daemon.telnet_lines.try_recv() {
         panic!("the telnet client was disconnected");
     }
@@ -262,7 +263,7 @@ fn an_invalid_reload_is_logged_and_the_previous_lists_stay() {
     // startup (`[server]` is restart-only), so the daemon starts with it.
     let grid = "operator_grid = \"FN03ab\"";
     std::fs::write(&config, server_toml(grid, &uplink_toml(uplink_port, true))).unwrap();
-    std::fs::write(&blocklist, "W1AW\n").unwrap();
+    std::fs::write(&blocklist, "K1AW\n").unwrap();
     let mut daemon = Daemon::start(dir.path());
 
     // A UTF-16 (Notepad-style) blocklist.
@@ -289,7 +290,7 @@ fn an_invalid_reload_is_logged_and_the_previous_lists_stay() {
         LINE_TIMEOUT,
     );
 
-    // The previous blocklist (W1AW) still holds, and nothing was dropped.
+    // The previous blocklist (K1AW) still holds, and nothing was dropped.
     daemon.assert_no_w1aw_spot_for(Duration::from_millis(1500));
 
     // Positive control: a valid reload after the rejections still applies,
@@ -313,7 +314,7 @@ fn an_invalid_reload_is_logged_and_the_previous_lists_stay() {
         ],
         LINE_TIMEOUT,
     );
-    expect_line(&daemon.telnet_lines, &["DX de", "W1AW"], LINE_TIMEOUT);
+    expect_line(&daemon.telnet_lines, &["DX de", "K1AW"], LINE_TIMEOUT);
 
     daemon.stop();
 }
@@ -334,7 +335,7 @@ fn a_reload_that_goes_live_without_a_grid_is_refused_and_dry_run_stays_on() {
     let config = dir.path().join("manta.toml");
     let blocklist = dir.path().join("bl.txt");
     std::fs::write(&config, server_toml("", &uplink_toml(uplink_port, true))).unwrap();
-    std::fs::write(&blocklist, "W1AW\n").unwrap();
+    std::fs::write(&blocklist, "K1AW\n").unwrap();
     let mut daemon = Daemon::start(dir.path());
 
     // The live flip with no grid anywhere: rejected.
@@ -413,7 +414,7 @@ fn sighup_does_not_drop_a_kiwisdr_source() {
         ),
     )
     .unwrap();
-    std::fs::write(dir.path().join("bl.txt"), "W1AW\n").unwrap();
+    std::fs::write(dir.path().join("bl.txt"), "K1AW\n").unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let fake = std::thread::spawn({
         let done = done.clone();

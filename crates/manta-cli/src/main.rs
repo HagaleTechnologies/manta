@@ -2617,10 +2617,12 @@ fn spot_bus_for(
     epoch: std::time::SystemTime,
     session_nonce: u128,
 ) -> manta_server::bus::SpotBus {
-    manta_server::bus::SpotBus::new(sample_rate_hz, epoch, session_nonce).with_history_minutes(
-        cfg.history_minutes
-            .unwrap_or(manta_server::bus::DEFAULT_HISTORY_MINUTES),
-    )
+    manta_server::bus::SpotBus::new(sample_rate_hz, epoch, session_nonce)
+        .with_history_minutes(
+            cfg.history_minutes
+                .unwrap_or(manta_server::bus::DEFAULT_HISTORY_MINUTES),
+        )
+        .with_json_policy(cfg.json_spot_policy)
 }
 
 /// MAN-316: the reference lists a `run` shares between its validator and
