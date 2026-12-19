@@ -91,7 +91,8 @@ A gap the rule keeps inside a call is learned as a character gap, as the
 plan requires (one observation per closed gap, with its final class). In
 the prototype this moved NZ0T's learned character class (track 10828: 3.98
 to 4.70 dits) without changing any other decision in the fixtures. The B2
-and December 16 runs on aldebaran are the check that it does not spread.
+and December 16 runs on the owner's capture host are the check that it does
+not spread.
 
 ## Decision 2: corroborated short word breaks
 
@@ -148,8 +149,8 @@ gap), fed one hop at a time, and `short_break_stage_keeps_event_order`.
 
 ## Recording verification status
 
-Pending on aldebaran, as the ticket requires; the cloud phases cannot run
-it:
+Pending on the owner's capture host, as the ticket requires; the cloud
+phases cannot run it:
 
 - B2 corpus: `python3 scripts/corpus.py score` against the manifest-pinned
   B2 WAV and regenerated all-RBN truth. Every floor must pass with no
