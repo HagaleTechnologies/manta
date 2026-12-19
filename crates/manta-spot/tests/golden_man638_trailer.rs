@@ -243,11 +243,12 @@ fn rp20m_22_word_stream_spots_w2t_as_a_canonical_cq() {
 }
 
 /// The owner's MAN-668 replay clip rp20m_23 (track 1, 14051.0 kHz), where
-/// main spotted `W2TK`. The trailer split removes it. `W2T` itself is still
-/// withheld here: `CQCQSEW2TK` stays whole, so it has two copies, and the
-/// unsplit `W2TEE` words rival it (the MAN-657 follow-up).
+/// main spotted `W2TK`. The trailer split removes it. `CQCQSEW2TK` stays
+/// whole (`SE` is not a frame), so the split gives `W2T` two exact copies.
+/// Repetition fusion, which `replay_words` turns on, still confirms `W2T`
+/// as a canonical CQ. The unsplit `W2TEE` words are not spotted.
 #[test]
-fn rp20m_23_word_stream_does_not_spot_the_fused_call() {
+fn rp20m_23_word_stream_spots_w2t_not_the_fused_call() {
     let words = [
         ("22:49:57", "73ESMCDEW2TEE"),
         ("22:50:33", "TU73MCDEW2TEE"),
@@ -257,6 +258,17 @@ fn rp20m_23_word_stream_does_not_spot_the_fused_call() {
         ("22:51:23", "WA6C"),
     ];
     let spots = replay_words(&words, 14_051_000.0);
+    let hit = spots
+        .iter()
+        .find(|s| s.callsign == "W2T" && s.spot_type == SpotType::Cq)
+        .unwrap_or_else(|| panic!("no W2T CQ spot, got {:?}", calls(&spots)));
+    assert_eq!(hit.policy_level, SpotPolicy::Canonical);
+    assert_eq!(hit.emission_state, EmissionState::Confirmed);
+    assert!(
+        (hit.freq_hz - 14_051_000.0).abs() <= 100.0,
+        "{}",
+        hit.freq_hz
+    );
     assert!(
         spots
             .iter()

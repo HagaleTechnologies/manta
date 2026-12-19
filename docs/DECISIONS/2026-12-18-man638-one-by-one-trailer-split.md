@@ -141,10 +141,14 @@ problem. Replaying the owner's timestamped words through the validator
   repetitions within 90 s instead of 5 (D6).
 - On the owner's rp20m_22 words this version spots `W2T` as a canonical
   CQ at 14052.0 kHz, on its third copy (21:14:38Z). On the rp20m_23 words
-  it spots neither `W2TK` nor `W2TEE`, and still no `W2T`: the `W2TEE`
-  rival and the unsplit `SEW2TK` hold it back. That window needs the
-  support-based follow-up (MAN-657). Both clips are pinned in
-  `golden_man638_trailer.rs`.
+  it spots `W2T` as a confirmed canonical CQ at 14051.0 kHz (22:51:11Z),
+  and neither `W2TK` nor `W2TEE`. There `CQCQSEW2TK` stays whole, so `W2T`
+  has two exact copies, and repetition fusion supplies the third of the 3
+  D6 requires (decision `confirmation` `Fused`). With repetition fusion
+  off, that window spots nothing. Both clips are pinned in
+  `golden_man638_trailer.rs`, which replays them with `resegment`,
+  repetition fusion and the bundled tables on. These are text stand-ins
+  for the owner's decoder words, not a decode of the recordings.
 - `crates/manta-spot/tests/golden_man638_trailer.rs` pins the validator
   behaviour with hand-built events, with `resegment` off and on, and checks
   that a listed `K0IK` still spots whole with the bundled tables.
