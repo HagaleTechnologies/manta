@@ -22,8 +22,9 @@
 //!   independently re-verified against real hardware in this session**.
 //!   If a real device doesn't start streaming, this is the first place to
 //!   check.
-//! - The keepalive strategy (periodic re-send of the same start command) —
-//!   an implementation choice addressing the HL2 skimmer-gateware watchdog
+//! - The keepalive strategy (MAN-682: C&C frames every second, the start
+//!   command only at open and to recover a stream that stopped) — an
+//!   implementation choice addressing the HL2 skimmer-gateware watchdog
 //!   issue the spike documents, not itself a pinned protocol fact.
 //! - The C&C tuning packet fields (sample rate, receiver count, per-RX
 //!   frequency) — the C0 ADDR/MOX bit layout and C1-C4 field encodings
@@ -177,12 +178,31 @@ const PUMP_HANDOFF: Duration = Duration::from_millis(5);
 /// path as every other length mismatch.
 pub(crate) const RECV_BUF_LEN: usize = 65536;
 
-/// How often the start command is re-sent as a keepalive. The spike doc
-/// flags the HL2 skimmer gateware's FPGA watchdog as timing out without
-/// periodic host traffic; re-sending the start command is this driver's
-/// (unverified against real hardware) answer to that, chosen because it
-/// needs no additional undocumented command type.
+/// How often the keepalive sends the next pair of C&C frames. The spike
+/// doc flags the HL2 skimmer gateware's FPGA watchdog as timing out
+/// without periodic host traffic; EP2 C&C frames are that traffic, the
+/// way piHPSDR and Thetis feed it.
+///
+/// MAN-682: the keepalive used to re-send the start command here as well
+/// (MAN-11's unverified answer to the watchdog, chosen because it needed
+/// no extra command type). The Red Pitaya HPSDR server treats every start
+/// as a fresh start -- it stops its EP6 thread, pulses the FPGA
+/// receive-buffer reset and restarts the packet counter at 0 -- so that
+/// cost the station ~3 ms of samples every second (11.7 s/hour, measured
+/// 12-19). A healthy stream now gets exactly one start, at open.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// MAN-682: active receive time with no valid Metis packet after which the
+/// pump re-sends the start command, and the spacing of further re-sends
+/// while the outage lasts. This is the recovery for a radio that really
+/// stopped streaming (power blip, server restart, a lost start at open).
+/// 2 s is 8 x the 250 ms receive poll and well past any healthy gap
+/// (the Red Pitaya's burst pause is ~5 ms), yet early enough for a re-sent
+/// start to bring the stream back before MAN-489's 4.5 s soft report and
+/// the 10 s hard stall. Only actively waited pump time counts (the
+/// MAN-533 usable-sample budget's clock), so a consumer that parked away
+/// from `read()` while the radio kept streaming never triggers it.
+const START_RESEND_AFTER: Duration = Duration::from_secs(2);
 
 /// MAN-474 / MAN-497: space stop retries beyond a single UDP loss burst.
 const STOP_RESEND_INTERVAL: Duration = Duration::from_millis(50);
@@ -925,6 +945,19 @@ struct Inner {
     /// DDC's `LossMarks`.
     sample_rate_hz: f64,
     last_keepalive: Instant,
+    /// C&C keepalive cadence (`KEEPALIVE_INTERVAL` in production; a test
+    /// knob, like `hard_stall_after`).
+    keepalive_interval: Duration,
+    /// MAN-682: `START_RESEND_AFTER` in production (test knob).
+    start_resend_after: Duration,
+    /// MAN-682: the usable-sample budget's spent time at which the next
+    /// recovery start goes out. `start_resend_after` after each valid
+    /// packet; pushed forward by `start_resend_after` after each re-send.
+    start_resend_due: Duration,
+    /// MAN-682: start commands sent after the open, to recover a stopped
+    /// stream (test observability).
+    #[cfg_attr(not(test), allow(dead_code))]
+    start_resends: u64,
     /// Reused across every `pump_one_packet` call (PR #75 review, round 3)
     /// rather than declared fresh per call: at the supported 8-DDC/192 kHz
     /// ceiling this runs ~9,600 times/sec, so a fresh `[0u8; RECV_BUF_LEN]`
@@ -1067,6 +1100,7 @@ impl Inner {
                 bail!("HPSDR session retired");
             }
             self.send_keepalive_if_due()?;
+            self.resend_start_if_stopped()?;
             // Hard stall bound (MAN-489: was 40 consecutive read timeouts
             // inside one unbounded pump call; the same budget as elapsed
             // silence since the last received datagram of any kind, which
@@ -1171,6 +1205,7 @@ impl Inner {
                             self.consecutive_malformed = 0;
                             // MAN-533: a valid packet always carries IQ.
                             self.usable.note_delivery();
+                            self.start_resend_due = self.start_resend_after;
                             return Ok(true);
                         }
                         Err(_) => {
@@ -1236,13 +1271,30 @@ impl Inner {
         .into()
     }
 
+    /// Feed the radio's watchdog: the next pair of C&C frames once per
+    /// `keepalive_interval`. Never the start command (MAN-682): on the Red
+    /// Pitaya HPSDR server every start restarts the stream and drops
+    /// samples, so a healthy stream must never see a second one.
     fn send_keepalive_if_due(&mut self) -> Result<()> {
-        if self.last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-            self.socket
-                .send(&build_start_command())
-                .context("send HPSDR keepalive")?;
+        if self.last_keepalive.elapsed() >= self.keepalive_interval {
             self.send_next_cc_frames()?;
             self.last_keepalive = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// MAN-682: re-send the start command only when the stream has
+    /// actually stopped -- `start_resend_after` of actively waited pump
+    /// time with no valid Metis packet -- and then again every further
+    /// `start_resend_after` while the outage lasts.
+    fn resend_start_if_stopped(&mut self) -> Result<()> {
+        let spent = self.usable.spent();
+        if spent >= self.start_resend_due {
+            self.socket
+                .send(&build_start_command())
+                .context("re-send HPSDR start command to recover a stopped stream")?;
+            self.start_resends += 1;
+            self.start_resend_due = spent + self.start_resend_after;
         }
         Ok(())
     }
@@ -1353,6 +1405,10 @@ impl HpsdrDevice {
             num_receivers: cfg.ddc_count,
             sample_rate_hz: cfg.sample_rate_hz,
             last_keepalive: Instant::now(),
+            keepalive_interval: KEEPALIVE_INTERVAL,
+            start_resend_after: START_RESEND_AFTER,
+            start_resend_due: START_RESEND_AFTER,
+            start_resends: 0,
             recv_buf: [0u8; RECV_BUF_LEN],
             confirmed_live: confirmed_live.clone(),
             cc_frames,
@@ -4107,8 +4163,8 @@ mod tests {
                 sender_socket.send_to(&pkt, from).unwrap();
                 return buf;
             }
-            // n == METIS_PACKET_LEN && buf[2] == 0x04: the start/stop
-            // keepalive re-send -- keep waiting for the C&C packet.
+            // Anything else is not the C&C packet -- keep waiting. (MAN-682:
+            // the keepalive no longer re-sends the start command.)
         });
 
         let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
@@ -4125,6 +4181,192 @@ mod tests {
         assert!(
             frames.iter().any(|f| matches!(f.addr, 0x00 | 0x02 | 0x03)),
             "resent C&C packet must carry a recognized setting"
+        );
+    }
+
+    // ---- MAN-682: the keepalive never restarts a healthy stream ----
+
+    /// A datagram the client sent, classified by its command byte.
+    fn is_start_command(d: &[u8]) -> bool {
+        d.len() >= 3 && d[..3] == [0xEF, 0xFE, 0x04]
+    }
+
+    fn is_cc_packet(d: &[u8]) -> bool {
+        d.len() == METIS_PACKET_LEN && d[..4] == [0xEF, 0xFE, 0x01, 0x02]
+    }
+
+    /// Scales the keepalive (and the recovery threshold) down so a test
+    /// covers many keepalive intervals in a short wall-clock run.
+    fn set_keepalive_knobs(src: &HpsdrIqSource, keepalive: Duration, resend_after: Duration) {
+        let mut inner = src.inner.lock().unwrap();
+        inner.keepalive_interval = keepalive;
+        inner.start_resend_after = resend_after;
+        inner.start_resend_due = resend_after;
+    }
+
+    /// MAN-682 (a): a radio that never stops streaming sees the start
+    /// command exactly once -- at open -- however many keepalive intervals
+    /// pass, while C&C frames keep feeding its watchdog every interval.
+    /// 20 scaled intervals (100 ms each, recovery threshold 500 ms) stand
+    /// in for 20 s of production keepalives; packets arrive every ~2 ms,
+    /// far inside the threshold. The interval is coarse enough that a
+    /// throttled test host (timer coalescing under `taskpolicy -b`) still
+    /// sees the cadence.
+    #[test]
+    fn a_healthy_stream_gets_one_start_and_cc_frames_every_keepalive_interval() {
+        let device_socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        device_socket
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: device_addr.ip().to_string(),
+            port: device_addr.port(),
+            ddc_count: 1,
+            sample_rate_hz: 96_000.0,
+            center_freq_hz: vec![14_025_000.0],
+            auto_attenuation: None,
+        };
+        let mut src = HpsdrDevice::open(cfg).unwrap().remove(0);
+        let keepalive = Duration::from_millis(100);
+        set_keepalive_knobs(&src, keepalive, Duration::from_millis(500));
+        let run = Duration::from_millis(2_000);
+
+        let radio = std::thread::spawn(move || {
+            let mut starts = 0u32;
+            let mut cc = 0u32;
+            let mut client = None;
+            let mut seq = 0u32;
+            let mut buf = [0u8; 2048];
+            let end = Instant::now() + run + Duration::from_millis(200);
+            while Instant::now() < end {
+                // Everything the client sent since the last packet.
+                while let Ok((n, from)) = device_socket.recv_from(&mut buf) {
+                    client = Some(from);
+                    if is_start_command(&buf[..n]) {
+                        starts += 1;
+                    } else if is_cc_packet(&buf[..n]) {
+                        cc += 1;
+                    }
+                }
+                if let Some(to) = client {
+                    let pkt = synth_metis_packet(seq, 1, |_| Complex32::new(0.1, 0.1));
+                    device_socket.send_to(&pkt, to).unwrap();
+                    seq = seq.wrapping_add(1);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (starts, cc)
+        });
+
+        let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
+        let end = Instant::now() + run;
+        while Instant::now() < end {
+            src.read(&mut buf).unwrap();
+        }
+        let (starts, cc) = radio.join().unwrap();
+        let resends = src.inner.lock().unwrap().start_resends;
+        let initial_cc = (initial_open_packet_count(1) - 1) as u32;
+        let keepalive_cc = cc.saturating_sub(initial_cc);
+        assert_eq!(
+            starts, 1,
+            "a healthy stream must see exactly the open's start command"
+        );
+        assert_eq!(resends, 0, "no recovery start on a healthy stream");
+        let intervals = (run.as_millis() / keepalive.as_millis()) as u32;
+        // Half the intervals as the floor: scheduling slack on a loaded
+        // host, while still proving the C&C cadence is periodic.
+        assert!(
+            keepalive_cc >= intervals / 2,
+            "C&C frames must keep flowing every keepalive interval: \
+             {keepalive_cc} keepalive C&C packets over {intervals} intervals"
+        );
+    }
+
+    /// MAN-682 (b): when the radio really stops streaming, the pump
+    /// re-sends the start command once the recovery threshold of silence
+    /// has passed (not before), and the stream resumes. The radio here
+    /// acts like the Red Pitaya server: silent until it gets a start, then
+    /// streams again with its counter back at 0.
+    #[test]
+    fn a_radio_that_stopped_streaming_gets_a_start_after_the_threshold_and_resumes() {
+        let device_socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        device_socket
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: device_addr.ip().to_string(),
+            port: device_addr.port(),
+            ddc_count: 1,
+            sample_rate_hz: 96_000.0,
+            center_freq_hz: vec![14_025_000.0],
+            auto_attenuation: None,
+        };
+        let mut src = HpsdrDevice::open(cfg).unwrap().remove(0);
+        let resend_after = Duration::from_millis(300);
+        set_keepalive_knobs(&src, Duration::from_millis(20), resend_after);
+
+        let radio = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut client = None;
+            let mut starts = 0u32;
+            let mut seq = 0u32;
+            // Phase 1: stream for 200 ms.
+            let phase1_end = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < phase1_end {
+                while let Ok((n, from)) = device_socket.recv_from(&mut buf) {
+                    client = Some(from);
+                    if is_start_command(&buf[..n]) {
+                        starts += 1;
+                    }
+                }
+                if let Some(to) = client {
+                    let pkt = synth_metis_packet(seq, 1, |_| Complex32::new(0.1, 0.1));
+                    device_socket.send_to(&pkt, to).unwrap();
+                    seq += 1;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(starts, 1, "only the open's start while streaming");
+            // Phase 2: silent until a start arrives.
+            let stopped = Instant::now();
+            let deadline = stopped + Duration::from_secs(4);
+            let to = loop {
+                assert!(Instant::now() < deadline, "no recovery start arrived");
+                if let Ok((n, from)) = device_socket.recv_from(&mut buf) {
+                    if is_start_command(&buf[..n]) {
+                        break from;
+                    }
+                }
+            };
+            let silence = stopped.elapsed();
+            // Phase 3: a fresh stream, counter from 0, distinct samples.
+            for seq in 0..100u32 {
+                let pkt = synth_metis_packet(seq, 1, |_| Complex32::new(0.5, 0.5));
+                device_socket.send_to(&pkt, to).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            silence
+        });
+
+        let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut resumed = false;
+        while !resumed {
+            assert!(Instant::now() < deadline, "the stream never resumed");
+            let n = src.read(&mut buf).unwrap();
+            resumed = buf[..n].iter().any(|s| (s.re - 0.5).abs() < 1e-3);
+        }
+        let silence = radio.join().unwrap();
+        assert!(
+            silence >= resend_after,
+            "the recovery start went out after {silence:?}, before the {resend_after:?} threshold"
+        );
+        let resends = src.inner.lock().unwrap().start_resends;
+        assert!(
+            resends >= 1,
+            "the pump recorded no recovery start: {resends}"
         );
     }
 
