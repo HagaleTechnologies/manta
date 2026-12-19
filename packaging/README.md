@@ -35,9 +35,12 @@ there.
   does not start at all and the system prints
   `error while loading shared libraries: libasound.so.2: cannot open shared object file`;
   see [setup-checks](https://github.com/HagaleTechnologies/manta/blob/main/docs/RUNBOOKS/setup-checks.md#manta-will-not-start-at-all).
-- **macOS:** release binaries are not signed or notarized. If macOS
-  refuses to run `./manta` because it was downloaded from the internet,
-  clear the flag with `xattr -d com.apple.quarantine ./manta`.
+- **macOS:** release binaries are not signed or notarized. After unpacking
+  a browser download, clear the flag once with
+  `xattr -dr com.apple.quarantine manta-macos-arm64` (use the x86_64 folder
+  on Intel). Alternatively, run the binary once, then choose System Settings
+  > Privacy & Security > Open Anyway. Signed and notarized macOS builds are
+  planned. See the [README steps](../README.md#unsigned-macos-download).
 - **Source checkout:** build with
   `cargo build --release -p manta-cli` and use
   `target/release/manta` wherever a command below says `./manta`.

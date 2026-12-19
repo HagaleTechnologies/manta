@@ -112,9 +112,35 @@ Ubuntu 24.04 x86_64, download `manta-linux-x86_64-soapy.tar.gz`. On
 `manta-linux-arm64-soapy.tar.gz`. Each includes the SoapySDR input support
 and requires the system libraries and device module below. You do not need Rust or a manta source checkout.
 Linux binaries need the ALSA runtime library (`libasound2`, see the notes
-below). macOS binaries are not signed or notarized: if macOS refuses to run
-one you downloaded in a browser, clear the flag with
-`xattr -d com.apple.quarantine ./manta`.
+below). macOS binaries are not signed or notarized yet. If macOS refuses to
+run one, see [Unsigned macOS download](#unsigned-macos-download).
+
+### Unsigned macOS download
+
+The macOS archives, `manta-macos-arm64.tar.gz` for Apple silicon and
+`manta-macos-x86_64.tar.gz` for Intel, are not signed or notarized. Signed
+and notarized macOS builds are planned.
+
+A download made with `curl`, as above, normally runs as it is. A browser
+download carries a quarantine flag, and Gatekeeper then refuses to open
+`./manta` because it cannot check the developer. Download the archive and
+`SHA256SUMS` from the Releases page, then check, unpack and clear the flag
+once (use `manta-macos-x86_64` on an Intel Mac):
+
+```sh
+shasum -a 256 -c --ignore-missing SHA256SUMS
+tar xzf manta-macos-arm64.tar.gz
+xattr -dr com.apple.quarantine manta-macos-arm64
+cd manta-macos-arm64
+./manta --version
+```
+
+Or approve the binary once in System Settings. Run `./manta --version` and
+close the warning. Open System Settings, then Privacy & Security, and find
+the message about `manta` under Security. Click Open Anyway and enter your
+login password. The button is there for about an hour after the blocked
+run. Run `./manta --version` again, and choose Open Anyway if macOS asks
+once more.
 
 ### Debian, Ubuntu and Raspberry Pi OS package
 
@@ -265,13 +291,45 @@ as a service.
 
 ### Build from source
 
-You need Rust 1.98+ and a `git` executable on `PATH`. Git is a build-time
-requirement, not just a way to clone this repo: manta depends on
-[`coppa`](https://github.com/HagaleTechnologies/coppa) as a rev-pinned git
-dependency, and `.cargo/config.toml` sets `[net] git-fetch-with-cli = true`
-so cargo fetches it through the `git` binary rather than its built-in
-libgit2 transport. Without git on `PATH` the build fails at the fetch step,
-before compiling anything.
+You need Rust 1.98.0 or newer, installed with [rustup](https://rustup.rs) (a
+distribution's packaged `rustc` is often older), and a C compiler. On Linux
+also install `pkg-config` and the ALSA headers (see [Notes](#notes)):
+
+```sh
+sudo apt install -y git build-essential pkg-config libasound2-dev   # Debian, Ubuntu, Raspberry Pi OS
+xcode-select --install                                              # macOS
+```
+
+One command installs the newest `main` from this repository, with no clone:
+
+```sh
+cargo install --git https://github.com/HagaleTechnologies/manta manta-cli --locked
+manta --version
+```
+
+`manta --version` prints the installed version, the commit it was built
+from and the selected Cargo features:
+
+```text
+manta 0.1.0 (git <build-id>; features: none)
+```
+
+To install a tagged release instead of `main`, add its tag from the
+[Releases page](https://github.com/HagaleTechnologies/manta/releases), for
+example `--tag v0.1.0`. The build takes a few minutes on a desktop; on a
+Raspberry Pi see [Raspberry Pi](#raspberry-pi).
+
+If cargo stops with `it requires rustc 1.98.0 or newer`, run
+`rustup update stable`. If it stops fetching a dependency with
+`revision ... not found`, run the command again with
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` in front of it. That fetches through the
+`git` executable, which is why this repository's `.cargo/config.toml` sets
+`git-fetch-with-cli`.
+
+To work on manta, install from a clone instead. Inside a clone,
+`.cargo/config.toml` makes cargo fetch the rev-pinned
+[`coppa`](https://github.com/HagaleTechnologies/coppa) dependency through
+`git`, so the build fails at the fetch step without `git` on `PATH`:
 
 ```sh
 git clone https://github.com/HagaleTechnologies/manta
@@ -290,6 +348,47 @@ The `hpsdr` Cargo feature remains accepted for compatibility and has no
 effect on input support. `--version` lists selected Cargo features, so
 `features: none` still includes HPSDR. SoapySDR remains optional; build it
 with `--features soapy` after installing its native library.
+
+### Raspberry Pi
+
+manta runs on a Raspberry Pi 4 or 5 with 64-bit Raspberry Pi OS, Bookworm
+or later; `uname -m` must print `aarch64`. A Pi 5 is the board to use. A
+Pi 4 is a project target, but whether it keeps up with a full passband has
+not been measured
+([D6](docs/DECISIONS/2026-09-06-broad-review-decisions.md)).
+
+Not supported: 32-bit Raspberry Pi OS, and Pi Zero and Pi Zero W boards,
+whose ARMv6 processor runs none of the release binaries. A Pi Zero 2 W, and
+any board with less than 2 GB of memory, is below the minimum.
+
+Minimum memory is 2 GB. Install the
+[Debian package](#debian-ubuntu-and-raspberry-pi-os-package) or
+`manta-linux-arm64.tar.gz`; neither needs Rust or a build. A source build
+with the default settings needs a 4 GB board. On a 2 GB board, build with
+the low-memory settings, which make a larger binary that decodes the same
+way:
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo install --git https://github.com/HagaleTechnologies/manta manta-cli --locked -j 2
+```
+
+Expected build time, an estimate: about an hour or more on a Pi 4 with the
+default settings, roughly half that on a Pi 5, and about 15 to 30 minutes
+on a Pi 4 with the low-memory settings. No build has been timed on a Pi
+yet. The figures scale desktop measurements
+([MAN-662 record](https://github.com/HagaleTechnologies/manta/blob/main/docs/DECISIONS/2026-12-19-man662-readme-install-paths.md)).
+
+Start with these inputs, in this order:
+
+1. No receiver: run the [60-second demo](#60-second-demo) to confirm the
+   install.
+2. A public KiwiSDR, which needs no hardware of your own and sends a
+   narrow passband. Read
+   [KiwiSDR etiquette](docs/GUIDES/kiwisdr.md) first.
+3. Your own receiver, from [Supported receivers](#supported-receivers).
+
+The [Raspberry Pi guide](docs/GUIDES/raspberry-pi.md) covers the service,
+a USB SDR and how to check that decoding keeps pace.
 
 ### Docker
 
@@ -388,8 +487,8 @@ pages into `<dir>`.
   timing and how to turn the check off are in
   [packaging/README.md](packaging/README.md#docker-compose).
 - The image is built for `linux/amd64`, `linux/arm64` and `linux/arm/v7`.
-  `linux/arm/v7` is for 32-bit Raspberry Pi OS; its decode CPU budget is
-  unmeasured.
+  The `linux/arm/v7` image is built but untested, and 32-bit Raspberry Pi OS
+  is not supported (see [Raspberry Pi](#raspberry-pi)).
 - If the `docker run` above returns an authorization error, the GHCR
   package still needs its one-time "make public" step — see
   [docs/RUNBOOKS/release.md](docs/RUNBOOKS/release.md).
@@ -706,19 +805,44 @@ JSON Lines) is unchanged.
 
 ## Inputs
 
-| Source | How | Status |
+Which receivers have run on real hardware is in [Supported receivers](#supported-receivers).
+
+| Source | How | Notes |
 | --- | --- | --- |
-| IQ / audio WAV file | `decode`, `listen --source` (`--dial-freq-hz` sets absolute frequencies for audio files) | Working (`decode` takes IQ; `listen --source` takes 48 kHz mono audio, or raw complex IQ with `--source-iq`). IQ is never resampled: the rate must be one the channelizer supports (`fs / 93.75` a power of two — commonly 24, 48, 96, 192, 384, 768 kS/s, but the rule decides, not that list), and `--capture-rate-hz` only decimates from one of those to a lower one |
-| Sound card (rig audio passband) | `listen --device`, `--dial-freq-hz` for absolute frequencies | Working, 48 kHz input only |
-| KiwiSDR over the network | `listen --kiwi-host` — any receiver from the public directory at <https://kiwisdr.com/public/> | Working |
-| OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios both connect); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | Working; both protocols verified against reference sources and a fake radio. On a Red Pitaya SDRlab 122-16, the packaged receiver server must be rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)), and manta currently reads its spectrum mirror-image, so reported frequencies are reflected around the tuned centre until MAN-606 lands ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)); neither protocol is verified on hardware yet |
-| RTL-SDR, Airspy, SDRplay, HackRF, anything SoapySDR drives | `listen --soapy-driver`, feature `soapy` — in the `manta-linux-x86_64-soapy.tar.gz` and `manta-linux-arm64-soapy.tar.gz` release archives ([SoapySDR on Linux x86_64](#soapysdr-on-linux-x86_64), [on Raspberry Pi OS](#soapysdr-on-raspberry-pi-os-arm64)) and the Docker image, **not** in the other archives or the install line above; from source, needs the SoapySDR system library, then `--features soapy` | Working, needs hardware soak |
-| ka9q-radio (radiod) multicast IQ channel: RX-888, Airspy, anything radiod drives | `listen --ka9q-group`; no build feature | Working; protocol checked against ka9q-radio's docs and headers, not yet against a live radiod |
+| IQ / audio WAV file | `decode`, `listen --source` (`--dial-freq-hz` sets absolute frequencies for audio files) | `decode` takes IQ; `listen --source` takes 48 kHz mono audio, or raw complex IQ with `--source-iq`. IQ is never resampled: the rate must be one the channelizer supports (`fs / 93.75` a power of two — commonly 24, 48, 96, 192, 384, 768 kS/s, but the rule decides, not that list), and `--capture-rate-hz` only decimates from one of those to a lower one |
+| Sound card (rig audio passband) | `listen --device`, `--dial-freq-hz` for absolute frequencies | 48 kHz input only |
+| KiwiSDR over the network | `listen --kiwi-host` — any receiver from the public directory at <https://kiwisdr.com/public/> | Network input |
+| OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios both connect); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | A Red Pitaya SDRlab 122-16 needs its receiver server rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)) and `iq_swap = true` ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)) |
+| RTL-SDR, Airspy, SDRplay, HackRF, anything SoapySDR drives | `listen --soapy-driver`, feature `soapy` — in the `manta-linux-x86_64-soapy.tar.gz` and `manta-linux-arm64-soapy.tar.gz` release archives ([SoapySDR on Linux x86_64](#soapysdr-on-linux-x86_64), [on Raspberry Pi OS](#soapysdr-on-raspberry-pi-os-arm64)) and the Docker image, **not** in the other archives or the install line above; from source, needs the SoapySDR system library, then `--features soapy` | Needs hardware soak |
+| ka9q-radio (radiod) multicast IQ channel: RX-888, Airspy, anything radiod drives | `listen --ka9q-group`; no build feature | Protocol checked against ka9q-radio's docs and headers, not yet against a live radiod |
 
 The source frequency and rate flags end in `-hz`: `--kiwi-freq-hz`,
 `--soapy-freq-hz`, `--soapy-rate-hz`, `--hpsdr-freq-hz` and
 `--hpsdr-rate-hz`. The older `--kiwi-freq` / `--soapy-freq` /
 `--soapy-rate` / `--hpsdr-freq` / `--hpsdr-rate` spellings still work.
+
+### Supported receivers
+
+"Proven on hardware" means a maintainer ran the input against the real
+receiver named, decoded off-air CW at the right frequency, and recorded the
+run in a decision record. "Untested on hardware" means the input is built
+and tested against reference sources or a simulated radio, but nobody has
+recorded an on-air run. If you run manta on an untested receiver,
+[send a hardware report][hardware-report], whether it worked or not.
+
+| Input | Hardware status | Proven with, or what is missing |
+|---|---|---|
+| WAV or raw IQ file replay (`decode`, `listen --source`) | Proven on hardware | Recordings made on real receivers, including the Red Pitaya captures behind MAN-648 |
+| Named-pipe IQ (`listen --source <pipe> --source-iq --iq-format`) | Proven on hardware | An SDRplay RSP1B, through SDRconnect writing IQ into a FIFO (MAN-632) |
+| HPSDR protocol 1, Red Pitaya SDRlab 122-16 (`--hpsdr-host`) | Proven on hardware | Off-air spots at the right frequency with `iq_swap = true` (MAN-648); needs the rebuilt receiver server |
+| HPSDR protocol 1, Hermes-Lite 2 and other protocol 1 radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
+| HPSDR protocol 2, ANAN-class radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
+| ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | Untested on hardware | Checked against ka9q-radio's docs and headers, not a live radiod. [Send a report][hardware-report] |
+| KiwiSDR over the network (`--kiwi-host`) | Untested on hardware | Streams from public receivers; no on-air decode run recorded yet. [Send a report][hardware-report] |
+| Sound card, rig audio (`--device`) | Untested on hardware | The live W1AW copy through rig audio is still outstanding. [Send a report][hardware-report] |
+| SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | Untested on hardware | Ran on an SDRplay RSP1B, but the stream stopped repeatedly under sustained 192 kS/s load. [Send a report][hardware-report] |
+
+[hardware-report]: https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md
 
 ### Check that samples reach manta
 

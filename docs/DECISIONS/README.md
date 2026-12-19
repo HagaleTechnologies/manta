@@ -25,6 +25,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | 2026-12-18 | MAN-642 | [MAN-642: RBN skimmer programs' bust rates, and manta beside nearby nodes](2026-12-18-man642-rbn-bust-rates-and-nearby-nodes.md) |
 | 2026-12-18 | MAN-639 | [MAN-639: a single-copy call inside a noise-dominated track is withheld as noiseTrack](2026-12-18-man639-noise-dominated-single-copy-suppression.md) |
 | 2026-12-18 | MAN-636 | [MAN-636: a call two independent receivers hear is "corroborated, not in RBN", not a false spot](2026-12-18-man636-spot-grading-corroboration.md) |
+| 2026-12-18 | MAN-635 | [MAN-635: W1AW is admissible at permissive only](2026-12-18-man635-w1aw-permissive-only.md) |
 | 2026-12-18 | MAN-619 | [MAN-619: the noise-run flood is adjacent-keying leakage; the slicer lands opt-in, the blanker adds nothing, and neither is promoted](2026-12-18-man619-noise-run-attribution.md) |
 | 2026-12-17 | MAN-621 | [MAN-621: station memory counts distinct tracks for unlisted calls](2026-12-17-man621-station-memory-distinct-tracks.md) |
 | 2026-12-17 | MAN-617 | [Required IQ recordings: stop the run when the recording cannot continue](2026-12-17-man617-required-iq-recording.md) |

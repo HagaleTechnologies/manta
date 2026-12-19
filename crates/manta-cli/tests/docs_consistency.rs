@@ -395,6 +395,154 @@ fn readme_installation_documents_the_arm64_soapy_archive() {
     }
 }
 
+#[test]
+fn readme_build_from_source_offers_the_one_line_install() {
+    let readme = doc("README.md");
+    let source = squash_whitespace(subsection(&readme, "Build from source"));
+    let manifest: toml::Value = toml::from_str(&doc("Cargo.toml")).unwrap();
+    let package = &manifest["workspace"]["package"];
+    let repository = package["repository"].as_str().unwrap();
+    let version = package["version"].as_str().unwrap();
+    let rust = package["rust-version"].as_str().unwrap();
+    for needle in [
+        format!("cargo install --git {repository} manta-cli --locked"),
+        format!("manta {version} (git <build-id>; features: none)"),
+        rust.to_string(),
+        "manta --version".into(),
+        "rustup".into(),
+        "libasound2-dev".into(),
+        "--tag".into(),
+        "it requires rustc".into(),
+        "CARGO_NET_GIT_FETCH_WITH_CLI=true".into(),
+        "cargo install --path crates/manta-cli".into(),
+    ] {
+        assert!(source.contains(&needle), "source install missing {needle}");
+    }
+}
+
+#[test]
+fn readme_raspberry_pi_section_states_boards_memory_build_time_and_first_inputs() {
+    let readme = doc("README.md");
+    let pi = squash_whitespace(subsection(&readme, "Raspberry Pi"));
+    for needle in [
+        "aarch64",
+        "64-bit Raspberry Pi OS",
+        "Pi 4",
+        "Pi 5",
+        "2 GB",
+        "4 GB",
+        "CARGO_PROFILE_RELEASE_LTO=false",
+        "-j 2",
+        "estimate",
+        "has not been measured",
+        "#60-second-demo",
+        "KiwiSDR",
+        "#supported-receivers",
+    ] {
+        assert!(pi.contains(needle), "Pi guidance missing {needle}");
+    }
+    let lower = pi.to_lowercase();
+    for needle in ["32-bit raspberry pi os", "pi zero w", "not supported"] {
+        assert!(lower.contains(needle), "Pi support limit missing {needle}");
+    }
+}
+
+#[test]
+fn docs_do_not_offer_the_arm_v7_image_for_32_bit_pi_os() {
+    for path in ["README.md", "docs/RUNBOOKS/release.md"] {
+        let content = doc(path);
+        assert!(
+            content.contains("linux/arm/v7"),
+            "{path} must still name the image"
+        );
+        assert!(
+            !content.contains("is for 32-bit Raspberry Pi OS"),
+            "{path} claims unsupported OS"
+        );
+    }
+}
+
+#[test]
+fn readme_documents_the_unsigned_macos_download() {
+    let readme = doc("README.md");
+    let mac = squash_whitespace(subsection(&readme, "Unsigned macOS download"));
+    for needle in [
+        "manta-macos-arm64.tar.gz",
+        "manta-macos-x86_64.tar.gz",
+        "not signed or notarized",
+        "xattr -dr com.apple.quarantine",
+        "Privacy & Security",
+        "Open Anyway",
+        "planned",
+    ] {
+        assert!(mac.contains(needle), "macOS guidance missing {needle}");
+    }
+    assert!(subsection(&readme, "Download a release").contains("(#unsigned-macos-download)"));
+    let packaging = doc("packaging/README.md");
+    assert!(packaging.contains("xattr -dr com.apple.quarantine"));
+    assert!(packaging.contains("planned"));
+}
+
+#[test]
+fn readme_supported_receivers_mark_each_input_proven_or_untested() {
+    let readme = doc("README.md");
+    let receivers = subsection(&readme, "Supported receivers");
+    let expected = [
+        ("file replay", "Proven on hardware"),
+        ("Named-pipe", "Proven on hardware"),
+        ("Red Pitaya", "Proven on hardware"),
+        ("Hermes-Lite 2", "Untested on hardware"),
+        ("protocol 2", "Untested on hardware"),
+        ("ka9q-radio", "Untested on hardware"),
+        ("KiwiSDR", "Untested on hardware"),
+        ("Sound card", "Untested on hardware"),
+        ("SoapySDR", "Untested on hardware"),
+    ];
+    let rows: Vec<_> = receivers
+        .lines()
+        .filter(|line| {
+            line.starts_with('|')
+                && !line.starts_with("|---")
+                && !line.starts_with("| Input |")
+                && !line.starts_with("| ---")
+        })
+        .collect();
+    assert_eq!(rows.len(), expected.len());
+    for (key, status) in expected {
+        let row = rows
+            .iter()
+            .find(|row| row.split('|').nth(1).unwrap().contains(key))
+            .unwrap();
+        let cells: Vec<_> = row.split('|').map(str::trim).collect();
+        assert_eq!(cells[2], status, "{key}");
+        if status == "Untested on hardware" {
+            assert!(row.contains("[hardware-report]"), "{key}");
+        }
+    }
+    assert!(receivers.contains("issues/new?template=hardware_report.md"));
+    assert!(repo_root()
+        .join(".github/ISSUE_TEMPLATE/hardware_report.md")
+        .exists());
+}
+
+#[test]
+fn docs_drop_stale_hardware_and_pi_build_claims() {
+    let readme = doc("README.md");
+    for stale in [
+        "neither protocol is verified on hardware",
+        "until MAN-606 lands",
+    ] {
+        assert!(!readme.contains(stale), "README retains {stale}");
+    }
+    let pi = doc("docs/GUIDES/raspberry-pi.md");
+    for stale in [
+        "live HPSDR hardware validation remains outstanding",
+        "takes several minutes on a Pi 4",
+    ] {
+        assert!(!pi.contains(stale), "Pi guide retains {stale}");
+    }
+}
+
 /// MAN-539: the maintainer and operator docs that name the x86_64 SoapySDR
 /// archive also name the arm64 one, and the MAN-82 record points at the
 /// MAN-539 record that extends it.

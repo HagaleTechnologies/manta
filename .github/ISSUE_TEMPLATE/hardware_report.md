@@ -17,7 +17,7 @@ about: Share results from an SDR or audio device.
 
 ## Source and configuration
 
-- Backend: audio, KiwiSDR, HPSDR or SoapySDR:
+- Backend: audio, KiwiSDR, HPSDR (protocol 1 or 2), SoapySDR, ka9q-radio or named pipe:
 - Sample rate and tuned frequency, with units:
 - Command and relevant configuration:
 
