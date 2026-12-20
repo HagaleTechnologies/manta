@@ -1509,6 +1509,30 @@ boundary, then `5.0`. The inter-element/inter-character threshold stays
 (envelope level, 25 WPM, 5 ms rise): letter gaps of 4.5 dits and word gaps
 of 9 decoded `C Q T E S T W 1 A W` before; `CQ TEST W1AW` after.
 
+**Callsign prefix** — **[DEVIATION]** (MAN-653). A closed gap that reaches
+the `2.0`-dit character threshold first decodes the character it ends. When
+the word so far then ends in an incomplete callsign (a digit after two
+letters, or after one letter from `B F G I K M N R W` with no letter before
+it; suffix-matched, so a fused `CQDENZ0` counts), the selected word
+threshold above (Farnsworth pair, sender boundary or `5.0`) is multiplied
+by `1.5`, capped at the flush limit below. A sender's long gap before the
+suffix (`NZ0 | T`) then stays inside the call. The context is the current
+word's last three glyphs; a garble, prosign, word boundary, flush or input
+loss clears it. Learning still sees one observation per closed gap with its
+final class. Decision record:
+docs/DECISIONS/2026-12-18-man653-word-boundaries.md.
+
+**Corroborated short breaks** — **[DEVIATION]** (MAN-653). After
+classification, two character gaps between letters that are each at least
+`4` dits and at least `1.30×` the character gaps beside them, within `1.20×`
+of each other and with exactly one word break between them within four
+glyphs of each, both become word breaks at their gap-start counters. While
+such a pair is pending, text and the events after it (key transitions
+excepted) are held in order, for at most ten glyphs or three seconds of
+hops; an input loss, turn pause, regime change, garble, prosign
+or end of track releases it as classified. Classification and learning are
+unchanged. The held-readings prior and HSMM bypass it.
+
 A trailing space reaching `7·μ_dit` without a new mark forces character +
 word flush immediately (don't wait for the next mark to close a word —
 spots must not lag the transmission). **[DEVIATION]** (MAN-103 D8): this

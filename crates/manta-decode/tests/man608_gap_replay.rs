@@ -311,7 +311,6 @@ fn nz0t_call_is_never_split_at_his_long_char_gap() {
 /// The one NZ0T copy on track 25371 is split `NZ0 T` on main and whole
 /// on 852be6ec: what a human reads is `NZ0T`.
 #[test]
-#[ignore = "MAN-608: main splits NZ0T @1241.72s as `NZ0 T` (852be6ec decodes it whole); target for the fix"]
 fn nz0t_t25371_copy_is_whole() {
     let all = copies(&replay("nz0t_t25371"), "NZ0T");
     let c = copy_at(&all, "NZ0T", 1241.72);
@@ -321,7 +320,7 @@ fn nz0t_t25371_copy_is_whole() {
 /// Every NZ0T copy in the fixtures is whole: the decoder-quality target
 /// beyond the regression (main splits most of his copies too).
 #[test]
-#[ignore = "MAN-608: main splits most NZ0T copies at his 0->T gap; target, not a regression guard"]
+#[ignore = "MAN-653: 2 of 22 copies still split at Z|0 before any digit (t290 @211.09s, t10828 @446.40s); main split 15; target, not a regression guard"]
 fn nz0t_every_copy_is_whole() {
     let mut listing = Vec::new();
     let mut split = 0;
@@ -470,7 +469,6 @@ fn say_hi_to_hi_to_break() {
 /// breaks before `HAV`, before `A` and before `SKED` (`ANY WAY` vs `ANYWAY`
 /// is the sender's own spacing and is not asserted).
 #[test]
-#[ignore = "MAN-608: main reads `ANYWAYHAV ASKEDO` (852be6ec breaks it correctly); target for the fix"]
 fn anyway_hav_a_sked_breaks() {
     assert_phrase(
         "ragchew_t2",
