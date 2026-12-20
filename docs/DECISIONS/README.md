@@ -24,6 +24,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | 2026-12-18 | MAN-646 | [MAN-646: greeting line 2 names manta so RBN's node list shows `manta-<version>`](2026-12-18-man646-rbn-node-list-software-name.md) |
 | 2026-12-18 | MAN-642 | [MAN-642: RBN skimmer programs' bust rates, and manta beside nearby nodes](2026-12-18-man642-rbn-bust-rates-and-nearby-nodes.md) |
 | 2026-12-18 | MAN-639 | [MAN-639: a single-copy call inside a noise-dominated track is withheld as noiseTrack](2026-12-18-man639-noise-dominated-single-copy-suppression.md) |
+| 2026-12-18 | MAN-638 | [MAN-638: split a `K` or `E` trailer fused onto a US 1x1 special-event call](2026-12-18-man638-one-by-one-trailer-split.md) |
 | 2026-12-18 | MAN-636 | [MAN-636: a call two independent receivers hear is "corroborated, not in RBN", not a false spot](2026-12-18-man636-spot-grading-corroboration.md) |
 | 2026-12-18 | MAN-635 | [MAN-635: W1AW is admissible at permissive only](2026-12-18-man635-w1aw-permissive-only.md) |
 | 2026-12-18 | MAN-619 | [MAN-619: the noise-run flood is adjacent-keying leakage; the slicer lands opt-in, the blanker adds nothing, and neither is promoted](2026-12-18-man619-noise-run-attribution.md) |
