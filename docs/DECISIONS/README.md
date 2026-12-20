@@ -23,6 +23,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 |---|---|---|
 | 2026-12-20 | MAN-688 | [MAN-688: Diagnose receiver input levels in daemon status](2026-12-20-man688-input-level-diagnostics.md) |
 | 2026-12-19 | MAN-662 | [MAN-662: README install paths and hardware evidence](2026-12-19-man662-readme-install-paths.md) |
+| 2026-12-18 | MAN-653 | [MAN-653: keep a call whole across a long prefix gap, and recover corroborated short word breaks](2026-12-18-man653-word-boundaries.md) |
 | 2026-12-18 | MAN-646 | [MAN-646: greeting line 2 names manta so RBN's node list shows `manta-<version>`](2026-12-18-man646-rbn-node-list-software-name.md) |
 | 2026-12-18 | MAN-642 | [MAN-642: RBN skimmer programs' bust rates, and manta beside nearby nodes](2026-12-18-man642-rbn-bust-rates-and-nearby-nodes.md) |
 | 2026-12-18 | MAN-639 | [MAN-639: a single-copy call inside a noise-dominated track is withheld as noiseTrack](2026-12-18-man639-noise-dominated-single-copy-suppression.md) |
