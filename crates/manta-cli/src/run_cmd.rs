@@ -1758,6 +1758,9 @@ pub(crate) struct LostSampleWarning {
     last_seen: u64,
     /// When the last warning fired; `None` before the first.
     last_warn: Option<Instant>,
+    /// The prior protocol-1 lag state, so each episode gets one entry report.
+    was_falling_behind: bool,
+    protocol1: bool,
 }
 
 /// MAN-634: the minimum spacing between one input's loss warnings.
@@ -1768,6 +1771,8 @@ impl LostSampleWarning {
         LostSampleWarning {
             last_seen: 0,
             last_warn: None,
+            was_falling_behind: false,
+            protocol1: false,
         }
     }
 
@@ -1786,6 +1791,32 @@ impl LostSampleWarning {
                 true
             }
         }
+    }
+
+    /// Protocol-1 warns on the lag edge and retains increases that arrive
+    /// during the cooldown until a later poll can report them.
+    fn protocol1_lines(&mut self, input: &str, lost: u64, lag: bool, now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        if lag && !self.was_falling_behind {
+            lines.push(format!(
+                "warning: input {input} is falling behind; {lost} samples lost before the decoder since startup"
+            ));
+            if lost > self.last_seen {
+                self.last_seen = lost;
+                self.last_warn = Some(now);
+            }
+        }
+        self.was_falling_behind = lag;
+        if lost > self.last_seen
+            && self
+                .last_warn
+                .is_none_or(|last| now.saturating_duration_since(last) >= LOST_SAMPLE_WARN_INTERVAL)
+        {
+            self.last_seen = lost;
+            self.last_warn = Some(now);
+            lines.push(Self::line(input, lost));
+        }
+        lines
     }
 
     /// The warning line for `input` having lost `lost` samples (MAN-634's
@@ -1814,7 +1845,27 @@ pub(crate) fn poll_input_health(
     warn: &mut LostSampleWarning,
 ) {
     let health = counters.snapshot();
-    if warn.due(health.lost_samples, Instant::now()) {
+    publish_input_health_snapshot(metrics, input, health, warn, Instant::now());
+}
+
+fn publish_input_health_snapshot(
+    metrics: &manta_server::metrics::Metrics,
+    input: &str,
+    health: manta_server::metrics::InputHealth,
+    warn: &mut LostSampleWarning,
+    now: Instant,
+) {
+    warn.protocol1 |= health.falling_behind.is_some();
+    if warn.protocol1 {
+        for line in warn.protocol1_lines(
+            input,
+            health.lost_samples,
+            health.falling_behind == Some(true),
+            now,
+        ) {
+            logging::warning(&line);
+        }
+    } else if warn.due(health.lost_samples, now) {
         logging::warning(&LostSampleWarning::line(input, health.lost_samples));
     }
     metrics.set_input_health(input, health);

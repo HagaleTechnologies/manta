@@ -2484,6 +2484,7 @@ fn input_health_of(
         gaps_detected: counters.gaps_detected(),
         malformed_packets: counters.malformed_packets(),
         lost_samples: counters.lost_samples(),
+        falling_behind: counters.falling_behind(),
     }
 }
 

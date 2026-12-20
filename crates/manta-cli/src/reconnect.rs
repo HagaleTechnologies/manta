@@ -141,6 +141,8 @@ fn add_health(a: InputHealth, b: InputHealth) -> InputHealth {
         gaps_detected: a.gaps_detected + b.gaps_detected,
         malformed_packets: a.malformed_packets + b.malformed_packets,
         lost_samples: a.lost_samples + b.lost_samples,
+        // The advisory belongs only to the live generation, never retired totals.
+        falling_behind: b.falling_behind,
     }
 }
 
@@ -179,6 +181,7 @@ impl InputHealthTotals {
         let mut state = self.state.lock().expect("input health lock poisoned");
         if let Some(counters) = state.current.take() {
             state.retired = add_health(state.retired, crate::input_health_of(&counters));
+            state.retired.falling_behind = None;
         }
     }
 
@@ -1104,6 +1107,23 @@ mod tests {
         );
         assert_eq!(total.queue_dropped_samples, 1217);
         assert_eq!(total.dropped_packets, 5);
+    }
+
+    #[test]
+    fn retired_counts_keep_loss_but_not_the_prior_lag_advisory() {
+        let old = InputHealth {
+            lost_samples: 2_000,
+            falling_behind: Some(true),
+            ..Default::default()
+        };
+        let current = InputHealth {
+            lost_samples: 100,
+            falling_behind: Some(false),
+            ..Default::default()
+        };
+        let combined = add_health(old, current);
+        assert_eq!(combined.lost_samples, 2_100);
+        assert_eq!(combined.falling_behind, Some(false));
     }
 
     #[test]

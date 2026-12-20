@@ -1,4 +1,6 @@
 //! MAN-307 acceptance against real child processes and a loopback Protocol 1 radio.
+#[path = "man570/daemon.rs"]
+mod daemon;
 #[path = "common/launch.rs"]
 mod launch;
 use launch::manta;
@@ -9,6 +11,7 @@ use launch::manta;
 #[path = "../src/test_ports.rs"]
 mod test_ports;
 
+use manta_input::{metadata_path, recording_format::MetadataRecord};
 use num_complex::Complex32;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,6 +32,38 @@ const FREQUENCIES: [u32; 4] = [3525000, 7025000, 14025000, 21025000];
 /// K1AW, not W1AW: the shared JSON listener is canonical and never carries
 /// W1AW (MAN-635).
 const CALLS: [&str; 4] = ["K1AW", "JA1ABC", "DL1ABC", "VK2ABC"];
+
+const RECORD_RATE: f64 = 96_000.0;
+const RECORD_RECEIVERS: usize = 8;
+const SAMPLES_PER_RECORD_PACKET: usize = 2 * (504 / (6 * RECORD_RECEIVERS + 2));
+
+#[derive(Default)]
+struct RecordingScript {
+    skip_requested: AtomicBool,
+    skip_done: AtomicBool,
+    cursor: AtomicUsize,
+}
+
+// Encode the absolute sample index in I, without a fixture wrap. The
+// sidecar's gap offset can then be checked against the data on both sides.
+fn indexed_packet(seq: u32, start: usize) -> [u8; 1032] {
+    let mut packet = [0; 1032];
+    packet[..4].copy_from_slice(&[0xef, 0xfe, 1, 6]);
+    packet[4..8].copy_from_slice(&seq.to_be_bytes());
+    let per_frame = SAMPLES_PER_RECORD_PACKET / 2;
+    for frame in 0..2 {
+        let base = 8 + frame * 512;
+        packet[base..base + 3].fill(0x7f);
+        for n in 0..per_frame {
+            let index = (start + frame * per_frame + n) as i32;
+            for rx in 0..RECORD_RECEIVERS {
+                let offset = base + 8 + n * (6 * RECORD_RECEIVERS + 2) + rx * 6;
+                packet[offset..offset + 3].copy_from_slice(&index.to_be_bytes()[1..]);
+            }
+        }
+    }
+    packet
+}
 
 fn config(
     path: &Path,
@@ -133,6 +168,14 @@ fn clamp_due(due: Instant, now: Instant, max_debt: Duration) -> Instant {
 }
 impl Radio {
     fn start(capacity: Option<u8>, samples: Option<IqSamples>) -> Self {
+        Self::start_with_script(capacity, samples, None)
+    }
+
+    fn start_with_script(
+        capacity: Option<u8>,
+        samples: Option<IqSamples>,
+        recording_script: Option<Arc<RecordingScript>>,
+    ) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let port = socket.local_addr().unwrap().port();
@@ -148,6 +191,7 @@ impl Radio {
         );
         let samples = Arc::new(Mutex::new(samples));
         let current_samples = samples.clone();
+        let script_thread = recording_script.clone();
         let worker = thread::spawn(move || {
             let mut buf = [0; 65536];
             let mut current = None;
@@ -205,7 +249,7 @@ impl Radio {
                         due = Instant::now() + Duration::from_millis(20);
                     } else if mode == 1 {
                         let samples = current_samples.lock().unwrap().clone();
-                        if let Some(samples) = &samples {
+                        if samples.is_some() || script_thread.is_some() {
                             let receivers = records.lock().unwrap()[&peer].count.unwrap() as usize;
                             let per_packet = 2 * (504 / (6 * receivers + 2));
                             const MAX_SEND_DEBT: Duration = Duration::from_millis(10);
@@ -217,11 +261,34 @@ impl Radio {
                                 if Instant::now() < due {
                                     break;
                                 }
-                                let packet = iq_packet(receivers, seq, cursor, samples);
+                                if let Some(script) = &script_thread {
+                                    if script.skip_requested.swap(false, Ordering::SeqCst) {
+                                        seq = seq.wrapping_add(100);
+                                        cursor += 100 * SAMPLES_PER_RECORD_PACKET;
+                                        script.skip_done.store(true, Ordering::SeqCst);
+                                        due += Duration::from_secs_f64(
+                                            100.0 * SAMPLES_PER_RECORD_PACKET as f64 / RECORD_RATE,
+                                        );
+                                        break;
+                                    }
+                                }
+                                let packet = if script_thread.is_some() {
+                                    indexed_packet(seq, cursor)
+                                } else {
+                                    iq_packet(receivers, seq, cursor, samples.as_ref().unwrap())
+                                };
                                 let _ = socket.send_to(&packet, peer);
                                 seq = seq.wrapping_add(1);
                                 cursor += per_packet;
-                                due += Duration::from_secs_f64(per_packet as f64 / RATE);
+                                if let Some(script) = &script_thread {
+                                    script.cursor.store(cursor, Ordering::SeqCst);
+                                }
+                                let rate = if script_thread.is_some() {
+                                    RECORD_RATE
+                                } else {
+                                    RATE
+                                };
+                                due += Duration::from_secs_f64(per_packet as f64 / rate);
                             }
                         }
                     } else if mode == 2 {
@@ -404,6 +471,189 @@ fn input_loss_lines(metrics: &str) -> Vec<String> {
         .filter(|line| PREFIXES.iter().any(|prefix| line.starts_with(prefix)))
         .map(|line| line.to_string())
         .collect()
+}
+
+#[cfg(unix)]
+fn recorded_eight_band_loss() -> (Vec<Vec<MetadataRecord>>, Vec<Vec<u8>>, String) {
+    let _heavy = HEAVY.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = Arc::new(RecordingScript::default());
+    let radio = Radio::start_with_script(Some(8), None, Some(script.clone()));
+    radio.mode.store(1, Ordering::SeqCst);
+    let names = ["80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m"];
+    let frequencies = [
+        3_525_000, 7_025_000, 10_125_000, 14_025_000, 18_100_000, 21_025_000, 24_900_000,
+        28_025_000,
+    ];
+    let mut config = String::from(
+        "[server]\nstation_callsign = \"W1AW\"\n\
+        bind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\n\
+        telnet_port = 0\njson_port = 0\nmetrics_port = 0\nstatus_interval_secs = 1\n",
+    );
+    let paths: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let path = dir.path().join(format!("{name}.cf32"));
+            config.push_str(&format!(
+                "\n[[input]]\nname = \"{name}\"\ntype = \"hpsdr\"\n\
+                 host = \"127.0.0.1\"\nport = {}\nprotocol = \"1\"\n\
+                 freq_hz = {}.0\nrate_hz = {RECORD_RATE:.1}\n\
+                 record_iq = \"{}\"\n",
+                radio.port,
+                frequencies[i],
+                path.display()
+            ));
+            if i == 0 {
+                config.push_str("receivers = 8\n");
+            }
+            path
+        })
+        .collect();
+    let config_path = dir.path().join("manta.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let mut command = manta();
+    command.args(["run", "--config"]).arg(&config_path);
+    let mut daemon = daemon::spawn_daemon_reporting_ports(command, Duration::from_secs(30));
+    radio.started_session();
+    wait_until(
+        Duration::from_secs(15),
+        || script.cursor.load(Ordering::SeqCst) > 2 * RECORD_RATE as usize,
+        || {
+            format!(
+                "radio cursor {}; {}",
+                script.cursor.load(Ordering::SeqCst),
+                daemon.stderr_so_far()
+            )
+        },
+    );
+    script.skip_requested.store(true, Ordering::SeqCst);
+    wait_until(
+        Duration::from_secs(5),
+        || script.skip_done.load(Ordering::SeqCst),
+        || {
+            format!(
+                "radio did not inject the wire gap: {}",
+                daemon.stderr_so_far()
+            )
+        },
+    );
+    let metric_name = "manta_input_lost_samples_total";
+    wait_until(
+        Duration::from_secs(15),
+        || {
+            let body = request(daemon.ports.metrics, "/metrics");
+            names.iter().all(|name| {
+                body.lines()
+                    .any(|line| line == format!("{metric_name}{{source=\"{name}\"}} 2000"))
+            })
+        },
+        || {
+            format!(
+                "loss metrics missing: {}",
+                request(daemon.ports.metrics, "/metrics")
+            )
+        },
+    );
+    let metrics = request(daemon.ports.metrics, "/metrics");
+    // The ordinary signal drain must finalize each sidecar before inspection.
+    assert_eq!(
+        unsafe { libc::kill(daemon.child().id() as i32, libc::SIGTERM) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = daemon.child().try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon failed to stop: {}",
+            daemon.stderr_so_far()
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.success(),
+        "{status:?}: {}",
+        daemon.stderr_after_eof(Duration::from_secs(5))
+    );
+    let records = paths
+        .iter()
+        .map(|path| {
+            std::fs::read_to_string(metadata_path(path))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        })
+        .collect();
+    let bytes = paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    (records, bytes, metrics)
+}
+
+#[cfg(unix)]
+#[test]
+fn eight_protocol_1_recordings_preserve_the_position_and_size_of_wire_loss() {
+    let (records, bytes, _) = recorded_eight_band_loss();
+    for (band, (records, bytes)) in records.iter().zip(&bytes).enumerate() {
+        let gaps: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                MetadataRecord::Gap {
+                    before_sample,
+                    missing_samples,
+                    ..
+                } => Some((*before_sample, *missing_samples)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps.len(), 1, "band {band}: {records:?}");
+        let (before, missing) = gaps[0];
+        assert_eq!(missing, 2_000, "band {band}");
+        let Some(MetadataRecord::End { sample_count, .. }) = records.last() else {
+            panic!("band {band}: no finalized end record: {records:?}");
+        };
+        assert_eq!(bytes.len() as u64, sample_count * 8, "band {band}");
+        assert!(
+            before > 0 && before < *sample_count,
+            "band {band}: {records:?}"
+        );
+        let index_at = |sample: usize| {
+            let base = sample * 8;
+            let value = f32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
+            (value * 8_388_607.0).round() as i64
+        };
+        let first_index = index_at(0);
+        let after_index = index_at(before as usize);
+        assert_eq!(
+            after_index - first_index - 2_000,
+            before as i64,
+            "band {band}"
+        );
+        assert_eq!(
+            after_index - index_at(before as usize - 1),
+            2_001,
+            "band {band}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn eight_protocol_1_recordings_count_lost_samples_per_band() {
+    let (_, _, metrics) = recorded_eight_band_loss();
+    for name in ["80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m"] {
+        assert!(
+            metrics.lines().any(|line| {
+                line == format!("manta_input_lost_samples_total{{source=\"{name}\"}} 2000")
+            }),
+            "{name}: {metrics}"
+        );
+    }
 }
 fn request(port: u16, path: &str) -> String {
     let Ok(mut stream) = TcpStream::connect_timeout(

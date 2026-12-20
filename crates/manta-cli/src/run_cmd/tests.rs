@@ -77,3 +77,56 @@ fn the_loss_warning_fires_once_then_at_most_every_60_s() {
          gaps in its recording metadata (warning limited to once per 60 s)"
     );
 }
+
+#[test]
+fn falling_behind_warning_names_and_flushes_the_sample_count() {
+    use crate::run_cmd::LostSampleWarning;
+    use std::time::{Duration, Instant};
+
+    let mut warning = LostSampleWarning::new();
+    let start = Instant::now();
+    assert!(warning.protocol1_lines("20m", 0, false, start).is_empty());
+    let entry = warning.protocol1_lines("20m", 2_000, true, start + Duration::from_secs(1));
+    assert_eq!(entry, ["warning: input 20m is falling behind; 2000 samples lost before the decoder since startup"]);
+    assert!(warning
+        .protocol1_lines("20m", 3_000, true, start + Duration::from_secs(2))
+        .is_empty());
+    assert!(warning
+        .protocol1_lines("20m", 3_000, false, start + Duration::from_secs(3))
+        .is_empty());
+    let deferred = warning.protocol1_lines("20m", 3_000, false, start + Duration::from_secs(61));
+    assert_eq!(deferred.len(), 1);
+    assert!(deferred[0].contains("lost 3000 samples"));
+    assert!(warning
+        .protocol1_lines("20m", 3_000, false, start + Duration::from_secs(122))
+        .is_empty());
+    let zero = warning.protocol1_lines("40m", 0, true, start + Duration::from_secs(123));
+    assert_eq!(
+        zero,
+        ["warning: input 40m is falling behind; 0 samples lost before the decoder since startup"]
+    );
+}
+
+#[test]
+fn input_health_poll_publishes_and_clears_current_protocol_1_lag() {
+    use crate::run_cmd::{publish_input_health_snapshot, LostSampleWarning};
+    use manta_server::metrics::{InputHealth, Metrics};
+    use std::time::Instant;
+
+    let metrics = Metrics::new();
+    let mut warning = LostSampleWarning::new();
+    let now = Instant::now();
+    for expected in [Some(true), Some(false), None] {
+        publish_input_health_snapshot(
+            &metrics,
+            "20m",
+            InputHealth {
+                falling_behind: expected,
+                ..Default::default()
+            },
+            &mut warning,
+            now,
+        );
+        assert_eq!(metrics.input_falling_behind("20m"), expected);
+    }
+}

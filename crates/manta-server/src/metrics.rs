@@ -210,6 +210,8 @@ pub struct InputHealth {
     /// MAN-634: complex hardware-rate samples the source lost before the
     /// decoder, wire or kernel-buffer loss plus queue eviction together.
     pub lost_samples: u64,
+    /// Current protocol-1 receive backlog; absent without a live observation.
+    pub falling_behind: Option<bool>,
 }
 
 /// MAN-308: one input's automatic attenuation, translated by `manta-cli`
@@ -2342,6 +2344,15 @@ impl Metrics {
             .insert(source.to_string(), health);
     }
 
+    /// Current protocol-1 receive backlog for a registered source.
+    pub fn input_falling_behind(&self, source: &str) -> Option<bool> {
+        self.input_health
+            .read()
+            .expect("input_health lock poisoned")
+            .get(source)
+            .and_then(|health| health.falling_behind)
+    }
+
     /// MAN-308: `source`'s automatic attenuation level and change count.
     /// Overwrites: the values are absolute.
     pub fn set_input_attenuation(&self, source: &str, attenuation: InputAttenuation) {
@@ -3214,6 +3225,17 @@ impl Metrics {
                 "manta_input_lost_samples_total{{source=\"{source}\"}} {}\n",
                 h.lost_samples
             ));
+        }
+        out.push_str("# HELP manta_input_falling_behind Whether received protocol-1 IQ is more than one second behind, per source.\n");
+        out.push_str("# TYPE manta_input_falling_behind gauge\n");
+        for (source, h) in input_health.iter() {
+            if let Some(lagging) = h.falling_behind {
+                out.push_str(&format!(
+                    "manta_input_falling_behind{{source=\"{}\"}} {}\n",
+                    escape_label_value(source),
+                    u8::from(lagging)
+                ));
+            }
         }
         drop(input_health);
 
@@ -4622,6 +4644,7 @@ mod tests {
                 gaps_detected: 3,
                 malformed_packets: 4,
                 lost_samples: 185_022,
+                falling_behind: None,
             },
         );
         let text = m.render_prometheus_text();
@@ -4660,6 +4683,42 @@ mod tests {
             m.input_lost_samples(),
             vec![("20m".to_string(), 185_022), ("40m".to_string(), 0)]
         );
+    }
+
+    #[test]
+    fn current_protocol_1_lag_gauge_clears_without_changing_loss_total() {
+        let m = Metrics::new();
+        m.set_input_health(
+            "20m",
+            InputHealth {
+                lost_samples: 2_000,
+                falling_behind: Some(true),
+                ..Default::default()
+            },
+        );
+        let active = m.render_prometheus_text();
+        assert!(active.contains("# TYPE manta_input_falling_behind gauge\n"));
+        assert!(active.contains("manta_input_falling_behind{source=\"20m\"} 1\n"));
+        m.set_input_health(
+            "20m",
+            InputHealth {
+                lost_samples: 2_000,
+                falling_behind: Some(false),
+                ..Default::default()
+            },
+        );
+        let recovered = m.render_prometheus_text();
+        assert!(recovered.contains("manta_input_falling_behind{source=\"20m\"} 0\n"));
+        m.set_input_health(
+            "20m",
+            InputHealth {
+                lost_samples: 2_000,
+                ..Default::default()
+            },
+        );
+        let detached = m.render_prometheus_text();
+        assert!(!detached.contains("manta_input_falling_behind{source=\"20m\"}"));
+        assert!(detached.contains("manta_input_lost_samples_total{source=\"20m\"} 2000\n"));
     }
 
     #[test]

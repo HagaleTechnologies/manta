@@ -1112,6 +1112,7 @@ dependencies = [
  "coppa-audio",
  "cpal",
  "hound",
+ "libc",
  "manta-dsp",
  "num-complex",
  "rtrb 0.4.1",
@@ -1121,6 +1122,7 @@ dependencies = [
  "soapysdr",
  "socket2",
  "tempfile",
+ "tracing",
  "tungstenite",
 ]
 
