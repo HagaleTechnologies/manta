@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-20 | MAN-688 | [MAN-688: Diagnose receiver input levels in daemon status](2026-12-20-man688-input-level-diagnostics.md) |
+| 2026-12-20 | MAN-640 | [MAN-640: Confirm exact repeated calls across misplaced word boundaries](2026-12-20-man640-exact-repeated-calls.md) |
 | 2026-12-20 | MAN-620 | [MAN-620: measure a bounded learned CW replay before considering integration](2026-12-20-man620-learned-cw-decoder-design.md) |
 | 2026-12-19 | MAN-662 | [MAN-662: README install paths and hardware evidence](2026-12-19-man662-readme-install-paths.md) |
 | 2026-12-18 | MAN-653 | [MAN-653: keep a call whole across a long prefix gap, and recover corroborated short word breaks](2026-12-18-man653-word-boundaries.md) |
