@@ -385,6 +385,26 @@ fn split_word(
     else {
         return vec![word];
     };
+    split_at(word, ranges)
+}
+
+/// MAN-638: split a `K` or `E` trailer fused onto a US 1x1 call
+/// (`resegment::split_trailer`) into its own word, the way `split_word`
+/// splits a fused frame. Runs whatever the `resegment` profile.
+fn split_trailer_word(
+    word: Word,
+    ok_call: &impl Fn(&str) -> bool,
+    known: &impl Fn(&str) -> bool,
+) -> Vec<Word> {
+    match crate::resegment::split_trailer(&word.text, ok_call, known) {
+        Some(ranges) => split_at(word, ranges),
+        None => vec![word],
+    }
+}
+
+/// Cut `word` at `ranges` (byte ranges of its text, in order), as
+/// `split_word` documents.
+fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>) -> Vec<Word> {
     let n = word.text.len().max(1) as u64;
     let (s0, e0) = (word.start_ts, word.end_ts.max(word.start_ts));
     let at = |c: usize| s0 + (e0 - s0) * c as u64 / n;
@@ -1852,7 +1872,7 @@ impl Validator {
         }
         let memory_ok = !is_allowlisted
             && self.station_memory_confirms(&candidate, spot_type, freq_hz, track_id, span);
-        let tier = self.patterns.tier(&candidate);
+        let tier = self.patterns.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&refined.confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
@@ -1995,9 +2015,12 @@ impl Validator {
         // One boundary covers early refusals, reclassification and every
         // deferred-beacon path, without doing pattern lookups when logging is off.
         if decision.spot_type != SpotType::Beacon && !self.allowlist.contains(&decision.call) {
-            let tier = self.patterns.tier(&decision.call);
-            decision.required_reps = self.level.required_reps(tier);
-            decision.pattern_tier = Some(tier);
+            // MAN-638: the log keeps the list's own tier; the requirement
+            // uses the admission tier.
+            decision.required_reps = self
+                .level
+                .required_reps(self.patterns.admission_tier(&decision.call));
+            decision.pattern_tier = Some(self.patterns.tier(&decision.call));
         }
         let for_log = if keep {
             let for_log = self.decisions.is_some().then(|| decision.clone());
@@ -2383,6 +2406,15 @@ impl Validator {
                     } else {
                         vec![word]
                     };
+                    // MAN-638: whatever the profile, a `K` or `E` fused onto
+                    // a 1x1 call becomes its own word before the ledger or a
+                    // role sees it. Keep whole calls on MASTER.SCP or the
+                    // operator allowlist intact for candidate discovery.
+                    let keep_whole = |c: &str| known(c) || self.allowlist.contains(c);
+                    let pieces: Vec<Word> = pieces
+                        .into_iter()
+                        .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole))
+                        .collect();
                     for mut piece in pieces {
                         piece.seq = track.next_word_seq;
                         piece.decoded_wpm = track.wpm;
@@ -3472,7 +3504,7 @@ impl Validator {
         let signoff_ok = !is_allowlisted
             && spot_type == SpotType::Cq
             && self.signoff_confirms(&candidate, freq_hz, sample_ts);
-        let tier = self.patterns.tier(&candidate);
+        let tier = self.patterns.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&char_confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
@@ -3651,7 +3683,9 @@ impl Validator {
         let lattice::Verdict::Confirmed(fused) = lattice.evaluate(key, site.sample_ts, 1) else {
             return None;
         };
-        let required = self.level.required_reps(self.patterns.tier(&fused.call));
+        let required = self
+            .level
+            .required_reps(self.patterns.admission_tier(&fused.call));
         if fused.reps < required {
             return None;
         }
@@ -4147,7 +4181,7 @@ impl Validator {
                     });
                     return None;
                 }
-                let tier = self.patterns.tier(&pb.candidate);
+                let tier = self.patterns.admission_tier(&pb.candidate);
                 let mut confidence = confidence::c_call(&pb.char_confidences, reps);
                 if let Some(scp) = &self.scp {
                     confidence =

@@ -7,6 +7,8 @@
 //! (`CQDENZ0T`) his call. These pure functions decide, from the text alone,
 //! how a completed word or a short run of words should be re-segmented. The
 //! `Validator` applies them as words complete, before any role latches.
+//! MAN-638: `split_trailer` also splits a `K` or `E` fused onto a US 1x1
+//! special-event call (`W2TK`), and runs whatever the `resegment` profile.
 //!
 //! Both directions only ever produce a call the caller's `ok_call` accepts
 //! (plausible, allocated, not blocklisted), and never consume an exchange
@@ -166,6 +168,36 @@ pub fn split_fused(word: &str, ok_call: impl Fn(&str) -> bool) -> Option<Vec<Ran
         pieces.push(at..word.len());
     }
     Some(pieces)
+}
+
+/// MAN-638: trailers a sender keys right after a 1x1 special-event call
+/// that a tight gap fuses onto it: the go-ahead `K`, and a dit `E`.
+const ONE_BY_ONE_TRAILERS: [&str; 2] = ["K", "E"];
+
+/// MAN-638: split a `K` or `E` the decoder fused onto a US 1x1 call
+/// (`W2TK` -> `W2T` `K`). Only a 4-character word whose first three are a
+/// US 1x1 shape (`K`, `N` or `W`, a digit, a letter) that `ok_call`
+/// accepts, and only when `known` does not hold the whole word: MASTER.SCP
+/// lists 121 `<1x1>K` and 103 `<1x1>E` calls (`K0IK`), which stay whole.
+/// `<1x1>EE` is not split: it is a 1x3 call shape (`K5AEE`).
+pub fn split_trailer(
+    word: &str,
+    ok_call: impl Fn(&str) -> bool,
+    known: impl Fn(&str) -> bool,
+) -> Option<Vec<Range<usize>>> {
+    let b = word.as_bytes();
+    if b.len() != 4
+        || !word.is_ascii()
+        || !matches!(b[0], b'K' | b'N' | b'W')
+        || !b[1].is_ascii_digit()
+        || !b[2].is_ascii_uppercase()
+        || !ONE_BY_ONE_TRAILERS.contains(&&word[3..])
+        || known(word)
+        || !ok_call(&word[..3])
+    {
+        return None;
+    }
+    Some(vec![0..3, 3..4])
 }
 
 /// Words a fused contest or QSO exchange is made of (`decompose`).
@@ -378,6 +410,37 @@ mod tests {
 
     fn split(w: &str) -> Option<Vec<&str>> {
         split_fused(w, ok).map(|v| v.into_iter().map(|r| &w[r]).collect())
+    }
+
+    fn trailer(w: &str) -> Option<Vec<&str>> {
+        split_trailer(w, ok, |c: &str| c == "K0IK").map(|v| v.into_iter().map(|r| &w[r]).collect())
+    }
+
+    #[test]
+    fn split_trailer_splits_only_unlisted_one_by_one_plus_k_or_e() {
+        assert_eq!(trailer("W2TK"), Some(vec!["W2T", "K"]));
+        assert_eq!(trailer("W2TE"), Some(vec!["W2T", "E"]));
+        assert_eq!(trailer("N5AK"), Some(vec!["N5A", "K"]));
+        // D4 (accepted risk): an unlisted real 1x2 call ending in `E` or `K`
+        // (the RBN skimmer node N1AE) splits to its 1x1 head.
+        assert_eq!(trailer("N1AE"), Some(vec!["N1A", "E"]));
+        // A listed `<1x1>K` call stays whole.
+        assert_eq!(trailer("K0IK"), None);
+        // `<1x1>EE` is a 1x3 call shape; longer calls and non-US shapes
+        // are not 1x1s.
+        assert_eq!(trailer("K5AEE"), None);
+        assert_eq!(trailer("W2TEE"), None);
+        assert_eq!(trailer("W1AWK"), None);
+        assert_eq!(trailer("G3XK"), None);
+        assert_eq!(trailer("W2T"), None);
+        assert_eq!(trailer("W2TR"), None);
+        // The head must be a call `ok_call` accepts.
+        assert_eq!(
+            split_trailer("W2TK", |c: &str| c != "W2T", |_: &str| false),
+            None
+        );
+        // Non-ASCII text never splits.
+        assert_eq!(trailer("W2É"), None);
     }
 
     #[test]

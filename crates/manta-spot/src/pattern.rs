@@ -84,6 +84,19 @@ pub fn pattern_of(call: &str) -> String {
         .collect()
 }
 
+/// A US 1x1 call: exactly `K`, `N` or `W`, one digit and one letter, in
+/// either case and ignoring a portable suffix, like [`pattern_of`].
+fn is_us_one_by_one(call: &str) -> bool {
+    let base = call.split('/').next().unwrap_or_default();
+    matches!(
+        base.as_bytes(),
+        [prefix, digit, letter]
+            if matches!(prefix.to_ascii_uppercase(), b'K' | b'N' | b'W')
+                && digit.is_ascii_digit()
+                && letter.is_ascii_alphabetic()
+    )
+}
+
 /// A malformed line or an empty operator pattern list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
@@ -227,6 +240,19 @@ impl Table {
         }
     }
 
+    /// MAN-638: the tier that sets a candidate's repetition requirement.
+    /// It is [`Table::tier`], except that a US 1x1 call (exactly `K`, `N`
+    /// or `W`, a digit and a letter) the list does not hold is treated as
+    /// `Listed`, the tier `N8@` already has. These are special-event calls,
+    /// which MASTER.SCP does not carry, so a missing pattern is not evidence
+    /// that the shape is rare.
+    pub fn admission_tier(&self, call: &str) -> PatternTier {
+        match self.tier(call) {
+            PatternTier::Unlisted if is_us_one_by_one(call) => PatternTier::Listed,
+            tier => tier,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.patterns.len()
     }
@@ -358,6 +384,23 @@ mod tests {
         assert_eq!(table.tier("K5ARH/P"), PatternTier::Common);
         assert_eq!(table.tier("N8A"), PatternTier::Listed);
         assert_eq!(table.tier("W4KTNL"), PatternTier::Unlisted);
+    }
+
+    #[test]
+    fn admission_tier_lists_an_unlisted_us_one_by_one_call() {
+        let table = Table::parse("+K5@@@\nN8@\n").unwrap();
+        assert_eq!(table.tier("W2T"), PatternTier::Unlisted);
+        assert_eq!(table.admission_tier("W2T"), PatternTier::Listed);
+        assert_eq!(table.admission_tier("w2t"), PatternTier::Listed);
+        assert_eq!(table.admission_tier("W2T/P"), PatternTier::Listed);
+        assert_eq!(table.admission_tier("K0A"), PatternTier::Listed);
+        assert_eq!(table.admission_tier("N8A"), PatternTier::Listed);
+        assert_eq!(table.admission_tier("K5ARH"), PatternTier::Common);
+        // Only the US 1x1 shape moves; other unlisted shapes keep five reps.
+        for call in ["G3X", "A2B", "W2TK", "W2TEE", "KK2T", "K1", "W2é"] {
+            assert_eq!(table.admission_tier(call), table.tier(call), "{call}");
+        }
+        assert_eq!(table.admission_tier("W4KTNL"), PatternTier::Unlisted);
     }
 
     #[test]

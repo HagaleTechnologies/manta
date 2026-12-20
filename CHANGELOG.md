@@ -100,6 +100,19 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-638: a `K` or `E` the decoder fused onto a US 1x1 special-event call
+  (`W2TK`, `W2TE`) is split off, so the call spots as sent (`W2T`) and the
+  `K` ends the turn. The split applies under every `[spot] resegment`
+  setting, only to a 4-character word whose first three characters are an
+  accepted `K`/`N`/`W` digit-letter call. Whole calls on MASTER.SCP or the
+  operator allowlist stay intact. A real 1x2 call ending in `K` or `E` can
+  spot as its 1x1 head if absent from both lists. `<1x1>EE` (`W2TEE`) is not
+  split. A US 1x1 call that `patterns.lst` does not list (`W2T`'s `W2@`) now needs 3
+  repetitions within 90 s at `validation_level = "normal"`, the listed
+  tier, instead of 5. Its decisions still report `patternTier` `unlisted`,
+  with `requiredReps` 3. Other unlisted shapes still need 5. Not yet graded for false spots on the
+  live-RBN recordings. See
+  [docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md](docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md).
 - MAN-639: a single-copy `tentative` spot (the `[spot].allowlist`
   exemption) is now withheld as `noiseTrack` when the track's recent word
   window, the call's own word excluded, holds at least three E/T noise words
