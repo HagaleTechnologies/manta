@@ -2527,15 +2527,17 @@ impl Validator {
                             }
                             // MAN-201 D3: a first character arriving after
                             // `TURN_SILENCE_SECONDS` of silence ends the
-                            // previous word's turn.
-                            if let Some(back) = track.words.back_mut() {
-                                if sample_ts.saturating_sub(back.end_ts) >= turn_silence_samples {
-                                    back.ends_turn = true;
-                                }
-                            }
+                            // previous word's turn. While MAN-640 holds a
+                            // post-`DE` payload, the previous word is the
+                            // newest held word, not the stale `DE` at
+                            // `track.words.back()`.
                             if let Some(back) =
                                 track.pending_exact_pair.as_mut().and_then(|p| p.last_mut())
                             {
+                                if sample_ts.saturating_sub(back.end_ts) >= turn_silence_samples {
+                                    back.ends_turn = true;
+                                }
+                            } else if let Some(back) = track.words.back_mut() {
                                 if sample_ts.saturating_sub(back.end_ts) >= turn_silence_samples {
                                     back.ends_turn = true;
                                 }
