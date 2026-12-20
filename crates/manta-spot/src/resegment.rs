@@ -20,6 +20,50 @@ use std::ops::Range;
 use crate::context::FUSED_FILLER;
 use crate::exchange::{self, TokClass};
 
+/// Find two identical calls directly after a DE token. The midpoint can be
+/// inside a completed word, but the second copy must end at a word boundary.
+pub(crate) fn exact_pair_len(words: &[&str], ok_call: impl Fn(&str) -> bool) -> Option<usize> {
+    if words.is_empty() || words.len() > 12 || words.iter().any(|w| !joinable(w)) {
+        return None;
+    }
+    let payload: String = words.concat();
+    let n = payload.len();
+    if !(8..=12).contains(&n) || !n.is_multiple_of(2) {
+        return None;
+    }
+    let half = n / 2;
+    if payload[..half] != payload[half..] || !ok_call(&payload[..half]) {
+        return None;
+    }
+    let mut boundary = 0;
+    let changed = words.iter().take(words.len() - 1).any(|w| {
+        boundary += w.len();
+        boundary != half
+    });
+    changed.then_some(half)
+}
+
+#[cfg(test)]
+mod exact_pair_tests {
+    use super::exact_pair_len;
+
+    #[test]
+    fn exact_pair_requires_unique_framed_match() {
+        let plausible = |c: &str| c == "WA0GTR" || c == "N1BBR";
+        assert_eq!(
+            exact_pair_len(
+                &["W", "A", "0", "G", "T", "R", "W", "A", "0", "GT", "R"],
+                plausible
+            ),
+            Some(6)
+        );
+        assert_eq!(exact_pair_len(&["N1BB", "RN1BB", "R"], plausible), Some(5));
+        assert_eq!(exact_pair_len(&["WA0GTR", "WA0GTR"], plausible), None);
+        assert_eq!(exact_pair_len(&["WA0GTR", "WA0GTS"], plausible), None);
+        assert_eq!(exact_pair_len(&["KX2", "P"], plausible), None);
+    }
+}
+
 /// The most fragments `join_len` will glue into one call.
 pub const MAX_JOIN: usize = 5;
 
