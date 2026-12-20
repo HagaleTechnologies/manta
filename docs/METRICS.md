@@ -7,6 +7,18 @@ HTTP endpoints on its metrics listener:
 - `GET /healthz`: a plain-text liveness verdict.
 - `GET /status`: a versioned JSON document. `manta status` reads it.
 
+`/status` may include `input_levels`, sorted by source name. Each row carries
+`available`, a `clipping` object, `bands`, and `settings`. The clipping
+fraction counts complex decoder-input samples with either component at least
+0.9999 in magnitude over the last complete 60-second stream window; more
+than 0.1% gives `clipping` advice to add attenuation or lower gain. Each
+band reports its latest median channel floor in dBFS per channel and up to
+360 completed minute medians. A range below 1 dB over 360 minutes gives a
+`receiver_noise_limited` warning. Replay, active AGC and digital silence
+do not qualify. Radio values include their `reported`, `set`, or
+`configured` provenance when known. These warnings are advisory and do not
+alter `/healthz` or the process exit code.
+
 This page lists every metric family `/metrics` renders and describes both
 other endpoints. The source of truth is `crates/manta-server/src/metrics.rs`
 (families), `health.rs` (`/healthz`) and `status_doc.rs` (`/status`) in the

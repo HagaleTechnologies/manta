@@ -24,6 +24,8 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-688: Status shows decoder-input clipping, per-band floor history and reported radiod gain settings. Configuration-only doctor reads the running daemon's floor warnings.
+
 - MAN-608: `manta decode --json --key-transitions` adds each track's raw key
   decisions as `KeyTransition` events, timing numbers only, so a track's
   keying can be replayed in a test without the recording. Off by default;

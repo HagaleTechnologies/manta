@@ -76,6 +76,54 @@ impl Check {
     }
 }
 
+/// Advisory floor checks from a running daemon's read-only status response.
+pub(crate) fn live_floor_checks(doc: &manta_server::status_doc::StatusDoc) -> Vec<Check> {
+    if doc.input_levels.is_empty() {
+        return vec![Check::skip(
+            "noise floor",
+            "the running daemon does not report input levels",
+        )];
+    }
+    let mut checks = Vec::new();
+    for input in &doc.input_levels {
+        for band in &input.bands {
+            let prefix = format!("{} {}: ", input.name, band.band);
+            let check = if let Some(warning) = band
+                .warning
+                .as_ref()
+                .filter(|w| w.code == "receiver_noise_limited")
+            {
+                Check::warn(
+                    "noise floor",
+                    format!("{prefix}{}", warning.message),
+                    warning.advice.clone(),
+                )
+            } else {
+                let detail = match band.history_state.as_str() {
+                    "complete" => format!("{prefix}no warning after 360 minutes"),
+                    "collecting" => {
+                        format!("{prefix}{} of 360 minutes collected", band.history_minutes)
+                    }
+                    "agc" => format!("{prefix}unavailable while AGC is on"),
+                    "replay" => format!("{prefix}unavailable for file or replay input"),
+                    "silence" => format!("{prefix}signal at the digital silence floor"),
+                    other => format!("{prefix}{}", other),
+                };
+                if band.history_state == "complete" {
+                    Check::pass("noise floor", detail)
+                } else {
+                    Check::skip("noise floor", detail)
+                }
+            };
+            checks.push(check);
+        }
+    }
+    if checks.is_empty() {
+        checks.push(Check::skip("noise floor", "waiting for a band measurement"));
+    }
+    checks
+}
+
 /// One line, plus an indented `fix:` line for WARN and FAIL. Host names,
 /// paths, device names and OS errors can carry control characters, so all
 /// text is escaped.

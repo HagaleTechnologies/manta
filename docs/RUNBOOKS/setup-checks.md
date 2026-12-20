@@ -1,17 +1,18 @@
 # Runbook: check a manta setup with `manta doctor`
 
-`manta doctor` checks that a machine is ready to run manta, then whether the
-receiver hears anything. Run it before you install manta as a service, and
-again whenever something changes: a new config, a new receiver, a new
-network.
+`manta doctor` has two modes. With only `--config` (and optionally `--json`),
+it reads the running daemon's noise-floor history and reports bands whose
+six-hour floor range is below 1 dB. It does not open the receiver or bind
+the daemon's ports. A warning suggests checking the antenna, filters and
+preamp. A connection failure falls back to the standalone checks.
 
 ```sh
 manta doctor --config /etc/manta/manta.toml
 ```
 
-Run it with the service **stopped**. A running `manta run` holds its own
-ports and its receiver, so doctor would report the ports as in use and could
-not open a sound card or SDR that only one program may hold.
+For the setup and signal checks below, pass an explicit receiver option or
+`--duration 10`. Run that mode with the service **stopped**. A running
+`manta run` holds its own ports and receiver.
 
 Decision records:
 [2026-10-10-man126-doctor-setup-checks](../DECISIONS/2026-10-10-man126-doctor-setup-checks.md),
@@ -62,6 +63,7 @@ Every key is listed in [CLI-JSON.md](../CLI-JSON.md#doctor---json).
 
 | Check | What it proves | What it does not prove |
 |---|---|---|
+| `noise floor` | With a running daemon, each known band has 360 eligible minute medians before a flat-floor warning is issued; a warning suggests checking the antenna, filters and preamp. Short or ineligible history is `SKIP` | A calibrated RF power level or a guaranteed decode-quality verdict |
 | `config` | `manta run` will not refuse this config for either reason it checks before starting: the example `N0CALL` callsign in `server.station_callsign` or `rbn_uplink.login_callsign`, or a `[server]` table with a receiver that reports no radio frequency and no dial frequency set. `SKIP` with neither a config file nor `MANTA_SERVER_*` variables | Everything `manta config check` checks; a config that does not load at all stops doctor with an `error:` line, as before |
 | `audio` | The audio library loaded. For a sound-card receiver, the audio system lists at least one input; the line names up to four | That the listed input is the radio. On a headless Linux host the list can hold only ALSA's "Discard all samples" null device |
 | `telnet port`, `json port`, `metrics port` | Each `[server]` listener can bind its address and port right now. Two listeners on one port fail without binding. Port 0 is a `SKIP`: the system picks a free port when `manta run` starts | That the port is still free when `manta run` starts: another program can take it in between |

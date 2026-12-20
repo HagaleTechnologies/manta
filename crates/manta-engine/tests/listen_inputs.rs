@@ -732,6 +732,69 @@ fn each_input_publishes_its_own_band_sample_once_per_stream_second() {
     );
 }
 
+#[test]
+fn band_samples_map_back_to_each_inputs_own_stream_seconds() {
+    // MAN-688: a 48 kS/s input beside a 96 kS/s one, opened 0.37 s later.
+    // Band samples arrive on the 96 kS/s common clock; the session's source
+    // clocks map each back to consecutive seconds of that input's own stream.
+    let slow = render(
+        &[station("CQ CQ DE DL1ABC DL1ABC K", 10_000.0)],
+        48_000.0,
+        7_020_000.0,
+        30.0,
+        3,
+    );
+    let opened = open_inputs(
+        vec![plain("20m", short_scene()), plain("40m", &slow)],
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let rates: Vec<f64> = opened.inputs().iter().map(|i| i.sample_rate_hz).collect();
+    assert_eq!(rates, [96_000.0, 48_000.0]);
+    let clock = SessionClock::Live {
+        offsets: vec![Duration::ZERO, Duration::from_millis(370)],
+    };
+    let clocks = clock
+        .source_clocks(opened.common_rate_hz(), &rates)
+        .unwrap();
+    let recorder = Arc::new(Recorder::default());
+    listen_inputs(
+        opened,
+        &PipelineConfig::default(),
+        clock,
+        SharedObservers {
+            live_state: Some(recorder.clone()),
+            ..Default::default()
+        },
+        |_| {},
+        |_| {},
+        |_input, _n| {},
+        |_end| {},
+    )
+    .unwrap();
+    let records = recorder.0.lock().unwrap();
+    for (input, (source, fs)) in clocks.iter().zip(&rates).enumerate() {
+        let seconds: Vec<u64> = records
+            .iter()
+            .filter_map(|r| match r {
+                manta_engine::LiveRecord::Bands(b) if b.input == input => {
+                    Some(source.to_local(b.sample_ts) / *fs as u64)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            (28..=30).contains(&seconds.len()),
+            "input {input}: {} band samples",
+            seconds.len()
+        );
+        assert!(
+            seconds.windows(2).all(|w| w[1] == w[0] + 1),
+            "input {input}: {seconds:?}"
+        );
+    }
+}
+
 /// MAN-141: records every spectrum frame.
 #[derive(Default)]
 struct FrameRecorder(std::sync::Mutex<Vec<manta_engine::SpectrumFrame>>);
