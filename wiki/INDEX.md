@@ -1,5 +1,7 @@
 # manta wiki index
 
+- [How are exact repeated calls recovered across misplaced word boundaries?](../docs/DECISIONS/2026-12-20-man640-exact-repeated-calls.md) — MAN-640: a bounded post-DE pair restores two clean copies before spot admission; the decision records its tests and audio replay limit.
+
 This in-repo wiki is manta's canonical wiki. GitHub's built-in Wiki tab is
 not used; disabling it remains an owner step ([decision](../docs/DECISIONS/2026-10-13-man152-one-wiki.md)).
 
