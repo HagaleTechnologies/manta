@@ -76,7 +76,10 @@ known ones.
    canonical set feeds the RBN uplink, and the ticket's own acceptance
    asks for the real-hour grading first.
 6. **Noise guard.** A copy whose track window is noise-dominated (MAN-639's
-   definition) does not confirm through this route.
+   definition) does not confirm through this route and is not recorded,
+   so it does not count toward a later copy either. A word re-evaluated
+   so that it no longer qualifies (reclassified away from CQ/DE) is
+   forgotten.
 7. **Refinement.** A reading refined away from a known call is forgotten by
    the memory; a refined reading is judged by the same route. Fused
    winners keep their own requirement.

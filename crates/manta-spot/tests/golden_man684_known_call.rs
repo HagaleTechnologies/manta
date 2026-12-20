@@ -298,6 +298,24 @@ fn man684_noise_dominated_window_does_not_confirm() {
     assert!(spots.iter().any(|s| s.callsign == "W5ABC"), "got {spots:?}");
 }
 
+/// A copy from a noise-dominated window is not recorded, so it does not
+/// count toward a later clean copy either.
+#[test]
+fn man684_noise_window_copy_does_not_count_later() {
+    let mut v = known_validator();
+    let noisy = ["TTT", "TTT", "TTT", "DE", "W5ABC", "K"];
+    let mut spots = turn_on_new_track(&mut v, 1, FREQ, 9.0, 0, &noisy);
+    spots.extend(turn_on_new_track(
+        &mut v,
+        2,
+        FREQ,
+        9.0,
+        TWENTY_MIN,
+        &["DE", "W5ABC", "K"],
+    ));
+    assert!(spots.is_empty(), "got {spots:?}");
+}
+
 #[test]
 fn man684_copy_over_100_hz_away_does_not_count() {
     let mut v = known_validator();

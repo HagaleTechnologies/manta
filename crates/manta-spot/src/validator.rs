@@ -1184,10 +1184,13 @@ impl Validator {
 
     /// MAN-684: records a qualifying copy in the known-call memory and
     /// says whether the call now has `known_call_copies` separate strong
-    /// transmissions, outside a noise-dominated window (MAN-639). `false`
-    /// when the rule is off, the copy is not a CQ/DE self-ID, the track is
-    /// weaker than [`KNOWN_CALL_MIN_SNR_DB`], or the call is not on
-    /// MASTER.SCP.
+    /// transmissions. A copy qualifies when it is a CQ/DE self-ID of a
+    /// MASTER.SCP call on a track at [`KNOWN_CALL_MIN_SNR_DB`] or more
+    /// (a NaN SNR does not qualify), outside a noise-dominated window
+    /// (MAN-639). A copy that does not qualify is not recorded, and a
+    /// re-evaluation of the same word that no longer qualifies (a
+    /// reclassification away from CQ/DE) forgets it. `false` when the rule
+    /// is off.
     #[allow(clippy::too_many_arguments)]
     fn known_call_confirms(
         &mut self,
@@ -1199,19 +1202,23 @@ impl Validator {
         word_seq: u64,
         span: (u64, u64),
     ) -> bool {
-        if !matches!(spot_type, SpotType::Cq | SpotType::De) || snr_db < KNOWN_CALL_MIN_SNR_DB {
+        if self.known_call.is_none() {
             return false;
         }
-        if !self.scp.as_ref().is_some_and(|s| s.contains(call)) {
-            return false;
-        }
+        let qualifies = matches!(spot_type, SpotType::Cq | SpotType::De)
+            && snr_db >= KNOWN_CALL_MIN_SNR_DB
+            && self.scp.as_ref().is_some_and(|s| s.contains(call))
+            && !self.noise_dominated_window(track_id, word_seq);
         let copies = self.known_call_copies as usize;
         let Some(memory) = self.known_call.as_mut() else {
             return false;
         };
+        if !qualifies {
+            memory.forget(call, track_id, span);
+            return false;
+        }
         memory.record(call, freq_hz, track_id, word_seq, span);
         memory.transmissions(call, freq_hz, span.1) >= copies
-            && !self.noise_dominated_window(track_id, word_seq)
     }
 
     /// Whether `call`'s sign-offs near `freq_hz` reach the configured
