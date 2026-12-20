@@ -36,7 +36,14 @@
 //!    when `back` frames them, else `addressee` (`W1AW W1AW DE K1ABC`).
 //! 3. `back` is `DE` (typed `CQ` when a `CQ`, or a non-sign-off `TEST`,
 //!    leads straight into the `DE`, or `fwd` is `CQ`), a `CQ` reached through
-//!    contest fillers, a non-sign-off `TEST`, or `V V V`: `self_id`.
+//!    contest fillers, a non-sign-off `TEST`, or `V V V`: `self_id`. A
+//!    `CQ` frames nothing for the next caller (MAN-644): when the framing run
+//!    starts with `CQ` and the word before it, in the same turn, is another
+//!    station's `self_id` (`TU W5AU CQ K1ABC`), the run is `uncertain`
+//!    (basis `NextCaller`). Rule 3b: `fwd` is `TEST` (`TU K1ABC TEST`):
+//!    `self_id`, spot type `Cq` (MAN-607). Rule 3c: `back` is a sign-off
+//!    and `fwd` is `CQ` (`TU <call> CQ`): `self_id`, spot type `Cq`, the
+//!    running station's ID before its next CQ (MAN-644).
 //! 4. `back` is a sign-off `TEST` (`TU TEST <call>`): `uncertain`, the next
 //!    caller or a CQer (MAN-104).
 //! 5. `fwd` is `UP`: `self_id`, spot type `De`.
@@ -44,6 +51,12 @@
 //! 7. `back` is a sign-off (`TU <call>`): `self_id` with no spot type.
 //! 8. Otherwise `relayed_mention` when an earlier occurrence in the same turn
 //!    is the `self_id` of a different, plausible call, else `uncertain`.
+//!    8b (MAN-644), a pile-up caller's `<A> <B>`: the run of `B` is
+//!    `self_id`, spot type `De`, when it ends the turn (or is the window's
+//!    unsettled tail), the word before it in the same turn is an
+//!    uncorrected, plausible call `A` at least two edits from `B`, and the
+//!    run of `A` starts right after a real turn end inside the window (the
+//!    window's first word never counts: nothing before it is known).
 //!    MAN-490's one exception, read only by `interpret_with_damage`: a
 //!    plausible, undamaged run directly after one damaged copy of itself
 //!    takes that copy's `CQ`/`DE` frame as a `self_id`, when no other
@@ -137,6 +150,13 @@ pub enum Basis {
     Corrected,
     MentionInTurn,
     NoFrame,
+    /// MAN-644: `TU <call> CQ`, a running station's ID before its CQ.
+    BeforeCq,
+    /// MAN-644: a pile-up caller's `<A> <B>`, B identifying itself to A.
+    AfterAddressee,
+    /// MAN-644: a call after another station's trailing `CQ`, the next
+    /// caller rather than a CQer.
+    NextCaller,
 }
 
 /// One decoded word as the grammar sees it.
@@ -186,6 +206,16 @@ enum Tok {
     T,
     Call,
     Other,
+}
+
+/// MAN-644: true if `word` is a word the exchange grammar reads as a
+/// framing or exchange keyword (`CQ`, `DE`, `UP`, a contest filler, a
+/// sign-off, a turn end, a report, a query, a Q-code), never as part of a
+/// call, so `grammar::is_prefixed` refuses it as a DXCC prefix
+/// (`DE/K1ABC`). An unclassified word or a cut-number serial is not a
+/// keyword: `9H`, `MD` and `5N` are DXCC prefixes.
+pub(crate) fn is_keyword(word: &str) -> bool {
+    !matches!(classify(word), Tok::Call | Tok::Other | Tok::Serial)
 }
 
 fn classify(word: &str) -> Tok {
@@ -296,6 +326,9 @@ enum Back {
     TestSignOff,
     Beacon,
     SignOff,
+    /// MAN-644: a `CQ` closing another station's self-ID in this turn
+    /// (`TU W5AU CQ <call>`): the call is the next caller.
+    NextCaller,
     None,
 }
 
@@ -416,6 +449,37 @@ impl Window<'_, '_> {
         start
     }
 
+    /// MAN-644 rule 8b: the first word of the addressee run `<A>` when the
+    /// run of `call` starting at `a` is a pile-up caller's `<A> <B>`. The
+    /// caller checks that the run ends the turn; this checks the words
+    /// before it: `A` directly before `a` in the same turn, an uncorrected,
+    /// plausible call at least two edits from `call`, whose run starts
+    /// right after a real turn end inside the window. Index 0 never counts:
+    /// the window's first word has an unknown past.
+    fn pile_up_addressee(&self, a: usize, call: &str) -> Option<usize> {
+        if !grammar::is_plausible(call) || !self.joined_to_previous(a) {
+            return None;
+        }
+        let prev = a - 1;
+        if self.toks[prev] != Tok::Call || self.words[prev].corrected {
+            return None;
+        }
+        let addressee = self.upper(prev);
+        // A station repeating its own call with and without a portable
+        // suffix or prefix (`W5AU/P W5AU`) is one station, not a pair.
+        if addressee == call
+            || grammar::home_call(&addressee) == grammar::home_call(call)
+            || !grammar::is_plausible(&addressee)
+            || crate::variant::levenshtein(&addressee, call) < 2
+        {
+            return None;
+        }
+        let start = self.call_run_start(prev);
+        let turn_start =
+            start > 0 && (self.words[start - 1].ends_turn || self.toks[start - 1] == Tok::TurnEnd);
+        turn_start.then_some(start)
+    }
+
     /// The frame for a run starting at `a`, and the first word of that
     /// frame. A correction (`EEEEE`, `HH`, or an `<ERR>`-flagged run)
     /// directly before is skipped once, with the run it corrects.
@@ -521,7 +585,20 @@ pub(crate) fn interpret_with_damage(
             b += 1;
         }
         let call = w.upper(a);
-        let (back, frame_start) = w.back(a, &call);
+        let (mut back, frame_start) = w.back(a, &call);
+        // MAN-644: a `CQ` that closes another station's self-ID in this turn
+        // (`TU W5AU CQ <call>`) frames nothing for the call after it: that
+        // call is the next caller. The word before the `CQ` must itself be a
+        // self-ID occurrence, so `W1ABC CQ TEST K5XX` keeps its CQ.
+        if back == Back::Cq
+            && w.toks[frame_start] == Tok::Cq
+            && w.joined_to_previous(frame_start)
+            && out
+                .iter()
+                .any(|o| o.index == frame_start - 1 && o.role == Role::SelfId && o.call != call)
+        {
+            back = Back::NextCaller;
+        }
         let fwd = if words[b].ends_turn {
             Some(Tok::TurnEnd)
         } else {
@@ -586,10 +663,21 @@ pub(crate) fn interpret_with_damage(
             for i in a..=b {
                 push(i, Role::SelfId, Some(Frame::Cq), Basis::BeforeTest, fwd_end);
             }
+        // 3c. MAN-644: `TU <call> CQ` is the running station identifying
+        // before its next CQ.
+        } else if back == Back::SignOff && fwd == Some(Tok::Cq) {
+            for i in a..=b {
+                push(i, Role::SelfId, Some(Frame::Cq), Basis::BeforeCq, fwd_end);
+            }
         // 4. `TU TEST <call>`: the next caller, or a CQer.
         } else if back == Back::TestSignOff {
             for i in a..=b {
                 push(i, Role::Uncertain, None, Basis::TestSignOff, b + 1);
+            }
+        // 4, MAN-644: `TU W5AU CQ <call>`: the next caller.
+        } else if back == Back::NextCaller {
+            for i in a..=b {
+                push(i, Role::Uncertain, None, Basis::NextCaller, b + 1);
             }
         // 5. `<call> UP`.
         } else if fwd == Some(Tok::Up) {
@@ -620,6 +708,23 @@ pub(crate) fn interpret_with_damage(
         } else if mention {
             for i in a..=b {
                 push(i, Role::RelayedMention, None, Basis::MentionInTurn, b + 1);
+            }
+        // 8b. MAN-644: a pile-up caller's `<A> <B>` that ends the turn: B
+        // identifying itself to A.
+        } else if let Some(start) = matches!(fwd, Some(Tok::TurnEnd) | None)
+            .then(|| w.pile_up_addressee(a, &call))
+            .flatten()
+        {
+            for i in a..=b {
+                out.push(Occurrence {
+                    index: i,
+                    call: call.clone(),
+                    role: Role::SelfId,
+                    frame: Some(Frame::De),
+                    basis: Basis::AfterAddressee,
+                    settled,
+                    span: start..b + 1,
+                });
             }
         // 8, MAN-490: a clean repeat of the damaged copy directly before it
         // takes that copy's frame.
@@ -804,6 +909,69 @@ mod tests {
             (
                 "DE K5ARH NOISE/CQ",
                 vec![r("K5ARH", SelfId, DE), r("NOISE/CQ", RelayedMention, None)],
+            ),
+            // MAN-644: `TU <call> CQ` is the runner's CQ.
+            ("TU W5AU CQ", vec![r("W5AU", SelfId, CQ)]),
+            (
+                "TU W5AU W5AU CQ",
+                vec![r("W5AU", SelfId, CQ), r("W5AU", SelfId, CQ)],
+            ),
+            // MAN-644: the call after the runner's trailing CQ is the next
+            // caller, not a CQer.
+            (
+                "TU W5AU CQ K1ABC",
+                vec![r("W5AU", SelfId, CQ), r("K1ABC", Uncertain, None)],
+            ),
+            // ...but only after a self-ID: an unframed call before the CQ
+            // leaves the CQ's own call framed.
+            (
+                "W1ABC CQ TEST K5XX",
+                vec![r("W1ABC", Uncertain, None), r("K5XX", SelfId, CQ)],
+            ),
+            // MAN-644: a pile-up caller's `<A> <B>` at a turn's start and
+            // end: B identifying itself to A.
+            (
+                "K W5AU K1ABC K",
+                vec![r("W5AU", Uncertain, None), r("K1ABC", SelfId, DE)],
+            ),
+            (
+                "K W5AU K1ABC K1ABC K",
+                vec![
+                    r("W5AU", Uncertain, None),
+                    r("K1ABC", SelfId, DE),
+                    r("K1ABC", SelfId, DE),
+                ],
+            ),
+            // Rule 6 still wins.
+            (
+                "K W5AU K1ABC 5NN",
+                vec![r("W5AU", Uncertain, None), r("K1ABC", Addressee, None)],
+            ),
+            // One edit apart: a repeat with a bust, not two stations.
+            (
+                "K K1ABD K1ABC K",
+                vec![r("K1ABD", Uncertain, None), r("K1ABC", Uncertain, None)],
+            ),
+            // The window's first word has no known turn start.
+            (
+                "W5AU K1ABC K",
+                vec![r("W5AU", Uncertain, None), r("K1ABC", Uncertain, None)],
+            ),
+            // One station with and without its portable suffix is no pair.
+            (
+                "K W5AU/P W5AU K",
+                vec![r("W5AU/P", Uncertain, None), r("W5AU", Uncertain, None)],
+            ),
+            // A pair repeated inside one turn: no copy of K1ABC both ends
+            // the turn and follows an addressee run that starts it.
+            (
+                "K W5AU K1ABC W5AU K1ABC K",
+                vec![
+                    r("W5AU", Uncertain, None),
+                    r("K1ABC", Uncertain, None),
+                    r("W5AU", Uncertain, None),
+                    r("K1ABC", Uncertain, None),
+                ],
             ),
         ]
     }
@@ -1236,6 +1404,187 @@ mod tests {
         // The window's unsettled tail stays pending.
         let tail = damaged("CQ DE NNXI N3NXI", &[(2, 1)], &[], false);
         assert_eq!((tail[1].role, tail[1].settled), (SelfId, false));
+    }
+
+    fn basis_of(occ: &[Occurrence]) -> Vec<(String, Role, Basis, bool)> {
+        occ.iter()
+            .map(|o| (o.call.clone(), o.role, o.basis, o.settled))
+            .collect()
+    }
+
+    #[test]
+    fn tu_call_cq_is_the_runners_cq() {
+        for signoff in TEST_SIGN_OFF {
+            let text = format!("{signoff} W5AU CQ");
+            let occ = interpret(&words(&text), false);
+            assert_eq!(occ.len(), 1, "{text:?}");
+            let o = &occ[0];
+            assert_eq!(
+                (o.role, o.frame, o.basis, o.settled),
+                (SelfId, Some(Frame::Cq), Basis::BeforeCq, true),
+                "{text:?}"
+            );
+            // The deciding words: the sign-off, the call and the CQ.
+            assert_eq!(o.span, 0..3, "{text:?}");
+        }
+        assert_eq!(
+            roles3("TU W5AU W5AU CQ"),
+            vec![r("W5AU", SelfId, CQ), r("W5AU", SelfId, CQ)]
+        );
+        // `TU <call>` alone keeps its sign-off self-ID with no spot type,
+        // and a bare `<call> CQ` stays uncertain.
+        assert_eq!(roles3("TU W5AU"), vec![r("W5AU", SelfId, None)]);
+        assert_eq!(roles3("W1AW CQ"), vec![r("W1AW", Uncertain, None)]);
+        // A turn end between the call and the CQ: the CQ is not its.
+        let mut ws = words("TU W5AU CQ");
+        ws[1].ends_turn = true;
+        assert_eq!(
+            interpret(&ws, true)[0].basis,
+            Basis::AfterSignOff,
+            "a flagged turn end splits TU W5AU from the CQ"
+        );
+    }
+
+    #[test]
+    fn call_after_a_runners_trailing_cq_is_the_next_caller() {
+        let occ = interpret(&words("TU W5AU CQ K1ABC"), true);
+        assert_eq!(
+            basis_of(&occ),
+            vec![
+                ("W5AU".into(), SelfId, Basis::BeforeCq, true),
+                ("K1ABC".into(), Uncertain, Basis::NextCaller, true),
+            ]
+        );
+        assert_eq!(occ[1].frame, None);
+        // Any self-ID before the CQ: `DE <call> CQ <next>`.
+        assert_eq!(
+            roles3("DE K5ARH CQ W1ABC"),
+            vec![r("K5ARH", SelfId, CQ), r("W1ABC", Uncertain, None)]
+        );
+        // The same call after its own CQ keeps the CQ.
+        assert_eq!(
+            roles3("TU W5AU CQ W5AU"),
+            vec![r("W5AU", SelfId, CQ), r("W5AU", SelfId, CQ)]
+        );
+        // An unframed call before the CQ is no self-ID: the CQ frames.
+        assert_eq!(
+            roles3("W1ABC CQ TEST K5XX"),
+            vec![r("W1ABC", Uncertain, None), r("K5XX", SelfId, CQ)]
+        );
+        assert_eq!(
+            roles3("CQ TEST K5XX K5XX W1ABC"),
+            vec![
+                r("K5XX", SelfId, CQ),
+                r("K5XX", SelfId, CQ),
+                r("W1ABC", RelayedMention, None),
+            ]
+        );
+        // A turn end before the CQ starts a new turn whose CQ frames.
+        let mut ws = words("TU W5AU CQ K1ABC");
+        ws[1].ends_turn = true;
+        assert_eq!(
+            rows(&interpret(&ws, true))
+                .into_iter()
+                .map(|(c, r, t, _)| (c, r, t))
+                .collect::<Vec<_>>(),
+            vec![r("W5AU", SelfId, None), r("K1ABC", SelfId, CQ)]
+        );
+    }
+
+    #[test]
+    fn pile_up_caller_after_the_called_station_is_a_de_self_id() {
+        let occ = interpret(&words("K W5AU K1ABC K"), true);
+        assert_eq!(
+            basis_of(&occ),
+            vec![
+                ("W5AU".into(), Uncertain, Basis::NoFrame, true),
+                ("K1ABC".into(), SelfId, Basis::AfterAddressee, true),
+            ]
+        );
+        assert_eq!(occ[1].frame, Some(Frame::De));
+        // The deciding words: the addressee run through the caller's run.
+        assert_eq!(occ[1].span, 1..3);
+        // A measured silence ends the turns: `K5XX W1ABC`, looped with
+        // pauses. The first pair starts the window and stays uncertain.
+        let mut ws = words("K5XX W1ABC K5XX W1ABC K5XX W1ABC W1ABC");
+        for i in [1, 3, 6] {
+            ws[i].ends_turn = true;
+        }
+        assert_eq!(
+            rows(&interpret(&ws, false))
+                .into_iter()
+                .map(|(c, r, t, _)| (c, r, t))
+                .collect::<Vec<_>>(),
+            vec![
+                r("K5XX", Uncertain, None),
+                r("W1ABC", Uncertain, None),
+                r("K5XX", Uncertain, None),
+                r("W1ABC", SelfId, DE),
+                r("K5XX", Uncertain, None),
+                r("W1ABC", SelfId, DE),
+                r("W1ABC", SelfId, DE),
+            ]
+        );
+        // A repeated addressee run counts from its first copy.
+        assert_eq!(
+            roles3("K W5AU W5AU K1ABC K"),
+            vec![
+                r("W5AU", Uncertain, None),
+                r("W5AU", Uncertain, None),
+                r("K1ABC", SelfId, DE),
+            ]
+        );
+    }
+
+    #[test]
+    fn pile_up_rule_needs_a_real_turn_start_and_a_turn_end() {
+        // No turn start inside the window.
+        assert_eq!(
+            roles3("W5AU K1ABC K"),
+            vec![r("W5AU", Uncertain, None), r("K1ABC", Uncertain, None)]
+        );
+        // The addressee run does not start the turn.
+        assert_eq!(
+            roles3("K 73 W5AU K1ABC K"),
+            vec![r("W5AU", Uncertain, None), r("K1ABC", Uncertain, None)]
+        );
+        // Not followed by a turn end.
+        assert_eq!(
+            roles3("K W5AU K1ABC W5AU K1ABC K"),
+            vec![
+                r("W5AU", Uncertain, None),
+                r("K1ABC", Uncertain, None),
+                r("W5AU", Uncertain, None),
+                r("K1ABC", Uncertain, None),
+            ]
+        );
+        // One edit apart, implausible, or corrected: no pair.
+        assert_eq!(roles3("K K1ABD K1ABC K")[1], r("K1ABC", Uncertain, None));
+        assert_eq!(roles3("K NOISE K1ABC K")[1], r("K1ABC", Uncertain, None));
+        let mut ws = words("K W5AU K1ABC K");
+        ws[1].corrected = true;
+        assert_eq!(interpret(&ws, true)[1].role, Uncertain);
+        // The window's tail is pending until a turn end or completion.
+        let tail = interpret(&words("K W5AU K1ABC"), false);
+        assert_eq!(
+            (tail[1].role, tail[1].basis, tail[1].settled),
+            (SelfId, Basis::AfterAddressee, false)
+        );
+        let done = interpret(&words("K W5AU K1ABC"), true);
+        assert_eq!(
+            (done[1].role, done[1].basis, done[1].settled),
+            (SelfId, Basis::AfterAddressee, true)
+        );
+        let mut ws = words("K W5AU K1ABC");
+        ws[2].ends_turn = true;
+        let ended = interpret(&ws, false);
+        assert_eq!(
+            (ended[1].role, ended[1].basis, ended[1].settled),
+            (SelfId, Basis::AfterAddressee, true)
+        );
+        // A following word that is no turn end settles it uncertain.
+        let next = interpret(&words("K W5AU K1ABC TU"), false);
+        assert_eq!((next[1].role, next[1].settled), (Uncertain, true));
     }
 
     #[test]

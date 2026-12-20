@@ -104,9 +104,12 @@ is one observation record, in `seq` order. Each line has a `kind`
 `frame` values: `cq`, `de`, `up`, `beacon`, and `signOff` (`TU <call>`, a
 self-ID with no spot form: a candidate only when allowlisted).
 
-`basis` values: `afterDe`, `afterCq`, `afterTest`, `beaconPreamble`,
-`beforeUp`, `afterSignOff`, `beforeDe`, `beforeReport`, `beforeQuery`,
-`testSignOff`, `corrected`, `mentionInTurn`, `noFrame`.
+`basis` values: `afterDe`, `afterCq`, `afterTest`, `beforeTest` (`<call>
+TEST`, MAN-607), `beaconPreamble`, `beforeUp`, `afterSignOff`, `beforeDe`,
+`beforeReport`, `beforeQuery`, `testSignOff`, `corrected`, `mentionInTurn`,
+`noFrame`, `beforeCq` (`TU <call> CQ`, MAN-644), `afterAddressee` (a pile-up
+caller's `<call> <own call>` ending its turn, MAN-644) and `nextCaller` (a
+call after another station's trailing `CQ`, MAN-644).
 
 ### Trace (`--observation-text`)
 

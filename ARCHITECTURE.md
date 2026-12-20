@@ -549,7 +549,8 @@ transmission may never produce again).
    (`pattern::Table::admission_tier`, step 4). See
    `docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md`.
 2. **Callsign plausibility**: structural grammar (prefix-digit-suffix, portable
-   designators `/P /QRP /3`), which also rejects, by exact match, a fixed
+   designators `/P /QRP /3`, or a DXCC prefix before the home call such as
+   `9H/W5AU`, MAN-644), which also rejects, by exact match, a fixed
    list of non-callsign CW conventions (`5NN`, `599`, `TEST`, `TU`, `QRZ`,
    `AGN`, `K`, `KN`, …; MAN-105), regardless of cty.dat, then prefix
    lookup against **cty.dat**.
