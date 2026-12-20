@@ -1408,7 +1408,6 @@ impl TrackDecoder {
             if let Some(flushed_ms) = self.flushed_gap_ms.take() {
                 self.observe_gap(GapClass::InterWord, flushed_ms);
                 self.bank.on_gap(&self.tracker, flushed_ms);
-                self.note_flushed_close(flushed_ms);
             }
             if live {
                 self.tracker.on_mark(dur_ms);
@@ -1451,7 +1450,6 @@ impl TrackDecoder {
                 if let Some(flushed_ms) = self.flushed_gap_ms.take() {
                     self.observe_gap(GapClass::InterWord, flushed_ms + dur_ms);
                     self.bank.on_gap(&self.tracker, flushed_ms + dur_ms);
-                    self.note_flushed_close(flushed_ms + dur_ms);
                 }
                 if let Some(flushed_ms) = self.single_flush_ms.take() {
                     self.observe_single_flush(flushed_ms + dur_ms);
@@ -1482,7 +1480,13 @@ impl TrackDecoder {
                 (1.0, f32::INFINITY)
             };
             let class = self.gaps.classify_scaled(dur_ms, unit, scale, flush_dits);
-            if class != GapClass::InterElement && ends_char && self.short_breaks_active() {
+            // As for gap learning, a truncated EOF space still classifies
+            // acoustically but supplies no evidence about the sender's spacing.
+            if self.learn_gaps
+                && class != GapClass::InterElement
+                && ends_char
+                && self.short_breaks_active()
+            {
                 self.gap_notes.push(GapNote {
                     ts: run.start_ts,
                     ms: dur_ms,
@@ -1549,6 +1553,8 @@ impl TrackDecoder {
             self.turn_recheck = Some(learned);
             self.pending.clear();
         }
+        // Only a pause that meets both turn checks breaks short-gap
+        // corroboration. An ordinary flushed word remains a usable anchor.
         self.gap_notes_break = true;
         true
     }
@@ -2132,14 +2138,6 @@ impl TrackDecoder {
         self.cfg.engine != Engine::Hsmm && !self.cfg.prior_enabled
     }
 
-    /// MAN-653: a flushed word gap closed at `closed_ms`. A turn pause ends
-    /// the short-break evidence; an ordinary word gap anchors it.
-    fn note_flushed_close(&mut self, closed_ms: f32) {
-        if closed_ms >= TURN_BOUNDARY_MS || self.sender.is_pause(closed_ms / self.gap_unit_ms()) {
-            self.gap_notes_break = true;
-        }
-    }
-
     /// MAN-653: pass the events this call appended (`out[start..]`) through
     /// the short-break stage. Non-text events go straight out; text is
     /// held only while a candidate short break waits for its partner.
@@ -2176,7 +2174,10 @@ impl TrackDecoder {
                         let glyph = *glyph;
                         sb.push_char(ev, ts, glyph, note, out);
                     }
-                    DecoderEvent::WordBoundary { .. } => sb.push_word(ev, out),
+                    DecoderEvent::WordBoundary { sample_ts, .. } => {
+                        let ts = *sample_ts;
+                        sb.push_word(ev, ts, out);
+                    }
                     // The live key diagnostic is not text: it goes out at once.
                     DecoderEvent::KeyTransition { .. } => out.push(ev),
                     _ => {
@@ -2331,16 +2332,17 @@ impl ShortBreaks {
         }
     }
 
-    fn push_word(&mut self, ev: DecoderEvent, out: &mut Vec<DecoderEvent>) {
+    fn push_word(&mut self, ev: DecoderEvent, ts: u64, out: &mut Vec<DecoderEvent>) {
         match self.held.back_mut() {
-            Some(last) if last.word_ev.is_none() && last.trailing.is_empty() => {
+            Some(last) if last.ts == ts && last.word_ev.is_none() && last.trailing.is_empty() => {
                 last.gap = HeldGap::Word;
                 last.word_ev = Some(ev);
             }
             _ => {
                 self.release_all(out);
                 out.push(ev);
-                self.prev_gap = HeldGap::Word;
+                // A flush can end a garble without emitting a glyph.
+                self.prev_gap = HeldGap::Hard;
             }
         }
     }
@@ -3012,17 +3014,17 @@ mod tests {
     }
 
     /// MAN-653: an ideal envelope at `dit` hops per dit. Each `(c, gap)`
-    /// keys glyph `c` (`#` is a garble: eight dashes) and then `gap` dits
+    /// keys glyph `c` (`#` and `~` are garbles) and then `gap` dits
     /// of key-up; the last gap is the tail. Also returns each gap's first
     /// sample counter at 256 samples per hop.
     fn keyed_gaps(glyphs: &[(char, f32)], dit: u32) -> (Vec<f32>, Vec<u64>) {
         let mut env = Vec::new();
         let mut starts = Vec::new();
         for &(c, gap) in glyphs {
-            let pattern = if c == '#' {
-                "--------"
-            } else {
-                pattern_for(c).unwrap()
+            let pattern = match c {
+                '#' => "--------",
+                '~' => "-......",
+                _ => pattern_for(c).unwrap(),
             };
             for (ei, e) in pattern.chars().enumerate() {
                 if ei > 0 {
@@ -3251,6 +3253,173 @@ mod tests {
         assert_eq!(keyed_text(&plain), "CQ DE TEST");
     }
 
+    #[test]
+    fn short_break_eof_gap_cannot_confirm_pair() {
+        let glyphs = [
+            ('T', 3.0),
+            ('E', 3.0),
+            ('S', 3.0),
+            ('T', 4.5),
+            ('R', 3.0),
+            ('I', 3.0),
+            ('G', 10.0),
+            ('S', 4.4),
+            ('O', 3.0),
+        ];
+        let (env, starts) = keyed_gaps(&glyphs, 18);
+        let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+        assert!(dec.seed_speed_wpm(25.0));
+        let mut live = Vec::new();
+        for (i, &a) in env.iter().enumerate() {
+            live.extend(dec.push_envelope(a, i as u64 * 256));
+        }
+        assert_eq!(events_to_text(&live), "TES");
+        let tail = dec.finish();
+        assert_eq!(
+            text_events(&tail),
+            vec![
+                (Some('T'), starts[3]),
+                (Some('R'), starts[4]),
+                (Some('I'), starts[5]),
+                (Some('G'), starts[6]),
+                (None, starts[6]),
+                (Some('S'), starts[7]),
+                (Some('O'), starts[8]),
+            ]
+        );
+        assert!(text_events(&dec.finish()).is_empty());
+    }
+
+    #[test]
+    fn short_break_garble_flush_cannot_anchor_pair() {
+        let glyphs = [
+            ('T', 3.0),
+            ('E', 3.0),
+            ('S', 3.0),
+            ('T', 4.5),
+            ('R', 3.0),
+            ('I', 3.0),
+            ('~', 10.0),
+            ('S', 4.4),
+            ('O', 3.0),
+            ('K', 10.0),
+        ];
+        let (env, starts) = keyed_gaps(&glyphs, 9);
+        let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+        assert!(dec.seed_speed_wpm(50.0));
+        let mut events = Vec::new();
+        for (i, &a) in env.iter().enumerate() {
+            events.extend(dec.push_envelope(a, i as u64 * 256));
+        }
+        events.extend(dec.finish());
+        assert_eq!(events_to_text(&events), "TESTRI SOK");
+        let words: Vec<_> = text_events(&events)
+            .into_iter()
+            .filter_map(|(glyph, ts)| glyph.is_none().then_some(ts))
+            .collect();
+        assert_eq!(words, [starts[6], starts[9]]);
+    }
+
+    #[test]
+    fn short_break_slow_word_gap_anchors_pair_but_turn_pause_releases_it() {
+        for (anchor, expected) in [
+            (9.0, "IEE EI E EE"),
+            (10.2, "IEE EI E EE"),
+            (15.0, "IEEEI EEE"),
+        ] {
+            let glyphs = [
+                ('I', 3.0),
+                ('E', 3.0),
+                ('E', 4.1),
+                ('E', 2.3),
+                ('I', anchor),
+                ('E', 4.1),
+                ('E', 2.3),
+                ('E', 12.0),
+            ];
+            let (env, starts) = keyed_gaps(&glyphs, 45);
+            let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+            assert!(dec.seed_speed_wpm(10.0));
+            let mut events = Vec::new();
+            let mut pause_batch = None;
+            for (i, &a) in env.iter().enumerate() {
+                let was_rechecking = dec.turn_recheck.is_some();
+                let batch = dec.push_envelope(a, i as u64 * 256);
+                if !was_rechecking && dec.turn_recheck.is_some() {
+                    assert!(pause_batch.replace(text_events(&batch)).is_none());
+                }
+                events.extend(batch);
+            }
+            if anchor == 15.0 {
+                assert_eq!(
+                    pause_batch.unwrap(),
+                    [
+                        (Some('E'), starts[2]),
+                        (Some('E'), starts[3]),
+                        (Some('I'), starts[4]),
+                        (None, starts[4]),
+                    ],
+                );
+            } else {
+                assert!(pause_batch.is_none());
+            }
+            events.extend(dec.finish());
+            assert_eq!(events_to_text(&events), expected, "anchor: {anchor}");
+            assert_glyphs_once(&events, &glyphs, &starts);
+        }
+    }
+
+    #[test]
+    fn short_break_timeout_and_input_loss_release_held_batch() {
+        let glyphs = [
+            ('T', 3.0),
+            ('E', 3.0),
+            ('S', 3.0),
+            ('T', 4.5),
+            ('R', 3.0),
+            ('I', 3.0),
+            ('G', 90.0),
+        ];
+        let (env, starts) = keyed_gaps(&glyphs, 18);
+        let loss_at = starts[6] / 256 + 3 * 18;
+        for input_loss in [false, true] {
+            let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+            assert!(dec.seed_speed_wpm(25.0));
+            let mut prefix = Vec::new();
+            let mut released = None;
+            for (i, &a) in env.iter().enumerate() {
+                let ts = i as u64 * 256;
+                if input_loss && i as u64 == loss_at {
+                    assert!(!dec.short_breaks.held.is_empty());
+                    released = Some((text_events(&dec.note_input_gap()), ts - 256));
+                    break;
+                }
+                let deadline = !dec.short_breaks.held.is_empty()
+                    && dec.short_breaks.hops + 1
+                        == dec.short_breaks.since + SHORT_BREAK_DEADLINE_HOPS;
+                let batch = dec.push_envelope(a, ts);
+                if deadline {
+                    released = Some((text_events(&batch), starts[6]));
+                    break;
+                }
+                prefix.extend(batch);
+            }
+            assert_eq!(events_to_text(&prefix), "TES");
+            let (batch, boundary_ts) = released.unwrap();
+            assert_eq!(
+                batch,
+                [
+                    (Some('T'), starts[3]),
+                    (Some('R'), starts[4]),
+                    (Some('I'), starts[5]),
+                    (Some('G'), starts[6]),
+                    (None, boundary_ts),
+                ],
+            );
+            assert!(text_events(&dec.finish()).is_empty());
+        }
+    }
+
     /// MAN-653 AC8: a short-break candidate with no partner is released as
     /// classified, once, at its original counters: isolated, protected by
     /// the callsign rule, mismatched, timed out, cut by an input loss or by
@@ -3318,7 +3487,7 @@ mod tests {
                     &mut out,
                 );
                 if gap.is_none() {
-                    sb.push_word(DecoderEvent::word_boundary(1, ts), &mut out);
+                    sb.push_word(DecoderEvent::word_boundary(1, ts), ts, &mut out);
                 }
                 sb.resolve(&mut out);
             }
@@ -3384,7 +3553,7 @@ mod tests {
             Some(note(0, 9.0, true)),
             &mut out,
         );
-        sb.push_word(DecoderEvent::word_boundary(1, 0), &mut out);
+        sb.push_word(DecoderEvent::word_boundary(1, 0), 0, &mut out);
         sb.resolve(&mut out);
         assert_eq!(out.len(), 2);
         sb.hops = 5;

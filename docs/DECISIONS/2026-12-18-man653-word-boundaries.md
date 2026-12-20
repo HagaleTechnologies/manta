@@ -115,9 +115,11 @@ lead-in, and by `note_input_gap`, `finish` and `finish_speed_only`).
 - Two candidates confirm each other when their durations differ by a ratio
   of at most 1.20 (`SHORT_BREAK_AGREEMENT`), with exactly one original word
   break between them, within four glyphs (`SHORT_BREAK_REACH`) of each. A
-  flushed word break anchors once its closed length is known not to be a
-  pause. Both become word breaks stamped at their gaps' start counters with
-  the ordinary hard-boundary confidence.
+  flushed word break can anchor when its timestamp matches the decoded
+  glyph it ends. A closed gap is a turn pause only if it meets both the
+  1,200 ms threshold and the sender-scaled threshold.
+  Both become word breaks stamped at their gaps' start counters with the
+  ordinary hard-boundary confidence.
 - Nothing is held until a plausible candidate arrives. From then on, text
   and the events after it are held in their original order; only key
   transitions go out at once. The hold ends when the pair confirms or fails, or at ten
@@ -125,7 +127,9 @@ lead-in, and by `note_input_gap`, `finish` and `finish_speed_only`).
   (`SHORT_BREAK_DEADLINE_HOPS`), an input loss, a turn pause, a tracker
   regime change, a garble or prosign, or the end of the track. An
   unconfirmed gap is released as it was classified. A pair whose last gap
-  closes in the same hop as the deadline still confirms.
+  closes in the same hop as the deadline still confirms. At EOF the
+  acoustic classifier still handles a truncated trailing space, but that
+  space cannot corroborate a pair.
 - Classification, timing learning, key transitions and timing diagnostics
   are untouched: the stage only adds word events. The opt-in held-readings
   prior and the HSMM engine bypass it.
@@ -149,16 +153,17 @@ gap), fed one hop at a time, and `short_break_stage_keeps_event_order`.
 
 ## Recording verification status
 
-Pending on the owner's capture host, as the ticket requires; the cloud
-phases cannot run it:
+The capture-host results for `2e529404` are recorded in
+[PR #711](https://github.com/HagaleTechnologies/manta/pull/711#issuecomment-7880136102).
+The candidate with the short-break fixes still needs its own capture-host run.
 
-- B2 corpus: `python3 scripts/corpus.py score` against the manifest-pinned
-  B2 WAV and regenerated all-RBN truth. Every floor must pass with no
-  scorer errors, and false positives must be at most base's three (`EA2AZ`,
-  `PA4V`, `E7CW`).
-- December 16 40 m captures: the owner's MAN-608 replay, reporting cleanly
-  bounded NZ0T copies, total and inside-call splits, word-break deltas and
-  the WB5NHH and K4EWG controls.
+- B2 passed every manifest floor without scorer errors. It produced one
+  additional false call, `EA2A`, beyond the allowed `EA2AZ`, `PA4V` and `E7CW`.
+- The December 16 clean capture rose from 5 to 24 cleanly bounded NZ0T
+  copies. The clean and FT8-gap captures together retained three inside-call
+  splits that main also made. The WB5NHH and K4EWG control counts matched
+  main. The ticket requires preserving whole copies, and the plan's
+  full-capture check also requires zero inside-call splits.
 
 The committed `.keys` fixtures stay valid: the replay's hop-for-hop
 key-transition check still passes, so segmentation did not change.
