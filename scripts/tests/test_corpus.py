@@ -501,6 +501,315 @@ class ReceiverEvidenceTests(unittest.TestCase):
         self.assertEqual(self.buckets(r), (["K1ABC", "KA3L"], [], ["W0RH"], ["K9ZZZ"]))
 
 
+# MAN-643: MAN-642's committed RBN days and the Rust benchmark's goldens for them.
+BUSTS = os.path.join(ROOT, "crates", "manta-cli", "tests", "fixtures", "rbn_busts")
+SYNTHETIC_DAY = os.path.join(BUSTS, "rbn-20261217.csv")
+EXCERPT_DAY = os.path.join(BUSTS, "rbn-20261217-excerpt.csv")
+HOUR_START = "2026-12-17T01:00:00Z"
+# (call, RF Hz, seconds after 01:00:00Z, spotType, mode, policyLevel). PX2V is a strict
+# true positive and a bust (rival PX2W, 6 nodes); W0EA and N4RLT match RBN and are not
+# busts; K9ZZZ is a false spot nobody heard; PX2X (`de`), K1BCN (beacon) and PX2Y (RTTY)
+# are false spots outside the bust population.
+HOUR_SPOTS = [
+    ("PX2V", 7050500.0, 2700, "cq", "CW", "canonical"),
+    ("W0EA", 7026100.0, 60, "cq", "CW", "canonical"),
+    ("K9ZZZ", 7060000.0, 1200, "cq", "CW", "canonical"),
+    ("N4RLT", 7035000.0, 3590, "cq", "CW", "canonical"),
+    ("PX2X", 7050500.0, 2690, "de", "CW", "canonical"),
+    ("K1BCN", 28200000.0, 1800, "beacon", "CW", "canonical"),
+    ("PX2Y", 7050400.0, 2680, "cq", "RTTY", "canonical"),
+]
+BUST_ARGS = ["hour-0100.json", "rbn-0100.csv", "--capture-start", HOUR_START,
+             "--sample-rate-hz", "192000"]
+BUST_DESIGN_COUNTS = """spotters: all
+min_spotters: 1
+bust day: rbn-20261217.csv, 45 CW CQ and DX spots from 11 spotters, 2026-12-17 01:00:00Z to 02:01:20Z
+manta spots: 7
+RBN truth rows excluded (callsign shape manta's grammar can never accept): 0
+RBN truth unique call+kHz bins in window: 16
+true positives: 3
+confirmed elsewhere: 0
+  RBN near: 0
+  corroborated, not in RBN: 0
+false positives: 4
+false-spot rate: 57.143%
+RBN-consensus busts: 1 of 4 canonical CW CQ spots
+bust rate: 25.000%
+false negatives: 13
+precision: 42.857%
+recall:    18.750%
+"""
+BUST_LINES = ("bust day: ", "RBN-consensus busts: ", "bust rate: ")
+
+
+def write_bust_report(path, spots, rate=192000):
+    """`spots`: (call, RF Hz, seconds, spotType, mode, policyLevel); a None mode or
+    policyLevel leaves the field out, as reports older than MAN-322/MAN-610 do."""
+    out = []
+    for call, freq, t, spot_type, mode, policy in spots:
+        spot = {"dxCall": call, "frequency": freq, "snr": 10.0, "decodeConfidence": 0.8,
+                "spotType": spot_type, "sampleTs": int(t * rate)}
+        if mode is not None:
+            spot["mode"] = mode
+        if policy is not None:
+            spot["policyLevel"] = policy
+        out.append(spot)
+    with open(path, "w") as f:
+        json.dump({"events": [], "spots": out}, f)
+    return path
+
+
+class BustRateTests(unittest.TestCase):
+    """MAN-643: --rbn-day adds the RBN-consensus bust rate of MAN-642's benchmark to
+    the hourly grade, beside the unchanged matched and false counts."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="corpus-bust-rate-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.day = os.path.join(self.tmp, "rbn-20261217.csv")
+        shutil.copyfile(SYNTHETIC_DAY, self.day)
+        with open(SYNTHETIC_DAY) as f:
+            lines = f.read().splitlines(keepends=True)
+        self.assertEqual(lines[-1].strip(), "(48 rows)")
+        self.hour_csv = os.path.join(self.tmp, "rbn-0100.csv")
+        with open(self.hour_csv, "w") as f:
+            f.writelines(lines[:-1])
+        self.report = write_bust_report(self.path("hour-0100.json"), HOUR_SPOTS)
+
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = scorer.main(list(args))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def in_tmp(self):
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+
+    def bust(self, spots, start=HOUR_START, day=None):
+        report = write_bust_report(self.path("r.json"), spots)
+        return scorer.score_report(report, self.hour_csv, scorer.parse_iso(start), 192000.0,
+                                   rbn_day=day or self.day)["bust"]
+
+    @staticmethod
+    def calls(spots):
+        return [s["callsign"] for s in spots]
+
+    def test_grade_prints_bust_rate_beside_matched_and_false(self):
+        self.in_tmp()
+        code, out, err = self.run_main(*BUST_ARGS, "--rbn-day", "rbn-20261217.csv",
+                                       "--show-samples", "0")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, BUST_DESIGN_COUNTS)
+        # Removing the three new lines gives the same run without --rbn-day.
+        code, plain, _ = self.run_main(*BUST_ARGS, "--show-samples", "0")
+        self.assertEqual(code, 0)
+        self.assertEqual(plain, "".join(line for line in out.splitlines(keepends=True)
+                                        if not line.startswith(BUST_LINES)))
+
+        # With samples on, the bust sample follows the false-positive sample.
+        code, out, _ = self.run_main(*BUST_ARGS, "--rbn-day", "rbn-20261217.csv")
+        self.assertEqual(code, 0)
+        section = ("\n--- sample RBN-consensus busts (up to 10) ---\n"
+                   "  PX2V           7050.50 kHz  2026-12-17T01:45:00+00:00  conf=0.80 type=cq"
+                   "  rival=PX2W nodes=6\n\n--- sample false negatives")
+        self.assertIn(section, out)
+        self.assertLess(out.index("--- sample false positives"), out.index(section))
+        code, plain, _ = self.run_main(*BUST_ARGS)
+        self.assertEqual(code, 0)
+        self.assertNotIn("RBN-consensus", plain)
+
+        # score_report carries the same numbers.
+        r = scorer.score_report(self.report, self.hour_csv, scorer.parse_iso(HOUR_START),
+                                192000.0, rbn_day=self.day)
+        self.assertEqual((len(r["tp"]), len(r["false_spots"])), (3, 4))
+        self.assertIn("PX2V", self.calls(r["tp"]))
+        bust = r["bust"]
+        self.assertEqual((bust["counted"], bust["rate"]), (4, 0.25))
+        self.assertEqual([(b["callsign"], b["rival"], b["rival_nodes"]) for b in bust["busts"]],
+                         [("PX2V", "PX2W", 6)])
+        self.assertEqual((len(bust["day"]["spots"]), bust["day"]["spotters"]), (45, 11))
+
+    def test_port_matches_the_rust_benchmark_goldens(self):
+        with open(os.path.join(BUSTS, "expected-synthetic.json")) as f:
+            golden = json.load(f)
+        day = scorer.load_rbn_day(SYNTHETIC_DAY)
+        self.assertEqual((len(day["spots"]), day["spotters"], day["first"], day["last"]),
+                         (golden["spots"], golden["spotters"], golden["from"], golden["to"]))
+        self.assertEqual((scorer.BUST_FEW_NODES, scorer.BUST_MANY_NODES, scorer.BUST_WITHIN_HZ,
+                          scorer.BUST_WITHIN_S),
+                         (golden["fewNodes"], golden["manyNodes"], golden["withinHz"],
+                          golden["withinS"]))
+        spots = day["spots"]
+        found = [{"time": spots[i]["time"], "spotter": spots[i]["spotter"],
+                  "call": spots[i]["call"], "rival": rival, "rivalNodes": nodes,
+                  "freqHz": spots[i]["freq_hz"]}
+                 for i, rival, nodes in scorer.find_busts(spots)]
+        self.assertEqual(found, [{k: b[k] for k in ("time", "spotter", "call", "rival",
+                                                    "rivalNodes", "freqHz")}
+                                 for b in golden["busts"]])
+        self.assertEqual(len(found), golden["total"]["busts"])
+
+        with open(os.path.join(BUSTS, "expected-excerpt.txt")) as f:
+            text = f.read()
+        spots_n = int(re.search(r"^rbn: (\d+) CW CQ and DX spots", text, re.M).group(1))
+        nodes_n, total_spots, total_busts = map(int, re.search(
+            r"^total\s+(\d+)\s+(\d+)\s+(\d+)\s", text, re.M).groups())
+        day = scorer.load_rbn_day(EXCERPT_DAY)
+        busts = scorer.find_busts(day["spots"])
+        self.assertEqual((len(day["spots"]), day["spotters"], len(busts)),
+                         (spots_n, nodes_n, total_busts))
+        self.assertEqual((total_spots, nodes_n, total_busts), (253, 139, 4))
+        self.assertEqual([day["spots"][i]["call"] for i, _, _ in busts],
+                         ["BA8AT", "N4RLT", "W0EA", "W0AS"])
+
+    def test_report_joins_the_jury_as_one_node(self):
+        # The benchmark flags K5TR's W0EA (2 RBN nodes); the report makes W0EA 3 nodes.
+        day = scorer.load_rbn_day(self.day)
+        self.assertIn(("W0EA", "W0EAS", 6),
+                      [(day["spots"][i]["call"], r, n) for i, r, n in scorer.find_busts(day["spots"])])
+        bust = self.bust([("W0EA", 7026100.0, 60, "cq", "CW", "canonical")])
+        self.assertEqual((bust["counted"], bust["busts"], bust["rate"]), (1, [], 0.0))
+
+        # K1ABE beside K1ABC (5 RBN nodes) is not a bust alone ...
+        k1abe = ("K1ABE", 7030000.0, 650, "cq", "CW", "canonical")
+        bust = self.bust([k1abe])
+        self.assertEqual((bust["counted"], bust["busts"]), (1, []))
+        # ... and is one once the report also holds K1ABC 10 s earlier on 7030 kHz.
+        k1abc = ("K1ABC", 7030000.0, 640, "cq", "CW", "canonical")
+        bust = self.bust([k1abc, k1abe])
+        self.assertEqual([(b["callsign"], b["rival"], b["rival_nodes"]) for b in bust["busts"]],
+                         [("K1ABE", "K1ABC", 6)])
+        self.assertEqual((bust["counted"], bust["rate"]), (2, 0.5))
+        write_bust_report(self.path("k1.json"), [k1abc, k1abe])
+        code, out, _ = self.run_main(self.path("k1.json"), self.hour_csv, "--capture-start",
+                                     HOUR_START, "--sample-rate-hz", "192000",
+                                     "--rbn-day", self.day)
+        self.assertEqual(code, 0)
+        self.assertIn("RBN-consensus busts: 1 of 2 canonical CW CQ spots\nbust rate: 50.000%\n",
+                      out)
+        self.assertIn("  K1ABE          7030.00 kHz  2026-12-17T01:10:50+00:00  conf=0.80 type=cq"
+                      "  rival=K1ABC nodes=6\n", out)
+        # The report's label is no callsign, so it cannot merge with an RBN spotter.
+        self.assertFalse(scorer._is_plausible_callsign(scorer.normalize_spotter(scorer.REPORT_NODE)))
+        self.assertNotIn(scorer.REPORT_NODE, {s["spotter"] for s in day["spots"]})
+
+    def test_only_canonical_cw_cq_spots_are_counted(self):
+        day = scorer.load_rbn_day(self.day)
+        px2v_counted = ("PX2V", 7050500.0, 2700, "cq", None, None)
+        for name, spot in (("de", ("PX2X", 7050500.0, 2690, "de", "CW", "canonical")),
+                           ("RTTY", ("PX2Y", 7050400.0, 2680, "cq", "RTTY", "canonical")),
+                           ("permissive", ("PX2V", 7050500.0, 2700, "cq", "CW", "permissive")),
+                           ("beacon", ("K1BCN", 28200000.0, 1800, "beacon", "CW", "canonical"))):
+            with self.subTest(case=name):
+                # It would be a bust if it were counted (the beacon is heard by too many).
+                jury = day["spots"] + [{"spotter": scorer.REPORT_NODE, "call": spot[0],
+                                        "freq_hz": int(spot[1]), "time": 1797469200 + spot[2]}]
+                would = scorer.find_busts(jury, [len(jury) - 1])
+                self.assertEqual(len(would), 0 if name == "beacon" else 1)
+                bust = self.bust([spot])
+                self.assertEqual((bust["counted"], bust["busts"]), (0, []))
+                bust = self.bust([spot, px2v_counted])
+                self.assertEqual(bust["counted"], 1)
+                self.assertEqual(self.calls(bust["busts"]), ["PX2V"])
+                self.assertIsNone(bust["busts"][0]["mode"])
+        # No mode is CW, no policyLevel is canonical; lower-case cw is CW.
+        for mode, policy in ((None, None), ("CW", None), (None, "canonical"), ("cw", "canonical")):
+            with self.subTest(mode=mode, policy=policy):
+                bust = self.bust([("PX2V", 7050500.0, 2700, "cq", mode, policy)])
+                self.assertEqual((bust["counted"], self.calls(bust["busts"])), (1, ["PX2V"]))
+
+    def test_no_counted_spot_is_n_a(self):
+        for name, spots in (("empty", []),
+                            ("uncounted", [s for s in HOUR_SPOTS if s[0] in ("PX2X", "K1BCN", "PX2Y")])):
+            with self.subTest(report=name):
+                bust = self.bust(spots)
+                self.assertEqual((bust["counted"], bust["busts"], bust["rate"]), (0, [], None))
+                write_bust_report(self.path("none.json"), spots)
+                code, out, _ = self.run_main(self.path("none.json"), self.hour_csv,
+                                             "--capture-start", HOUR_START, "--sample-rate-hz",
+                                             "192000", "--rbn-day", self.day, "--show-samples", "0")
+                self.assertEqual(code, 0)
+                self.assertIn("RBN-consensus busts: 0 of 0 canonical CW CQ spots\n"
+                              "bust rate: n/a\n", out)
+
+    def test_bad_rbn_day_input_exits_2(self):
+        with open(SYNTHETIC_DAY) as f:
+            lines = f.read().splitlines(keepends=True)
+
+        def write(name, body):
+            with open(self.path(name), "w") as f:
+                f.write(body)
+            return self.path(name)
+
+        header = lines[0]
+        no_cols = write("nocols.csv", header.replace(",mode", "").replace(",tx_mode", "")
+                        + "".join(lines[1:3]))
+        bad_freq_lines = list(lines)
+        bad_freq_lines[6] = bad_freq_lines[6].replace(",7026,", ",x,")
+        bad_freq = write("badfreq.csv", "".join(bad_freq_lines))
+        bad_date = write("baddate.csv", header + lines[1].replace("2026-12-17 01:00:00", "noon"))
+        # A bad field in a row that is not counted is not an error.
+        uncounted_bad = write("uncountedbad.csv", "".join(lines[:2]) + lines[46].replace(
+            ",14100,", ",x,") + lines[-1])
+        no_rows = write("norows.csv", header + "".join(lines[46:]))
+        header_only = write("header.csv", header)
+        empty = write("empty.csv", "\n\n")
+        missing = self.path("nope.csv")
+        cases = [
+            ("zip", self.path("day.zip"), "unzip RBN's daily archive first and pass its .csv"),
+            ("missing file", missing, "cannot read: No such file or directory"),
+            ("missing columns", no_cols, "lacks column(s) mode, tx_mode"),
+            ("bad freq", bad_freq, "line 7: bad freq 'x'"),
+            ("bad date", bad_date, "line 2: bad date 'noon'"),
+            ("no CW CQ or DX rows", no_rows, "holds no CW CQ or DX rows"),
+            ("header only", header_only, "holds no CW CQ or DX rows"),
+            ("empty", empty, "empty RBN CSV (no header row)"),
+        ]
+        for name, path, reason in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(scorer.RbnDayError) as ctx:
+                    scorer.load_rbn_day(path)
+                self.assertEqual((ctx.exception.path, ctx.exception.reason), (path, reason))
+                code, out, err = self.run_main(*self.main_args(), "--rbn-day", path)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err.splitlines()[-1],
+                                 "score-against-rbn.py: error: --rbn-day %s: %s" % (path, reason))
+        # RBN's `(N rows)` trailer is skipped, and so is a bad field in an uncounted row.
+        self.assertEqual(len(scorer.load_rbn_day(self.day)["spots"]), 45)
+        self.assertEqual(len(scorer.load_rbn_day(uncounted_bad)["spots"]), 1)
+
+        # A counted spot on another UTC date: 23:59:00 + 65 s is 2026-12-18.
+        write_bust_report(self.path("late.json"), [("K9ZZZ", 7060000.0, 65, "cq", "CW", None)])
+        code, out, err = self.run_main(self.path("late.json"), self.hour_csv, "--capture-start",
+                                       "2026-12-17T23:59:00Z", "--sample-rate-hz", "192000",
+                                       "--rbn-day", self.day)
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err.splitlines()[-1],
+                         "score-against-rbn.py: error: --rbn-day %s: a counted spot at "
+                         "2026-12-18T00:00:05+00:00 is not on 2026-12-17, the day this file holds"
+                         % self.day)
+        # An uncounted spot on another date is not graded, so it is not an error.
+        write_bust_report(self.path("late-de.json"), [("K9ZZZ", 7060000.0, 65, "de", "CW", None)])
+        code, out, _ = self.run_main(self.path("late-de.json"), self.hour_csv, "--capture-start",
+                                     "2026-12-17T23:59:00Z", "--sample-rate-hz", "192000",
+                                     "--rbn-day", self.day, "--show-samples", "0")
+        self.assertEqual(code, 0)
+        self.assertIn("bust rate: n/a\n", out)
+
+    def main_args(self):
+        return [self.report, self.hour_csv, "--capture-start", HOUR_START,
+                "--sample-rate-hz", "192000"]
+
+
 class ManifestTests(unittest.TestCase):
     def setUp(self):
         self.manifest = corpus.load_manifest()

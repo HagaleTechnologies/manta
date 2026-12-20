@@ -1,5 +1,6 @@
 //! MAN-642: deterministic RBN bust detection and software grouping.
 //! See `docs/DECISIONS/2026-12-18-man642-rbn-bust-rates-and-nearby-nodes.md`.
+//! `scripts/score-against-rbn.py` ports `find_busts` for the hourly grade (MAN-643); change the two together.
 
 use std::collections::{BTreeMap, BTreeSet};
 

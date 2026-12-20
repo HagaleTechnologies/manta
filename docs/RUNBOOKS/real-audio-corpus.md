@@ -313,3 +313,46 @@ scripts/score-against-rbn.py 122-16-1200.json rbn-1145-1315.csv \
 Two receivers can share a decoder error, so a corroborated call is strong
 evidence, not proof. The definitions and fixture results are in
 [the decision record](../DECISIONS/2026-12-18-man636-spot-grading-corroboration.md).
+
+### Bust rate (MAN-643)
+
+The false-spot rate counts real stations RBN missed. The number other
+skimmer software is judged by is MAN-642's RBN-consensus bust rate. Add
+`--rbn-day` with the unzipped RBN daily CSV for the hour's UTC day:
+
+```sh
+scripts/score-against-rbn.py hour-0100.json rbn-0100.csv \
+  --capture-start 2026-12-17T01:00:00Z --sample-rate-hz 192000 \
+  --rbn-day rbn-20261217.csv
+```
+
+The grade then prints `bust day:` after `min_spotters:`, and
+`RBN-consensus busts: B of N canonical CW CQ spots` and `bust rate:`
+after `false-spot rate:`. The other lines do not change. With samples on, a
+`sample RBN-consensus busts` section lists each bust with its rival call and
+that rival's node count.
+
+- **Definition.** A counted spot is a bust when its call was heard by at
+  most 2 distinct nodes in the day file plus this report, and a call exactly
+  one edit away was heard by at least 6 distinct nodes within 500 Hz and
+  300 s of it. Bounds are inclusive. Bust rate is bust spots over counted
+  spots, repeats included; with nothing counted it prints `n/a`. This is
+  `manta bench rbn-busts`' rule with its defaults, and there are no flags to
+  change it.
+- **Counted spots.** The report's CW spots with `spotType` `cq` that are not
+  `policyLevel` `permissive`: the spots a node would upload to RBN. A spot
+  without `mode` counts as CW, and one without `policyLevel` as canonical.
+  These spots join the day's CW CQ and DX rows as one more node.
+- **One day.** Pass the whole UTC day's file, not the padded hour CSV:
+  rarity is counted over the file. Unzip RBN's archive first; a `.zip` exits
+  2. A counted spot on another UTC date exits 2. The `bust day:` line prints
+  the file's span, so a partial file is visible.
+- **A node that uploads to RBN.** Remove its skimmer's rows from the day
+  file too, as for the hour CSV. Otherwise its own uploads count as a second
+  node for its own spots.
+- **Summing hours.** Add the busts and the counted spots across hours, then
+  divide. Do not average the hourly rates.
+
+The rule is a heuristic, not ground truth. The decisions and the fixture
+result are in
+[the decision record](../DECISIONS/2026-12-20-man643-hourly-grade-bust-rate.md).
