@@ -2395,10 +2395,12 @@ impl Validator {
                     };
                     // MAN-638: whatever the profile, a `K` or `E` fused onto
                     // a 1x1 call becomes its own word before the ledger or a
-                    // role sees it.
+                    // role sees it. Keep whole calls on MASTER.SCP or the
+                    // operator allowlist intact for candidate discovery.
+                    let keep_whole = |c: &str| known(c) || self.allowlist.contains(c);
                     let pieces: Vec<Word> = pieces
                         .into_iter()
-                        .flat_map(|p| split_trailer_word(p, &ok_call, &known))
+                        .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole))
                         .collect();
                     for mut piece in pieces {
                         piece.seq = track.next_word_seq;

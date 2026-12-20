@@ -148,6 +148,31 @@ fn a_listed_one_by_one_plus_k_call_stays_whole() {
     }
 }
 
+#[test]
+fn an_allowlisted_one_by_one_plus_trailer_call_stays_whole() {
+    let scp = Arc::new(scp::Set::bundled());
+    let cty = Arc::new(cty::Table::bundled());
+    for (call, head) in [("N1AE", "N1A"), ("K7EK", "K7E")] {
+        assert!(!scp.contains(call), "{call} must be absent from MASTER.SCP");
+        for resegment in [false, true] {
+            let mut v = Validator::from_tables(FS, cty.clone(), Some(scp.clone()))
+                .with_resegment(resegment);
+            v.allowlist(call);
+            let spots = spots_for(v, &["CQ", "POTA", "CQ", "DE", call]);
+            assert!(
+                spots.iter().any(|s| s.callsign == call),
+                "resegment={resegment}: no {call} spot, got {:?}",
+                calls(&spots)
+            );
+            assert!(
+                spots.iter().all(|s| s.callsign != head),
+                "resegment={resegment}: {call} was split, got {:?}",
+                calls(&spots)
+            );
+        }
+    }
+}
+
 /// Seconds since midnight for an `HH:MM:SS` clock time.
 fn clock(hms: &str) -> f64 {
     hms.split(':')

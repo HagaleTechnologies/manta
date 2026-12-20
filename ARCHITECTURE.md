@@ -543,8 +543,9 @@ transmission may never produce again).
    completed word (`resegment::split_trailer`) before the ledger or a role
    sees it, so the call spots and the `K` ends the turn. Only a 4-character
    word whose first three are an accepted `K`/`N`/`W` digit-letter call is
-   split, never one MASTER.SCP lists. An unlisted US 1x1 call (`K`, `N` or
-   `W`, a digit, a letter) needs the listed tier's 3 repetitions, not 5
+   split, unless MASTER.SCP or the operator allowlist holds the whole word.
+   An unlisted US 1x1 call (`K`, `N` or `W`, a digit, a letter) needs the
+   listed tier's 3 repetitions, not 5
    (`pattern::Table::admission_tier`, step 4). See
    `docs/DECISIONS/2026-12-18-man638-one-by-one-trailer-split.md`.
 2. **Callsign plausibility**: structural grammar (prefix-digit-suffix, portable
