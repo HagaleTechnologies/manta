@@ -18,8 +18,8 @@ CPU-budget gate passed.
 
 Install [64-bit Raspberry Pi OS](https://www.raspberrypi.com/documentation/computers/os.html),
 Bookworm or later. The Lite edition is enough for a headless node. Configure the
-network and SSH during OS installation, then log in. This guide does not cover
-32-bit Raspberry Pi OS. Check the architecture:
+network and SSH during OS installation, then log in. 32-bit Raspberry Pi OS
+and Pi Zero / Zero W boards are not supported. Check the architecture:
 
 ```sh
 uname -m
@@ -127,13 +127,19 @@ For a USB SDR, also install `libsoapysdr-dev` and build with
 `cargo build --release -p manta-cli --features soapy`. Keep this source
 checkout for the config and service files used below.
 
-The release build optimises the whole program in its last step, which needs
-about 1.5 GB of free memory and takes several minutes on a Pi 4. On a board
-with 2 GB or less, install from the release archive above, or build with
-`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release -p manta-cli`,
-which needs about 0.9 GB and makes a larger binary that decodes the same way
-(MAN-528; the measurements are in the source checkout's
-`docs/DECISIONS/2026-11-10-man528-release-profile.md`).
+The release build optimises the whole program in its last step. A source
+build with default settings needs a 4 GB board. On a 2 GB board, use the
+low-memory route:
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release -p manta-cli -j 2
+```
+
+Build times are estimates, not Pi measurements: about an hour or more on a
+Pi 4 by default, roughly half that on a Pi 5, or about 15 to 30 minutes on
+a Pi 4 with the low-memory route. The desktop measurements and scaling are
+in the [MAN-662 record](https://github.com/HagaleTechnologies/manta/blob/main/docs/DECISIONS/2026-12-19-man662-readme-install-paths.md);
+see also [MAN-528](https://github.com/HagaleTechnologies/manta/blob/main/docs/DECISIONS/2026-11-10-man528-release-profile.md).
 
 ## 3. Configure your receiver
 
@@ -168,8 +174,10 @@ rate_hz = 192000.0
 It uses the default HPSDR port 1024 and discovers the only available radio.
 When several answer, manta lists their addresses, MACs and board types and
 exits. Set `mac = "02:11:22:33:44:55"` in `[input]` with the MAC from
-`manta devices` to select one. Use `host` instead of `mac` to bypass discovery. Protocol support is implemented, but live
-HPSDR hardware validation remains outstanding. Check your edited config:
+`manta devices` to select one. Use `host` instead of `mac` to bypass discovery.
+Protocol 1 is proven on a Red Pitaya SDRlab 122-16 with `iq_swap = true`; a
+Hermes-Lite 2 and protocol 2 radios are untested on hardware
+([Supported receivers](../../README.md#supported-receivers)). Check your edited config:
 
 ```sh
 manta config check --config manta.toml

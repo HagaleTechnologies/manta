@@ -656,8 +656,9 @@ under it. See [the MAN-528 record](../DECISIONS/2026-11-10-man528-release-profil
 - **Docker image** (`ghcr.io/hagaletechnologies/manta`): multi-arch
   (`linux/amd64`, `linux/arm64`, `linux/arm/v7`), tagged `:X.Y.Z` for
   every release and `:latest` for the newest stable release only. The
-  `linux/arm/v7` image is for 32-bit Raspberry Pi OS; its decode CPU budget
-  is unmeasured (MAN-81). With no arguments the image runs the daemon from
+  `linux/arm/v7` image is built but untested, and 32-bit Raspberry Pi OS is
+  not supported (MAN-662; see the [Raspberry Pi section](../../README.md#raspberry-pi)).
+  With no arguments the image runs the daemon from
   a config mounted at `/etc/manta/manta.toml`, and its `HEALTHCHECK` runs
   `manta health` (see `packaging/README.md`). Since MAN-539 the image is
   built with `--features soapy` and includes `libsoapysdr0.8` and the

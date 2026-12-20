@@ -513,6 +513,11 @@ the git history and `docs/DECISIONS/`.
 
 ### Changed
 
+- MAN-662: README adds a one-line source install, Raspberry Pi and unsigned
+  macOS download instructions, and a supported-receivers hardware status
+  table. 32-bit Raspberry Pi OS is not supported, though the `linux/arm/v7`
+  image is still built.
+
 - MAN-528: release binaries are built with `lto = "fat"` and
   `codegen-units = 1`, about 32% smaller (25,486,488 to 17,229,944 bytes on
   x86_64 Linux), with byte-identical decode output and no measurable speed
