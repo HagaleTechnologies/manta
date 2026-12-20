@@ -468,7 +468,6 @@ fn readme_documents_the_unsigned_macos_download() {
     let mac = squash_whitespace(subsection(&readme, "Unsigned macOS download"));
     for needle in [
         "manta-macos-arm64.tar.gz",
-        "manta-macos-x86_64.tar.gz",
         "not signed or notarized",
         "xattr -dr com.apple.quarantine",
         "Privacy & Security",
@@ -477,6 +476,9 @@ fn readme_documents_the_unsigned_macos_download() {
     ] {
         assert!(mac.contains(needle), "macOS guidance missing {needle}");
     }
+    assert!(!mac.contains("manta-macos-x86_64.tar.gz"));
+    assert!(!mac.contains("On an Intel Mac"));
+    assert!(mac.contains("SHA256SUMS"));
     assert!(subsection(&readme, "Download a release").contains("(#unsigned-macos-download)"));
     let packaging = doc("packaging/README.md");
     assert!(packaging.contains("xattr -dr com.apple.quarantine"));

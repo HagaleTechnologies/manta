@@ -364,7 +364,7 @@ def producer_package_step(name, job):
     return found[0]
 
 
-# MAN-82: the build-soapy job's one archive, beside the build matrix's five.
+# MAN-82: the build-soapy job's one archive, beside the build matrix's four.
 SOAPY_JOB = "build-soapy"
 SOAPY_ENTRY = {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-24.04",
                "artifact": "manta-linux-x86_64-soapy"}
@@ -379,7 +379,7 @@ SOAPY_ARM64_IMAGE = "rust:1-slim-bookworm"
 # (job, entry, binary) of every job that packages one Soapy archive under literal names.
 SOAPY_PRODUCERS = ((SOAPY_JOB, SOAPY_ENTRY, SOAPY_BINARY),
                    (SOAPY_ARM64_JOB, SOAPY_ARM64_ENTRY, SOAPY_ARM64_BINARY))
-DEFAULT_ARTIFACTS = {"manta-macos-x86_64", "manta-macos-arm64", "manta-windows-x86_64",
+DEFAULT_ARTIFACTS = {"manta-macos-arm64", "manta-windows-x86_64",
                      "manta-linux-x86_64", "manta-linux-arm64"}
 
 
@@ -493,7 +493,7 @@ class WorkflowPackageStepTests(ArchiveAssertions):
             soapy = {entry["artifact"] for _, entry, _ in SOAPY_PRODUCERS}
             self.assertEqual(built, {a + (".zip" if "windows" in a else ".tar.gz")
                                      for a in DEFAULT_ARTIFACTS | soapy},
-                             f"{name}: seven archives across the build matrix, {SOAPY_JOB} and "
+                             f"{name}: six archives across the build matrix, {SOAPY_JOB} and "
                              f"{SOAPY_ARM64_JOB}")
 
     def _run_step(self, bash, body, bin_name, entry, man_dir="man-pages"):
@@ -661,7 +661,7 @@ class ManPagesJobTests(unittest.TestCase):
 
 class BuildSoapyJobTests(unittest.TestCase):
     """MAN-82: the extra Linux x86_64 archive with the Soapy input, built on the Ubuntu release
-    it supports, beside -- not inside -- the unchanged five-leg build matrix."""
+    it supports, beside -- not inside -- the four-leg build matrix."""
 
     def job(self, name):
         block = wf.job_block(wf.read(name), SOAPY_JOB)

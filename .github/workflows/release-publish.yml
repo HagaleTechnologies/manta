@@ -79,7 +79,7 @@ permissions:
   contents: read
 
 jobs:
-  # MAN-65 finding 1: fail an unpublishable tag in SECONDS, before five
+  # MAN-65 finding 1: fail an unpublishable tag in SECONDS, before four
   # platform builds burn -- and before Buildx rejects it 30 minutes in.
   # This job is also now the single place the version and image name are
   # derived; `build` and both Docker jobs consume its outputs instead of
@@ -168,9 +168,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            artifact: manta-macos-x86_64
           - target: aarch64-apple-darwin
             # MAN-599: GitHub no longer serves macos-14 ('macos-14-arm64-us-default' is not supported).
             os: macos-15
@@ -371,7 +368,7 @@ jobs:
           retention-days: 14
 
   # MAN-82: one extra Linux x86_64 archive with the `soapy` input, for RTL-SDR, Airspy,
-  # SDRplay and HackRF operators who should not need Rust to use them. The five `build` legs
+  # SDRplay and HackRF operators who should not need Rust to use them. The four `build` legs
   # above use default features, so their users never need libSoapySDR. This binary links
   # libSoapySDR.so.0.8 dynamically, so it is built natively on the Ubuntu release it supports
   # (pinned, not ubuntu-latest) and run there by operators who install the library and their
@@ -854,7 +851,7 @@ jobs:
         run: docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$VERSION"
 
   # MAN-80: every Release carries a SHA256SUMS asset and a SLSA build-provenance
-  # attestation over the same seven archives (build's five, MAN-82's build-soapy one and
+  # attestation over the same six archives (build's four, MAN-82's build-soapy one and
   # MAN-539's build-soapy-arm64 one, so it needs all three producers) and two Debian packages
   # (MAN-540: build's Linux legs upload <artifact>.deb in the same artifact, so this job needs
   # no new producer), so an operator can
@@ -953,6 +950,12 @@ jobs:
             > **Pre-stability alpha, expect breakage.** manta has not cleared its own
             > M2/M3 acceptance gates. Command-line flags, configuration keys and output
             > formats can change between releases before 1.0.
+
+            **Supported:** macOS arm64 (Apple Silicon), Linux x86-64 and Windows x86-64.
+
+            **Experimental:** Linux arm64, including the standard and SoapySDR archives
+            and the Debian package, pending real-hardware validation.
+            [Report your results](https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md).
 
             Download the archive for your platform and `SHA256SUMS`, and check both
             before running anything:

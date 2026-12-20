@@ -16,7 +16,7 @@ set -euo pipefail
 
 # SemVer 2.0.0, MINUS the build-metadata group -- deliberately not accepted:
 # `+` is not in the OCI tag grammar, and manta publishes one version across
-# all five targets from one tag, so a per-build suffix has no meaning here.
+# all release targets from one tag, so a per-build suffix has no meaning here.
 SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
 # https://github.com/opencontainers/distribution-spec -- the grammar Buildx
 # enforces and this pipeline previously violated.

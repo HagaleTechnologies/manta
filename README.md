@@ -67,22 +67,21 @@ any of them.
 
 ### Download a release
 
-Each tagged release on the
-[Releases page](https://github.com/HagaleTechnologies/manta/releases) has a
-prebuilt archive for every supported platform. You need neither Rust nor a
-clone of this repository.
+Each tagged release on the [Releases page](https://github.com/HagaleTechnologies/manta/releases) offers the builds below.
+You need neither Rust nor a clone of this repository.
 
-| Platform | Archive |
-|---|---|
-| Linux x86-64 | `manta-linux-x86_64.tar.gz` |
-| Linux arm64 (64-bit Raspberry Pi OS and other ARM boards) | `manta-linux-arm64.tar.gz` |
-| macOS, Intel | `manta-macos-x86_64.tar.gz` |
-| macOS, Apple silicon | `manta-macos-arm64.tar.gz` |
-| Windows x86-64 | `manta-windows-x86_64.zip` |
-| Linux x86-64 with SoapySDR, Ubuntu 24.04 | `manta-linux-x86_64-soapy.tar.gz` |
-| Linux arm64 with SoapySDR, 64-bit Raspberry Pi OS bookworm | `manta-linux-arm64-soapy.tar.gz` |
-| Debian package, Linux x86-64 (Debian 12+, Ubuntu 24.04) | `manta-linux-x86_64.deb` |
-| Debian package, Linux arm64 (64-bit Raspberry Pi OS bookworm, Debian 12+) | `manta-linux-arm64.deb` |
+| Platform | Download | Status |
+|---|---|---|
+| Linux x86-64 | `manta-linux-x86_64.tar.gz` | Supported |
+| Linux arm64 (64-bit Raspberry Pi OS and other ARM boards) | `manta-linux-arm64.tar.gz` | Experimental |
+| macOS, Apple Silicon | `manta-macos-arm64.tar.gz` | Supported |
+| Windows x86-64 | `manta-windows-x86_64.zip` | Supported |
+| Linux x86-64 with SoapySDR, Ubuntu 24.04 | `manta-linux-x86_64-soapy.tar.gz` | Supported |
+| Linux arm64 with SoapySDR, 64-bit Raspberry Pi OS bookworm | `manta-linux-arm64-soapy.tar.gz` | Experimental |
+| Debian package, Linux x86-64 (Debian 12+, Ubuntu 24.04) | `manta-linux-x86_64.deb` | Supported |
+| Debian package, Linux arm64 (64-bit Raspberry Pi OS bookworm, Debian 12+) | `manta-linux-arm64.deb` | Experimental |
+
+Linux arm64 builds are experimental pending real-hardware validation. [Report your results][hardware-report].
 
 On Linux, download into an empty directory. Replace the archive and
 directory names below if you use a different build:
@@ -117,16 +116,15 @@ run one, see [Unsigned macOS download](#unsigned-macos-download).
 
 ### Unsigned macOS download
 
-The macOS archives, `manta-macos-arm64.tar.gz` for Apple silicon and
-`manta-macos-x86_64.tar.gz` for Intel, are not signed or notarized. Signed
-and notarized macOS builds are planned.
+The Apple Silicon archive, `manta-macos-arm64.tar.gz`, is not signed or
+notarized. Signed and notarized macOS builds are planned.
 
 A browser download carries a quarantine flag, and Gatekeeper then refuses
 to open `./manta` because it cannot check the developer. From the
 [Releases page](https://github.com/HagaleTechnologies/manta/releases), put
 the archive and `SHA256SUMS` from the same release in one directory. Run
-these commands there. On an Intel Mac, replace every `arm64` with `x86_64`.
-The remaining commands run only after the checksum for your archive passes.
+these commands there. The remaining commands run only after the checksum
+for your archive passes.
 
 ```sh
 grep -E '^[[:xdigit:]]{64}  manta-macos-arm64\.tar\.gz$' SHA256SUMS | shasum -a 256 -c &&
