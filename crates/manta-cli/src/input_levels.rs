@@ -1,15 +1,16 @@
 //! Translation from engine input measurements to the operator status model.
 use manta_engine::input_levels::InputLevelObserver;
-use manta_engine::{BandSample, LiveRecord, LiveStateSink};
+use manta_engine::{BandSample, LiveRecord, LiveStateSink, SourceClock};
 use manta_server::metrics::Metrics;
 use manta_server::status_doc::{BandLevelStatus, LevelWarning, RadioSettingStatus};
 use manta_server::status_doc::{ClippingStatus, InputLevelStatus};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{mpsc, Arc};
 
-/// A bounded, nonblocking copy of the engine's calibrated once-per-second band tap.
+/// A bounded, nonblocking copy of the engine's calibrated once-per-second
+/// band tap, one queue per input so no input crowds out another's readings.
 pub(crate) struct FloorSink {
-    tx: mpsc::SyncSender<FloorMessage>,
+    txs: Vec<mpsc::SyncSender<FloorMessage>>,
     delegate: Option<Arc<dyn LiveStateSink>>,
     observers: Vec<Arc<InputLevelObserver>>,
 }
@@ -26,8 +27,10 @@ impl LiveStateSink for FloorSink {
 
     fn publish(&self, record: LiveRecord) {
         if let LiveRecord::Bands(sample) = &record {
-            if let Some(observer) = self.observers.get(sample.input) {
-                let _ = self.tx.try_send(FloorMessage {
+            if let (Some(observer), Some(tx)) =
+                (self.observers.get(sample.input), self.txs.get(sample.input))
+            {
+                let _ = tx.try_send(FloorMessage {
                     sample: sample.clone(),
                     generation: observer.generation(),
                 });
@@ -41,19 +44,46 @@ impl LiveStateSink for FloorSink {
     }
 }
 
+/// Stream seconds of band readings each input may queue between the
+/// once-per-second drains; a reading the full queue drops resets that
+/// input's history.
+const FLOOR_QUEUE_SECONDS: usize = 8;
+
+/// The floor sink and each input's receiver, in input order.
 pub(crate) fn floor_channel(
     delegate: Option<Arc<dyn LiveStateSink>>,
     observers: Vec<Arc<InputLevelObserver>>,
-) -> (Arc<dyn LiveStateSink>, mpsc::Receiver<FloorMessage>) {
-    let (tx, rx) = mpsc::sync_channel(8);
+) -> (Arc<dyn LiveStateSink>, Vec<mpsc::Receiver<FloorMessage>>) {
+    let (txs, rxs) = observers
+        .iter()
+        .map(|_| mpsc::sync_channel(FLOOR_QUEUE_SECONDS))
+        .unzip();
     (
         Arc::new(FloorSink {
-            tx,
+            txs,
             delegate,
             observers,
         }),
-        rx,
+        rxs,
     )
+}
+
+/// One input's stream-second clock. Band samples arrive stamped on the
+/// session's common clock; history counts the input's own stream seconds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FloorClock {
+    pub(crate) source: SourceClock,
+    pub(crate) sample_rate_hz: f64,
+}
+
+impl FloorClock {
+    /// One input alone: its band samples count its own samples.
+    pub(crate) fn single(sample_rate_hz: f64) -> Self {
+        Self {
+            source: SourceClock::IDENTITY,
+            sample_rate_hz,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -209,18 +239,18 @@ fn median_f64(values: &mut [f64]) -> f64 {
 pub(crate) fn drain_floor(
     metrics: &Metrics,
     names: &[String],
-    rates: &[f64],
+    clocks: &[FloorClock],
     replay: &[bool],
     observers: &[Arc<InputLevelObserver>],
     history: &mut [FloorHistory],
-    rx: &mpsc::Receiver<FloorMessage>,
+    rx: &[mpsc::Receiver<FloorMessage>],
 ) {
-    while let Ok(message) = rx.try_recv() {
-        let sample = message.sample;
+    for message in rx.iter().flat_map(mpsc::Receiver::try_iter) {
+        let mut sample = message.sample;
         let i = sample.input;
-        if let (Some(name), Some(rate), Some(replay), Some(history)) = (
+        if let (Some(name), Some(clock), Some(replay), Some(history)) = (
             names.get(i),
-            rates.get(i),
+            clocks.get(i),
             replay.get(i),
             history.get_mut(i),
         ) {
@@ -251,7 +281,10 @@ pub(crate) fn drain_floor(
                     (setting.name == "agc" || setting.name == "rf_agc") && setting.value == true
                 })
             });
-            let bands = history.observe(&sample, *rate, *replay, agc);
+            // MAN-688: a multi-input sample is on the common clock; its
+            // stream seconds are the input's own.
+            sample.sample_ts = clock.source.to_local(sample.sample_ts);
+            let bands = history.observe(&sample, clock.sample_rate_hz, *replay, agc);
             metrics.update_input_level(name, |row| row.bands = bands);
         }
     }
@@ -480,11 +513,11 @@ mod tests {
         drain_floor(
             &metrics,
             &names,
-            &[1.0],
+            &[FloorClock::single(1.0)],
             &[false],
             &observers,
             &mut histories,
-            &rx,
+            std::slice::from_ref(&rx),
         );
         assert_eq!(
             metrics.input_level("radio").unwrap().bands[0].history_minutes,
@@ -501,13 +534,122 @@ mod tests {
         drain_floor(
             &metrics,
             &names,
-            &[1.0],
+            &[FloorClock::single(1.0)],
             &[false],
+            &observers,
+            &mut histories,
+            std::slice::from_ref(&rx),
+        );
+        assert!(metrics.input_level("radio").unwrap().bands.is_empty());
+    }
+
+    /// `n` live inputs with samples, each with a status row.
+    fn live_inputs(n: usize) -> (Metrics, Vec<String>, Vec<Arc<InputLevelObserver>>) {
+        let metrics = Metrics::new();
+        let names: Vec<String> = (0..n).map(|i| format!("radio{i}")).collect();
+        let observers: Vec<_> = names
+            .iter()
+            .map(|name| {
+                metrics.set_source_health(name, true);
+                let observer = Arc::new(InputLevelObserver::default());
+                let mut clipping = manta_engine::input_levels::ClippingAccumulator::new(1.0 / 60.0);
+                clipping.observe(&[num_complex::Complex32::new(0.0, 0.0)], &observer);
+                publish(&metrics, name, &observer);
+                observer
+            })
+            .collect();
+        (metrics, names, observers)
+    }
+
+    fn band_reading(input: usize, sample_ts: u64) -> LiveRecord {
+        LiveRecord::Bands(BandSample {
+            input,
+            ..floor_sample(sample_ts, -92.4)
+        })
+    }
+
+    #[test]
+    fn mixed_rate_inputs_on_one_band_each_build_floor_history() {
+        // A 192 kS/s and a 48 kS/s input on 80 m, the slower one opened
+        // 0.37 s later: the engine stamps both on the 192 kS/s common clock,
+        // each on the batch that crossed one of its own stream seconds.
+        let (metrics, names, observers) = live_inputs(2);
+        let rates = [192_000.0, 48_000.0];
+        let session = manta_engine::SessionClock::Live {
+            offsets: vec![
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(370),
+            ],
+        };
+        let sources = session.source_clocks(192_000.0, &rates).unwrap();
+        let clocks: Vec<FloorClock> = sources
+            .iter()
+            .zip(rates)
+            .map(|(&source, sample_rate_hz)| FloorClock {
+                source,
+                sample_rate_hz,
+            })
+            .collect();
+        let replay = [false, false];
+        let (sink, rx) = floor_channel(None, observers.clone());
+        let mut histories = vec![FloorHistory::default(), FloorHistory::default()];
+        for second in 1..=363 * 60u64 {
+            for (input, (source, fs)) in sources.iter().zip(rates).enumerate() {
+                let fs = fs as u64;
+                let late = (second * 7919 + input as u64 * 104_729) % (fs * 7 / 10);
+                sink.publish(band_reading(input, source.to_common(second * fs + late)));
+            }
+            drain_floor(
+                &metrics,
+                &names,
+                &clocks,
+                &replay,
+                &observers,
+                &mut histories,
+                &rx,
+            );
+        }
+        for name in &names {
+            let row = metrics.input_level(name).unwrap();
+            assert_eq!(row.bands.len(), 1, "{name}");
+            assert_eq!(row.bands[0].band, "80m", "{name}");
+            assert_eq!(row.bands[0].history_minutes, 360, "{name}");
+            assert_eq!(
+                row.bands[0].warning.as_ref().map(|w| w.code.as_str()),
+                Some("receiver_noise_limited"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn floor_queue_holds_a_second_from_every_input() {
+        // Every input's reading for one second survives, even beside an
+        // unpaced file input that floods its own queue first.
+        let n = manta_engine::MAX_INPUTS;
+        let (metrics, names, observers) = live_inputs(n);
+        let clocks = vec![FloorClock::single(1.0); n];
+        let replay = vec![false; n];
+        let (sink, rx) = floor_channel(None, observers.clone());
+        let mut histories: Vec<_> = (0..n).map(|_| FloorHistory::default()).collect();
+        for second in 1..=(FLOOR_QUEUE_SECONDS * n) as u64 {
+            sink.publish(band_reading(0, second));
+        }
+        for input in 1..n {
+            sink.publish(band_reading(input, 1));
+        }
+        drain_floor(
+            &metrics,
+            &names,
+            &clocks,
+            &replay,
             &observers,
             &mut histories,
             &rx,
         );
-        assert!(metrics.input_level("radio").unwrap().bands.is_empty());
+        for name in &names {
+            assert_eq!(metrics.input_level(name).unwrap().bands.len(), 1, "{name}");
+        }
     }
 
     #[test]

@@ -933,7 +933,19 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                 .map(|input| matches!(&input.spec, LiveSourceSpec::Kiwi(_)))
                 .collect();
             let floor_names = names.clone();
-            let floor_rates: Vec<f64> = opened.inputs().iter().map(|i| i.sample_rate_hz).collect();
+            // MAN-688: band samples are on the common clock; each input's
+            // history counts its own stream seconds.
+            let floor_clocks: Vec<crate::input_levels::FloorClock> = clock
+                .source_clocks(opened.common_rate_hz(), &rates)?
+                .into_iter()
+                .zip(&rates)
+                .map(
+                    |(source, &sample_rate_hz)| crate::input_levels::FloorClock {
+                        source,
+                        sample_rate_hz,
+                    },
+                )
+                .collect();
             let floor_replay: Vec<bool> = m
                 .inputs
                 .iter()
@@ -949,7 +961,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                     crate::input_levels::drain_floor(
                         &poll_metrics,
                         &floor_names,
-                        &floor_rates,
+                        &floor_clocks,
                         &floor_replay,
                         &floor_observers,
                         &mut histories,

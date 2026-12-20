@@ -1378,7 +1378,9 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         if let Some(rt) = server_runtime.as_ref() {
             let metrics = server.metrics.clone();
             let names = vec![source_name.to_owned()];
-            let rates = vec![source_sample_rate_hz];
+            let clocks = vec![crate::input_levels::FloorClock::single(
+                source_sample_rate_hz,
+            )];
             let replay = vec![!spec.is_reconnectable()];
             let observers = input_level_observer.iter().cloned().collect::<Vec<_>>();
             rt.spawn(async move {
@@ -1388,7 +1390,7 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
                     crate::input_levels::drain_floor(
                         &metrics,
                         &names,
-                        &rates,
+                        &clocks,
                         &replay,
                         &observers,
                         &mut history,
