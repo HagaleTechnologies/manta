@@ -26,6 +26,9 @@ const PKT_STATUS: u8 = 0;
 /// Tag values from `enum status_type` (`src/status.h`); the same value at
 /// every commit touching that enum since 2025-09-02.
 pub mod tag {
+    pub const LNA_GAIN: u8 = 25;
+    pub const MIXER_GAIN: u8 = 26;
+    pub const IF_GAIN: u8 = 27;
     pub const EOL: u8 = 0;
     pub const OUTPUT_DATA_DEST_SOCKET: u8 = 17;
     pub const OUTPUT_SSRC: u8 = 18;
@@ -37,6 +40,10 @@ pub mod tag {
     pub const INDEPENDENT_SIDEBAND: u8 = 50;
     pub const ENVELOPE: u8 = 56;
     pub const AGC_ENABLE: u8 = 62;
+    pub const GAIN: u8 = 68;
+    pub const RF_ATTEN: u8 = 97;
+    pub const RF_GAIN: u8 = 98;
+    pub const RF_AGC: u8 = 99;
     pub const RTP_PT: u8 = 105;
     pub const OUTPUT_ENCODING: u8 = 107;
 }
@@ -107,6 +114,13 @@ pub fn encoding_name(v: u64) -> String {
 /// The fields of one channel's status packet that manta reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChannelStatus {
+    pub lna_gain: Option<i32>,
+    pub mixer_gain: Option<i32>,
+    pub if_gain: Option<i32>,
+    pub gain: Option<f64>,
+    pub rf_atten: Option<f64>,
+    pub rf_gain: Option<f64>,
+    pub rf_agc: Option<bool>,
     pub ssrc: Option<u32>,
     pub sample_rate_hz: Option<u64>,
     pub radio_frequency_hz: Option<f64>,
@@ -119,6 +133,40 @@ pub struct ChannelStatus {
     pub rtp_pt: Option<u8>,
     pub encoding: Option<u64>,
     pub data_dest: Option<SocketAddr>,
+}
+
+impl ChannelStatus {
+    /// Omitted tags retain the selected connection's last reported value.
+    pub fn merge_settings(&mut self, update: &Self) {
+        macro_rules! merge {
+            ($field:ident) => {
+                if update.$field.is_some() {
+                    self.$field = update.$field;
+                }
+            };
+        }
+        merge!(lna_gain);
+        merge!(mixer_gain);
+        merge!(if_gain);
+        merge!(gain);
+        merge!(rf_atten);
+        merge!(rf_gain);
+        merge!(rf_agc);
+        merge!(agc);
+    }
+}
+
+fn decode_signed(v: &[u8]) -> Result<i32> {
+    if v.len() > 4 {
+        bail!("signed integer of {} bytes", v.len());
+    }
+    let mut bytes = [if v.first().is_some_and(|b| b & 0x80 != 0) {
+        0xff
+    } else {
+        0
+    }; 4];
+    bytes[4 - v.len()..].copy_from_slice(v);
+    Ok(i32::from_be_bytes(bytes))
 }
 
 fn decode_int(v: &[u8]) -> Result<u64> {
@@ -213,6 +261,13 @@ pub fn parse_status_packet(p: &[u8]) -> Result<Option<ChannelStatus>> {
             tag::INDEPENDENT_SIDEBAND => s.isb = Some(decode_int(v)? != 0),
             tag::ENVELOPE => s.envelope = Some(decode_int(v)? != 0),
             tag::AGC_ENABLE => s.agc = Some(decode_int(v)? != 0),
+            tag::LNA_GAIN => s.lna_gain = decode_signed(v).ok(),
+            tag::MIXER_GAIN => s.mixer_gain = decode_signed(v).ok(),
+            tag::IF_GAIN => s.if_gain = decode_signed(v).ok(),
+            tag::GAIN => s.gain = decode_float(v).ok().filter(|n| n.is_finite()),
+            tag::RF_ATTEN => s.rf_atten = decode_float(v).ok().filter(|n| n.is_finite()),
+            tag::RF_GAIN => s.rf_gain = decode_float(v).ok().filter(|n| n.is_finite()),
+            tag::RF_AGC => s.rf_agc = decode_int(v).ok().map(|n| n != 0),
             tag::RTP_PT => s.rtp_pt = Some((decode_int(v)? & 0x7f) as u8),
             tag::OUTPUT_ENCODING => s.encoding = Some(decode_int(v)?),
             tag::OUTPUT_DATA_DEST_SOCKET => s.data_dest = decode_socket(v)?,
@@ -276,9 +331,28 @@ pub fn encode_status_packet(s: &ChannelStatus) -> Vec<u8> {
         (tag::INDEPENDENT_SIDEBAND, s.isb),
         (tag::ENVELOPE, s.envelope),
         (tag::AGC_ENABLE, s.agc),
+        (tag::RF_AGC, s.rf_agc),
     ] {
         if let Some(b) = b {
             push_tlv(&mut out, t, &int_bytes(u64::from(b)));
+        }
+    }
+    for (t, x) in [
+        (tag::LNA_GAIN, s.lna_gain),
+        (tag::MIXER_GAIN, s.mixer_gain),
+        (tag::IF_GAIN, s.if_gain),
+    ] {
+        if let Some(x) = x {
+            push_tlv(&mut out, t, &x.to_be_bytes());
+        }
+    }
+    for (t, x) in [
+        (tag::GAIN, s.gain),
+        (tag::RF_ATTEN, s.rf_atten),
+        (tag::RF_GAIN, s.rf_gain),
+    ] {
+        if let Some(x) = x {
+            push_tlv(&mut out, t, &x.to_be_bytes());
         }
     }
     if let Some(x) = s.rtp_pt {
@@ -512,6 +586,39 @@ impl SeqTracker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn optional_radio_settings_decode_signed_zero_and_float_tlvs() {
+        let packet = [
+            0,
+            tag::LNA_GAIN,
+            4,
+            255,
+            255,
+            255,
+            252,
+            tag::RF_ATTEN,
+            4,
+            0,
+            0,
+            0,
+            0,
+            tag::RF_GAIN,
+            4,
+            0x41,
+            0x40,
+            0,
+            0,
+            tag::RF_AGC,
+            0,
+            tag::EOL,
+        ];
+        let status = parse_status_packet(&packet).unwrap().unwrap();
+        assert_eq!(status.lna_gain, Some(-4));
+        assert_eq!(status.rf_atten, Some(0.0));
+        assert_eq!(status.rf_gain, Some(12.0));
+        assert_eq!(status.rf_agc, Some(false));
+    }
+
     fn tlv_value(p: &[u8]) -> (u8, usize, usize) {
         // (tag, value start, value len) of the first TLV after the type byte.
         let t = p[1];
@@ -605,6 +712,7 @@ mod tests {
             rtp_pt: Some(111),
             encoding: Some(4),
             data_dest: Some("239.101.6.1:5004".parse().unwrap()),
+            ..Default::default()
         }
     }
 
@@ -620,7 +728,7 @@ mod tests {
     #[test]
     fn unknown_tags_are_skipped() {
         let mut p = vec![0u8];
-        push_tlv(&mut p, 99, b"hello");
+        push_tlv(&mut p, 120, b"hello");
         push_tlv(&mut p, tag::OUTPUT_SSRC, &int_bytes(42));
         p.push(tag::EOL);
         assert_eq!(parse_status_packet(&p).unwrap().unwrap().ssrc, Some(42));

@@ -148,6 +148,23 @@ struct FakeRun {
     spot: serde_json::Value,
     metrics: String,
     stderr: String,
+    status: serde_json::Value,
+}
+
+#[test]
+fn reported_radio_settings_follow_the_selected_ka9q_input() {
+    let run = run_against_fake(1600..1601);
+    let row = &run.status["input_levels"][0];
+    assert_eq!(row["name"], "ka9q");
+    let settings = row["settings"].as_array().unwrap();
+    for (name, value) in [("rf_gain", 12.0), ("attenuator", 6.0), ("lna_gain", 4.0)] {
+        assert!(
+            settings
+                .iter()
+                .any(|s| s["name"] == name && s["value"] == value && s["provenance"] == "reported"),
+            "{settings:?}"
+        );
+    }
 }
 
 fn run_against_fake(skip: std::ops::Range<usize>) -> FakeRun {
@@ -158,7 +175,11 @@ fn run_against_fake(skip: std::ops::Range<usize>) -> FakeRun {
 
     let group = unique_group();
     let data_port = free_udp_port();
-    let mut fake = FakeRadiod::status_only(group, channel_status(group, data_port, false));
+    let mut radio_status = channel_status(group, data_port, false);
+    radio_status.rf_gain = Some(12.0);
+    radio_status.rf_atten = Some(6.0);
+    radio_status.lna_gain = Some(4);
+    let mut fake = FakeRadiod::status_only(group, radio_status);
 
     // MAN-570: port 0 on every listener; the ports the daemon really
     // bound come from its `listening:` banner.
@@ -216,6 +237,16 @@ fn run_against_fake(skip: std::ops::Range<usize>) -> FakeRun {
         thread::sleep(Duration::from_millis(200));
     };
     let stderr = daemon.stderr_so_far();
+    let status = {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", daemon.ports.metrics)).unwrap();
+        stream
+            .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
     FakeRun {
         file_call,
         file_freq,
@@ -223,6 +254,7 @@ fn run_against_fake(skip: std::ops::Range<usize>) -> FakeRun {
         spot,
         metrics: body,
         stderr,
+        status,
     }
 }
 

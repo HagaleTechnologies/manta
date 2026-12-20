@@ -24,7 +24,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wire::{ChannelStatus, Encoding, SeqObservation, SeqTracker};
@@ -96,6 +96,9 @@ const MAX_SEEN_CHANNELS: usize = 64;
 /// Where and how to join one radiod channel.
 #[derive(Debug, Clone)]
 pub struct Ka9qConfig {
+    /// Daemon-only, bounded settings telemetry; never waits for a status client.
+    pub settings_tx: Option<std::sync::mpsc::SyncSender<(u64, ChannelStatus)>>,
+    pub settings_generation: Arc<AtomicU64>,
     /// The channel's data group: an IPv4 multicast literal or a host name.
     pub group: String,
     /// RTP data port (radiod's default [`wire::DATA_PORT`]).
@@ -119,6 +122,8 @@ pub struct Ka9qConfig {
 impl Ka9qConfig {
     pub fn new(group: impl Into<String>) -> Self {
         Self {
+            settings_tx: None,
+            settings_generation: Arc::new(AtomicU64::new(0)),
             group: group.into(),
             port: wire::DATA_PORT,
             ssrc: None,
@@ -381,6 +386,8 @@ fn usable_edges(s: &ChannelStatus) -> Option<(f64, f64)> {
 /// [`IqSource::take_discontinuity`] (0.5 s or more), after the `read()` whose
 /// first sample is the first one after the loss.
 pub struct Ka9qIqSource {
+    settings_tx: Option<std::sync::mpsc::SyncSender<(u64, ChannelStatus)>>,
+    settings_generation: u64,
     data: UdpSocket,
     status_sock: UdpSocket,
     group_label: String,
@@ -469,7 +476,10 @@ impl Ka9qIqSource {
             .set_nonblocking(true)
             .context("ka9q-radio: set status socket non-blocking")?;
         let fs = status.sample_rate_hz.unwrap_or(0) as f64;
+        let settings_generation = cfg.settings_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let mut src = Self {
+            settings_tx: cfg.settings_tx.clone(),
+            settings_generation,
             data,
             status_sock,
             group_label: cfg.group.clone(),
@@ -494,6 +504,9 @@ impl Ka9qIqSource {
             counters: Arc::new(InputHealthCounters::new()),
             acquisition_start_offset,
         };
+        if let Some(tx) = &src.settings_tx {
+            let _ = tx.try_send((src.settings_generation, src.status.clone()));
+        }
         // Replay what the wait stashed, exactly as if it arrived now, so
         // the stream starts at its first retained packet with no startup
         // gap. MAN-529: a sequence gap inside the replay is marked at its
@@ -578,7 +591,13 @@ impl Ka9qIqSource {
         for _ in 0..limit {
             match self.status_sock.recv(&mut self.recv_buf) {
                 Ok(n) => match wire::parse_status_packet(&self.recv_buf[..n]) {
-                    Ok(Some(s)) if s.ssrc == Some(self.ssrc) => self.check_status(&s)?,
+                    Ok(Some(s)) if s.ssrc == Some(self.ssrc) => {
+                        self.check_status(&s)?;
+                        self.status.merge_settings(&s);
+                        if let Some(tx) = &self.settings_tx {
+                            let _ = tx.try_send((self.settings_generation, self.status.clone()));
+                        }
+                    }
                     Ok(_) => {}
                     Err(_) => self.counters.record_malformed(),
                 },
@@ -1559,6 +1578,7 @@ mod tests {
                 rtp_pt: Some(111),
                 encoding: Some(Encoding::F32Le.wire_value()),
                 data_dest: None,
+                ..Default::default()
             }
         }
 

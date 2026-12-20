@@ -118,6 +118,12 @@ impl From<HpsdrProtocolArg> for manta_input::hpsdr::HpsdrProtocol {
 /// build feature: the source is in every build (MAN-140 D2).
 #[derive(Clone)]
 pub(crate) struct Ka9qOpts {
+    pub(crate) settings_tx: std::sync::Arc<
+        std::sync::OnceLock<
+            std::sync::mpsc::SyncSender<(u64, manta_input::ka9q::wire::ChannelStatus)>,
+        >,
+    >,
+    pub(crate) settings_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) group: Option<String>,
     pub(crate) port: u16,
     pub(crate) ssrc: Option<u32>,
@@ -132,6 +138,8 @@ impl Ka9qOpts {
     /// No `--ka9q-*` flag given: the defaults `CliOverrides::none` uses.
     pub(crate) fn unset() -> Self {
         Ka9qOpts {
+            settings_tx: Default::default(),
+            settings_generation: Default::default(),
             group: None,
             port: manta_input::ka9q::wire::DATA_PORT,
             ssrc: None,
@@ -294,6 +302,8 @@ impl LiveSourceSpec {
                 cfg.port = ka9q.port;
                 cfg.ssrc = ka9q.ssrc;
                 cfg.interface = ka9q.interface;
+                cfg.settings_tx = ka9q.settings_tx.get().cloned();
+                cfg.settings_generation = ka9q.settings_generation.clone();
                 let src = manta_input::ka9q::Ka9qIqSource::open(cfg)?;
                 // MAN-140 D18: printed on each (re)open, as the audio
                 // silence notice is; manta still starts.

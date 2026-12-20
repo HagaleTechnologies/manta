@@ -3,6 +3,7 @@
 //! the merged multi-track decode event stream as it's produced. No actor/
 //! ring-thread split; see design doc §4.
 
+use crate::input_levels::{ClippingAccumulator, InputLevelObserver};
 use crate::latency::DecodeLatencyObserver;
 use crate::live::{LiveStateSink, LiveTap};
 use crate::quality::DecodeQualityObserver;
@@ -27,6 +28,16 @@ const CHUNK_SAMPLES: usize = 2048;
 /// through `TrackManager::process_hops` in `CHUNK_SAMPLES` pieces like
 /// steady-state reads (MAN-374), and its events emitted as one batch.
 const CALIBRATION_SECONDS: f64 = 2.0;
+
+struct InputLevelEndGuard(Option<Arc<InputLevelObserver>>);
+
+impl Drop for InputLevelEndGuard {
+    fn drop(&mut self) {
+        if let Some(observer) = &self.0 {
+            observer.reset();
+        }
+    }
+}
 
 /// Exact per-stage, per-mark counts published by one input across segments.
 #[derive(Default)]
@@ -78,6 +89,7 @@ fn conditioning_counts(
 /// (MAN-55).
 #[derive(Clone, Default)]
 pub struct ListenObservers {
+    pub input_levels: Option<Arc<InputLevelObserver>>,
     /// Updated after each processed chunk with `TrackManager::decoding_track_count()`.
     /// `None` (the default) skips the store entirely, so `listen()`'s
     /// existing callers -- including `soak()` and the CPU-budget bench --
@@ -840,6 +852,11 @@ pub fn listen_with_observers(
     let mut rtty = RttyPublisher::new(observers.rtty.clone(), calibration_factor);
 
     let fs = src.sample_rate();
+    let mut clipping = observers
+        .input_levels
+        .as_ref()
+        .map(|_| ClippingAccumulator::new(fs));
+    let _input_level_end = InputLevelEndGuard(observers.input_levels.clone());
     let center_freq_hz = src.center_freq_hz();
     let rf_passband_hz = src.rf_passband_hz();
     // MAN-196: the source's trusted band, read once beside the RF
@@ -998,6 +1015,9 @@ pub fn listen_with_observers(
         if n == 0 {
             // MAN-201: no track exists yet, so a stall has nothing to settle.
             if src.take_stalled() {
+                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                    acc.reset(obs);
+                }
                 continue;
             }
             // MAN-252: a live source's wrapper reports a stop request during
@@ -1015,6 +1035,14 @@ pub fn listen_with_observers(
         // fill before it keep their pre-loss timestamps. Nothing has been
         // processed yet, so no held loss is dropped.
         let cont = ReadContinuity::take(&mut *src);
+        if cont.missing_samples.is_some() || cont.discontinuity.is_some() || cont.unknown_gap {
+            if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                acc.reset(obs);
+            }
+        }
+        if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+            acc.observe(&calib[filled..filled + n], obs);
+        }
         if let Some(k) = cont.missing_samples {
             seg_base += k;
             seg.held.record(filled as u64, k, 0, filter_len);
@@ -1176,6 +1204,9 @@ pub fn listen_with_observers(
             // tracks here (the outage teardown) and read on: their last
             // calls settle now, not when the stream returns.
             if src.take_stalled() {
+                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                    acc.reset(obs);
+                }
                 let finish_events = seg.tm.finish_for_discontinuity();
                 emit(
                     finish_events,
@@ -1206,6 +1237,14 @@ pub fn listen_with_observers(
         // hops the channelizer still buffers from before it keep their
         // time.
         let mut cont = ReadContinuity::take(&mut *src);
+        if cont.missing_samples.is_some() || cont.discontinuity.is_some() || cont.unknown_gap {
+            if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                acc.reset(obs);
+            }
+        }
+        if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+            acc.observe(&chunk[..n], obs);
+        }
         // MAN-201: samples after a stall start a fresh segment, a
         // zero-length discontinuity, as a replay of its `gap` record does.
         if std::mem::take(&mut stalled) {
@@ -1615,6 +1654,7 @@ impl<'a> Back<'a> {
 
 /// MAN-13: what one input's front end publishes on its own thread.
 pub(crate) struct FrontObservers {
+    pub(crate) input_levels: Option<Arc<InputLevelObserver>>,
     pub(crate) track_lifecycle: Option<Arc<crate::TrackLifecycleObserver>>,
     pub(crate) active_tracks: Option<Arc<AtomicU64>>,
     pub(crate) static_crashes: Option<Arc<AtomicU64>>,
@@ -1727,6 +1767,11 @@ pub(crate) fn run_input_front(
         }
     };
     let fs = src.sample_rate();
+    let mut clipping = observers
+        .input_levels
+        .as_ref()
+        .map(|_| ClippingAccumulator::new(fs));
+    let _input_level_end = InputLevelEndGuard(observers.input_levels.clone());
     let center_freq_hz = src.center_freq_hz();
     let rf_passband_hz = src.rf_passband_hz();
     // MAN-310: a split band plan's stream spawns only on its own share.
@@ -1797,6 +1842,9 @@ pub(crate) fn run_input_front(
         if n == 0 {
             // MAN-201: as `listen_with_observers`.
             if src.take_stalled() {
+                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                    acc.reset(obs);
+                }
                 continue;
             }
             // MAN-252, as `listen_with_observers`: a live source's wrapper
@@ -1811,6 +1859,14 @@ pub(crate) fn run_input_front(
         // clock moves -- MAN-423: at once, with the loss held at the fill
         // offset where it happened.
         let cont = ReadContinuity::take(&mut *src);
+        if cont.missing_samples.is_some() || cont.discontinuity.is_some() || cont.unknown_gap {
+            if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                acc.reset(obs);
+            }
+        }
+        if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+            acc.observe(&calib[filled..filled + n], obs);
+        }
         if let Some(k) = cont.missing_samples {
             seg_base += k;
             seg.held.record(filled as u64, k, 0, filter_len);
@@ -1898,6 +1954,9 @@ pub(crate) fn run_input_front(
         if n == 0 {
             // MAN-201, as `listen_with_observers`.
             if src.take_stalled() {
+                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                    acc.reset(obs);
+                }
                 let finish_events = seg.tm.finish_for_discontinuity();
                 if let Some(obs) = &observers.track_lifecycle {
                     obs.publish_counts(
@@ -1918,6 +1977,14 @@ pub(crate) fn run_input_front(
         // this input's clock without closing its tracks, and (MAN-423) is
         // held at its boundary, so hops already buffered keep their time.
         let mut cont = ReadContinuity::take(&mut *src);
+        if cont.missing_samples.is_some() || cont.discontinuity.is_some() || cont.unknown_gap {
+            if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                acc.reset(obs);
+            }
+        }
+        if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+            acc.observe(&chunk[..n], obs);
+        }
         // MAN-201: samples after a stall start a fresh segment, a
         // zero-length discontinuity, as a replay of its `gap` record does.
         if std::mem::take(&mut stalled) {
@@ -6543,6 +6610,38 @@ mod tests {
             spots_observed, spots_plain,
             "the observer must not change decode output"
         );
+    }
+
+    #[test]
+    fn input_level_observation_never_changes_spots() {
+        let spec = manta_testkit::vectors::v1();
+        let rendered = manta_testkit::vectors::render(&spec).unwrap();
+        let run = |observer: bool| {
+            let src: Box<dyn manta_input::IqSource> = Box::new(FixedFreqSource {
+                samples: rendered.samples.clone(),
+                cursor: 0,
+                fs: spec.fs,
+                center_freq_hz: spec.center_freq_hz,
+            });
+            let mut spots = Vec::new();
+            listen_with_observers(
+                src,
+                &PipelineConfig::default(),
+                Arc::new(AtomicBool::new(false)),
+                ListenObservers {
+                    input_levels: observer.then(|| Arc::new(InputLevelObserver::default())),
+                    ..Default::default()
+                },
+                |_| {},
+                |spot| spots.push(serde_json::to_vec(spot).unwrap()),
+                |_| {},
+            )
+            .unwrap();
+            spots
+        };
+        let control = run(false);
+        assert!(!control.is_empty());
+        assert_eq!(control, run(true));
     }
 
     /// MAN-207: after a V1 listen run the observer holds every decision

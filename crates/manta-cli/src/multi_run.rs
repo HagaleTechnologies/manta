@@ -512,6 +512,22 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         .iter()
         .map(|b| b.as_ref().map(|_| Arc::default()))
         .collect();
+    let level_observers: Vec<_> = (0..n)
+        .map(|_| Arc::new(manta_engine::input_levels::InputLevelObserver::default()))
+        .collect();
+    let mut radio_settings_rx: Vec<_> = m
+        .inputs
+        .iter()
+        .map(|input| {
+            if let LiveSourceSpec::Ka9q(ka9q) = &input.spec {
+                let (tx, rx) = std::sync::mpsc::sync_channel(8);
+                let _ = ka9q.settings_tx.set(tx);
+                Some((rx, ka9q.settings_generation.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
     let grouped = crate::hpsdr_group::prepare(
         m.hpsdr_allocations,
         m.inputs,
@@ -582,6 +598,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                 freq_correction_ppm: input.freq_correction_ppm,
                 spawn_band_hz: input.spawn_band_hz,
                 observers: manta_engine::InputObservers {
+                    input_levels: Some(level_observers[index].clone()),
                     static_crashes: Some(crashes[index].clone()),
                     track_lifecycle: Some(lifecycles[index].clone()),
                     bad_samples: Some(bad),
@@ -846,16 +863,21 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                 })?;
             // MAN-324: one `bandState` per input per stream second, each
             // naming its input; track and decision records as with one.
-            if server.live_addr.is_some() {
-                shared.live_state = Some(Arc::new(
+            let live_delegate = if server.live_addr.is_some() {
+                Some(Arc::new(
                     crate::live_state::LiveSink::new(
                         server.bus.clone(),
                         server.metrics.clone(),
                         &server.station_callsign,
                     )
                     .with_sources(&names),
-                ) as Arc<dyn manta_engine::LiveStateSink>);
-            }
+                ) as Arc<dyn manta_engine::LiveStateSink>)
+            } else {
+                None
+            };
+            let (floor_sink, floor_rx) =
+                crate::input_levels::floor_channel(live_delegate, level_observers.clone());
+            shared.live_state = Some(floor_sink);
             // MAN-56: each input's packet counters, keyed by its name;
             // published once now so every series exists from the first
             // scrape. Inputs without a wire-loss model publish none.
@@ -905,6 +927,58 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             shared.suppressions = Some(suppressions.clone());
             let poll_metrics = server.metrics.clone();
             let poll_names = names.clone();
+            let poll_kiwi: Vec<bool> = m
+                .inputs
+                .iter()
+                .map(|input| matches!(&input.spec, LiveSourceSpec::Kiwi(_)))
+                .collect();
+            let floor_names = names.clone();
+            let floor_rates: Vec<f64> = opened.inputs().iter().map(|i| i.sample_rate_hz).collect();
+            let floor_replay: Vec<bool> = m
+                .inputs
+                .iter()
+                .map(|i| !i.spec.is_reconnectable())
+                .collect();
+            let floor_observers = level_observers.clone();
+            rt.spawn(async move {
+                let mut histories: Vec<_> = (0..floor_names.len())
+                    .map(|_| crate::input_levels::FloorHistory::default())
+                    .collect();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    crate::input_levels::drain_floor(
+                        &poll_metrics,
+                        &floor_names,
+                        &floor_rates,
+                        &floor_replay,
+                        &floor_observers,
+                        &mut histories,
+                        &floor_rx,
+                    );
+                }
+            });
+            let poll_metrics = server.metrics.clone();
+            for (name, observer) in names.iter().zip(&level_observers) {
+                crate::input_levels::publish(&server.metrics, name, observer);
+            }
+            for (name, rx) in names.iter().zip(radio_settings_rx.iter_mut()) {
+                if let Some((rx, generation)) = rx.take() {
+                    let metrics = server.metrics.clone();
+                    let name = name.clone();
+                    rt.spawn(async move {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            crate::input_levels::publish_ka9q_settings(
+                                &metrics,
+                                &name,
+                                &rx,
+                                &generation,
+                            );
+                        }
+                    });
+                }
+            }
+            let poll_levels = level_observers.clone();
             rt.spawn(async move {
                 loop {
                     tokio::time::sleep(crate::DECODE_LATENCY_POLL_INTERVAL).await;
@@ -913,6 +987,14 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                     poll_metrics.set_decode_quality(crate::decode_quality_of(&quality.snapshot()));
                     for (name, count) in poll_names.iter().zip(suppressions.per_input()) {
                         poll_metrics.set_input_cross_input_dupes(name, count);
+                    }
+                    for (name, observer) in poll_names.iter().zip(&poll_levels) {
+                        crate::input_levels::publish(&poll_metrics, name, observer);
+                    }
+                    for (name, kiwi) in poll_names.iter().zip(&poll_kiwi) {
+                        if *kiwi {
+                            crate::input_levels::publish_kiwi_agc(&poll_metrics, name);
+                        }
                     }
                 }
             });
