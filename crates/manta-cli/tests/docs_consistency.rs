@@ -484,6 +484,28 @@ fn readme_documents_the_unsigned_macos_download() {
 }
 
 #[test]
+fn readme_install_commands_require_a_successful_checksum() {
+    let readme = doc("README.md");
+    for heading in [
+        "Download a release",
+        "Unsigned macOS download",
+        "Debian, Ubuntu and Raspberry Pi OS package",
+        "SoapySDR on Linux x86_64",
+        "SoapySDR on Raspberry Pi OS (arm64)",
+    ] {
+        let section = subsection(&readme, heading);
+        let block = section.split("```sh\n").nth(1).unwrap();
+        let commands = block.split("```").next().unwrap().trim_end();
+        let (_, after_checksum) = commands.split_once("sum -").unwrap();
+        let (checksum_args, install_commands) = after_checksum.split_once('\n').unwrap();
+        assert!(checksum_args.ends_with(" &&"), "{heading}");
+        for command in install_commands.lines().rev().skip(1) {
+            assert!(command.ends_with(" &&"), "{heading}: {command}");
+        }
+    }
+}
+
+#[test]
 fn readme_supported_receivers_mark_each_input_proven_or_untested() {
     let readme = doc("README.md");
     let receivers = subsection(&readme, "Supported receivers");
@@ -523,6 +545,30 @@ fn readme_supported_receivers_mark_each_input_proven_or_untested() {
     assert!(repo_root()
         .join(".github/ISSUE_TEMPLATE/hardware_report.md")
         .exists());
+}
+
+#[test]
+fn hardware_status_describes_the_recorded_result_for_each_input() {
+    let readme = doc("README.md");
+    let decision = doc("docs/DECISIONS/2026-12-19-man662-readme-install-paths.md");
+    for section in [
+        subsection(&readme, "Supported receivers"),
+        decision.split_once("## Hardware status").unwrap().1,
+    ] {
+        assert!(squash_whitespace(section).contains("still need a stable hardware run"));
+        let pipe = section
+            .lines()
+            .find(|line| line.starts_with("| Named-pipe"))
+            .unwrap();
+        assert!(pipe.contains("`ready: decoding` within two seconds"));
+        let soapy = section
+            .lines()
+            .find(|line| line.starts_with("| SoapySDR"))
+            .unwrap();
+        assert!(soapy.contains("four callsigns"));
+        assert!(soapy.contains("simultaneous RBN spots"));
+        assert!(soapy.contains("Recurring stream failures at 192 kS/s"));
+    }
 }
 
 #[test]

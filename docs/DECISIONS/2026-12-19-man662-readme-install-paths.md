@@ -35,22 +35,22 @@ on a Pi. Runtime memory on a Pi has not been measured either.
 
 ## Hardware status
 
-"Proven on hardware" means a maintainer ran the input against a real receiver,
-decoded off-air CW at the right frequency, and recorded the run. "Untested on
-hardware" means no qualifying on-air decode run is recorded, even if the
-input passes simulated or reference-source tests.
+"Proven on hardware" means a recorded result for the input path using real
+receiver data. The evidence can show replay of a capture, live IQ reaching
+the decoder, or verified off-air spots. "Untested on hardware" also covers
+inputs with live results that still need a stable hardware run.
 
 | Input | Status | Evidence |
 |---|---|---|
 | File and IQ replay | Proven | Golden vectors and real receiver captures, including Red Pitaya captures in MAN-648. |
-| Named-pipe IQ | Proven | MAN-632 fed an SDRplay RSP1B through SDRconnect into a FIFO and reached decoding. |
+| Named-pipe IQ | Proven | MAN-632 fed live SDRplay RSP1B IQ through SDRconnect into a FIFO and reached `ready: decoding` within two seconds. The recorded result verifies delivery of live IQ to the decoder. |
 | HPSDR protocol 1, Red Pitaya SDRlab 122-16 | Proven | MAN-648 live proof decoded WA5YZD at 7065.003 kHz and W1AW at 7047.505 kHz with `iq_swap = true`; the receiver server must be rebuilt. |
 | HPSDR protocol 1, Hermes-Lite 2 and others | Untested | Reference sources and simulated radio only. |
 | HPSDR protocol 2 | Untested | Reference sources and simulated radio only. |
 | ka9q-radio, including RX-888 | Untested | Protocol checked against ka9q-radio docs and headers; no live radiod run. |
 | KiwiSDR live | Untested | Public streams exist, but no qualifying on-air decode record. |
 | Sound card | Untested | Manual live W1AW copy through rig audio remains outstanding. |
-| SoapySDR | Untested | SDRplay RSP1B ran, but its stream repeatedly stopped under sustained 192 kS/s load. |
+| SoapySDR | Untested | The [RSP1B run](2026-09-10-post-antenna-fix-90min-soak-and-service-reliability.md) decoded four callsigns within 6 to 40 Hz of simultaneous RBN spots. Recurring stream failures at 192 kS/s prevented a stable hardware run. |
 
 ## Verification limits
 

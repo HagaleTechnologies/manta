@@ -84,20 +84,20 @@ clone of this repository.
 | Debian package, Linux x86-64 (Debian 12+, Ubuntu 24.04) | `manta-linux-x86_64.deb` |
 | Debian package, Linux arm64 (64-bit Raspberry Pi OS bookworm, Debian 12+) | `manta-linux-arm64.deb` |
 
-On Linux or macOS, put your archive's name in place of
-`manta-linux-x86_64.tar.gz`:
+On Linux, download into an empty directory. Replace the archive and
+directory names below if you use a different build:
 
 ```sh
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-x86_64.tar.gz
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-tar xzf manta-linux-x86_64.tar.gz
-cd manta-linux-x86_64
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-x86_64.tar.gz &&
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS &&
+sha256sum -c --ignore-missing SHA256SUMS &&
+tar xzf manta-linux-x86_64.tar.gz &&
+cd manta-linux-x86_64 &&
 ./manta --version
 ```
 
-On macOS, check the download with `shasum -a 256 -c --ignore-missing
-SHA256SUMS` instead. On Windows, download the ZIP and `SHA256SUMS` from the
+On macOS, follow the [unsigned macOS download steps](#unsigned-macos-download).
+On Windows, download the ZIP and `SHA256SUMS` from the
 Releases page, check them as
 [Verifying a downloaded release](docs/RUNBOOKS/release.md#verifying-a-downloaded-release)
 shows, unzip, and run `.\manta.exe --version` in the unpacked folder.
@@ -121,24 +121,26 @@ The macOS archives, `manta-macos-arm64.tar.gz` for Apple silicon and
 `manta-macos-x86_64.tar.gz` for Intel, are not signed or notarized. Signed
 and notarized macOS builds are planned.
 
-A download made with `curl`, as above, normally runs as it is. A browser
-download carries a quarantine flag, and Gatekeeper then refuses to open
-`./manta` because it cannot check the developer. Download the archive and
-`SHA256SUMS` from the Releases page, then check, unpack and clear the flag
-once (use `manta-macos-x86_64` on an Intel Mac):
+A browser download carries a quarantine flag, and Gatekeeper then refuses
+to open `./manta` because it cannot check the developer. From the
+[Releases page](https://github.com/HagaleTechnologies/manta/releases), put
+the archive and `SHA256SUMS` from the same release in one directory. Run
+these commands there. On an Intel Mac, replace every `arm64` with `x86_64`.
+The remaining commands run only after the checksum for your archive passes.
 
 ```sh
-shasum -a 256 -c --ignore-missing SHA256SUMS
-tar xzf manta-macos-arm64.tar.gz
-xattr -dr com.apple.quarantine manta-macos-arm64
-cd manta-macos-arm64
+grep -E '^[[:xdigit:]]{64}  manta-macos-arm64\.tar\.gz$' SHA256SUMS | shasum -a 256 -c &&
+tar xzf manta-macos-arm64.tar.gz &&
+xattr -dr com.apple.quarantine manta-macos-arm64 &&
+cd manta-macos-arm64 &&
 ./manta --version
 ```
 
-Or approve the binary once in System Settings. Run `./manta --version` and
-close the warning. Open System Settings, then Privacy & Security, and find
-the message about `manta` under Security. Click Open Anyway and enter your
-login password. The button is there for about an hour after the blocked
+To approve the binary once in System Settings, run the same block without
+the `xattr` line. Close the warning from `./manta --version`. Open System
+Settings, then Privacy & Security, and find the message about `manta`
+under Security. Click Open Anyway and enter your login password. The
+button is there for about an hour after the blocked
 run. Run `./manta --version` again, and choose Open Anyway if macOS asks
 once more.
 
@@ -147,15 +149,15 @@ once more.
 On Debian 12 (bookworm) or later, Ubuntu 24.04 and 64-bit Raspberry Pi OS,
 the Debian package installs manta and its systemd service in one step. Use
 `manta-linux-arm64.deb` on a Pi or other arm64 board and
-`manta-linux-x86_64.deb` on a PC:
+`manta-linux-x86_64.deb` on a PC. Download into an empty directory:
 
 ```sh
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-arm64.deb
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-sudo apt install ./manta-linux-arm64.deb
-sudoedit /etc/manta/manta.toml
-sudo manta config check --config /etc/manta/manta.toml
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-arm64.deb &&
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS &&
+sha256sum -c --ignore-missing SHA256SUMS &&
+sudo apt install ./manta-linux-arm64.deb &&
+sudoedit /etc/manta/manta.toml &&
+sudo manta config check --config /etc/manta/manta.toml &&
 sudo systemctl start manta
 ```
 
@@ -176,17 +178,17 @@ input (RTL-SDR, Airspy, SDRplay, HackRF), built and tested on Ubuntu
 that library and your receiver's SoapySDR module first. The archive
 bundles neither the vendor API nor driver modules. On other Linux systems,
 use `manta-linux-x86_64.tar.gz`, or [build from source](#build-from-source)
-with `--features soapy`.
+with `--features soapy`. Run the commands from an empty directory.
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends libasound2t64 libsoapysdr0.8 soapysdr0.8-module-rtlsdr
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-x86_64-soapy.tar.gz
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-tar xzf manta-linux-x86_64-soapy.tar.gz
-cd manta-linux-x86_64-soapy
-./manta --version
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-x86_64-soapy.tar.gz &&
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS &&
+sha256sum -c --ignore-missing SHA256SUMS &&
+tar xzf manta-linux-x86_64-soapy.tar.gz &&
+cd manta-linux-x86_64-soapy &&
+./manta --version &&
 ./manta devices
 ```
 
@@ -259,17 +261,18 @@ own messages can add more lines on stderr.
 `manta-linux-arm64-soapy.tar.gz` is the Linux arm64 binary with SoapySDR
 input, built and tested on Debian bookworm, for 64-bit Raspberry Pi OS
 bookworm or later (MAN-539). Like the x86_64 archive, it loads the
-SoapySDR library installed on your system and bundles no device module:
+SoapySDR library installed on your system and bundles no device module. Run the
+commands from an empty directory:
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends libasound2 libsoapysdr0.8 soapysdr0.8-module-rtlsdr
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-arm64-soapy.tar.gz
-curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-tar xzf manta-linux-arm64-soapy.tar.gz
-cd manta-linux-arm64-soapy
-./manta --version
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/manta-linux-arm64-soapy.tar.gz &&
+curl -fLO https://github.com/HagaleTechnologies/manta/releases/latest/download/SHA256SUMS &&
+sha256sum -c --ignore-missing SHA256SUMS &&
+tar xzf manta-linux-arm64-soapy.tar.gz &&
+cd manta-linux-arm64-soapy &&
+./manta --version &&
 ./manta devices
 ```
 
@@ -823,24 +826,23 @@ The source frequency and rate flags end in `-hz`: `--kiwi-freq-hz`,
 
 ### Supported receivers
 
-"Proven on hardware" means a maintainer ran the input against the real
-receiver named, decoded off-air CW at the right frequency, and recorded the
-run in a decision record. "Untested on hardware" means the input is built
-and tested against reference sources or a simulated radio, but nobody has
-recorded an on-air run. If you run manta on an untested receiver,
+"Proven on hardware" means there is a recorded result for the input path
+using real receiver data. The table says what each run demonstrated.
+"Untested on hardware" includes inputs that still need a stable hardware
+run. If you run manta on an untested receiver,
 [send a hardware report][hardware-report], whether it worked or not.
 
 | Input | Hardware status | Proven with, or what is missing |
 |---|---|---|
 | WAV or raw IQ file replay (`decode`, `listen --source`) | Proven on hardware | Recordings made on real receivers, including the Red Pitaya captures behind MAN-648 |
-| Named-pipe IQ (`listen --source <pipe> --source-iq --iq-format`) | Proven on hardware | An SDRplay RSP1B, through SDRconnect writing IQ into a FIFO (MAN-632) |
+| Named-pipe IQ (`listen --source <pipe> --source-iq --iq-format`) | Proven on hardware | Live IQ from an SDRplay RSP1B via SDRconnect reached `ready: decoding` within two seconds (MAN-632) |
 | HPSDR protocol 1, Red Pitaya SDRlab 122-16 (`--hpsdr-host`) | Proven on hardware | Off-air spots at the right frequency with `iq_swap = true` (MAN-648); needs the rebuilt receiver server |
 | HPSDR protocol 1, Hermes-Lite 2 and other protocol 1 radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
 | HPSDR protocol 2, ANAN-class radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
 | ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | Untested on hardware | Checked against ka9q-radio's docs and headers, not a live radiod. [Send a report][hardware-report] |
 | KiwiSDR over the network (`--kiwi-host`) | Untested on hardware | Streams from public receivers; no on-air decode run recorded yet. [Send a report][hardware-report] |
 | Sound card, rig audio (`--device`) | Untested on hardware | The live W1AW copy through rig audio is still outstanding. [Send a report][hardware-report] |
-| SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | Untested on hardware | Ran on an SDRplay RSP1B, but the stream stopped repeatedly under sustained 192 kS/s load. [Send a report][hardware-report] |
+| SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | Untested on hardware | An SDRplay RSP1B decoded four callsigns within 6 to 40 Hz of simultaneous RBN spots. Recurring stream failures at 192 kS/s leave stability unproven. [Send a report][hardware-report] |
 
 [hardware-report]: https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md
 
