@@ -1819,6 +1819,29 @@ impl LostSampleWarning {
         lines
     }
 
+    /// The warnings one polled snapshot owes: the protocol-1 policy for an
+    /// input known to report receive age, the MAN-634 policy otherwise.
+    fn snapshot_lines(
+        &mut self,
+        input: &str,
+        health: &manta_server::metrics::InputHealth,
+        now: Instant,
+    ) -> Vec<String> {
+        self.protocol1 |= health.falling_behind.is_some();
+        if self.protocol1 {
+            self.protocol1_lines(
+                input,
+                health.lost_samples,
+                health.falling_behind == Some(true),
+                now,
+            )
+        } else if self.due(health.lost_samples, now) {
+            vec![Self::line(input, health.lost_samples)]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The warning line for `input` having lost `lost` samples (MAN-634's
     /// review design), in the MAN-530 shape.
     pub(crate) fn line(input: &str, lost: u64) -> String {
@@ -1845,6 +1868,10 @@ pub(crate) fn poll_input_health(
     warn: &mut LostSampleWarning,
 ) {
     let health = counters.snapshot();
+    // MAN-685 review: protocol identity comes from the counters, not from
+    // this poll's lag observation, which a generation that lost samples
+    // and detached between polls never shows.
+    warn.protocol1 |= counters.reports_receive_lag();
     publish_input_health_snapshot(metrics, input, health, warn, Instant::now());
 }
 
@@ -1855,18 +1882,8 @@ fn publish_input_health_snapshot(
     warn: &mut LostSampleWarning,
     now: Instant,
 ) {
-    warn.protocol1 |= health.falling_behind.is_some();
-    if warn.protocol1 {
-        for line in warn.protocol1_lines(
-            input,
-            health.lost_samples,
-            health.falling_behind == Some(true),
-            now,
-        ) {
-            logging::warning(&line);
-        }
-    } else if warn.due(health.lost_samples, now) {
-        logging::warning(&LostSampleWarning::line(input, health.lost_samples));
+    for line in warn.snapshot_lines(input, &health, now) {
+        logging::warning(&line);
     }
     metrics.set_input_health(input, health);
 }

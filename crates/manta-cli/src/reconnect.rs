@@ -132,6 +132,10 @@ struct TotalsState {
     retired: InputHealth,
     /// The live connection's own counters; `None` during an outage.
     current: Option<Arc<InputHealthCounters>>,
+    /// MAN-685 review: a lost connection reported protocol-1 receive age.
+    /// Kept so a generation that lost samples and detached between polls
+    /// still gets protocol-1 loss warnings.
+    retired_reported_receive_lag: bool,
 }
 
 fn add_health(a: InputHealth, b: InputHealth) -> InputHealth {
@@ -152,6 +156,7 @@ impl InputHealthTotals {
             state: Mutex::new(TotalsState {
                 retired: InputHealth::default(),
                 current: Some(first),
+                retired_reported_receive_lag: false,
             }),
         }
     }
@@ -182,7 +187,19 @@ impl InputHealthTotals {
         if let Some(counters) = state.current.take() {
             state.retired = add_health(state.retired, crate::input_health_of(&counters));
             state.retired.falling_behind = None;
+            state.retired_reported_receive_lag |= counters.reports_receive_lag();
         }
+    }
+
+    /// Whether any connection of this input, live or lost, has reported
+    /// protocol-1 receive age.
+    pub(crate) fn reports_receive_lag(&self) -> bool {
+        let state = self.state.lock().expect("input health lock poisoned");
+        state.retired_reported_receive_lag
+            || state
+                .current
+                .as_ref()
+                .is_some_and(|counters| counters.reports_receive_lag())
     }
 
     /// A reopened connection's counters, which start at 0. Only ever

@@ -857,12 +857,20 @@ fn parse_receiver_capacity(reply: &[u8]) -> Option<usize> {
 /// replacement. Dropping a receiver never sends a stop to a newer session.
 #[derive(Clone)]
 pub struct HpsdrSession {
+    generation: Arc<Generation>,
+    started_at: Instant,
+}
+
+/// MAN-685 review: one radio generation's shared control state. The last
+/// session handle to go retires it from this destructor: `Arc` releases
+/// its final reference exactly once, so final handles dropped concurrently
+/// cannot all skip shutdown and leave the receive worker running.
+struct Generation {
     inner: Arc<Mutex<Inner>>,
     retired: Arc<AtomicBool>,
     authority: Arc<Mutex<()>>,
-    worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     wake: Arc<Condvar>,
-    started_at: Instant,
 }
 
 impl HpsdrSession {
@@ -876,6 +884,12 @@ impl HpsdrSession {
     /// bounded window to tolerate a burst of lost stops (MAN-474).
     /// The pump observes retirement between bounded UDP reads.
     pub fn retire(&self) {
+        self.generation.retire();
+    }
+}
+
+impl Generation {
+    fn retire(&self) {
         let _authority = self.authority.lock().expect("HPSDR retirement poisoned");
         if !self.retired.swap(true, Ordering::SeqCst) {
             self.wake.notify_all();
@@ -912,11 +926,9 @@ impl HpsdrSession {
     }
 }
 
-impl Drop for HpsdrSession {
+impl Drop for Generation {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.worker) == 1 {
-            self.retire();
-        }
+        self.retire();
     }
 }
 
@@ -1225,7 +1237,7 @@ fn receive_worker(
     receivers: usize,
 ) {
     let mut recv_buf = [0u8; RECV_BUF_LEN];
-    let clock = receive_timestamp::ReceiveClock::new();
+    let mut clock = receive_timestamp::ReceiveClock::new();
     let mut demuxed = vec![Vec::new(); receivers];
     loop {
         if retired.load(Ordering::SeqCst) {
@@ -1267,7 +1279,7 @@ fn receive_worker(
             break;
         }
         let waiting = Instant::now();
-        let received = receive_timestamp::recv(&socket, &mut recv_buf, &clock);
+        let received = receive_timestamp::recv(&socket, &mut recv_buf, &mut clock);
         if retired.load(Ordering::SeqCst) {
             break;
         }
@@ -1380,8 +1392,6 @@ impl HpsdrDevice {
             .map(|_| Arc::new(health.with_shared_transport()))
             .collect();
         let retired = Arc::new(AtomicBool::new(false));
-        let authority = Arc::new(Mutex::new(()));
-        let worker = Arc::new(Mutex::new(None));
         let wake = Arc::new(Condvar::new());
 
         let inner = Arc::new(Mutex::new(Inner {
@@ -1490,7 +1500,15 @@ impl HpsdrDevice {
                 return Err(error).context("start HPSDR receive worker");
             }
         };
-        *worker.lock().expect("HPSDR worker poisoned") = Some(worker_handle);
+        // Created only once the worker exists: a generation's drop retires
+        // it, and the spawn-failure path above already sent its stops.
+        let generation = Arc::new(Generation {
+            inner: inner.clone(),
+            retired,
+            authority: Arc::new(Mutex::new(())),
+            worker: Mutex::new(Some(worker_handle)),
+            wake,
+        });
 
         Ok((0..cfg.ddc_count)
             .map(|ddc_index| HpsdrIqSource {
@@ -1502,11 +1520,7 @@ impl HpsdrDevice {
                 health_counters: health_counters[ddc_index].clone(),
                 discontinuity: None,
                 session: HpsdrSession {
-                    inner: inner.clone(),
-                    retired: retired.clone(),
-                    authority: authority.clone(),
-                    worker: worker.clone(),
-                    wake: wake.clone(),
+                    generation: generation.clone(),
                     started_at,
                 },
                 acquisition_start_offset,
@@ -1754,6 +1768,7 @@ impl IqSource for HpsdrIqSource {
             // pump through the whole hard stall period after its report.
             let (_guard, _) = self
                 .session
+                .generation
                 .wake
                 .wait_timeout(inner, READ_TIMEOUT)
                 .expect("HPSDR state poisoned while waiting");
@@ -1817,11 +1832,8 @@ impl Drop for HpsdrIqSource {
             // inactive DDC gets no further marks.
             inner.marks[self.ddc_index] = crate::loss_marks::LossMarks::new(self.sample_rate_hz);
             inner.enqueued[self.ddc_index] = 0;
-            let last_member = !inner.active.iter().any(|active| *active);
-            drop(inner);
-            if last_member && Arc::strong_count(&self.session.worker) == 1 {
-                self.session.retire();
-            }
+            // The last session handle's drop retires the generation
+            // (`Generation`'s destructor), after this lock is released.
         }
         // After releasing `inner`: `retire` takes the authority lock first.
         if self.retire_on_drop {
@@ -1857,7 +1869,7 @@ mod tests {
         first.join().unwrap();
         second.join().unwrap();
         assert!(
-            session.worker.lock().unwrap().is_none(),
+            session.generation.worker.lock().unwrap().is_none(),
             "retirement joined the old receive worker"
         );
         let mut datagram = [0; 65536];
@@ -1918,13 +1930,48 @@ mod tests {
         let dropped = sources.remove(0);
         let session = sources[0].session();
         drop(dropped);
-        assert!(!session.retired.load(Ordering::SeqCst));
-        assert!(session.worker.lock().unwrap().is_some());
+        assert!(!session.generation.retired.load(Ordering::SeqCst));
+        assert!(session.generation.worker.lock().unwrap().is_some());
         let (packet, _) = fake_iq_packet(RP_DDCS, 0, 0);
         radio.send_to(&packet, peer).unwrap();
         let mut sample = [Complex32::default(); 1];
         assert_eq!(sources[0].read(&mut sample).unwrap(), 1);
         assert_eq!(sample_index(&sample[0]), 0);
+    }
+
+    /// MAN-685 review: when a generation's final handles drop at the same
+    /// time, one of them must still retire it and join the receive worker.
+    /// A strong-count check before each drop let every handle see a sibling
+    /// and skip shutdown.
+    #[test]
+    fn concurrent_final_drops_retire_the_generation_and_join_the_worker() {
+        for _ in 0..4 {
+            let (sources, _radio, _) = open_red_pitaya_ddcs();
+            let generation = Arc::downgrade(&sources[0].session.generation);
+            let retired = sources[0].session.generation.retired.clone();
+            let start = Arc::new(std::sync::Barrier::new(sources.len()));
+            let droppers: Vec<_> = sources
+                .into_iter()
+                .map(|source| {
+                    let start = start.clone();
+                    std::thread::spawn(move || {
+                        start.wait();
+                        drop(source);
+                    })
+                })
+                .collect();
+            for dropper in droppers {
+                dropper.join().unwrap();
+            }
+            assert!(
+                retired.load(Ordering::SeqCst),
+                "the final concurrent drop retired the generation"
+            );
+            assert!(
+                generation.upgrade().is_none(),
+                "no handle keeps the generation or its worker alive"
+            );
+        }
     }
 
     #[test]
@@ -2839,16 +2886,16 @@ mod tests {
     #[test]
     fn receive_worker_drains_eight_ddcs_while_readers_are_parked() {
         let (mut sources, radio, peer) = open_red_pitaya_ddcs();
-        // The train exceeds the tiny socket grant, but fits the 2-second
-        // per-DDC queues. No reader may drive acquisition in this test.
+        // The train is many times the small socket grant, but fits the
+        // 2-second per-DDC queues. No reader may drive acquisition in this
+        // test, and the sender never waits for the worker: it sends one
+        // burst per radio period, so a worker that cannot sustain that
+        // cadence overflows the socket and shows up as loss.
         socket2::SockRef::from(&sources[0].inner.lock().unwrap().socket)
-            .set_recv_buffer_size(32768)
+            .set_recv_buffer_size(131072)
             .unwrap();
-        let packets = 250u32;
+        let packets = 1000u32;
         let expected = packets as usize * RP_SAMPLES_PER_PACKET as usize;
-        let release = Arc::new(std::sync::Barrier::new(2));
-        let sender_release = release.clone();
-        let queue_state = sources[0].inner.clone();
         let sender = std::thread::spawn(move || {
             for burst in 0..packets / RP_PACKETS_PER_BURST {
                 for i in 0..RP_PACKETS_PER_BURST {
@@ -2857,25 +2904,13 @@ mod tests {
                         fake_iq_packet(RP_DDCS, seq, u64::from(seq) * RP_SAMPLES_PER_PACKET);
                     radio.send_to(&packet, peer).unwrap();
                 }
-                let want = (burst + 1) as usize
-                    * RP_PACKETS_PER_BURST as usize
-                    * RP_SAMPLES_PER_PACKET as usize;
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    let queued = queue_state.lock().unwrap().queues[0].len();
-                    if queued == want {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "receive worker queued {queued}/{want} samples in burst {burst}"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                // At most one burst per radio period: a late sender never
+                // catches up with a back-to-back train no radio would send.
                 std::thread::sleep(RP_BURST_PAUSE);
             }
-            sender_release.wait();
         });
+        // A sender failure surfaces here instead of leaving a reader waiting.
+        sender.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let queued = sources[0].inner.lock().unwrap().queues[0].len();
@@ -2884,12 +2919,12 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "worker queued {queued}/{expected} samples before readers were released"
+                "worker queued {queued}/{expected} samples while readers were parked; \
+                 lost {}",
+                sources[0].health_counters().unwrap().lost_samples()
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        release.wait();
-        sender.join().unwrap();
         let mut buf = [Complex32::default(); 256];
         for (ddc, source) in sources.iter_mut().enumerate() {
             let mut got = 0usize;
@@ -2913,6 +2948,7 @@ mod tests {
         let counter = InputHealthCounters::new();
         let now = Instant::now();
         assert_eq!(counter.falling_behind_at(now), None);
+        assert!(!counter.reports_receive_lag());
         counter.observe_receive_lag(Some(now - Duration::from_millis(999)), false);
         assert_eq!(counter.falling_behind_at(now), Some(false));
         counter.observe_receive_lag(Some(now - Duration::from_millis(1000)), false);
@@ -2933,6 +2969,8 @@ mod tests {
             counter.falling_behind_at(now + Duration::from_secs(3)),
             None
         );
+        // MAN-685 review: the input stays protocol-1 for the warning policy.
+        assert!(counter.reports_receive_lag());
     }
 
     #[test]

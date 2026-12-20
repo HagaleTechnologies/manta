@@ -130,3 +130,33 @@ fn input_health_poll_publishes_and_clears_current_protocol_1_lag() {
         assert_eq!(metrics.input_falling_behind("20m"), expected);
     }
 }
+
+/// MAN-685 review: a protocol-1 generation can receive IQ, lose samples
+/// and detach between one-second polls, so every snapshot shows no lag
+/// observation. Its identity comes from the input's counters, and an
+/// increase inside the cooldown is still reported once it ends.
+#[test]
+fn a_protocol_1_input_detached_between_polls_still_reports_deferred_loss() {
+    use crate::run_cmd::LostSampleWarning;
+    use manta_server::metrics::InputHealth;
+    use std::time::{Duration, Instant};
+
+    let detached = |lost_samples| InputHealth {
+        lost_samples,
+        falling_behind: None,
+        ..Default::default()
+    };
+    let mut warning = LostSampleWarning::new();
+    // What `poll_input_health` sets from `InputHealthTotals::reports_receive_lag`.
+    warning.protocol1 = true;
+    let start = Instant::now();
+    let first = warning.snapshot_lines("20m", &detached(100), start);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].contains("lost 100 samples"), "{first:?}");
+    assert!(warning
+        .snapshot_lines("20m", &detached(200), start + Duration::from_secs(1))
+        .is_empty());
+    let deferred = warning.snapshot_lines("20m", &detached(200), start + Duration::from_secs(61));
+    assert_eq!(deferred.len(), 1);
+    assert!(deferred[0].contains("lost 200 samples"), "{deferred:?}");
+}

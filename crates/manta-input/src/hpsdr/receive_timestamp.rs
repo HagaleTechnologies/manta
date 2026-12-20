@@ -25,10 +25,16 @@ fn monotonic_estimate(seconds: i64, nanos: i64, now: Instant, wall: SystemTime) 
     now.checked_sub(age)
 }
 
+/// The wall/monotonic pair kernel timestamps are converted through. A
+/// wall-clock step (or a skewed pair of reads) moves the anchor to the
+/// current pair, so later receive ages are measured again.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct ReceiveClock {
     wall: SystemTime,
     mono: Instant,
+    /// Set by a re-anchor: kernel stamps before it may be on the old wall
+    /// timeline, so they fall back to dequeue time.
+    trusted_from: Option<SystemTime>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -37,14 +43,32 @@ impl ReceiveClock {
         Self {
             wall: SystemTime::now(),
             mono: Instant::now(),
+            trusted_from: None,
         }
     }
-    fn wall_is_stable(&self, wall: SystemTime) -> bool {
-        let expected = self.wall + self.mono.elapsed();
+    fn wall_is_stable(&self, wall: SystemTime, now: Instant) -> bool {
+        let expected = self.wall + now.saturating_duration_since(self.mono);
         let delta = wall
             .duration_since(expected)
             .or_else(|_| expected.duration_since(wall));
         delta.is_ok_and(|delta| delta <= Duration::from_millis(200))
+    }
+    /// Whether a kernel stamp read at (`wall`, `now`) can be converted.
+    /// An unstable pair re-anchors the clock and is itself not trusted.
+    fn accept(&mut self, wall: SystemTime, now: Instant) -> bool {
+        if self.wall_is_stable(wall, now) {
+            return true;
+        }
+        self.wall = wall;
+        self.mono = now;
+        self.trusted_from = Some(wall);
+        false
+    }
+    fn stamp_is_trusted(&self, stamp: Duration) -> bool {
+        self.trusted_from.is_none_or(|from| {
+            from.duration_since(UNIX_EPOCH)
+                .is_ok_and(|from| stamp >= from)
+        })
     }
 }
 
@@ -84,7 +108,7 @@ pub(super) fn enable(_socket: &UdpSocket) {}
 pub(super) fn recv(
     socket: &UdpSocket,
     buf: &mut [u8],
-    clock: &ReceiveClock,
+    clock: &mut ReceiveClock,
 ) -> std::io::Result<(usize, Instant)> {
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
@@ -105,7 +129,7 @@ pub(super) fn recv(
     }
     let now = Instant::now();
     let wall = SystemTime::now();
-    if !clock.wall_is_stable(wall) {
+    if !clock.accept(wall, now) {
         return Ok((n as usize, now));
     }
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
@@ -146,6 +170,12 @@ pub(super) fn recv(
             let nanos = stamp.tv_nsec as i64;
             #[cfg(target_os = "macos")]
             let nanos = (stamp.tv_usec as i64) * 1000;
+            let trusted = stamp.tv_sec >= 0
+                && (0..1_000_000_000).contains(&nanos)
+                && clock.stamp_is_trusted(Duration::new(stamp.tv_sec as u64, nanos as u32));
+            if !trusted {
+                return Ok((n as usize, now));
+            }
             return Ok((
                 n as usize,
                 monotonic_estimate(stamp.tv_sec as i64, nanos, now, wall).unwrap_or(now),
@@ -161,7 +191,7 @@ pub(super) fn recv(
 pub(super) fn recv(
     socket: &UdpSocket,
     buf: &mut [u8],
-    _clock: &ReceiveClock,
+    _clock: &mut ReceiveClock,
 ) -> std::io::Result<(usize, Instant)> {
     socket.recv(buf).map(|n| (n, Instant::now()))
 }
@@ -187,9 +217,9 @@ mod tests {
     #[test]
     fn falls_back_when_realtime_clock_steps_after_anchor() {
         let anchor = ReceiveClock::new();
-        assert!(anchor.wall_is_stable(SystemTime::now()));
-        assert!(!anchor.wall_is_stable(SystemTime::now() + Duration::from_secs(5)));
-        assert!(!anchor.wall_is_stable(SystemTime::now() - Duration::from_secs(5)));
+        assert!(anchor.wall_is_stable(SystemTime::now(), Instant::now()));
+        assert!(!anchor.wall_is_stable(SystemTime::now() + Duration::from_secs(5), Instant::now()));
+        assert!(!anchor.wall_is_stable(SystemTime::now() - Duration::from_secs(5), Instant::now()));
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -204,7 +234,7 @@ mod tests {
             .send_to(b"iq", receiver.local_addr().unwrap())
             .unwrap();
         let mut buf = [0u8; 8];
-        let (n, at) = recv(&receiver, &mut buf, &ReceiveClock::new()).unwrap();
+        let (n, at) = recv(&receiver, &mut buf, &mut ReceiveClock::new()).unwrap();
         assert_eq!(&buf[..n], b"iq");
         assert!(at.elapsed() < Duration::from_secs(1));
     }
@@ -223,12 +253,56 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(1100));
         let mut buf = [0u8; 8];
-        let clock = ReceiveClock::new();
-        let (n, at) = recv(&receiver, &mut buf, &clock).unwrap();
+        let mut clock = ReceiveClock::new();
+        let (n, at) = recv(&receiver, &mut buf, &mut clock).unwrap();
         assert_eq!(&buf[..n], b"old");
         assert!(
             at.elapsed() > Duration::from_secs(1),
             "kernel ingress time must precede dequeue"
         );
+    }
+
+    /// MAN-685 review: a wall-clock step must not mask a later kernel-only
+    /// backlog for the rest of the generation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_receive_age_returns_in_a_stable_period_after_a_clock_step() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        enable(&receiver);
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = receiver.local_addr().unwrap();
+        // An anchor taken 5 s before a forward step of the wall clock.
+        let mut clock = ReceiveClock {
+            wall: SystemTime::now() - Duration::from_secs(5),
+            mono: Instant::now(),
+            trusted_from: None,
+        };
+        sender.send_to(b"step", to).unwrap();
+        let mut buf = [0u8; 8];
+        let (n, at) = recv(&receiver, &mut buf, &mut clock).unwrap();
+        assert_eq!(&buf[..n], b"step");
+        assert!(at.elapsed() < Duration::from_millis(500));
+        sender.send_to(b"held", to).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let (n, at) = recv(&receiver, &mut buf, &mut clock).unwrap();
+        assert_eq!(&buf[..n], b"held");
+        assert!(
+            at.elapsed() > Duration::from_secs(1),
+            "kernel ingress time must be used again after the step"
+        );
+    }
+
+    #[test]
+    fn stamps_before_a_reanchor_fall_back_to_dequeue_time() {
+        let mut clock = ReceiveClock::new();
+        let wall = SystemTime::now() + Duration::from_secs(5);
+        assert!(!clock.accept(wall, Instant::now()));
+        let step = wall.duration_since(UNIX_EPOCH).unwrap();
+        assert!(!clock.stamp_is_trusted(step - Duration::from_millis(1)));
+        assert!(clock.stamp_is_trusted(step));
+        assert!(clock.accept(wall + Duration::from_millis(10), Instant::now()));
     }
 }

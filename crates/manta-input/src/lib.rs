@@ -90,6 +90,10 @@ pub struct InputHealthCounters {
     /// Current-generation protocol-1 receive age. None for other inputs and
     /// before the first valid packet; never shared between DDCs.
     receive_lag: std::sync::Mutex<Option<ReceiveLag>>,
+    /// MAN-685 review: set by the first receive-age observation and never
+    /// cleared, so the input keeps its protocol-1 identity after a drop
+    /// clears the advisory itself.
+    reported_receive_lag: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,7 +123,16 @@ impl InputHealthCounters {
         })
     }
 
+    /// Whether this receiver has ever reported protocol-1 receive age,
+    /// including after its advisory was cleared.
+    pub fn reports_receive_lag(&self) -> bool {
+        self.reported_receive_lag
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn observe_receive_lag(&self, oldest: Option<std::time::Instant>, over: bool) {
+        self.reported_receive_lag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut state = self.receive_lag.lock().expect("input lag poisoned");
         let current = state.get_or_insert(ReceiveLag {
             oldest: None,
@@ -172,6 +185,7 @@ impl InputHealthCounters {
             lost_samples: Default::default(),
             queue_dropped_samples: Default::default(),
             receive_lag: Default::default(),
+            reported_receive_lag: Default::default(),
         }
     }
 

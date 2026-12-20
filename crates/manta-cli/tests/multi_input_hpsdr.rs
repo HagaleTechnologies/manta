@@ -11,6 +11,8 @@ use launch::manta;
 #[path = "../src/test_ports.rs"]
 mod test_ports;
 
+// Only the Unix-gated eight-band recording tests read sidecars.
+#[cfg(unix)]
 use manta_input::{metadata_path, recording_format::MetadataRecord};
 use num_complex::Complex32;
 use std::collections::{BTreeMap, BTreeSet};
@@ -539,23 +541,24 @@ fn recorded_eight_band_loss() -> (Vec<Vec<MetadataRecord>>, Vec<Vec<u8>>, String
         },
     );
     let metric_name = "manta_input_lost_samples_total";
-    wait_until(
-        Duration::from_secs(15),
-        || {
-            let body = request(daemon.ports.metrics, "/metrics");
-            names.iter().all(|name| {
-                body.lines()
-                    .any(|line| line == format!("{metric_name}{{source=\"{name}\"}} 2000"))
-            })
-        },
-        || {
-            format!(
-                "loss metrics missing: {}",
-                request(daemon.ports.metrics, "/metrics")
-            )
-        },
-    );
-    let metrics = request(daemon.ports.metrics, "/metrics");
+    // The production HTTP listener permits 60 requests/minute per IP, so
+    // poll inside that quota and keep the scrape that proved the counts.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let metrics = loop {
+        let body = request(daemon.ports.metrics, "/metrics");
+        if names.iter().all(|name| {
+            body.lines()
+                .any(|line| line == format!("{metric_name}{{source=\"{name}\"}} 2000"))
+        }) {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "loss metrics missing: {body}; {}",
+            daemon.stderr_so_far()
+        );
+        thread::sleep(Duration::from_millis(1200));
+    };
     // The ordinary signal drain must finalize each sidecar before inspection.
     assert_eq!(
         unsafe { libc::kill(daemon.child().id() as i32, libc::SIGTERM) },
