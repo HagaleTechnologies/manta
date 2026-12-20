@@ -15,7 +15,10 @@ use crate::gate::{
 use crate::grammar;
 use crate::lattice::{self, EvidenceLattice, LatticeCounts};
 use crate::lookup::{CallsignLookup, Existence, LookupStatus};
-use crate::memory::{BustLedger, SignOffMemory, StationMemory, SIGNOFF_WINDOW_SECONDS};
+use crate::memory::{
+    BustLedger, KnownCallMemory, SignOffMemory, StationMemory, KNOWN_CALL_MIN_SNR_DB,
+    KNOWN_CALL_WINDOW_SECONDS, SIGNOFF_WINDOW_SECONDS,
+};
 use crate::message;
 use crate::notch::NotchList;
 use crate::observation::{
@@ -867,6 +870,12 @@ pub struct Validator {
     /// `[spot] signoff_self_id_copies`: distinct sign-off transmissions a
     /// call needs before it spots as a CQ.
     signoff_copies: u32,
+    /// `[spot] known_call_copies` (MAN-684): recent strong CQ/DE self-IDs
+    /// of MASTER.SCP calls, `None` when off.
+    known_call: Option<KnownCallMemory>,
+    /// `[spot] known_call_copies` (MAN-684): separate strong transmissions
+    /// a MASTER.SCP call's self-ID needs before it is confirmed; 0 is off.
+    known_call_copies: u32,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -1089,6 +1098,8 @@ impl Validator {
             bust: None,
             signoff: None,
             signoff_copies: 0,
+            known_call: None,
+            known_call_copies: 0,
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -1149,6 +1160,58 @@ impl Validator {
         self.signoff_copies = copies;
         self.signoff = (copies > 0).then(|| SignOffMemory::new(self.fs, SIGNOFF_WINDOW_SECONDS));
         self
+    }
+
+    /// `[spot] known_call_copies` (MAN-684, decision record
+    /// `docs/DECISIONS/2026-12-20-man684-known-call-copies.md`): a CQ/DE
+    /// self-ID of a MASTER.SCP call copied on a track at
+    /// [`KNOWN_CALL_MIN_SNR_DB`] or more is confirmed once `copies`
+    /// separate transmissions of it were copied exactly within 100 Hz and
+    /// [`KNOWN_CALL_WINDOW_SECONDS`], on any track and whatever its pattern
+    /// tier. 0 (the default) turns it off. Independent of builder order
+    /// with [`Validator::with_repetition_count`].
+    pub fn with_known_call_copies(mut self, copies: u32) -> Self {
+        self.known_call_copies = copies;
+        self.known_call = (copies > 0).then(|| {
+            KnownCallMemory::new(
+                self.fs,
+                KNOWN_CALL_WINDOW_SECONDS,
+                self.repetition_count.word_gap(),
+            )
+        });
+        self
+    }
+
+    /// MAN-684: records a qualifying copy in the known-call memory and
+    /// says whether the call now has `known_call_copies` separate strong
+    /// transmissions, outside a noise-dominated window (MAN-639). `false`
+    /// when the rule is off, the copy is not a CQ/DE self-ID, the track is
+    /// weaker than [`KNOWN_CALL_MIN_SNR_DB`], or the call is not on
+    /// MASTER.SCP.
+    #[allow(clippy::too_many_arguments)]
+    fn known_call_confirms(
+        &mut self,
+        call: &str,
+        spot_type: SpotType,
+        freq_hz: f64,
+        snr_db: f32,
+        track_id: u32,
+        word_seq: u64,
+        span: (u64, u64),
+    ) -> bool {
+        if !matches!(spot_type, SpotType::Cq | SpotType::De) || snr_db < KNOWN_CALL_MIN_SNR_DB {
+            return false;
+        }
+        if !self.scp.as_ref().is_some_and(|s| s.contains(call)) {
+            return false;
+        }
+        let copies = self.known_call_copies as usize;
+        let Some(memory) = self.known_call.as_mut() else {
+            return false;
+        };
+        memory.record(call, freq_hz, track_id, word_seq, span);
+        memory.transmissions(call, freq_hz, span.1) >= copies
+            && !self.noise_dominated_window(track_id, word_seq)
     }
 
     /// Whether `call`'s sign-offs near `freq_hz` reach the configured
@@ -1222,6 +1285,10 @@ impl Validator {
         self.ledger = std::mem::replace(&mut self.ledger, SupportLedger::new(self.fs))
             .with_repetition_count(count);
         self.lattice = self.lattice.take().map(|l| l.with_repetition_count(count));
+        self.known_call = self
+            .known_call
+            .take()
+            .map(|m| m.with_word_gap(count.word_gap()));
         self
     }
 
@@ -1744,6 +1811,10 @@ impl Validator {
             if let Some(memory) = self.station_memory.as_mut() {
                 memory.forget(&old_call, track_id, span);
             }
+            // MAN-684: likewise the known-call memory's copy of it.
+            if let Some(memory) = self.known_call.as_mut() {
+                memory.forget(&old_call, track_id, span);
+            }
             self.ledger.revise_occurrence(
                 track_id,
                 word_seq,
@@ -1872,6 +1943,12 @@ impl Validator {
         }
         let memory_ok = !is_allowlisted
             && self.station_memory_confirms(&candidate, spot_type, freq_hz, track_id, span);
+        // MAN-684: the refined reading is judged by the known-call route
+        // too, counting copies that ended by its own end.
+        let known_ok = !is_allowlisted
+            && self.known_call_confirms(
+                &candidate, spot_type, freq_hz, snr_db, track_id, word_seq, span,
+            );
         let tier = self.patterns.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&refined.confidences, reps);
         if let Some(scp) = &self.scp {
@@ -1879,12 +1956,13 @@ impl Validator {
         }
         let at = at.with_call_confidence(confidence);
         let repeated = reps >= self.level.required_reps(tier);
-        let emission_state = if repeated || memory_ok {
+        let emission_state = if repeated || memory_ok || known_ok {
             EmissionState::Confirmed
         } else {
             EmissionState::Tentative
         };
-        if !is_allowlisted && spot_type != SpotType::Beacon && !repeated && !memory_ok {
+        if !is_allowlisted && spot_type != SpotType::Beacon && !repeated && !memory_ok && !known_ok
+        {
             self.decide(at, Some(Reason::Repetition), || {
                 withheld(Reason::Repetition)
             });
@@ -1980,8 +2058,10 @@ impl Validator {
         };
         let how = if repeated || is_allowlisted || spot_type == SpotType::Beacon {
             Confirmation::ExactRepeat
-        } else {
+        } else if memory_ok {
             Confirmation::StationMemory
+        } else {
+            Confirmation::KnownCall
         };
         match self.admit(spot, reps, is_allowlisted, how, at) {
             Some(spot) => vec![spot],
@@ -2153,6 +2233,9 @@ impl Validator {
             }
             if let Some(signoff) = self.signoff.as_mut() {
                 signoff.sweep(self.now_ts);
+            }
+            if let Some(known) = self.known_call.as_mut() {
+                known.sweep(self.now_ts);
             }
             self.observations.sweep(self.now_ts);
             self.dedupe.sweep(self.dedupe_floor());
@@ -3504,6 +3587,19 @@ impl Validator {
         let signoff_ok = !is_allowlisted
             && spot_type == SpotType::Cq
             && self.signoff_confirms(&candidate, freq_hz, sample_ts);
+        // MAN-684: a strong self-ID of a MASTER.SCP call heard in enough
+        // separate transmissions within the hour (`[spot]
+        // known_call_copies`).
+        let known_ok = !is_allowlisted
+            && self.known_call_confirms(
+                &candidate,
+                spot_type,
+                freq_hz,
+                snr_db,
+                track_id,
+                resolved_word_seq,
+                (start_ts, sample_ts),
+            );
         let tier = self.patterns.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&char_confidences, reps);
         if let Some(scp) = &self.scp {
@@ -3511,7 +3607,7 @@ impl Validator {
         }
         let at = at.with_call_confidence(confidence);
         let repeated = reps >= self.level.required_reps(tier);
-        let emission_state = if repeated || memory_ok || signoff_ok {
+        let emission_state = if repeated || memory_ok || signoff_ok || known_ok {
             EmissionState::Confirmed
         } else {
             EmissionState::Tentative
@@ -3527,6 +3623,7 @@ impl Validator {
             && !repeated
             && !memory_ok
             && !signoff_ok
+            && !known_ok
         {
             // MAN-200 D10: a fused winner that is this candidate's own text
             // replaces its `Repetition` decision; any other winner is
@@ -3668,8 +3765,10 @@ impl Validator {
             Confirmation::ExactRepeat
         } else if memory_ok {
             Confirmation::StationMemory
-        } else {
+        } else if signoff_ok {
             Confirmation::SignOff
+        } else {
+            Confirmation::KnownCall
         };
         self.admit(spot, reps, is_allowlisted, how, at)
     }

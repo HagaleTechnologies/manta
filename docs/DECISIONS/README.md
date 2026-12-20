@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-20 | MAN-684 | [MAN-684: a strong known call heard in a few separate CQs spread across the hour is confirmed (`[spot] known_call_copies`)](2026-12-20-man684-known-call-copies.md) |
 | 2026-12-19 | MAN-662 | [MAN-662: README install paths and hardware evidence](2026-12-19-man662-readme-install-paths.md) |
 | 2026-12-18 | MAN-646 | [MAN-646: greeting line 2 names manta so RBN's node list shows `manta-<version>`](2026-12-18-man646-rbn-node-list-software-name.md) |
 | 2026-12-18 | MAN-642 | [MAN-642: RBN skimmer programs' bust rates, and manta beside nearby nodes](2026-12-18-man642-rbn-bust-rates-and-nearby-nodes.md) |

@@ -609,6 +609,11 @@ transmission may never produce again).
    majority reads, from as many separate messages as its tier needs
    (`crates/manta-spot/src/lattice.rs`,
    `docs/DECISIONS/2026-11-03-man200-repetition-evidence-fusion.md`).
+   With `[spot] known_call_copies` set (default off), a CQ/DE self-ID of a
+   MASTER.SCP call copied at 6 dB SNR or more is confirmed once that many
+   separate transmissions of it, counted by the gate's own message rule,
+   were copied exactly within 100 Hz and the last hour, whatever its tier
+   (MAN-684, `docs/DECISIONS/2026-12-20-man684-known-call-copies.md`).
 4b. **Cross-candidate variant arbitration** (MAN-100): before a candidate
    spots, it's checked against every other decoded, spottable-shaped word
    (one that itself passes steps 1's grammar/cty check) observed on the same

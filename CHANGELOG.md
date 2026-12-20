@@ -24,6 +24,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
+  confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
+  separate transmissions of it (6 dB SNR or more, within 100 Hz and the
+  last hour) were copied exactly, whatever its pattern tier; its
+  `candidateDecision` carries `"confirmation": "knownCall"`. Off by
+  default, so decoder output is unchanged unless set. Not yet graded
+  against RBN on live recordings. See
+  [the decision record](docs/DECISIONS/2026-12-20-man684-known-call-copies.md).
+
 - MAN-608: `manta decode --json --key-transitions` adds each track's raw key
   decisions as `KeyTransition` events, timing numbers only, so a track's
   keying can be replayed in a test without the recording. Off by default;

@@ -2486,6 +2486,8 @@ station_memory_unlisted_copies = 0
 bust_suppression = false
 # Distinct TU <call> sign-off transmissions (600 s, 100 Hz) to spot as CQ; 0 = off.
 signoff_self_id_copies = 0
+# Strong (6 dB) CQ/DE transmissions of a MASTER.SCP call (1 h, 100 Hz) that confirm it; 0 = off, else 2-5.
+known_call_copies = 0
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.

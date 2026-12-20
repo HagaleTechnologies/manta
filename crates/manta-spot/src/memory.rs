@@ -15,8 +15,15 @@
 //!   call idea within one receiver. A spot whose call is one edit from a
 //!   different call already spotted within [`BUST_MAX_HZ`] in the previous
 //!   [`BUST_WINDOW_SECONDS`] is withheld.
+//! * [`KnownCallMemory`] (`known_call_copies`, MAN-684, decision record
+//!   `docs/DECISIONS/2026-12-20-man684-known-call-copies.md`): a strong
+//!   (at least [`KNOWN_CALL_MIN_SNR_DB`]) CQ/DE self-ID of a MASTER.SCP
+//!   call is confirmed once that many separate transmissions of it were
+//!   copied exactly within [`MEMORY_MAX_HZ`] and the last
+//!   [`KNOWN_CALL_WINDOW_SECONDS`], on any track. Transmissions are counted
+//!   with the repetition gate's own message rule.
 //!
-//! Both are keyed and swept by `sample_ts` only, and iterate `BTreeMap`s
+//! All are keyed and swept by `sample_ts` only, and iterate `BTreeMap`s
 //! and `Vec`s in insertion order (SPEC-decode-core.md §6 rules 2 and 3).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +39,12 @@ pub const BUST_MAX_HZ: f64 = 100.0;
 pub const SIGNOFF_WINDOW_SECONDS: u32 = 600;
 /// How long an emitted spot can bust a later one.
 pub const BUST_WINDOW_SECONDS: f64 = 300.0;
+/// How long strong self-IDs of a known call are remembered (`[spot]
+/// known_call_copies`, MAN-684).
+pub const KNOWN_CALL_WINDOW_SECONDS: u32 = 3600;
+/// The weakest track SNR (dB, 2500 Hz reference) at which a known call's
+/// self-ID counts toward `[spot] known_call_copies` (MAN-684).
+pub const KNOWN_CALL_MIN_SNR_DB: f32 = 6.0;
 
 /// One self-ID occurrence: its RF span `(start, end)` in samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -205,6 +218,129 @@ impl SignOffMemory {
     }
 
     /// No sign-offs held.
+    pub fn is_empty(&self) -> bool {
+        self.by_call.is_empty()
+    }
+}
+
+/// One exact copy of a known call's self-ID.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KnownCopy {
+    span: (u64, u64),
+    freq_hz: f64,
+    track_id: u32,
+    word_seq: u64,
+}
+
+/// Recent strong CQ/DE self-IDs of MASTER.SCP calls by call (`[spot]
+/// known_call_copies`, MAN-684). Counts separate transmissions with
+/// `gate::message_distinct_indices`: same-track copies need the configured
+/// word gap or [`crate::gate::MIN_MESSAGE_TIME_GAP_SECONDS`], and copies on
+/// different tracks need the time gap, so a second track on one
+/// transmission never counts.
+#[derive(Debug, Clone)]
+pub struct KnownCallMemory {
+    window_samples: u64,
+    time_gap_samples: u64,
+    word_gap: u64,
+    by_call: BTreeMap<String, Vec<KnownCopy>>,
+}
+
+impl KnownCallMemory {
+    /// A memory spanning `window_s` seconds at sample rate `fs`, counting
+    /// same-track copies `word_gap` words apart as separate.
+    pub fn new(fs: f64, window_s: u32, word_gap: u64) -> Self {
+        Self {
+            window_samples: (f64::from(window_s) * fs) as u64,
+            time_gap_samples: (crate::gate::MIN_MESSAGE_TIME_GAP_SECONDS * fs) as u64,
+            word_gap,
+            by_call: BTreeMap::new(),
+        }
+    }
+
+    /// The same memory counting same-track copies `word_gap` words apart.
+    pub fn with_word_gap(mut self, word_gap: u64) -> Self {
+        self.word_gap = word_gap;
+        self
+    }
+
+    /// Note a copy of `call` on `track_id` at `word_seq` spanning `span`.
+    /// Recording the same copy twice is a no-op.
+    pub fn record(
+        &mut self,
+        call: &str,
+        freq_hz: f64,
+        track_id: u32,
+        word_seq: u64,
+        span: (u64, u64),
+    ) {
+        let entry = KnownCopy {
+            span,
+            freq_hz,
+            track_id,
+            word_seq,
+        };
+        let list = self.by_call.entry(call.to_string()).or_default();
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+
+    /// Separate transmissions of `call` within [`MEMORY_MAX_HZ`] of
+    /// `freq_hz` whose copies ended at or before `end` and no more than the
+    /// window before it.
+    pub fn transmissions(&self, call: &str, freq_hz: f64, end: u64) -> usize {
+        let Some(list) = self.by_call.get(call) else {
+            return 0;
+        };
+        let mut copies: Vec<&KnownCopy> = list
+            .iter()
+            .filter(|e| {
+                (e.freq_hz - freq_hz).abs() <= MEMORY_MAX_HZ
+                    && e.span.1 <= end
+                    && end - e.span.1 <= self.window_samples
+            })
+            .collect();
+        copies.sort_unstable_by_key(|e| (e.span.1, e.track_id, e.word_seq));
+        let occurrences: Vec<(u64, u64, u32)> = copies
+            .iter()
+            .map(|e| (e.word_seq, e.span.1, e.track_id))
+            .collect();
+        crate::gate::message_distinct_indices(
+            &occurrences,
+            self.time_gap_samples,
+            self.word_gap,
+            &|_| true,
+        )
+        .len()
+    }
+
+    /// Forget `call`'s copies on `track_id` that overlap `span`: the
+    /// reading was refined to another call.
+    pub fn forget(&mut self, call: &str, track_id: u32, span: (u64, u64)) {
+        if let Some(list) = self.by_call.get_mut(call) {
+            list.retain(|e| !(e.track_id == track_id && overlaps(e.span, span)));
+            if list.is_empty() {
+                self.by_call.remove(call);
+            }
+        }
+    }
+
+    /// Forget copies that ended more than the window before `now_ts`.
+    pub fn sweep(&mut self, now_ts: u64) {
+        let floor = now_ts.saturating_sub(self.window_samples);
+        self.by_call.retain(|_, list| {
+            list.retain(|e| e.span.1 >= floor);
+            !list.is_empty()
+        });
+    }
+
+    /// Copies currently held.
+    pub fn len(&self) -> usize {
+        self.by_call.values().map(Vec::len).sum()
+    }
+
+    /// No copies held.
     pub fn is_empty(&self) -> bool {
         self.by_call.is_empty()
     }
@@ -517,5 +653,119 @@ mod tests {
         assert_eq!(b.rival("N2TA", 7_052_481.0, 134_000), None);
         assert_eq!(b.rival("N2TA", 7_052_380.0, 400_001), None);
         assert_eq!(b.rival("N2AA", 7_052_380.0, 134_000), None);
+    }
+
+    const KFS: f64 = 96_000.0;
+    const KF: f64 = 14_012_340.0;
+
+    /// A 1 s copy ending at `end_s` seconds at 96 kS/s.
+    fn kat(end_s: u64) -> (u64, u64) {
+        let end = end_s * KFS as u64;
+        (end - 96_000, end)
+    }
+
+    fn known(word_gap: u64) -> KnownCallMemory {
+        KnownCallMemory::new(KFS, KNOWN_CALL_WINDOW_SECONDS, word_gap)
+    }
+
+    #[test]
+    fn known_call_doubled_call_in_one_message_counts_once_when_strict() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 1, 4, kat(11));
+        assert_eq!(m.transmissions("W5ABC", KF, kat(11).1), 1);
+    }
+
+    #[test]
+    fn known_call_doubled_call_counts_twice_with_every_copy() {
+        let mut m = known(1);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 1, 4, kat(11));
+        assert_eq!(m.transmissions("W5ABC", KF, kat(11).1), 2);
+    }
+
+    #[test]
+    fn known_call_two_messages_on_one_track_count_twice() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("KB5GA", KF, 1, 3, kat(10));
+        m.record("KB5GA", KF, 1, 9, kat(16));
+        assert_eq!(m.transmissions("KB5GA", KF, kat(16).1), 2);
+    }
+
+    #[test]
+    fn known_call_copies_on_two_tracks_within_60_s_count_once() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF + 30.0, 2, 3, kat(20));
+        assert_eq!(m.transmissions("W5ABC", KF, kat(20).1), 1);
+    }
+
+    #[test]
+    fn known_call_copies_on_two_tracks_60_s_apart_count_twice() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 2, 3, kat(70));
+        assert_eq!(m.transmissions("W5ABC", KF, kat(70).1), 2);
+    }
+
+    #[test]
+    fn known_call_ignores_copies_over_100_hz_away() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF + 150.0, 1, 3, kat(10));
+        m.record("W5ABC", KF, 2, 3, kat(200));
+        assert_eq!(m.transmissions("W5ABC", KF, kat(200).1), 1);
+    }
+
+    #[test]
+    fn known_call_counts_only_copies_ended_by_the_given_end() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 2, 3, kat(200));
+        assert_eq!(m.transmissions("W5ABC", KF, kat(10).1), 1);
+        assert_eq!(m.transmissions("W5ABC", KF, kat(200).1), 2);
+    }
+
+    #[test]
+    fn known_call_window_expires_after_an_hour() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 2, 3, kat(10 + 3601));
+        // The first copy ended 3601 s before the second: out of the window.
+        assert_eq!(m.transmissions("W5ABC", KF, kat(10 + 3601).1), 1);
+        // A copy 3500 s before the end is inside it.
+        m.record("W5ABC", KF, 3, 3, kat(10 + 101));
+        assert_eq!(m.transmissions("W5ABC", KF, kat(10 + 3601).1), 2);
+    }
+
+    #[test]
+    fn known_call_record_ignores_the_same_copy_twice() {
+        let mut m = known(1);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.transmissions("W5ABC", KF, kat(10).1), 1);
+    }
+
+    #[test]
+    fn known_call_forget_drops_a_refined_copy() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 2, 3, kat(200));
+        m.forget("W5ABC", 1, kat(10));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.transmissions("W5ABC", KF, kat(200).1), 1);
+        m.forget("W5ABC", 2, kat(200));
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn known_call_sweep_frees_old_copies() {
+        let mut m = known(crate::gate::MIN_MESSAGE_WORD_GAP);
+        m.record("W5ABC", KF, 1, 3, kat(10));
+        m.record("W5ABC", KF, 2, 3, kat(3000));
+        m.sweep(kat(10 + 3601).1);
+        assert_eq!(m.len(), 1);
+        m.sweep(kat(3000 + 3601).1);
+        assert!(m.is_empty());
     }
 }

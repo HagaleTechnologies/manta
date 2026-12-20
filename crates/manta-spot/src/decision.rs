@@ -190,6 +190,9 @@ pub enum Confirmation {
     /// `[spot] signoff_self_id_copies`: the call signed off (`TU <call>`) in
     /// enough separate transmissions.
     SignOff,
+    /// `[spot] known_call_copies`: separate strong transmissions of a
+    /// MASTER.SCP call's self-ID within the hour (MAN-684).
+    KnownCall,
 }
 
 impl Confirmation {
@@ -200,6 +203,7 @@ impl Confirmation {
             Self::Fused => "fused",
             Self::StationMemory => "stationMemory",
             Self::SignOff => "signOff",
+            Self::KnownCall => "knownCall",
         }
     }
 }
@@ -304,7 +308,12 @@ pub struct CandidateSupport {
 
 #[cfg(test)]
 mod tests {
-    use super::Reason;
+    use super::{Confirmation, Reason};
+
+    #[test]
+    fn known_call_confirmation_label() {
+        assert_eq!(Confirmation::KnownCall.as_str(), "knownCall");
+    }
 
     #[test]
     fn reason_labels_match_the_live_state_wire() {

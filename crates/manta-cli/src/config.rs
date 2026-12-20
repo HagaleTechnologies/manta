@@ -405,6 +405,10 @@ pub(crate) struct SpotFile {
     /// Distinct `TU <call>` sign-off transmissions before a call spots as
     /// a CQ; 0 (default) is off. Restart-only.
     pub signoff_self_id_copies: u32,
+    /// MAN-684: separate strong transmissions of a MASTER.SCP call's CQ/DE
+    /// self-ID within the hour that confirm it; 0 (default) is off,
+    /// otherwise 2 to 5. Restart-only.
+    pub known_call_copies: u32,
 }
 
 impl SpotFile {
@@ -446,6 +450,7 @@ struct SpotToml {
     station_memory_unlisted_copies: Option<u32>,
     bust_suppression: Option<bool>,
     signoff_self_id_copies: Option<u32>,
+    known_call_copies: Option<u32>,
 }
 
 fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(
@@ -498,6 +503,18 @@ fn check_list_url(key: &str, url: Option<String>) -> std::result::Result<Option<
             }
             Err(e)
         }
+    }
+}
+
+/// MAN-684: `[spot] known_call_copies` is 0 (off) or 2 to 5. One
+/// transmission is the single decode ARCHITECTURE §6 step 4 calls mostly
+/// garble, and 5 is the highest pattern-tier bar.
+fn check_known_call_copies(copies: u32) -> std::result::Result<u32, String> {
+    match copies {
+        0 | 2..=5 => Ok(copies),
+        n => Err(format!(
+            "known_call_copies must be 0 (off) or 2 to 5, got {n}"
+        )),
     }
 }
 
@@ -1279,6 +1296,8 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         station_memory_unlisted_copies: spot_toml.station_memory_unlisted_copies.unwrap_or(0),
         bust_suppression: spot_toml.bust_suppression.unwrap_or(false),
         signoff_self_id_copies: spot_toml.signoff_self_id_copies.unwrap_or(0),
+        known_call_copies: check_known_call_copies(spot_toml.known_call_copies.unwrap_or(0))
+            .map_err(&spot_err)?,
     };
     let inputs = match doc.get("input") {
         Some(toml::Value::Array(entries)) if !entries.is_empty() => take_input_array(
@@ -2846,6 +2865,45 @@ mod tests {
             .unwrap()
             .spot;
         assert_eq!(s.signoff_self_id_copies, 3);
+    }
+
+    /// MAN-684: `known_call_copies` defaults off, reads 0 and 2 to 5, and
+    /// refuses 1 and anything above 5.
+    #[test]
+    fn known_call_copies_loads_and_checks_its_range() {
+        assert_eq!(load_file("[spot]\n").unwrap().spot.known_call_copies, 0);
+        for n in [0, 2, 5] {
+            let s = load_file(&format!("[spot]\nknown_call_copies = {n}\n"))
+                .unwrap()
+                .spot;
+            assert_eq!(s.known_call_copies, n);
+        }
+        for n in [1, 6] {
+            let err = err_of(&format!("[spot]\nknown_call_copies = {n}\n"));
+            assert!(
+                err.contains(&format!(
+                    "[spot]: known_call_copies must be 0 (off) or 2 to 5, got {n}"
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_known_call_copies_overrides_the_file() {
+        let loaded = load_env(
+            Some("[spot]\nknown_call_copies = 0\n"),
+            &[("MANTA_SPOT_KNOWN_CALL_COPIES", "2")],
+        )
+        .unwrap();
+        assert_eq!(loaded.spot.known_call_copies, 2);
+        let err = load_env(None, &[("MANTA_SPOT_KNOWN_CALL_COPIES", "1")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("known_call_copies must be 0 (off) or 2 to 5"),
+            "{err}"
+        );
     }
 
     /// MAN-607, MAN-609: both keys default off/strict and read their values.
