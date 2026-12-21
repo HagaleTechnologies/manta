@@ -59,6 +59,8 @@ struct Input {
     base: f64,
     current: f64,
     tuner: Option<Arc<dyn Tune>>,
+    /// A retune returned `Deferred` and has not been applied yet.
+    deferred: bool,
 }
 struct State {
     sets: BandSets,
@@ -100,6 +102,7 @@ impl Retuner {
                     base,
                     current,
                     tuner,
+                    deferred: false,
                 })
                 .collect(),
             sets,
@@ -178,6 +181,7 @@ impl Retuner {
         for input in &mut state.inputs {
             let desired = overrides.get(&input.name).copied().unwrap_or(input.base);
             if desired == input.current {
+                input.deferred = false;
                 continue;
             }
             let Some(tuner) = &input.tuner else {
@@ -185,13 +189,24 @@ impl Retuner {
             };
             match tuner.retune(desired) {
                 Ok(RetuneApplied::Live) => {
+                    if std::mem::take(&mut input.deferred) {
+                        tracing::info!(target: "manta::band_sets", "input {}: radio reopened; retuned {} -> {} Hz", input.name, input.current, desired);
+                    }
                     applied.push((input.name.clone(), input.current, desired));
                     input.current = desired;
                 }
                 Ok(RetuneApplied::AtReconnect) => {
+                    input.deferred = false;
                     tracing::info!(target: "manta::band_sets", "input {}: radio is reconnecting; it reopens at {} Hz", input.name, desired);
                     applied.push((input.name.clone(), input.current, desired));
                     input.current = desired;
+                }
+                // A reopen is in flight: nothing changed, so a later
+                // converge (the schedule thread's next tick) retries.
+                Ok(RetuneApplied::Deferred) => {
+                    if !std::mem::replace(&mut input.deferred, true) {
+                        tracing::info!(target: "manta::band_sets", "input {}: radio is reopening; retune to {} Hz waits until it is open", input.name, desired);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(target: "manta::band_sets", "input {}: retune to {} Hz failed: {e:#}; it stays at {} Hz", input.name, desired, input.current)
@@ -250,6 +265,82 @@ mod tests {
     use super::*;
     fn at(day: u64, minute: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(day * 86_400 + minute * 60)
+    }
+    /// Defers its first `n` retunes, as a radio whose reopen is in flight.
+    struct Reopening(Mutex<usize>);
+    impl Tune for Reopening {
+        fn retune(&self, _hz: f64) -> Result<RetuneApplied> {
+            let mut left = self.0.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                Ok(RetuneApplied::Deferred)
+            } else {
+                Ok(RetuneApplied::Live)
+            }
+        }
+    }
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+    #[test]
+    fn a_deferred_retune_is_logged_once_and_again_when_applied() {
+        let mut night = BTreeMap::new();
+        night.insert("rx1".into(), 3_525_000.0);
+        let sets = BandSets::new(vec![
+            BandSet {
+                name: "day".into(),
+                at_minute: 420,
+                receivers: BTreeMap::new(),
+            },
+            BandSet {
+                name: "night".into(),
+                at_minute: 1260,
+                receivers: night,
+            },
+        ]);
+        let tuner = Arc::new(Reopening(Mutex::new(3)));
+        let retuner = Retuner::new(
+            sets,
+            vec![("rx1".into(), 14_025_000.0, Some(tuner as Arc<dyn Tune>))],
+            at(5, 1200),
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sub = tracing_subscriber::fmt()
+            .with_writer(Capture(buf.clone()))
+            .with_ansi(false)
+            .finish();
+        let applied = tracing::subscriber::with_default(sub, || {
+            (0..4)
+                .map(|_| retuner.converge(at(5, 1260)))
+                .collect::<Vec<_>>()
+        });
+        assert!(applied[..3].iter().all(Vec::is_empty));
+        assert_eq!(
+            applied[3],
+            vec![("rx1".to_string(), 14_025_000.0, 3_525_000.0)]
+        );
+        let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("waits until it is open").count(), 1, "{log}");
+        assert_eq!(
+            log.matches("radio reopened; retuned 14025000 -> 3525000 Hz")
+                .count(),
+            1,
+            "{log}"
+        );
     }
     struct Fake(Mutex<Vec<f64>>, bool);
     impl Tune for Fake {

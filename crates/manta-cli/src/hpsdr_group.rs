@@ -401,6 +401,9 @@ impl Member {
 pub(crate) enum RetuneApplied {
     Live,
     AtReconnect,
+    /// A reconnect's open is in flight and may already have read the old
+    /// frequency table. Nothing changed; retry once the radio is open.
+    Deferred,
 }
 
 #[derive(Clone)]
@@ -431,6 +434,10 @@ impl MemberTuner {
                 Phase::Stopped | Phase::Failed(_, _) => {
                     bail!("HPSDR receiver cannot be retuned while running")
                 }
+                // The open may have copied the frequency table already. A new
+                // centre in the table and `expected` would make `install`
+                // reject that generation and fail the radio for good.
+                Phase::Opening => return Ok(RetuneApplied::Deferred),
                 _ => None,
             };
             let old_expected = state
@@ -1139,6 +1146,76 @@ mod tests {
             f.group.state.lock().unwrap().phase,
             Phase::Failed(_, _)
         ));
+    }
+
+    #[test]
+    fn a_retune_while_a_reconnect_opens_waits_instead_of_failing_the_radio() {
+        let f = fixture();
+        let frequencies = Arc::new(Mutex::new(vec![7e6, 7e6]));
+        *f.group.frequencies.lock().unwrap() = Some(frequencies.clone());
+        let opened_frequencies = frequencies.clone();
+        let (copied_tx, copied_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let mut opens = 0;
+        *f.group.opener.lock().unwrap() = Box::new(move || {
+            // The reconnect copies the table, then blocks inside its open.
+            let values = opened_frequencies.lock().unwrap().clone();
+            opens += 1;
+            if opens == 2 {
+                copied_tx.send(()).unwrap();
+                proceed_rx.recv().unwrap();
+            }
+            let targets: Vec<_> = values.iter().map(|&hz| Arc::new(Mutex::new(hz))).collect();
+            let callback_targets = targets.clone();
+            let retune_target = opened_frequencies.clone();
+            Ok(Opened {
+                sources: values
+                    .into_iter()
+                    .zip(targets)
+                    .map(|(hz, target)| {
+                        Box::new(TunableSample {
+                            center: hz,
+                            target,
+                            gap: false,
+                        }) as SendSource
+                    })
+                    .collect(),
+                started_at: Instant::now(),
+                retire: Box::new(|| {}),
+                retune: Some(Box::new(move |index, hz| {
+                    retune_target.lock().unwrap()[index] = hz;
+                    *callback_targets[index].lock().unwrap() = hz;
+                    Ok(())
+                })),
+            })
+        });
+        let mut sources = open_pair(&f.group);
+        let tuner = Member {
+            group: f.group.clone(),
+            index: 0,
+        }
+        .tuner();
+        f.group.failed(&current(&f.group));
+        *f.time.lock().unwrap() += Duration::from_secs(2);
+        let mut source = sources.remove(0);
+        let reader = std::thread::spawn(move || {
+            let read = source.read(&mut [Complex32::default(); 1]);
+            (source, read)
+        });
+        copied_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(tuner.retune(7.04e6).unwrap(), RetuneApplied::Deferred);
+        assert_eq!(frequencies.lock().unwrap()[0], 7e6);
+        proceed_tx.send(()).unwrap();
+        let (mut source, read) = reader.join().unwrap();
+        assert_eq!(read.unwrap(), 1);
+        assert!(matches!(
+            f.group.state.lock().unwrap().phase,
+            Phase::Active(_)
+        ));
+        // Once the reopened generation is active the retry tunes it live.
+        assert_eq!(tuner.retune(7.04e6).unwrap(), RetuneApplied::Live);
+        source.read(&mut [Complex32::default(); 1]).unwrap();
+        assert_eq!(source.center_freq_hz(), 7.04e6);
     }
 
     struct Samples {
