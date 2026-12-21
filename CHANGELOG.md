@@ -24,6 +24,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-680 (first slice): the agreement stage for an ensemble of decoder
+  settings, `manta_spot::Agreement`. It publishes a call one setting spots
+  at `permissive` and once at `canonical` when a second setting spots it
+  within 150 Hz and 120 s. `scripts/score-against-rbn.py --policy canonical`
+  scores only canonical spots. `scripts/ensemble.py gate` judges ensemble
+  reports against RBN, and `scripts/ensemble.py run-check` judges a live run
+  from two `/metrics` scrapes. Decoder output is unchanged: the `[ensemble]`
+  table that runs the settings in one process is a follow-up.
+
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
 
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)

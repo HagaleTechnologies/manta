@@ -758,6 +758,84 @@ mod tests {
         );
     }
 
+    /// MAN-680 (AC7): an ensemble's agreement stage publishes a call one
+    /// member spotted at `permissive` and promotes it once a second member
+    /// agrees. On the bus that sequence (K9JB permissive, K9JB canonical,
+    /// W6RIF permissive) reaches the canonical subscription and the default
+    /// JSON stream as K9JB only, once, like W1AW (MAN-635); the permissive
+    /// subscription receives all three.
+    #[test]
+    fn man680_ensemble_levels_route_like_w1aw() {
+        let mut agreement =
+            manta_spot::Agreement::new(manta_spot::AgreementConfig::default(), 96_000.0);
+        let (v10dw, v11dw) = (1, 2);
+        let k9jb = |ts| Spot {
+            callsign: "K9JB".to_string(),
+            freq_hz: 13_990_000.0,
+            ..sample_spot(ts)
+        };
+        let w6rif = Spot {
+            callsign: "W6RIF".to_string(),
+            freq_hz: 14_005_000.0,
+            ..sample_spot(2_000)
+        };
+        let published: Vec<Spot> = [(v11dw, k9jb(0)), (v10dw, k9jb(1_000)), (v11dw, w6rif)]
+            .into_iter()
+            .filter_map(|(member, spot)| agreement.offer(member, spot, 0))
+            .collect();
+        let levels: Vec<_> = published
+            .iter()
+            .map(|s| (s.callsign.as_str(), s.policy_level))
+            .collect();
+        assert_eq!(
+            levels,
+            [
+                ("K9JB", SpotPolicy::Permissive),
+                ("K9JB", SpotPolicy::Canonical),
+                ("W6RIF", SpotPolicy::Permissive),
+            ]
+        );
+
+        let bus = live_bus();
+        let mut canonical = bus.subscribe();
+        let mut json = bus.subscribe_json();
+        let mut local = bus.subscribe_permissive();
+        for spot in published {
+            bus.publish(spot);
+        }
+        let calls = |rx: &mut broadcast::Receiver<BusSpot>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|b| (b.spot.callsign, b.spot.policy_level))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            calls(&mut canonical),
+            [("K9JB".to_string(), SpotPolicy::Canonical)]
+        );
+        let live: Vec<_> = std::iter::from_fn(|| json.try_recv().ok())
+            .filter_map(|item| match item {
+                JsonItem::Spot { seq, spot, .. } => Some((seq, spot.spot.callsign)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live, [(1, "K9JB".to_string())]);
+        assert_eq!(
+            calls(&mut local)
+                .into_iter()
+                .map(|(call, _)| call)
+                .collect::<Vec<_>>(),
+            ["K9JB", "K9JB", "W6RIF"]
+        );
+        assert_eq!(
+            bus.recent(10)
+                .into_iter()
+                .map(|b| b.spot.callsign)
+                .collect::<Vec<_>>(),
+            ["K9JB"],
+            "sh/dx history"
+        );
+    }
+
     #[test]
     fn subscribe_json_with_seq_reports_the_newest_seq_before_subscribing() {
         let bus = live_bus();

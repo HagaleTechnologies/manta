@@ -108,6 +108,7 @@ else
   suite ci_shards_windows
   suite ci_failure_summary
   suite socket_test_repeat
+  suite ensemble_tools
   step "cargo test --workspace --locked"
 fi
 
