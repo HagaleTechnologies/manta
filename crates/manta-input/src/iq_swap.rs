@@ -54,6 +54,10 @@ impl<S: IqSource + ?Sized> IqSource for IqSwapSource<S> {
         self.inner.trusted_band_hz().map(mirrored)
     }
 
+    fn device_sample_rate_hz(&self) -> Option<f64> {
+        self.inner.device_sample_rate_hz()
+    }
+
     fn analytic_guard_hz(&self) -> f64 {
         self.inner.analytic_guard_hz()
     }

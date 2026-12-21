@@ -220,6 +220,15 @@ pub trait IqSource {
     fn trusted_band_hz(&self) -> Option<(f64, f64)> {
         None
     }
+    /// MAN-686: the rate the device itself streams at, in S/s, for a
+    /// source that resamples it to `sample_rate()`. `None` (the default)
+    /// means the source reports no separate device rate. A reconnecting
+    /// wrapper ends the run when a reopen reports a different value, as it
+    /// does for a changed `sample_rate()`, because the device's sample
+    /// clock changed even though the resampled rate did not.
+    fn device_sample_rate_hz(&self) -> Option<f64> {
+        None
+    }
     /// MAN-273: offset from DC (and, symmetrically, from Nyquist) inside
     /// which this source's spectrum is not trustworthy, in Hz. Non-zero
     /// only for sources that build an analytic signal from real input:
