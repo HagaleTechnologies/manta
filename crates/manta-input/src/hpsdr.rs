@@ -901,6 +901,26 @@ impl HpsdrSession {
         if ddc_index >= inner.num_receivers {
             bail!("HPSDR receiver index {ddc_index} is out of range");
         }
+        let general = inner.cc_frames[0];
+        // The pump lock is held throughout, so no sample is read between the
+        // send and the commit below. Nothing changes unless the radio may
+        // have the new word: a failed first send leaves the old tuning, and
+        // once one copy is out, a failed repeat still commits it (keepalive
+        // carries the word from then on).
+        for repeat in 0..INITIAL_BURST_REPEATS {
+            let packet = build_cc_packet(
+                inner.cc_seq,
+                build_cc_usb_frame(general),
+                build_cc_usb_frame(frame),
+            );
+            match inner.socket.send(&packet) {
+                Ok(_) => inner.cc_seq = inner.cc_seq.wrapping_add(1),
+                Err(e) if repeat == 0 => {
+                    return Err(e).context("send HPSDR retune C&C packet");
+                }
+                Err(_) => break,
+            }
+        }
         let cleared = inner.queues[ddc_index].len() as u64;
         inner.queues[ddc_index].clear();
         inner.marks[ddc_index].delivered(cleared as usize);
@@ -912,19 +932,6 @@ impl HpsdrSession {
             ready: false,
         });
         inner.cc_frames[ddc_index + 1] = frame;
-        let general = inner.cc_frames[0];
-        for _ in 0..INITIAL_BURST_REPEATS {
-            let packet = build_cc_packet(
-                inner.cc_seq,
-                build_cc_usb_frame(general),
-                build_cc_usb_frame(frame),
-            );
-            inner
-                .socket
-                .send(&packet)
-                .context("send HPSDR retune C&C packet")?;
-            inner.cc_seq = inner.cc_seq.wrapping_add(1);
-        }
         Ok(())
     }
     /// Actual acquisition trigger, captured immediately before the start send.
@@ -1941,6 +1948,38 @@ mod tests {
         );
         let mut packet = [0; METIS_PACKET_LEN];
         assert!(socket.recv_from(&mut packet).is_err());
+    }
+
+    #[test]
+    fn a_failed_retune_send_leaves_the_driver_tuning_consistent() {
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = HpsdrConfig {
+            host: "127.0.0.1".into(),
+            port: socket.local_addr().unwrap().port(),
+            ddc_count: 1,
+            sample_rate_hz: 48_000.0,
+            center_freq_hz: vec![7_000_000.0],
+            auto_attenuation: None,
+        };
+        let sources = HpsdrDevice::open(cfg).unwrap();
+        drain_initial_open_packets(&socket, 1);
+        let session = sources[0].session();
+        // With the radio gone, a send fails once ICMP reports the closed
+        // port: either the call fails and nothing changed, or a copy went out
+        // and the driver committed the new word.
+        drop(socket);
+        let mut tuned = 7_000_000.0;
+        for hz in [7_010_000.0, 7_020_000.0, 7_030_000.0, 7_040_000.0] {
+            if session.retune(0, hz).is_ok() {
+                tuned = hz;
+            }
+            let inner = session.inner.lock().unwrap();
+            assert_eq!(inner.cc_frames[1], build_rx_freq_cc(0, tuned).unwrap());
+            assert_eq!(
+                inner.retune[0].as_ref().map(|p| p.center_hz),
+                (tuned != 7_000_000.0).then_some(tuned)
+            );
+        }
     }
 
     #[test]

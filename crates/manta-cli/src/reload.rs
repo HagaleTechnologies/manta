@@ -129,12 +129,15 @@ pub(crate) fn reload_once(ctx: &ReloadContext) -> Result<ReloadOutcome> {
     );
     if let Some(retuner) = &ctx.retuner {
         let live = retuner.live_inputs();
+        let running = retuner.names();
         if let Some(sets) = &prepared.loaded.band_sets {
             for set in sets {
                 for name in set.receivers.keys() {
-                    if let Some(index) = prepared.loaded.inputs.iter().position(|i| &i.name == name)
-                    {
-                        if !live.get(index).copied().unwrap_or(false) {
+                    if prepared.loaded.inputs.iter().any(|i| &i.name == name) {
+                        // The running input's own flag: a reordered config
+                        // must not borrow another input's eligibility.
+                        let index = running.iter().position(|n| n == name);
+                        if !index.and_then(|i| live.get(i)).copied().unwrap_or(false) {
                             anyhow::bail!(
                                 "band set input {name} cannot be retuned in this running daemon"
                             );
@@ -253,8 +256,7 @@ pub(crate) fn reload_once(ctx: &ReloadContext) -> Result<ReloadOutcome> {
                     }
                 }
             }
-            retuner.replace(sets, &base);
-            retuner.converge(now)
+            retuner.replace_and_converge(sets, &base, now)
         } else {
             Vec::new()
         }
@@ -736,6 +738,28 @@ rate_hz=96000.0
         assert!(report.restart_needed.is_empty());
         assert_eq!(controller.policy().max_bands, 2);
         assert_eq!(controller.policy().contest_bands, ["20m"]);
+    }
+    #[test]
+    fn a_reordered_reload_checks_band_sets_against_the_running_inputs() {
+        let (fixture, fake) = hpsdr_fixture();
+        let original = std::fs::read_to_string(fixture.path("manta.toml")).unwrap();
+        let (head, inputs) = original.split_once("[[input]]").unwrap();
+        let (rx1, rx2) = inputs.split_once("[[input]]").unwrap();
+        write(
+            &fixture.path("manta.toml"),
+            &format!(
+                "{head}[[input]]{rx2}[[input]]{rx1}
+[[band_set]]
+name='night'
+at_utc='21:00'
+receivers={{rx1=3525000}}
+"
+            ),
+        );
+        let report = applied(&fixture.ctx);
+        assert!(report.retunes.is_empty());
+        assert!(report.restart_needed.iter().any(|p| p.contains("name")));
+        assert!(fake.0.lock().unwrap().is_empty());
     }
     #[test]
     fn an_invalid_band_set_rejects_the_whole_reload() {

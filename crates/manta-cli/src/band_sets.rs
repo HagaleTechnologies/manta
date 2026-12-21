@@ -167,15 +167,25 @@ impl Retuner {
             })
             .collect()
     }
-    pub fn replace(&self, sets: BandSets, base: &[f64]) {
+    /// Installs a reloaded config and applies it under one lock, so the
+    /// schedule thread cannot take the reload's retunes (and their report).
+    pub fn replace_and_converge(
+        &self,
+        sets: BandSets,
+        base: &[f64],
+        now: SystemTime,
+    ) -> Vec<(String, f64, f64)> {
         let mut state = self.0.lock().unwrap();
         state.sets = sets;
         for (i, hz) in state.inputs.iter_mut().zip(base) {
             i.base = *hz;
         }
+        Self::converge_locked(&mut state, now)
     }
     pub fn converge(&self, now: SystemTime) -> Vec<(String, f64, f64)> {
-        let mut state = self.0.lock().unwrap();
+        Self::converge_locked(&mut self.0.lock().unwrap(), now)
+    }
+    fn converge_locked(state: &mut State, now: SystemTime) -> Vec<(String, f64, f64)> {
         let active = state.sets.active_at(now);
         let new_name = active.map(|s| s.name.clone());
         let overrides: BTreeMap<String, f64> =
@@ -410,6 +420,18 @@ mod tests {
         assert!(retuner.converge(at(5, 1260)).is_empty());
         assert!(retuner.converge(at(5, 1260)).is_empty());
         assert_eq!(*fake.0.lock().unwrap(), vec![3_525_000.0, 3_525_000.0]);
+    }
+    #[test]
+    fn a_reload_reports_the_retune_it_installs() {
+        let (retuner, fake) = switcher(false);
+        let sets = retuner.0.lock().unwrap().sets.clone();
+        // The schedule thread's next converge must find nothing left to take.
+        assert_eq!(
+            retuner.replace_and_converge(sets, &[21_025_000.0, 7_025_000.0], at(5, 1200)),
+            vec![("rx1".to_string(), 14_025_000.0, 21_025_000.0)]
+        );
+        assert!(retuner.converge(at(5, 1200)).is_empty());
+        assert_eq!(*fake.0.lock().unwrap(), vec![21_025_000.0]);
     }
     #[test]
     fn the_night_set_takes_over_at_exactly_21_00_utc() {

@@ -367,17 +367,34 @@ fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
     let radio = Radio::start();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("manta.toml");
-    let now = SystemTime::now();
+    // The first minute boundary at least 25 s away, so the daemon is ready
+    // (and on the day set) before the night set takes over.
+    let soonest = SystemTime::now() + Duration::from_secs(25);
     let next = UNIX_EPOCH
-        + Duration::from_secs((now.duration_since(UNIX_EPOCH).unwrap().as_secs() / 60 + 1) * 60);
-    let day = utc_hhmm(next - Duration::from_secs(60));
+        + Duration::from_secs(
+            soonest
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .div_ceil(60)
+                * 60,
+        );
+    // Day starts 30 minutes after night (mod 24 h), so day is in effect now.
+    let day = utc_hhmm(next + Duration::from_secs(30 * 60));
     let night = utc_hhmm(next);
     let sets = format!("\n[[band_set]]\nname = \"day\"\nat_utc = \"{day}\"\nreceivers = {{ rx1 = 3525000, rx2 = 7025000, rx3 = 10115000 }}\n[[band_set]]\nname = \"night\"\nat_utc = \"{night}\"\nreceivers = {{ rx1 = 3600000, rx2 = 7100000, rx3 = 10115000 }}\n");
     let metrics = config(&path, &radio, 4, None, Some(&sets), false);
     let mut daemon = Daemon::start(&path);
     daemon.ready();
+    assert!(
+        SystemTime::now() < next,
+        "the daemon became ready after the switch minute; nothing proves a live switch"
+    );
+    let before = radio.trace();
+    assert_eq!(before.words.get(&0), Some(&vec![3_525_000]), "{before:?}");
+    assert_eq!(before.words.get(&1), Some(&vec![7_025_000]), "{before:?}");
     wait(
-        Duration::from_secs(80),
+        Duration::from_secs(120),
         || {
             radio
                 .trace()
@@ -398,8 +415,22 @@ fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
         (1, 1, 0),
         "{trace:?}"
     );
+    // Day first, then night, on the one session: a live switch.
+    assert_eq!(trace.words.get(&0).unwrap(), &vec![3_525_000, 3_600_000]);
+    assert_eq!(trace.words.get(&1).unwrap(), &vec![7_025_000, 7_100_000]);
     assert_eq!(trace.words.get(&2).unwrap(), &vec![10_115_000]);
     assert_eq!(trace.words.get(&3).unwrap(), &vec![14_025_000]);
+    wait(
+        Duration::from_secs(10),
+        || {
+            daemon
+                .stderr
+                .lock()
+                .unwrap()
+                .contains(&format!("band set \"night\" takes effect at {night} UTC"))
+        },
+        || daemon.stderr.lock().unwrap().clone(),
+    );
     wait(
         Duration::from_secs(20),
         || {
@@ -536,7 +567,7 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
     );
     let first = selection_files(&rec_dir).remove(0);
     let selected: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(first).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
     let candidates = selected["candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 8);
     assert_eq!(candidates.iter().filter(|c| c["chosen"] == true).count(), 4);
@@ -549,6 +580,43 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
         .map(|c| c["input"].as_str().unwrap())
         .collect();
     assert_eq!(chosen, ["rx8", "rx2", "rx3", "rx4"]);
+    // rx2 to rx4 have no history against rx5's 1 h, the best input left out.
+    for input in ["rx2", "rx3", "rx4"] {
+        let c = candidates.iter().find(|c| c["input"] == input).unwrap();
+        assert_eq!(c["reason"], "least_recorded", "{c}");
+    }
+    // Exactly the four chosen inputs have a chunk pair for the startup minute.
+    let hhmm = first
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .trim_start_matches("selection_")
+        .to_string();
+    let startup_chunks = || {
+        let mut inputs = std::fs::read_dir(first.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stem = name.strip_suffix(".cf32")?;
+                let (input, minute) = stem.split_once('_')?;
+                (minute.split('-').next() == Some(hhmm.as_str())).then(|| input.to_string())
+            })
+            .collect::<Vec<_>>();
+        inputs.sort();
+        inputs
+    };
+    wait(
+        Duration::from_secs(15),
+        || startup_chunks().len() >= 4,
+        || format!("{:?}", startup_chunks()),
+    );
+    assert_eq!(startup_chunks(), ["rx2", "rx3", "rx4", "rx8"]);
+    for input in ["rx2", "rx3", "rx4", "rx8"] {
+        let meta = first.with_file_name(format!("{input}_{hhmm}.cf32.meta.jsonl"));
+        let partial = first.with_file_name(format!("{input}_{hhmm}.cf32.meta.jsonl.partial"));
+        assert!(meta.exists() || partial.exists(), "{input}: no metadata");
+    }
     wait(
         Duration::from_secs(180),
         || {

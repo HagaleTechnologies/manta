@@ -4,7 +4,7 @@ use manta_input::recording::{ChunkCommand, ChunkControl, ChunkExtra, When};
 use manta_input::recording_format::{ChunkInfo, MetadataRecord};
 use manta_server::band::band_for_freq_hz;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -91,15 +91,25 @@ impl BandActivity {
 
 pub(crate) struct Ledger;
 impl Ledger {
+    #[cfg(test)]
     pub fn seconds(dir: &Path, now: SystemTime, days: u32) -> BTreeMap<String, f64> {
+        Self::seconds_and_paths(dir, now, days).0
+    }
+    /// The totals and the metadata paths they counted.
+    pub fn seconds_and_paths(
+        dir: &Path,
+        now: SystemTime,
+        days: u32,
+    ) -> (BTreeMap<String, f64>, BTreeSet<PathBuf>) {
         let mut totals = BTreeMap::new();
+        let mut counted = BTreeSet::new();
         let start = now
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
             .saturating_sub(u64::from(days) * 86_400);
         let Ok(dates) = std::fs::read_dir(dir) else {
-            return totals;
+            return (totals, counted);
         };
         for date in dates.flatten() {
             let Ok(files) = std::fs::read_dir(date.path()) else {
@@ -135,10 +145,11 @@ impl Ledger {
                         .band
                         .unwrap_or_else(|| band_for_freq_hz(h.center_freq_hz).into());
                     *totals.entry(band).or_default() += n as f64 / h.sample_rate_hz;
+                    counted.insert(path);
                 }
             }
         }
-        totals
+        (totals, counted)
     }
 }
 
@@ -194,12 +205,17 @@ struct Selection<'a> {
     candidates: &'a [Candidate],
 }
 
+/// A closed chunk whose writer a finisher thread is still collecting.
+type Finishing = (manta_input::RecordingHeader, u64, PathBuf);
+
 pub(crate) struct ChunkController {
     config: Mutex<RecordingConfig>,
     inputs: Mutex<Vec<(String, f64, ChunkControl)>>,
     order: Vec<String>,
     activity: BandActivity,
     last_chunk: Mutex<Option<u64>>,
+    /// Locked before `inputs`; held by `plan` across its ledger read.
+    finishing: Arc<Mutex<Vec<Finishing>>>,
 }
 impl ChunkController {
     pub fn new(config: RecordingConfig, order: Vec<String>) -> Self {
@@ -209,6 +225,7 @@ impl ChunkController {
             order,
             activity: BandActivity::default(),
             last_chunk: Mutex::new(None),
+            finishing: Arc::default(),
         }
     }
     pub fn register(&self, name: String, hz: f64, control: ChunkControl) {
@@ -269,21 +286,42 @@ impl ChunkController {
     ) -> anyhow::Result<()> {
         let config = self.policy();
         let activity = self.activity.drain();
-        let mut history = Ledger::seconds(&config.dir, now, config.history_days);
+        // A finisher removes its entry only after publishing, under this
+        // lock: each closed chunk is in the ledger or in a list, not both.
+        let finishing = self.finishing.lock().unwrap();
+        let (mut history, published) =
+            Ledger::seconds_and_paths(&config.dir, now, config.history_days);
         let inputs = self.inputs.lock().unwrap();
         let cutoff = now
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
             .saturating_sub(u64::from(config.history_days) * 86_400);
+        let unpublished =
+            |(_, _, path): &Finishing| !published.contains(&manta_input::metadata_path(path));
+        let finished = finishing
+            .iter()
+            .filter(|entry| unpublished(entry))
+            .map(|(header, samples, _)| (header.clone(), *samples))
+            .collect::<Vec<_>>();
+        drop(finishing);
+        let mut counted = Vec::new();
         for (_, _, control) in inputs.iter() {
-            if let Some((header, samples)) = control.open_chunk() {
-                if header.start_unix_seconds >= cutoff as i64 && header.sample_rate_hz > 0.0 {
-                    let band = header
-                        .band
-                        .unwrap_or_else(|| band_for_freq_hz(header.center_freq_hz).into());
-                    *history.entry(band).or_default() += samples as f64 / header.sample_rate_hz;
-                }
+            // A closed chunk counts here until the ledger has read its
+            // published metadata, so it is counted exactly once.
+            let (open, closed) = control.recorded_chunks();
+            let closed = closed
+                .into_iter()
+                .filter(unpublished)
+                .map(|(header, samples, _)| (header, samples));
+            counted.extend(open.into_iter().chain(closed));
+        }
+        for (header, samples) in counted.into_iter().chain(finished) {
+            if header.start_unix_seconds >= cutoff as i64 && header.sample_rate_hz > 0.0 {
+                let band = header
+                    .band
+                    .unwrap_or_else(|| band_for_freq_hz(header.center_freq_hz).into());
+                *history.entry(band).or_default() += samples as f64 / header.sample_rate_hz;
             }
         }
         if inputs.len() < 2 {
@@ -347,7 +385,16 @@ impl ChunkController {
                 When::Now
             };
             if c.chosen {
-                let path = chunk_path(&config.dir, name, now)?;
+                // One input's naming failure stops only that input; every
+                // other input still gets its command for this chunk.
+                let path = match chunk_path(&config.dir, name, now) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        tracing::warn!(target: "manta::chunk_recording", "input {name}: recording chunk could not be named: {e:#}; it records nothing until the next chunk");
+                        control.post(ChunkCommand::Stop { when });
+                        continue;
+                    }
+                };
                 control.post(ChunkCommand::Start {
                     path,
                     extra: Box::new(ChunkExtra {
@@ -377,25 +424,50 @@ impl ChunkController {
         }
         Ok(())
     }
+    /// Hands closed chunks to finisher threads, so a slow writer never
+    /// holds up the schedule thread's next plan or retune.
     pub fn reap(&self) {
+        let mut finishing = self.finishing.lock().unwrap();
         for (_, _, control) in self.inputs.lock().unwrap().iter() {
             for closed in control.take_closed() {
-                crate::recording::discard_empty_recording(
-                    closed.handle,
-                    std::time::Instant::now() + Duration::from_secs(30),
-                );
+                let path = closed.handle.path().to_path_buf();
+                finishing.push((closed.header, closed.samples, path.clone()));
+                let list = Arc::clone(&self.finishing);
+                let entry = path.clone();
+                let handle = closed.handle;
+                let spawned = std::thread::Builder::new()
+                    .name("manta-chunk-finish".into())
+                    .spawn(move || {
+                        crate::recording::discard_empty_recording(
+                            handle,
+                            std::time::Instant::now() + Duration::from_secs(30),
+                        );
+                        list.lock().unwrap().retain(|(_, _, p)| p != &entry);
+                    });
+                if let Err(e) = spawned {
+                    // The dropped handle closes its queue; the writer still
+                    // publishes, and the ledger counts it from then on.
+                    finishing.retain(|(_, _, p)| p != &path);
+                    tracing::warn!(target: "manta::chunk_recording", "IQ chunk {} is finishing without a finisher thread: {e}", path.display());
+                }
             }
         }
     }
-    pub fn close_all(&self) {
-        for (_, _, control) in self.inputs.lock().unwrap().iter() {
-            for handle in control.close_all() {
-                crate::recording::discard_empty_recording(
-                    handle,
-                    std::time::Instant::now() + Duration::from_secs(30),
-                );
-            }
+    /// Waits until every finisher thread `reap` started is done, or `until`.
+    pub fn wait_finishing(&self, until: std::time::Instant) {
+        while !self.finishing.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    /// Closes every chunk at shutdown and returns their handles, for the
+    /// caller to finish by the run's shared recording deadline.
+    pub fn close_all(&self) -> Vec<manta_input::RecordingHandle> {
+        self.inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, _, control)| control.close_all())
+            .collect()
     }
     pub fn namer(&self) -> manta_input::ChunkNamer {
         let dir = self.config.lock().unwrap().dir.clone();
@@ -527,6 +599,12 @@ mod tests {
         assert_eq!(totals.get("40m"), Some(&1.0));
         assert_eq!(totals.get("20m"), Some(&1.0));
     }
+    fn finish_all(handles: Vec<manta_input::RecordingHandle>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for handle in handles {
+            crate::recording::discard_empty_recording(handle, deadline);
+        }
+    }
     struct Script {
         centres: Vec<f64>,
         pos: usize,
@@ -618,7 +696,7 @@ mod tests {
                 .count(),
             4
         );
-        controller.close_all();
+        finish_all(controller.close_all());
     }
     #[test]
     fn fixed_inputs_are_ranked_and_recorded_at_their_registered_centres() {
@@ -653,7 +731,7 @@ mod tests {
         let (header, _) = sources[0].1.open_chunk().unwrap();
         assert_eq!(header.center_freq_hz, 7_025_000.0);
         assert_eq!(header.band.as_deref(), Some("40m"));
-        controller.close_all();
+        finish_all(controller.close_all());
     }
     #[test]
     fn a_boundary_that_is_also_a_band_switch_waits_for_the_new_centres() {
@@ -668,7 +746,89 @@ mod tests {
         sources[0].0.read(&mut buf).unwrap();
         let header = sources[0].1.open_chunk().unwrap().0;
         assert_eq!(header.center_freq_hz, 3_525_000.0);
-        controller.close_all();
+        finish_all(controller.close_all());
+    }
+    #[test]
+    fn a_closed_chunk_counts_once_whether_or_not_its_metadata_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let (controller, mut sources) = controls(dir.path(), 2, 2, None);
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        controller.plan(now, "startup", &BTreeMap::new()).unwrap();
+        let mut buf = [num_complex::Complex32::new(0.0, 0.0); 2];
+        sources[0].0.read(&mut buf).unwrap();
+        sources[0].1.post(ChunkCommand::Stop { when: When::Now });
+        sources[0].0.read(&mut buf).unwrap();
+        assert!(sources[0].1.open_chunk().is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !Ledger::seconds(dir.path(), now, 7).contains_key("40m") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "metadata never published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (day, hhmm, _) = stamp(now);
+        let meta = dir
+            .path()
+            .join(&day)
+            .join(format!("rx0_{hhmm}.cf32.meta.jsonl"));
+        let hidden = meta.with_extension("hidden");
+        let recorded = |minute: u64| {
+            let at = now + Duration::from_secs(60 * minute);
+            controller.plan(at, "boundary", &BTreeMap::new()).unwrap();
+            let (day, hhmm, _) = stamp(at);
+            let selection: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.path().join(day).join(format!("selection_{hhmm}.json")))
+                    .unwrap(),
+            )
+            .unwrap();
+            selection["candidates"][0]["recorded_seconds_window"]
+                .as_f64()
+                .unwrap()
+        };
+        // Not yet published: the closed chunk itself is counted.
+        std::fs::rename(&meta, &hidden).unwrap();
+        assert_eq!(recorded(1), 0.001);
+        // Published: counted from its metadata, not twice.
+        std::fs::rename(&hidden, &meta).unwrap();
+        assert_eq!(recorded(2), 0.001);
+        // Reaped: a finisher thread collects it, and it still counts once.
+        controller.reap();
+        assert_eq!(recorded(3), 0.001);
+        controller.wait_finishing(std::time::Instant::now() + Duration::from_secs(5));
+        assert!(controller.finishing.lock().unwrap().is_empty());
+        finish_all(controller.close_all());
+    }
+    #[test]
+    fn a_naming_failure_still_stops_the_excluded_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (controller, mut sources) = controls(dir.path(), 3, 3, None);
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        controller.plan(now, "startup", &BTreeMap::new()).unwrap();
+        let mut buf = [num_complex::Complex32::new(0.0, 0.0); 2];
+        for (source, _) in &mut sources {
+            source.read(&mut buf).unwrap();
+        }
+        assert!(sources.iter().all(|(_, c)| c.open_chunk().is_some()));
+
+        // rx0 (the contest band, ranked first) has no name left next minute.
+        let next = now + Duration::from_secs(60);
+        let (day, hhmm, _) = stamp(next);
+        std::fs::create_dir_all(dir.path().join(&day)).unwrap();
+        std::fs::write(dir.path().join(&day).join(format!("rx0_{hhmm}.cf32")), b"").unwrap();
+        for suffix in 2..=99 {
+            let name = format!("rx0_{hhmm}-{suffix}.cf32");
+            std::fs::write(dir.path().join(&day).join(name), b"").unwrap();
+        }
+        controller.update(2, vec!["40m".into()]);
+        controller.plan(next, "boundary", &BTreeMap::new()).unwrap();
+        for (source, _) in &mut sources {
+            source.read(&mut buf).unwrap();
+        }
+        assert!(sources[0].1.open_chunk().is_none());
+        assert!(sources[1].1.open_chunk().is_some());
+        assert!(sources[2].1.open_chunk().is_none());
+        finish_all(controller.close_all());
     }
     #[test]
     fn select_ranks_contest_then_activity_then_least_recorded_then_order() {

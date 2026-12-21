@@ -1375,9 +1375,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     // MAN-309: every input has ended, so every queue is closed; the writers
     // finalize during the drain and are collected after it, by one shared
     // deadline (one failing does not stop the others).
-    if let Some(chunks) = &chunks {
-        chunks.close_all();
-    }
+    // MAN-687: scheduled chunks close here too and are finished by the
+    // same deadline after the drain, never on this thread before it.
+    let chunk_handles = chunks
+        .as_ref()
+        .map(|chunks| chunks.close_all())
+        .unwrap_or_default();
     let handles = take_recordings(&recordings);
     let recording_deadline = crate::recording::close_recordings(&handles);
     for thread in spectrum_threads {
@@ -1403,6 +1406,15 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         crate::shutdown_runtime_after_drain(rt, &server.tasks);
     }
     let recording_result = crate::recording::finish_recordings(handles, recording_deadline);
+    // D17: a chunk that did not complete is logged, never the run's error.
+    for handle in chunk_handles {
+        crate::recording::discard_empty_recording(handle, recording_deadline);
+    }
+    // Chunks reaped just before the stop finish on their own threads; wait
+    // for them within the same deadline and grace.
+    if let Some(chunks) = &chunks {
+        chunks.wait_finishing(crate::recording::recording_grace_end(recording_deadline));
+    }
     if let Some(failed) = ends.iter().find(|e| e.result.is_err()) {
         let e = failed.result.as_ref().err().map(|e| format!("{e:#}"));
         bail!(

@@ -288,6 +288,68 @@ fn a_planned_chunk_waits_for_its_target_centre_then_gives_up() {
     assert_eq!(timeout.header.center_freq_hz, 7_025_000.0);
 }
 #[test]
+fn a_timed_out_chunk_is_labelled_with_the_band_it_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut src, ctl) = start_chunked_recording(
+        Box::new(Script::new(vec![step(7_025_000.0, None, None, 0, 2)])),
+        SystemTime::UNIX_EPOCH,
+        None,
+        Arc::new(|_, hz| {
+            let band = if hz < 10e6 { "40m" } else { "20m" };
+            Ok((PathBuf::from("unused.cf32"), band.into()))
+        }),
+    );
+    let mut planned = extra();
+    planned.band = "20m".into();
+    ctl.post(ChunkCommand::Start {
+        path: dir.path().join("timeout.cf32"),
+        extra: Box::new(planned),
+        when: When::CentreIs {
+            hz: 14_025_000.0,
+            give_up_after: Duration::ZERO,
+        },
+    });
+    read_one(&mut src);
+    finish(ctl.close_all());
+    let header = read_recording_summary(&dir.path().join("timeout.cf32"))
+        .unwrap()
+        .header;
+    assert_eq!(header.center_freq_hz, 7_025_000.0);
+    assert_eq!(header.band.as_deref(), Some("40m"));
+    let summary = header.chunk.unwrap().summary;
+    assert!(summary.contains("planned 20m"), "{summary}");
+    assert!(!dir.path().join("unused.cf32").exists());
+}
+#[test]
+fn a_chunk_opened_on_a_stall_keeps_the_reconnect_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let hz = 7_025_000.0;
+    let steps = vec![
+        step(hz, None, None, 0, 3),
+        step(hz, None, None, 3, 0),
+        step(hz, Some(2000), None, 3, 2),
+    ];
+    let (mut src, ctl) = start_chunked_recording(
+        Box::new(Script::new(steps)),
+        SystemTime::UNIX_EPOCH,
+        None,
+        namer(dir.path()),
+    );
+    assert_eq!(read_one(&mut src), 3);
+    let path = dir.path().join("empty-start.cf32");
+    ctl.post(start(path.clone()));
+    assert_eq!(read_one(&mut src), 0);
+    assert_eq!(read_one(&mut src), 2);
+    finish(ctl.close_all());
+
+    let mut replay = RecordedIqSource::open(&path).unwrap();
+    assert_eq!(replay.summary().sample_count, 2);
+    assert_eq!(replay.summary().header.start_unix_seconds, 0);
+    assert_eq!(replay.summary().header.start_nanoseconds, 3_000_000);
+    assert_eq!(read_one(&mut replay), 2);
+    assert_eq!(replay.take_discontinuity(), Some(2000));
+}
+#[test]
 fn stop_ends_recording_until_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
     let steps = vec![

@@ -1036,6 +1036,9 @@ struct ChunkState {
     closing: bool,
 }
 
+/// A closed chunk's header, sample count and payload path.
+pub type RecordedChunk = (RecordingHeader, u64, PathBuf);
+
 /// Thread-safe command and completion side of a chunked source.
 #[derive(Clone)]
 pub struct ChunkControl(Arc<Mutex<ChunkState>>);
@@ -1053,6 +1056,21 @@ impl ChunkControl {
 
     pub fn take_closed(&self) -> Vec<ClosedChunk> {
         std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).closed)
+    }
+
+    /// The open chunk and the chunks closed since the last `take_closed`
+    /// (with their payload paths: their writers may not have published
+    /// metadata yet), read under one lock so a roll cannot hide a chunk.
+    pub fn recorded_chunks(&self) -> (Option<(RecordingHeader, u64)>, Vec<RecordedChunk>) {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.active.as_ref().map(|a| (a.header.clone(), a.samples)),
+            state
+                .closed
+                .iter()
+                .map(|c| (c.header.clone(), c.samples, c.handle.path().to_path_buf()))
+                .collect(),
+        )
     }
 
     pub fn open_chunk(&self) -> Option<(RecordingHeader, u64)> {
@@ -1211,6 +1229,8 @@ impl<S: IqSource + ?Sized> ChunkedRecordingSource<S> {
             .active
             .as_ref()
             .is_some_and(|a| a.header.center_freq_hz != center);
+        // A header written on this read already counts this read's gap.
+        let mut opened_now = false;
         if centre_changed && !ready {
             if let Some(active) = state.active.as_ref() {
                 let mut extra = ChunkExtra {
@@ -1224,6 +1244,7 @@ impl<S: IqSource + ?Sized> ChunkedRecordingSource<S> {
                         extra.band = band;
                         Self::close_active(&mut state);
                         self.open(&mut state, path, extra, at);
+                        opened_now = true;
                     }
                     Err(e) => {
                         Self::close_active(&mut state);
@@ -1237,13 +1258,46 @@ impl<S: IqSource + ?Sized> ChunkedRecordingSource<S> {
         if ready {
             let pending = state.pending.take().expect("ready command");
             Self::close_active(&mut state);
-            if let ChunkCommand::Start { path, extra, .. } = pending.command {
-                self.open(&mut state, path, *extra, at);
+            if let ChunkCommand::Start { path, extra, when } = pending.command {
+                let mut extra = *extra;
+                if let When::CentreIs { hz, .. } = when {
+                    if center != hz {
+                        // The deadline passed before the retune: label the
+                        // chunk by the centre it records, never the target.
+                        match (self.namer)(&extra.input, center) {
+                            Ok((_, band)) => {
+                                extra.chunk.summary = format!(
+                                    "{}; planned {} at {hz} Hz, recorded {band} at {center} Hz \
+                                     because the retune had not landed when the wait ended",
+                                    extra.chunk.summary, extra.band
+                                );
+                                extra.band = band;
+                            }
+                            Err(e) => {
+                                if let Some(callback) = &self.notice {
+                                    callback(&format!(
+                                        "IQ chunk {} skipped: input {} stayed at {center} Hz \
+                                         and its band could not be named: {e:#}",
+                                        path.display(),
+                                        extra.input
+                                    ));
+                                }
+                                self.timeline_samples =
+                                    self.timeline_samples.saturating_add(n as u64);
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.open(&mut state, path, extra, at);
+                opened_now = true;
             }
         }
         if let Some(active) = state.active.as_mut() {
-            // A gap at a roll belongs before the new header, not inside its file.
-            let report = if active.samples == 0 { None } else { gap };
+            // A gap at a roll belongs before the new header, not inside its
+            // file. A chunk opened on an earlier read (even an empty one)
+            // keeps the gap: its header predates it.
+            let report = if opened_now { None } else { gap };
             active.source.enqueue(report, samples);
             active.samples += n as u64;
         }
