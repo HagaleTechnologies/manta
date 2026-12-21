@@ -347,7 +347,6 @@ impl ChunkController {
             .collect::<Vec<_>>();
         select(&mut candidates, config.max_bands, &config.contest_bands);
         let (day, hhmm, iso) = stamp(now);
-        std::fs::create_dir_all(config.dir.join(&day))?;
         let selection = Selection {
             chunk_start_utc: iso.clone(),
             chunk_minutes: config.chunk_minutes,
@@ -357,10 +356,25 @@ impl ChunkController {
             window_days: config.history_days,
             candidates: &candidates,
         };
-        let path = config.dir.join(day).join(format!("selection_{hhmm}.json"));
+        let folder = config.dir.join(day);
+        let path = folder.join(format!("selection_{hhmm}.json"));
         let partial = path.with_extension("json.partial");
-        std::fs::write(&partial, serde_json::to_vec_pretty(&selection)?)?;
-        std::fs::rename(partial, path)?;
+        let publish = || -> anyhow::Result<()> {
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(&partial, serde_json::to_vec_pretty(&selection)?)?;
+            std::fs::rename(&partial, &path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&partial);
+            })?;
+            Ok(())
+        };
+        if let Err(e) = publish() {
+            // Without a published selection, end the previous period's
+            // recordings and leave this period unrecorded.
+            for (_, _, control) in inputs.iter() {
+                control.post(ChunkCommand::Stop { when: When::Now });
+            }
+            return Err(e);
+        }
         let chosen = candidates
             .iter()
             .filter(|c| c.chosen)
@@ -376,7 +390,10 @@ impl ChunkController {
         tracing::info!(target: "manta::chunk_recording", "recording chunk {iso} ({started_by}): {chosen}; not recording {excluded}");
         for (name, old, control) in inputs.iter() {
             let c = candidates.iter().find(|c| &c.input == name).unwrap();
-            let when = if c.center_freq_hz != *old {
+            // The tuner can accept a change before the source reports
+            // samples at that centre. Check the actual centre on starts
+            // even when the controller already has the requested value.
+            let when = if c.center_freq_hz != *old || (c.chosen && target.contains_key(name)) {
                 When::CentreIs {
                     hz: c.center_freq_hz,
                     give_up_after: Duration::from_secs(2),
@@ -749,6 +766,27 @@ mod tests {
         finish_all(controller.close_all());
     }
     #[test]
+    fn a_boundary_waits_for_samples_after_the_tuner_has_accepted_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (controller, mut sources) = controls(dir.path(), 2, 1, Some(3_525_000.0));
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        // The tuner accepted the new centre, but the source is still
+        // reporting its old centre until the next sample discontinuity.
+        controller.update_centres(&[("rx0".into(), 7_025_000.0, 3_525_000.0)]);
+        controller.update(1, vec!["80m".into()]);
+        let target = BTreeMap::from([("rx0".to_string(), 3_525_000.0)]);
+        controller.plan(now, "boundary", &target).unwrap();
+
+        let mut buf = [num_complex::Complex32::default(); 2];
+        sources[0].0.read(&mut buf).unwrap();
+        assert!(sources[0].1.open_chunk().is_none());
+        sources[0].0.read(&mut buf).unwrap();
+        let (header, _) = sources[0].1.open_chunk().unwrap();
+        assert_eq!(header.center_freq_hz, 3_525_000.0);
+        assert_eq!(header.band.as_deref(), Some("80m"));
+        finish_all(controller.close_all());
+    }
+    #[test]
     fn a_closed_chunk_counts_once_whether_or_not_its_metadata_is_published() {
         let dir = tempfile::tempdir().unwrap();
         let (controller, mut sources) = controls(dir.path(), 2, 2, None);
@@ -828,6 +866,31 @@ mod tests {
         assert!(sources[0].1.open_chunk().is_none());
         assert!(sources[1].1.open_chunk().is_some());
         assert!(sources[2].1.open_chunk().is_none());
+        finish_all(controller.close_all());
+    }
+    #[test]
+    fn a_selection_file_failure_does_not_leave_old_chunks_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let (controller, mut sources) = controls(dir.path(), 2, 2, None);
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        controller.plan(now, "startup", &BTreeMap::new()).unwrap();
+        let mut buf = [num_complex::Complex32::default(); 2];
+        for (source, control) in &mut sources {
+            source.read(&mut buf).unwrap();
+            assert!(control.open_chunk().is_some());
+        }
+
+        let next = now + Duration::from_secs(60);
+        let (day, hhmm, _) = stamp(next);
+        let selection = dir.path().join(day).join(format!("selection_{hhmm}.json"));
+        std::fs::create_dir_all(&selection).unwrap();
+        controller.update(1, vec!["40m".into()]);
+        assert!(controller.plan(next, "boundary", &BTreeMap::new()).is_err());
+        assert!(!selection.with_extension("json.partial").exists());
+        for (source, control) in &mut sources {
+            source.read(&mut buf).unwrap();
+            assert!(control.open_chunk().is_none());
+        }
         finish_all(controller.close_all());
     }
     #[test]

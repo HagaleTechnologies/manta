@@ -5,7 +5,7 @@ mod launch;
 #[path = "../src/test_ports.rs"]
 mod test_ports;
 use launch::manta;
-use manta_input::{metadata_path, read_recording_summary};
+use manta_input::{metadata_path, partial_metadata_path, read_recording_summary};
 use num_complex::Complex32;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -306,7 +306,10 @@ fn config(
     record_others: bool,
 ) -> u16 {
     let ports: [u16; 3] = std::array::from_fn(|_| test_ports::free_port());
-    let mut text = format!("[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = {}\njson_port = {}\nmetrics_port = {}\nstatus_interval_secs = 1\n", ports[0],ports[1],ports[2]);
+    let mut text = format!(
+        "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\nmetrics_bind_addr = \"127.0.0.1\"\ntelnet_port = {}\njson_port = {}\nmetrics_port = {}\nstatus_interval_secs = 1\n",
+        ports[0], ports[1], ports[2]
+    );
     for (i, freq) in FREQ.iter().enumerate().take(count) {
         text.push_str(&format!("\n[[input]]\nname = \"rx{}\"\ntype = \"hpsdr\"\nhost = \"127.0.0.1\"\nport = {}\nfreq_hz = {}.0\nrate_hz = {RATE}\n",i+1,radio.port,freq));
         if record_others && i != 2 {
@@ -362,6 +365,10 @@ fn selection_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn chunk_pair_exists(chunk: &Path) -> bool {
+    chunk.exists() && (partial_metadata_path(chunk).exists() || metadata_path(chunk).exists())
+}
+
 #[test]
 fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
     let radio = Radio::start();
@@ -382,7 +389,9 @@ fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
     // Day starts 30 minutes after night (mod 24 h), so day is in effect now.
     let day = utc_hhmm(next + Duration::from_secs(30 * 60));
     let night = utc_hhmm(next);
-    let sets = format!("\n[[band_set]]\nname = \"day\"\nat_utc = \"{day}\"\nreceivers = {{ rx1 = 3525000, rx2 = 7025000, rx3 = 10115000 }}\n[[band_set]]\nname = \"night\"\nat_utc = \"{night}\"\nreceivers = {{ rx1 = 3600000, rx2 = 7100000, rx3 = 10115000 }}\n");
+    let sets = format!(
+        "\n[[band_set]]\nname = \"day\"\nat_utc = \"{day}\"\nreceivers = {{ rx1 = 3525000, rx2 = 7025000, rx3 = 10115000 }}\n[[band_set]]\nname = \"night\"\nat_utc = \"{night}\"\nreceivers = {{ rx1 = 3600000, rx2 = 7100000, rx3 = 10115000 }}\n"
+    );
     let metrics = config(&path, &radio, 4, None, Some(&sets), false);
     let mut daemon = Daemon::start(&path);
     daemon.ready();
@@ -390,22 +399,29 @@ fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
         SystemTime::now() < next,
         "the daemon became ready after the switch minute; nothing proves a live switch"
     );
-    let before = radio.trace();
-    assert_eq!(before.words.get(&0), Some(&vec![3_525_000]), "{before:?}");
-    assert_eq!(before.words.get(&1), Some(&vec![7_025_000]), "{before:?}");
+    let day_words = [3_525_000, 7_025_000, 10_115_000, 14_025_000];
     wait(
-        Duration::from_secs(120),
+        next.duration_since(SystemTime::now()).unwrap_or_default(),
         || {
-            radio
-                .trace()
-                .words
-                .get(&0)
-                .is_some_and(|v| v.contains(&3_600_000))
-                && radio
-                    .trace()
-                    .words
-                    .get(&1)
-                    .is_some_and(|v| v.contains(&7_100_000))
+            let trace = radio.trace();
+            (0u8..)
+                .zip(day_words)
+                .all(|(rx, hz)| trace.words.get(&rx).is_some_and(|words| words == &[hz]))
+        },
+        || format!("{:?}", radio.trace()),
+    );
+    assert!(
+        SystemTime::now() < next,
+        "day words were not observed before the switch"
+    );
+    wait(
+        (next + Duration::from_secs(5))
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+        || {
+            let trace = radio.trace();
+            trace.words.get(&0).is_some_and(|v| v.contains(&3_600_000))
+                && trace.words.get(&1).is_some_and(|v| v.contains(&7_100_000))
         },
         || format!("{:?}; {}", radio.trace(), daemon.stderr.lock().unwrap()),
     );
@@ -556,7 +572,10 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
     seed_history(&rec_dir, "15m", FREQ[5], 1);
     seed_history(&rec_dir, "12m", FREQ[6], 1);
     let path = dir.path().join("manta.toml");
-    let rec = format!("\n[recording]\ndir = \"{}\"\nmax_bands = 4\nchunk_minutes = 1\ncontest_bands = [\"10m\"]\n",rec_dir.display());
+    let rec = format!(
+        "\n[recording]\ndir = \"{}\"\nmax_bands = 4\nchunk_minutes = 1\ncontest_bands = [\"10m\"]\n",
+        rec_dir.display()
+    );
     config(&path, &radio, 8, Some(&rec), None, false);
     let mut daemon = Daemon::start(&path);
     daemon.ready();
@@ -606,17 +625,17 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
         inputs.sort();
         inputs
     };
+    let expected_startup = ["rx2", "rx3", "rx4", "rx8"];
     wait(
         Duration::from_secs(15),
-        || startup_chunks().len() >= 4,
+        || {
+            expected_startup.iter().all(|input| {
+                chunk_pair_exists(&first.with_file_name(format!("{input}_{hhmm}.cf32")))
+            })
+        },
         || format!("{:?}", startup_chunks()),
     );
-    assert_eq!(startup_chunks(), ["rx2", "rx3", "rx4", "rx8"]);
-    for input in ["rx2", "rx3", "rx4", "rx8"] {
-        let meta = first.with_file_name(format!("{input}_{hhmm}.cf32.meta.jsonl"));
-        let partial = first.with_file_name(format!("{input}_{hhmm}.cf32.meta.jsonl.partial"));
-        assert!(meta.exists() || partial.exists(), "{input}: no metadata");
-    }
+    assert_eq!(startup_chunks(), expected_startup);
     wait(
         Duration::from_secs(180),
         || {
@@ -706,18 +725,29 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
             .iter()
             .any(|name| ["rx5", "rx6", "rx7"].contains(name)));
     }
-    daemon.signal(libc::SIGINT);
-    wait(
-        Duration::from_secs(20),
-        || daemon.child.try_wait().unwrap().is_some(),
-        || daemon.stderr.lock().unwrap().clone(),
-    );
     let hhmm = boundary
         .file_stem()
         .unwrap()
         .to_string_lossy()
         .trim_start_matches("selection_")
         .to_string();
+    // Publishing the selection precedes opening the chunk pairs on the
+    // input threads. Let those reads happen before stopping the daemon.
+    wait(
+        Duration::from_secs(15),
+        || {
+            chosen.iter().all(|input| {
+                chunk_pair_exists(&boundary.with_file_name(format!("{input}_{hhmm}.cf32")))
+            })
+        },
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    daemon.signal(libc::SIGINT);
+    wait(
+        Duration::from_secs(20),
+        || daemon.child.try_wait().unwrap().is_some(),
+        || daemon.stderr.lock().unwrap().clone(),
+    );
     for candidate in ranked {
         let input = candidate["input"].as_str().unwrap();
         let chunk = boundary.with_file_name(format!("{input}_{hhmm}.cf32"));
@@ -725,6 +755,7 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
             let summary = read_recording_summary(&chunk).unwrap();
             let info = summary.header.chunk.unwrap();
             assert_eq!(summary.header.input.as_deref(), Some(input));
+            assert_eq!(summary.header.band.as_deref(), candidate["band"].as_str());
             assert_eq!(info.started_by, "boundary");
             assert_eq!(info.reason, candidate["reason"].as_str().unwrap());
             assert_eq!(info.rank, candidate["rank"].as_u64().unwrap() as usize);

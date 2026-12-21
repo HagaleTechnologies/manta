@@ -1964,22 +1964,22 @@ mod tests {
         let sources = HpsdrDevice::open(cfg).unwrap();
         drain_initial_open_packets(&socket, 1);
         let session = sources[0].session();
-        // With the radio gone, a send fails once ICMP reports the closed
-        // port: either the call fails and nothing changed, or a copy went out
-        // and the driver committed the new word.
-        drop(socket);
-        let mut tuned = 7_000_000.0;
-        for hz in [7_010_000.0, 7_020_000.0, 7_030_000.0, 7_040_000.0] {
-            if session.retune(0, hz).is_ok() {
-                tuned = hz;
-            }
-            let inner = session.inner.lock().unwrap();
-            assert_eq!(inner.cc_frames[1], build_rx_freq_cc(0, tuned).unwrap());
-            assert_eq!(
-                inner.retune[0].as_ref().map(|p| p.center_hz),
-                (tuned != 7_000_000.0).then_some(tuned)
-            );
-        }
+        // UDP send requires a connected socket. Use an unconnected one to
+        // force the first send to fail without depending on ICMP timing.
+        let connected = std::mem::replace(
+            &mut session.inner.lock().unwrap().socket,
+            StdUdpSocket::bind("127.0.0.1:0").unwrap(),
+        );
+        let result = session.retune(0, 7_010_000.0);
+        let mut inner = session.inner.lock().unwrap();
+        inner.socket = connected;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("send HPSDR retune C&C packet"));
+        assert_eq!(
+            inner.cc_frames[1],
+            build_rx_freq_cc(0, 7_000_000.0).unwrap()
+        );
+        assert!(inner.retune[0].is_none());
     }
 
     #[test]
