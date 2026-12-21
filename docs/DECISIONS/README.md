@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-20 | MAN-688 | [MAN-688: Diagnose receiver input levels in daemon status](2026-12-20-man688-input-level-diagnostics.md) |
+| 2026-12-20 | MAN-643 | [MAN-643: the hourly grade reports manta's RBN-consensus bust rate](2026-12-20-man643-hourly-grade-bust-rate.md) |
 | 2026-12-20 | MAN-640 | [MAN-640: Confirm exact repeated calls across misplaced word boundaries](2026-12-20-man640-exact-repeated-calls.md) |
 | 2026-12-20 | MAN-620 | [MAN-620: measure a bounded learned CW replay before considering integration](2026-12-20-man620-learned-cw-decoder-design.md) |
 | 2026-12-19 | MAN-662 | [MAN-662: README install paths and hardware evidence](2026-12-19-man662-readme-install-paths.md) |

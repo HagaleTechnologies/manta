@@ -157,6 +157,9 @@ pub fn basis_label(b: Basis) -> &'static str {
         Basis::Corrected => "corrected",
         Basis::MentionInTurn => "mentionInTurn",
         Basis::NoFrame => "noFrame",
+        Basis::BeforeCq => "beforeCq",
+        Basis::AfterAddressee => "afterAddressee",
+        Basis::NextCaller => "nextCaller",
     }
 }
 
@@ -571,6 +574,7 @@ mod tests {
             Basis::AfterDe,
             Basis::AfterCq,
             Basis::AfterTest,
+            Basis::BeforeTest,
             Basis::BeaconPreamble,
             Basis::BeforeUp,
             Basis::AfterSignOff,
@@ -581,6 +585,9 @@ mod tests {
             Basis::Corrected,
             Basis::MentionInTurn,
             Basis::NoFrame,
+            Basis::BeforeCq,
+            Basis::AfterAddressee,
+            Basis::NextCaller,
         ] {
             label(basis_label(b));
         }

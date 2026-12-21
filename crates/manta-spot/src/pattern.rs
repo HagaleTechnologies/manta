@@ -48,11 +48,12 @@ impl ValidationLevel {
     }
 }
 
-/// Pattern of the base call: retain 3 characters, or 2 for letter-digit-letter,
+/// Pattern of the base call (the home call of a DXCC-prefixed call,
+/// `9H/W5AU` -> `W5AU`, MAN-644): retain 3 characters, or 2 for letter-digit-letter,
 /// or 4 for digit-letter-letter; replace remaining letters/digits with `@`/`#`.
 /// The admission grammar runs separately; this function also accepts short input.
 pub fn pattern_of(call: &str) -> String {
-    let base = call.split('/').next().unwrap_or_default();
+    let base = crate::grammar::home_call(call);
     let chars: Vec<char> = base.chars().map(|c| c.to_ascii_uppercase()).collect();
     let keep = match chars.as_slice() {
         [a, b, c, ..]
@@ -85,9 +86,10 @@ pub fn pattern_of(call: &str) -> String {
 }
 
 /// A US 1x1 call: exactly `K`, `N` or `W`, one digit and one letter, in
-/// either case and ignoring a portable suffix, like [`pattern_of`].
+/// either case and ignoring a portable suffix or a DXCC prefix, like
+/// [`pattern_of`].
 fn is_us_one_by_one(call: &str) -> bool {
-    let base = call.split('/').next().unwrap_or_default();
+    let base = crate::grammar::home_call(call);
     matches!(
         base.as_bytes(),
         [prefix, digit, letter]
@@ -449,6 +451,14 @@ mod tests {
         assert!(text.contains("# Release test\n"));
         let rows: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
         assert_eq!(rows, ["+K5@@@", "N8@"]);
+    }
+
+    #[test]
+    fn prefixed_calls_take_their_home_calls_pattern() {
+        assert_eq!(pattern_of("9H/W5AU"), pattern_of("W5AU"));
+        assert_eq!(pattern_of("KH6/W1ABC"), pattern_of("W1ABC"));
+        assert_eq!(pattern_of("W5AU/P"), pattern_of("W5AU"));
+        assert!(is_us_one_by_one("9H/W1A"));
     }
 
     #[test]
