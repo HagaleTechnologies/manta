@@ -24,6 +24,8 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio, sets the LNA state, and reconnects within 30 s.
+
 - MAN-688: Status shows decoder-input clipping, per-band floor history and reported radiod gain settings. Configuration-only doctor reads the running daemon's floor warnings.
 
 - MAN-608: `manta decode --json --key-transitions` adds each track's raw key

@@ -711,3 +711,28 @@ fn iq_swap_refuses_samples_that_are_already_swapped() {
     // Off leaves any source untouched.
     assert!(!apply_iq_swap(Box::new(Silent), false).unwrap().iq_swapped());
 }
+
+fn sdrconnect_spec() -> LiveSourceSpec {
+    LiveSourceSpec::Sdrconnect(SdrconnectOpts {
+        host: "127.0.0.1".into(),
+        port: 5454,
+        freq: Some(7_030_000.0),
+        lna_state: Some(4),
+        settings_tx: Default::default(),
+        settings_generation: Default::default(),
+    })
+}
+#[test]
+fn sdrconnect_caps_reconnect_backoff_at_5_s() {
+    assert_eq!(
+        sdrconnect_spec().max_backoff(),
+        Some(std::time::Duration::from_secs(5))
+    );
+    assert_eq!(LiveSourceSpec::AudioDevice(None).max_backoff(), None);
+}
+#[test]
+fn sdrconnect_has_no_configured_passband_before_connecting() {
+    assert!(sdrconnect_spec()
+        .configured_center_and_passband(None, None)
+        .is_none());
+}

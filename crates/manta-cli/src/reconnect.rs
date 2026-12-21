@@ -246,6 +246,7 @@ pub(crate) struct ReconnectingSource<E: ReconnectEnv = RealEnv> {
     /// this wrapper is marked as already swapped.
     iq_swapped: bool,
     backoff: Duration,
+    max_backoff: Duration,
     /// Whether the current `inner` has returned at least one real sample
     /// since it was (re)opened -- decides `Disconnected` vs
     /// `NeverConnected` the next time it errors, mirroring `uplink.rs`'s
@@ -345,6 +346,7 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
             analytic_guard_hz,
             iq_swapped,
             backoff: INITIAL_BACKOFF,
+            max_backoff: Duration::from_secs(60),
             productive: false,
             reopened: false,
             resumption_anchor: None,
@@ -369,6 +371,11 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
     /// MAN-533: report every lost connection's reason through `sink`,
     /// called once per `source <name> lost:` line (a failed reopen attempt
     /// is not a loss) and before the unhealthy edge.
+    pub(crate) fn with_max_backoff(mut self, cap: Duration) -> Self {
+        self.max_backoff = cap;
+        self
+    }
+
     pub(crate) fn with_loss_sink(mut self, sink: LossSink) -> Self {
         self.on_loss = Some(sink);
         self
@@ -479,7 +486,8 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
     /// A reopen attempt failed before producing a source: back off and say
     /// when the next attempt runs.
     fn attempt_failed(&mut self, cause: &str) {
-        self.backoff = next_backoff(self.backoff, &AttemptOutcome::NeverConnected);
+        self.backoff =
+            next_backoff(self.backoff, &AttemptOutcome::NeverConnected).min(self.max_backoff);
         crate::logging::warning(&format!(
             "source {} reconnect attempt failed: {}; retrying in {}s",
             self.name,
@@ -671,7 +679,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                     if let Some(totals) = &self.input_health {
                         totals.retire_current();
                     }
-                    self.backoff = next_backoff(self.backoff, &outcome);
+                    self.backoff = next_backoff(self.backoff, &outcome).min(self.max_backoff);
                     let reason = loss_reason(&e);
                     crate::logging::warning(&format!(
                         "source {} lost: {}; reconnecting in {}s",
@@ -1490,6 +1498,60 @@ mod tests {
         src.read(&mut b).unwrap(); // productive
         src.read(&mut b).unwrap(); // errors, reopens, resumes
         assert_eq!(env_handle.sleeps_secs(), vec![1]);
+    }
+
+    #[test]
+    fn a_capped_source_retries_every_5_s_once_the_ladder_reaches_the_cap() {
+        let first = scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("lost")]);
+        let mut script: VecDeque<anyhow::Result<ScriptedSource>> =
+            (0..6).map(|_| Err(anyhow::anyhow!("refused"))).collect();
+        script.push_back(Ok(scripted(FS, CENTER, vec![ok_chunk(8)])));
+        let (opener, _) = opener_from(script);
+        let (health, _) = health_recorder();
+        let env = FakeEnv::new();
+        let handle = env.clone();
+        let mut src = ReconnectingSource::with_env(
+            "sdrconnect",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            env,
+        )
+        .with_max_backoff(Duration::from_secs(5));
+        let mut b = buf(8);
+        src.read(&mut b).unwrap();
+        assert_eq!(src.read(&mut b).unwrap(), 8);
+        assert_eq!(handle.sleeps_secs(), vec![1, 2, 4, 5, 5, 5, 5]);
+    }
+
+    #[test]
+    fn a_capped_source_reports_the_outage_as_a_discontinuity() {
+        let first = scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("lost")]);
+        let (opener, _) = opener_from(VecDeque::from(vec![Ok(scripted(
+            FS,
+            CENTER,
+            vec![ok_chunk(8)],
+        ))]));
+        let (health, _) = health_recorder();
+        let env = FakeEnv::new();
+        let handle = env.clone();
+        let mut src = ReconnectingSource::with_env(
+            "sdrconnect",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            env,
+        )
+        .with_max_backoff(Duration::from_secs(5));
+        let mut b = buf(8);
+        src.read(&mut b).unwrap();
+        handle.advance(Duration::from_secs(3));
+        src.read(&mut b).unwrap();
+        assert_eq!(src.take_discontinuity(), Some(4 * FS as u64));
     }
 
     #[test]

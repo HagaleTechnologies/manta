@@ -797,6 +797,15 @@ fn input_summary(file: &crate::config::InputFile) -> String {
             }
             line
         }
+        Some(SourceFromFile::Sdrconnect {
+            host,
+            port,
+            freq_hz,
+            lna_state,
+        }) => format!(
+            "input: type=sdrconnect host={host} port={port} freq_hz={freq_hz} lna_state={}",
+            lna_state.map_or("unchanged".to_string(), |n| n.to_string())
+        ),
         Some(SourceFromFile::Ka9q {
             group,
             port,
@@ -2351,6 +2360,7 @@ mod tests {
         ("input", "rate_hz"),
         ("input", "receivers"),
         ("input", "gain_db"),
+        ("input", "lna_state"),
         ("input", "group"),
         ("input", "ssrc"),
         ("input", "interface"),
@@ -2727,10 +2737,15 @@ mod tests {
             InputKind::Soapy,
             InputKind::Hpsdr,
             InputKind::Ka9q,
+            InputKind::Sdrconnect,
         ] {
             // MAN-310: `bands` replaces `freq_hz`, so each is tried alone.
             // MAN-309: the headerless-IQ keys need `iq = true`; checked below.
-            for skip in ["bands", "freq_hz"] {
+            for &skip in if kind == InputKind::Sdrconnect {
+                &["bands"][..]
+            } else {
+                &["bands", "freq_hz"][..]
+            } {
                 let body = format!(
                     "[input]\ntype = \"{}\"\n{}",
                     kind.name(),

@@ -528,6 +528,19 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             }
         })
         .collect();
+    let mut sdrconnect_settings_rx: Vec<_> = m
+        .inputs
+        .iter()
+        .map(|input| {
+            if let LiveSourceSpec::Sdrconnect(opts) = &input.spec {
+                let (tx, rx) = std::sync::mpsc::sync_channel(8);
+                let _ = opts.settings_tx.set(tx);
+                Some((rx, opts.settings_generation.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
     let grouped = crate::hpsdr_group::prepare(
         m.hpsdr_allocations,
         m.inputs,
@@ -667,6 +680,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                                 initial_healthy,
                                 on_health,
                             )
+                            .with_max_backoff(spec.max_backoff().unwrap_or(std::time::Duration::from_secs(60)))
                             .with_loss_sink(on_loss);
                             if let Ok(mut slot) = input_counters.lock() {
                                 slot[index] = wrapped.input_health();
@@ -985,6 +999,25 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                                 &name,
                                 &rx,
                                 &generation,
+                            );
+                        }
+                    });
+                }
+            }
+            for (name, rx) in names.iter().zip(sdrconnect_settings_rx.iter_mut()) {
+                if let Some((rx, generation)) = rx.take() {
+                    let metrics = server.metrics.clone();
+                    let name = name.clone();
+                    rt.spawn(async move {
+                        let mut latest = None;
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            crate::input_levels::publish_sdrconnect_settings(
+                                &metrics,
+                                &name,
+                                &rx,
+                                &generation,
+                                &mut latest,
                             );
                         }
                     });

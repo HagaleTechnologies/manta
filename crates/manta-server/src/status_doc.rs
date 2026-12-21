@@ -579,6 +579,7 @@ pub fn render_human(doc: &StatusDoc) -> String {
                         "gain" => "Gain",
                         "attenuator" => "Attenuator",
                         "lna_gain" => "LNA (preamp) gain",
+                        "lna_state" => "LNA state",
                         "mixer_gain" => "Mixer gain",
                         "if_gain" => "IF gain",
                         "output_gain" => "Output gain",
@@ -774,6 +775,24 @@ mod tests {
         assert!(text.contains("Noise floor: waiting for a band measurement"));
     }
 
+    #[test]
+    fn renders_lna_state_with_its_label() {
+        let metrics = Metrics::new();
+        metrics.set_input_levels(InputLevelStatus {
+            name: "sdrconnect".into(),
+            available: true,
+            clipping: ClippingStatus::measured(None),
+            bands: vec![],
+            settings: vec![RadioSettingStatus {
+                name: "lna_state".into(),
+                value: serde_json::json!(4),
+                unit: None,
+                provenance: "reported".into(),
+            }],
+        });
+        let text = render_human(&StatusDoc::from_metrics(&metrics));
+        assert!(text.contains("    LNA state: 4 (reported)\n"), "{text}");
+    }
     #[test]
     fn input_levels_render_under_the_source_with_settings() {
         let metrics = Metrics::new();
