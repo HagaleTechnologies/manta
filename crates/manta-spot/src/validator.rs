@@ -354,6 +354,11 @@ struct Word {
     /// MAN-208: the rival that withheld this occurrence (`Reason::Variant`),
     /// latched with `refine_hint` so `refine_candidates` can report it.
     rival: Option<String>,
+    /// MAN-644: this word is half of a `/` call the decoder split
+    /// (`W5AU` `/P`) whose joined form the operator blocklisted, so it is
+    /// never a candidate and never a ledger observation: blocking
+    /// `W5AU/P` must not let `W5AU` spot instead.
+    slash_blocked: bool,
 }
 
 impl Word {
@@ -401,6 +406,28 @@ fn split_trailer_word(
     known: &impl Fn(&str) -> bool,
 ) -> Vec<Word> {
     match crate::resegment::split_trailer(&word.text, ok_call, known) {
+        Some(ranges) => split_at(word, ranges),
+        None => vec![word],
+    }
+}
+
+/// MAN-644: split a fused sign-off run ending in `DE` (`ES73DE`,
+/// `resegment::split_signoff`) into its pieces. `resegment` only.
+fn split_signoff_word(word: Word, keep_whole: &impl Fn(&str) -> bool) -> Vec<Word> {
+    match crate::resegment::split_signoff(&word.text, keep_whole) {
+        Some(ranges) => split_at(word, ranges),
+        None => vec![word],
+    }
+}
+
+/// MAN-644: split a `CQ` fused onto a call (`K5XXCQ`,
+/// `resegment::split_cq_trailer`) into its own word. `resegment` only.
+fn split_cq_trailer_word(
+    word: Word,
+    ok_call: &impl Fn(&str) -> bool,
+    keep_whole: &impl Fn(&str) -> bool,
+) -> Vec<Word> {
+    match crate::resegment::split_cq_trailer(&word.text, ok_call, keep_whole) {
         Some(ranges) => split_at(word, ranges),
         None => vec![word],
     }
@@ -544,6 +571,83 @@ fn join_tail(
     merged.seq = track.next_word_seq;
     track.next_word_seq += 1;
     track.words.push_back(merged);
+}
+
+/// MAN-644: join the two newest words of `track` across a `/` the decoder
+/// split off (`W5AU` `/P`, `W5AU/` `P`, `9H/` `W5AU`, `9H` `/W5AU`), in
+/// every profile. They join only when the newest starts with `/` or the
+/// one before it ends with `/`, the earlier word does not end a turn,
+/// neither is corrected or damaged, the earlier one was never offered as a
+/// candidate or withheld as `slash_blocked`, and the joined text has
+/// exactly one `/` and is a call `ok` accepts (plausible, allocated) that
+/// is not `blocked`. The joined word takes a fresh `seq`. When only `blocked` refuses the join, both words
+/// stay split and are marked `slash_blocked`. Either way it returns the
+/// earlier word's `seq`, text and span, so the caller can drop its
+/// support-ledger observation.
+fn join_slash(
+    track: &mut TrackState,
+    ok: &impl Fn(&str) -> bool,
+    blocked: &impl Fn(&str) -> bool,
+) -> Option<(u64, String, (u64, u64))> {
+    let n = track.words.len();
+    if n < 2 {
+        return None;
+    }
+    let (first, second) = (&track.words[n - 2], &track.words[n - 1]);
+    let joined = format!("{}{}", first.text, second.text);
+    if !(second.text.starts_with('/') || first.text.ends_with('/'))
+        || first.ends_turn
+        || first.corrected
+        || second.corrected
+        || first.damage_at.is_some()
+        || second.damage_at.is_some()
+        || first.attempted
+        || first.last_spot_type.is_some()
+        || first.slash_blocked
+        || joined.matches('/').count() != 1
+        || !ok(&joined)
+    {
+        return None;
+    }
+    if blocked(&joined) {
+        let first = &track.words[n - 2];
+        let withheld = (
+            first.seq,
+            first.text.clone(),
+            (first.start_ts.min(first.end_ts), first.end_ts),
+        );
+        for word in track.words.range_mut(n - 2..) {
+            word.slash_blocked = true;
+        }
+        return Some(withheld);
+    }
+    let parts: Vec<Word> = track.words.drain(n - 2..).collect();
+    let absorbed = (
+        parts[0].seq,
+        parts[0].text.clone(),
+        (parts[0].start_ts.min(parts[0].end_ts), parts[0].end_ts),
+    );
+    let mut merged = Word {
+        start_ts: parts[0].start_ts,
+        end_ts: parts[1].end_ts,
+        ends_turn: parts[1].ends_turn,
+        episode: parts[0].episode,
+        decoded_wpm: parts[1].decoded_wpm,
+        ..Word::default()
+    };
+    for p in parts {
+        merged.text.push_str(&p.text);
+        merged.confidences.extend(p.confidences);
+        merged.char_alternatives.extend(p.char_alternatives);
+        merged.alternatives.extend(p.alternatives);
+        for f in [p.freq_lo_hz, p.freq_hi_hz].into_iter().flatten() {
+            merged.note_freq(f);
+        }
+    }
+    merged.seq = track.next_word_seq;
+    track.next_word_seq += 1;
+    track.words.push_back(merged);
+    Some(absorbed)
 }
 
 const TURN_SILENCE_SECONDS: f64 = 5.0;
@@ -2356,6 +2460,18 @@ impl Validator {
         if self.resegment {
             join_tail(track, &ok_join, &known);
         }
+        // MAN-644: a portable suffix or DXCC prefix the decoder split at
+        // its `/` joins in every profile; the absorbed word's ledger
+        // observation goes with it, or a stale `W5AU` stays a rival of
+        // `W5AU/P`. A blocklisted joined call stays split, and its halves
+        // lose their observations and candidacy instead.
+        let ok_slash = |c: &str| grammar::is_plausible(c) && self.cty.is_allocated(c);
+        let blocked_slash = |c: &str| self.blocklist.contains(c);
+        if let Some((seq, text, span)) = join_slash(track, &ok_slash, &blocked_slash) {
+            self.ledger
+                .revise_occurrence(track_id, seq, &text, span, None);
+        }
+        let track = self.tracks.get_mut(&track_id).expect("just pushed");
         if track.words.len() > WORD_WINDOW {
             track.words.pop_front();
         }
@@ -2363,6 +2479,7 @@ impl Validator {
         if grammar::is_plausible(&back.text)
             && self.cty.is_allocated(&back.text)
             && !self.blocklist.contains(&back.text)
+            && !back.slash_blocked
         {
             self.ledger.observe_span(
                 track_id,
@@ -2395,7 +2512,13 @@ impl Validator {
             let known = |c: &str| self.scp.as_ref().is_some_and(|s| s.contains(c));
             let keep_whole = |c: &str| known(c) || self.allowlist.contains(c);
             let pieces = if self.resegment {
+                // MAN-644: a fused sign-off run (`ES73DE`) or a `CQ` fused
+                // onto a call (`K5XXCQ`) splits after `split_word`.
                 split_word(word, &ok_call, &known)
+                    .into_iter()
+                    .flat_map(|p| split_signoff_word(p, &keep_whole))
+                    .flat_map(|p| split_cq_trailer_word(p, &ok_call, &keep_whole))
+                    .collect()
             } else {
                 vec![word]
             };
@@ -3000,6 +3123,10 @@ impl Validator {
                 else {
                     continue;
                 };
+                // MAN-644: half of a blocklisted split `/` call.
+                if track.words[index].slash_blocked {
+                    continue;
+                }
                 // MAN-201 D8: a trailing `T` alone is not beacon evidence;
                 // `record_beacon_no_evidence` explains the unlisted call.
                 if !self.allowlist.contains(&candidate) {
@@ -3049,6 +3176,9 @@ impl Validator {
                 continue;
             };
             let word = &track.words[index];
+            if word.slash_blocked {
+                continue;
+            }
             // `[spot] signoff_self_id_copies`: every settled `TU <call>`
             // self-ID is remembered; one whose call has reached the
             // configured number of sign-off transmissions by its own end
@@ -4529,10 +4659,12 @@ fn insert_by_age(pending: &mut Vec<PendingBeacon>, pb: PendingBeacon) -> Option<
 
 /// MAN-318: the call a lookup is asked about: `call` without a valid
 /// portable designator (`W1AW/P` -> `W1AW`), the rule
-/// `cty::exact_match_base_len` uses.
+/// `cty::exact_match_base_len` uses. MAN-644: a DXCC-prefixed call looks up
+/// its home call (`9H/W5AU` -> `W5AU`).
 fn lookup_key(call: &str) -> &str {
     match call.split_once('/') {
         Some((base, portable)) if grammar::is_valid_portable(portable) => base,
+        Some(_) if grammar::is_prefixed(call) => grammar::home_call(call),
         _ => call,
     }
 }
@@ -4754,6 +4886,169 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         }
         assert!(spots.is_empty(), "{spots:?}");
         assert_eq!(v.ledger.support(1, "IO0A", 2200).reps, 1);
+    }
+
+    // ---- MAN-644: prefixed calls and the slash join ----
+
+    const CTY_MALTA: &str = "\
+United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
+    K,W,N,AA,AB,AC;
+Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
+    9H;
+";
+
+    #[test]
+    fn lookup_key_of_a_prefixed_call_is_its_home_call() {
+        assert_eq!(lookup_key("9H/W5AU"), "W5AU");
+        assert_eq!(lookup_key("W5AU/P"), "W5AU");
+        assert_eq!(lookup_key("W5AU"), "W5AU");
+        // Not a valid prefixed or portable form: the call as sent.
+        assert_eq!(lookup_key("W5AU/W5AV"), "W5AU/W5AV");
+    }
+
+    /// The texts of track 1's words after `words` arrive as one turn.
+    fn slash_joined(v: Validator, words: &[&str]) -> Vec<String> {
+        let mut v = v;
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, words, 1000), &mut v);
+        v.tracks[&1].words.iter().map(|w| w.text.clone()).collect()
+    }
+
+    fn slash_word(text: &str) -> Word {
+        Word {
+            text: text.to_string(),
+            confidences: vec![0.95; text.len()],
+            start_ts: 100,
+            end_ts: 200,
+            ..Word::default()
+        }
+    }
+
+    #[test]
+    fn slash_join_joins_only_within_a_turn_into_an_accepted_call() {
+        // Every split form joins, in the default profile and under
+        // `resegment`.
+        for resegment in [false, true] {
+            let v = || Validator::new(FS, CTY_MALTA, None).with_resegment(resegment);
+            for (words, joined) in [
+                (&["CQ", "DE", "W5AU", "/P"][..], "W5AU/P"),
+                (&["CQ", "DE", "W5AU/", "P"][..], "W5AU/P"),
+                (&["CQ", "DE", "9H/", "W5AU"][..], "9H/W5AU"),
+                (&["CQ", "DE", "9H", "/W5AU"][..], "9H/W5AU"),
+            ] {
+                let texts = slash_joined(v(), words);
+                assert_eq!(
+                    texts.last().map(String::as_str),
+                    Some(joined),
+                    "{words:?} (resegment {resegment}): {texts:?}"
+                );
+                assert!(!texts.iter().any(|t| t == "W5AU"), "{texts:?}");
+            }
+        }
+        // A joined text the grammar rejects stays split.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_MALTA, None),
+            &["CQ", "DE", "NOISE/", "W1AW"],
+        );
+        assert_eq!(&texts[2..], ["NOISE/", "W1AW"]);
+        // A joined text `cty.dat` does not allocate stays split.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_FIXTURE, None),
+            &["CQ", "DE", "9H/", "W5AU"],
+        );
+        assert_eq!(&texts[2..], ["9H/", "W5AU"]);
+        // A blocklisted joined call stays split.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_MALTA, None).with_blocklist(Blocklist::parse("W5AU/P\n")),
+            &["CQ", "DE", "W5AU", "/P"],
+        );
+        assert_eq!(&texts[2..], ["W5AU", "/P"]);
+        // Two slashes never join.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_MALTA, None),
+            &["CQ", "DE", "9H/W5AU", "/P"],
+        );
+        assert_eq!(&texts[2..], ["9H/W5AU", "/P"]);
+
+        // The word-level conditions, on `join_slash` directly.
+        let ok = |c: &str| grammar::is_plausible(c) && cty::Table::parse(CTY_MALTA).is_allocated(c);
+        let joins = |first: Word, second: Word| {
+            let mut track = TrackState::default();
+            track.words.push_back(first);
+            track.words.push_back(second);
+            join_slash(&mut track, &ok, &|_: &str| false).is_some()
+        };
+        assert!(joins(slash_word("W5AU"), slash_word("/P")));
+        // No `/` at the boundary: nothing to join.
+        assert!(!joins(slash_word("W5AU"), slash_word("P")));
+        // Never across a turn end.
+        let mut ended = slash_word("W5AU");
+        ended.ends_turn = true;
+        assert!(!joins(ended, slash_word("/P")));
+        // Never a corrected or damaged word, on either side.
+        let mut corrected = slash_word("W5AU");
+        corrected.corrected = true;
+        assert!(!joins(corrected, slash_word("/P")));
+        let mut corrected = slash_word("/P");
+        corrected.corrected = true;
+        assert!(!joins(slash_word("W5AU"), corrected));
+        let mut damaged = slash_word("9H/");
+        damaged.damage_at = Some(1);
+        assert!(!joins(damaged, slash_word("W5AU")));
+        let mut damaged = slash_word("W5AU");
+        damaged.damage_at = Some(0);
+        assert!(!joins(slash_word("9H/"), damaged));
+        // Never a word already offered as a candidate or spotted.
+        let mut attempted = slash_word("W5AU");
+        attempted.attempted = true;
+        assert!(!joins(attempted, slash_word("/P")));
+        let mut spotted = slash_word("W5AU");
+        spotted.last_spot_type = Some(SpotType::Cq);
+        assert!(!joins(spotted, slash_word("/P")));
+        // Never half of a blocklisted split call (`9H/` `W5AU` `/P` with
+        // `9H/W5AU` blocklisted keeps `W5AU` withheld).
+        let mut withheld = slash_word("W5AU");
+        withheld.slash_blocked = true;
+        assert!(!joins(withheld, slash_word("/P")));
+    }
+
+    #[test]
+    fn slash_join_moves_ledger_evidence_to_the_joined_call() {
+        let mut v = Validator::new(FS, CTY_MALTA, None);
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, &["CQ", "DE", "W5AU"], 1000), &mut v);
+        let now = 5000;
+        assert_eq!(v.ledger.support(1, "W5AU", now).reps, 1);
+        run(&transmission_events(1, &["/P"], 2500), &mut v);
+        assert_eq!(v.ledger.support(1, "W5AU", now).reps, 0);
+        assert_eq!(v.ledger.support(1, "W5AU/P", now).reps, 1);
+        let joined = v.tracks[&1].words.back().expect("joined word");
+        assert_eq!(joined.text, "W5AU/P");
+        assert_eq!(joined.confidences.len(), 6);
+        assert_eq!(joined.start_ts, 1600);
+    }
+
+    #[test]
+    fn blocklisted_slash_split_withholds_both_halves() {
+        for (blocked, words) in [("W5AU/P\n", ["W5AU", "/P"]), ("9H/W5AU\n", ["9H/", "W5AU"])] {
+            let mut v =
+                Validator::new(FS, CTY_MALTA, None).with_blocklist(Blocklist::parse(blocked));
+            seed_meta(&mut v, 1);
+            run(
+                &transmission_events(1, &["CQ", "DE", words[0]], 1000),
+                &mut v,
+            );
+            run(&transmission_events(1, &[words[1]], 2500), &mut v);
+            assert_eq!(v.ledger.support(1, "W5AU", 5000).reps, 0, "{words:?}");
+            let track = &v.tracks[&1];
+            let halves: Vec<(&str, bool)> = track
+                .words
+                .iter()
+                .skip(2)
+                .map(|w| (w.text.as_str(), w.slash_blocked))
+                .collect();
+            assert_eq!(halves, [(words[0], true), (words[1], true)]);
+        }
     }
 
     #[test]
