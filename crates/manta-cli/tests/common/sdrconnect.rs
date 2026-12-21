@@ -8,7 +8,11 @@ use tungstenite::Message;
 pub struct FakeSdrconnect {
     pub port: u16,
     pub commands: Arc<Mutex<Vec<(String, String, String)>>>,
+    // Read only by the restart test, which is Unix-only (it stops the daemon
+    // with SIGINT); a Windows `-D warnings` build would reject them as unread.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub iq_enabled_at: Arc<Mutex<Vec<Instant>>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub closed_at: Arc<Mutex<Option<Instant>>>,
     lna_change_requested: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -22,6 +26,7 @@ impl FakeSdrconnect {
         Self::start_mode(rate, samples, false, false)
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn start_restarting() -> Self {
         Self::start_mode(96_000, None, true, false)
     }
@@ -117,8 +122,10 @@ impl FakeSdrconnect {
                         }
                         "iq_stream_enable" => {
                             iq_times.lock().unwrap().push(Instant::now());
+                            let paced_from = Instant::now();
                             if let Some(samples) = samples.as_ref() {
                                 let mut changed_lna = false;
+                                let mut sent = 0usize;
                                 for chunk in samples.chunks(4096) {
                                     let mut frame = vec![2, 0];
                                     for sample in chunk {
@@ -141,16 +148,21 @@ impl FakeSdrconnect {
                                         let _ = ws.send(Message::Text(changed.to_string().into()));
                                         changed_lna = true;
                                     }
-                                    std::thread::sleep(Duration::from_secs_f64(
-                                        chunk.len() as f64 / rate as f64 / 2.0,
-                                    ));
+                                    // Twice the declared rate on average.
+                                    sent += chunk.len();
+                                    sleep_until(
+                                        paced_from
+                                            + Duration::from_secs_f64(
+                                                sent as f64 / rate as f64 / 2.0,
+                                            ),
+                                    );
                                 }
                             } else {
                                 let mut frame = vec![2, 0];
                                 for _ in 0..4096 {
                                     frame.extend([0, 0, 0, 0]);
                                 }
-                                for _ in 0..if restart {
+                                for frames in 1..=if restart {
                                     if session == 0 {
                                         25
                                     } else {
@@ -162,7 +174,7 @@ impl FakeSdrconnect {
                                     if ws.send(Message::Binary(frame.clone().into())).is_err() {
                                         break;
                                     }
-                                    std::thread::sleep(Duration::from_millis(42));
+                                    sleep_until(paced_from + Duration::from_millis(42) * frames);
                                 }
                             }
                             break;
@@ -185,6 +197,18 @@ impl FakeSdrconnect {
         }
     }
 }
+/// Paces a stream against one absolute schedule, as the ka9q and KiwiSDR
+/// fakes do. A sleep after each frame let every overshoot add up: on
+/// `macos-latest` a frame meant to take 16 ms took about 95 ms, so a
+/// 125 kS/s stream arrived at about 43 kS/s and W1AW never came. Here a late
+/// frame is followed by the next ones without sleeping.
+fn sleep_until(due: Instant) {
+    let now = Instant::now();
+    if due > now {
+        std::thread::sleep(due - now);
+    }
+}
+
 impl Drop for FakeSdrconnect {
     fn drop(&mut self) {
         if let Some(join) = self.join.take() {
