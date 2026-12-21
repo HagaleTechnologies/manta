@@ -54,6 +54,8 @@ pub(crate) struct ReloadContext {
     pub lists: Arc<OperatorListsUpdate>,
     /// Each `[[rbn_uplink]]` task's live `dry_run` flag, in config order.
     pub uplinks: Vec<UplinkDryRun>,
+    pub retuner: Option<Arc<crate::band_sets::Retuner>>,
+    pub chunks: Option<Arc<crate::chunk_recording::ChunkController>>,
     pub drain_gate: Arc<DrainGate>,
     /// The same shutdown request flag used by the signal handlers.
     pub stop: Arc<AtomicBool>,
@@ -83,6 +85,8 @@ pub(crate) struct ReloadReport {
     pub dry_run_skipped: bool,
     /// Changed keys that need a restart, as sorted dotted paths.
     pub restart_needed: Vec<String>,
+    pub retunes: Vec<(String, f64, f64)>,
+    pub overridden: Vec<String>,
 }
 
 /// Re-runs `run`'s config stage, plus `manta config check`'s own checks,
@@ -97,7 +101,52 @@ pub(crate) fn reload_once(ctx: &ReloadContext) -> Result<ReloadOutcome> {
     )?;
     crate::refuse_rbn_compare_replay(&prepared.resolved, ctx.cli.source.is_some())?;
     config_cmd::reject_on_reload(&prepared.loaded, ctx.cli.source_selector().is_some())?;
-    let restart_needed = restart_only_changes(&ctx.startup_raw, &prepared.loaded.raw);
+    let same_inputs = prepared
+        .loaded
+        .inputs
+        .iter()
+        .map(|i| &i.name)
+        .collect::<Vec<_>>()
+        == ctx
+            .retuner
+            .as_ref()
+            .map(|r| r.names())
+            .unwrap_or_default()
+            .iter()
+            .collect::<Vec<_>>();
+    let live_paths = ctx
+        .retuner
+        .as_ref()
+        .filter(|_| same_inputs)
+        .map(|r| r.live_inputs())
+        .unwrap_or_default();
+    let restart_needed = restart_only_changes_live(
+        &ctx.startup_raw,
+        &prepared.loaded.raw,
+        &live_paths,
+        ctx.retuner.is_some() && same_inputs,
+        ctx.chunks.is_some(),
+    );
+    if let Some(retuner) = &ctx.retuner {
+        let live = retuner.live_inputs();
+        let running = retuner.names();
+        if let Some(sets) = &prepared.loaded.band_sets {
+            for set in sets {
+                for name in set.receivers.keys() {
+                    if prepared.loaded.inputs.iter().any(|i| &i.name == name) {
+                        // The running input's own flag: a reordered config
+                        // must not borrow another input's eligibility.
+                        let index = running.iter().position(|n| n == name);
+                        if !index.and_then(|i| live.get(i)).copied().unwrap_or(false) {
+                            anyhow::bail!(
+                                "band set input {name} cannot be retuned in this running daemon"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let dry_run_skipped = restart_needed.iter().any(|p| p.starts_with("rbn_uplink"))
         || prepared.loaded.rbn_uplink.len() != ctx.uplinks.len();
     // MAN-319: `load()` checked the new document's grid, but `[server]` is
@@ -164,6 +213,62 @@ pub(crate) fn reload_once(ctx: &ReloadContext) -> Result<ReloadOutcome> {
         }
     }
 
+    let mut overridden = Vec::new();
+    let retunes = if same_inputs {
+        if let Some(retuner) = &ctx.retuner {
+            let base = prepared
+                .loaded
+                .inputs
+                .iter()
+                .map(|i| {
+                    i.input
+                        .source
+                        .as_ref()
+                        .and_then(|source| source.freq_hz())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>();
+            let previous = retuner.base_frequencies();
+            let sets = crate::band_sets::BandSets::new(
+                prepared.loaded.band_sets.clone().unwrap_or_default(),
+            );
+            let now = std::time::SystemTime::now();
+            if let Some(active) = sets.active_at(now) {
+                for (index, input) in prepared.loaded.inputs.iter().enumerate() {
+                    if base[index] != previous[index] {
+                        if let Some(hz) = active.receivers.get(&input.name) {
+                            let next = sets.next_transition_after(now).and_then(|at| {
+                                sets.active_at(at)
+                                    .map(|set| (set.name.clone(), set.at_minute))
+                            });
+                            let until = next.map_or_else(
+                                || "the next switch".to_string(),
+                                |(name, minute)| {
+                                    format!(
+                                        "\"{name}\" at {:02}:{:02} UTC",
+                                        minute / 60,
+                                        minute % 60
+                                    )
+                                },
+                            );
+                            overridden.push(format!("input {} freq_hz is now {} Hz; band set \"{}\" keeps it at {} Hz until {until}", input.name, base[index], active.name, hz));
+                        }
+                    }
+                }
+            }
+            retuner.replace_and_converge(sets, &base, now)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    if let Some(controller) = &ctx.chunks {
+        controller.update_centres(&retunes);
+        if let Some(config) = &prepared.loaded.recording {
+            controller.update(config.max_bands, config.contest_bands.clone());
+        }
+    }
     drop(draining);
 
     let (blocklist_calls, notch_ranges, blocklist_path, notch_path) = report_lists;
@@ -176,6 +281,8 @@ pub(crate) fn reload_once(ctx: &ReloadContext) -> Result<ReloadOutcome> {
         dry_run_changes,
         dry_run_skipped,
         restart_needed,
+        retunes,
+        overridden,
     }))
 }
 
@@ -185,6 +292,28 @@ pub(crate) fn reload_once(ctx: &ReloadContext) -> Result<ReloadOutcome> {
 /// index when the lengths match and are reported whole otherwise; other
 /// values compare by equality. Only the operator list keys and each
 /// `rbn_uplink[N].dry_run` are reloadable and never reported.
+fn restart_only_changes_live(
+    old: &toml::Table,
+    new: &toml::Table,
+    live: &[bool],
+    sets: bool,
+    chunks: bool,
+) -> Vec<String> {
+    let mut paths = restart_only_changes(old, new);
+    if sets {
+        paths.retain(|p| !p.starts_with("band_set"));
+    }
+    if chunks {
+        paths.retain(|p| p != "recording.max_bands" && !p.starts_with("recording.contest_bands"));
+    }
+    for (index, can) in live.iter().enumerate() {
+        if *can {
+            paths.retain(|p| p != &format!("input[{index}].freq_hz"));
+        }
+    }
+    paths
+}
+
 pub(crate) fn restart_only_changes(old: &toml::Table, new: &toml::Table) -> Vec<String> {
     let mut out = BTreeSet::new();
     diff_tables("", old, new, &mut out);
@@ -285,6 +414,12 @@ pub(crate) fn log_applied(report: &ReloadReport) {
                 manta_server::uplink::EXPERIMENTAL_NOTICE
             );
         }
+    }
+    for message in &report.overridden {
+        tracing::info!("reload: {message}");
+    }
+    for (name, old, new) in &report.retunes {
+        tracing::info!("reload: retuned input {name} {old} -> {new} Hz");
     }
     if !report.restart_needed.is_empty() {
         tracing::warn!(
@@ -444,6 +579,8 @@ blocklist_path = \"bl.txt\"
                 startup_raw: prepared.loaded.raw,
                 lists: Arc::new(OperatorListsUpdate::default()),
                 uplinks,
+                retuner: None,
+                chunks: None,
                 drain_gate: Arc::new(DrainGate::default()),
                 stop: Arc::new(AtomicBool::new(false)),
             },
@@ -463,6 +600,185 @@ blocklist_path = \"bl.txt\"
             .iter()
             .map(|u| u.flag.load(Ordering::Relaxed))
             .collect()
+    }
+
+    struct FakeTune(Mutex<Vec<f64>>);
+    impl crate::band_sets::Tune for FakeTune {
+        fn retune(&self, hz: f64) -> Result<crate::hpsdr_group::RetuneApplied> {
+            self.0.lock().unwrap().push(hz);
+            Ok(crate::hpsdr_group::RetuneApplied::Live)
+        }
+    }
+    fn hpsdr_fixture() -> (Fixture, Arc<FakeTune>) {
+        let cfg = format!(
+            "{BASE}
+[[input]]
+name='rx1'
+type='hpsdr'
+host='127.0.0.1'
+freq_hz=14025000.0
+rate_hz=96000.0
+[[input]]
+name='rx2'
+type='hpsdr'
+host='127.0.0.1'
+freq_hz=7025000.0
+rate_hz=96000.0
+"
+        );
+        let mut fixture = start(&cfg, CliOverrides::none());
+        let fake = Arc::new(FakeTune(Mutex::new(Vec::new())));
+        fixture.ctx.retuner = Some(Arc::new(crate::band_sets::Retuner::new(
+            crate::band_sets::BandSets::default(),
+            vec![
+                (
+                    "rx1".into(),
+                    14_025_000.0,
+                    Some(fake.clone() as Arc<dyn crate::band_sets::Tune>),
+                ),
+                ("rx2".into(), 7_025_000.0, None),
+            ],
+            std::time::SystemTime::now(),
+        )));
+        (fixture, fake)
+    }
+    #[test]
+    fn reload_retunes_a_changed_freq_hz_on_a_live_retunable_input() {
+        let (fixture, fake) = hpsdr_fixture();
+        let original = std::fs::read_to_string(fixture.path("manta.toml")).unwrap();
+        write(
+            &fixture.path("manta.toml"),
+            &original.replace("freq_hz=14025000.0", "freq_hz=14040000.0"),
+        );
+        let report = applied(&fixture.ctx);
+        assert_eq!(
+            report.retunes,
+            vec![("rx1".into(), 14_025_000.0, 14_040_000.0)]
+        );
+        assert!(!report.restart_needed.contains(&"input[0].freq_hz".into()));
+        assert_eq!(*fake.0.lock().unwrap(), vec![14_040_000.0]);
+    }
+    #[test]
+    fn reload_with_a_changed_input_list_retunes_nothing() {
+        let (fixture, fake) = hpsdr_fixture();
+        let original = std::fs::read_to_string(fixture.path("manta.toml")).unwrap();
+        write(
+            &fixture.path("manta.toml"),
+            &original
+                .replace("name='rx1'", "name='renamed'")
+                .replace("freq_hz=14025000.0", "freq_hz=14040000.0"),
+        );
+        let report = applied(&fixture.ctx);
+        assert!(report.retunes.is_empty());
+        assert!(fake.0.lock().unwrap().is_empty());
+        assert!(report.restart_needed.iter().any(|p| p.contains("name")));
+    }
+    #[test]
+    fn reload_keeps_freq_hz_restart_only_for_inputs_that_cannot_retune() {
+        let (fixture, fake) = hpsdr_fixture();
+        let original = std::fs::read_to_string(fixture.path("manta.toml")).unwrap();
+        write(
+            &fixture.path("manta.toml"),
+            &original.replace("freq_hz=7025000.0", "freq_hz=7040000.0"),
+        );
+        let report = applied(&fixture.ctx);
+        assert!(report.retunes.is_empty());
+        assert_eq!(report.restart_needed, vec!["input[1].freq_hz"]);
+        assert!(fake.0.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn reload_applies_a_new_band_set_now() {
+        let (fixture, fake) = hpsdr_fixture();
+        let minute = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 60
+            % 1440) as u16;
+        let next = (minute + 1) % 1440;
+        let fmt = |m: u16| format!("{:02}:{:02}", m / 60, m % 60);
+        let original = std::fs::read_to_string(fixture.path("manta.toml")).unwrap();
+        let edited = format!("{original}\n[[band_set]]\nname='night'\nat_utc='{}'\nreceivers={{rx1=3525000}}\n[[band_set]]\nname='day'\nat_utc='{}'\nreceivers={{rx1=14025000}}\n", fmt(minute), fmt(next));
+        write(&fixture.path("manta.toml"), &edited);
+        let report = applied(&fixture.ctx);
+        assert_eq!(
+            report.retunes,
+            vec![("rx1".into(), 14_025_000.0, 3_525_000.0)]
+        );
+        assert_eq!(*fake.0.lock().unwrap(), vec![3_525_000.0]);
+    }
+    #[test]
+    fn reload_applies_max_bands_and_contest_bands_at_the_next_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (original_fixture, _) = hpsdr_fixture();
+        let hpsdr = std::fs::read_to_string(original_fixture.path("manta.toml")).unwrap();
+        let old = format!(
+            "{hpsdr}\n[recording]\ndir='{}'\nmax_bands=1\ncontest_bands=['40m']\n",
+            dir.path().display()
+        );
+        let mut fixture = start(&old, CliOverrides::none());
+        let config = crate::config::RecordingConfig {
+            dir: dir.path().into(),
+            max_bands: 1,
+            chunk_minutes: 60,
+            history_days: 7,
+            contest_bands: vec!["40m".into()],
+        };
+        let controller = Arc::new(crate::chunk_recording::ChunkController::new(
+            config,
+            vec!["rx1".into(), "rx2".into()],
+        ));
+        fixture.ctx.chunks = Some(controller.clone());
+        write(
+            &fixture.path("manta.toml"),
+            &old.replace("max_bands=1", "max_bands=2")
+                .replace("['40m']", "['20m']"),
+        );
+        let report = applied(&fixture.ctx);
+        assert!(report.restart_needed.is_empty());
+        assert_eq!(controller.policy().max_bands, 2);
+        assert_eq!(controller.policy().contest_bands, ["20m"]);
+    }
+    #[test]
+    fn a_reordered_reload_checks_band_sets_against_the_running_inputs() {
+        let (fixture, fake) = hpsdr_fixture();
+        let original = std::fs::read_to_string(fixture.path("manta.toml")).unwrap();
+        let (head, inputs) = original.split_once("[[input]]").unwrap();
+        let (rx1, rx2) = inputs.split_once("[[input]]").unwrap();
+        write(
+            &fixture.path("manta.toml"),
+            &format!(
+                "{head}[[input]]{rx2}[[input]]{rx1}
+[[band_set]]
+name='night'
+at_utc='21:00'
+receivers={{rx1=3525000}}
+"
+            ),
+        );
+        let report = applied(&fixture.ctx);
+        assert!(report.retunes.is_empty());
+        assert!(report.restart_needed.iter().any(|p| p.contains("name")));
+        assert!(fake.0.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn an_invalid_band_set_rejects_the_whole_reload() {
+        let (fixture, fake) = hpsdr_fixture();
+        let original = std::fs::read_to_string(fixture.path("manta.toml")).unwrap();
+        write(
+            &fixture.path("manta.toml"),
+            &format!(
+                "{original}
+[[band_set]]
+name='night'
+at_utc='21:00'
+receivers={{rx9=3525000}}
+"
+            ),
+        );
+        assert!(reload_once(&fixture.ctx).is_err());
+        assert!(fake.0.lock().unwrap().is_empty());
+        assert!(fixture.ctx.lists.take().is_none());
     }
 
     #[test]

@@ -305,6 +305,40 @@ They do not establish physical RF reception or a live-radio soak. See the
 [MAN-307 decision](../DECISIONS/2026-10-19-man307-hpsdr-multiple-receivers.md)
 for implementation evidence and optional hardware checks.
 
+## Retuning while running
+
+Named HPSDR inputs can retune without restarting the radio when they share
+a protocol-1 radio, or a lone member uses `protocol = "1"`. The daemon
+requires at least two inputs for this path. A `[[band_set]]` names one daily
+UTC transition and maps input names to whole-Hz frequencies. Before the
+first transition of a day, the previous day's last set remains active.
+An input omitted from a set uses its own `freq_hz`.
+
+```toml
+[[band_set]]
+name = "day"
+at_utc = "07:00"
+receivers = { rx1 = 14025000, rx2 = 21025000 }
+
+[[band_set]]
+name = "night"
+at_utc = "21:00"
+receivers = { rx1 = 3525000, rx2 = 1825000 }
+```
+
+On Unix, SIGHUP also applies a changed `freq_hz` for a live-retunable input
+and applies edited band sets. Only receivers whose desired frequency changed
+receive a new frequency word. Their queued old-frequency samples and at
+least 100 ms of settling samples are discarded and reported as one gap.
+Other receivers keep streaming. The radio remains connected. A host more
+than 100 ms behind the radio can still briefly label old-band samples with
+the new centre; confirm this on real hardware before relying on that bound.
+
+Inputs with `record_iq`, `record_required`, `center_freq_hz`,
+`iq_calibrated_center_hz`, `bands`, `digital_modes` or `spectrum_udp` cannot
+be retuned live because those settings fix one centre for the run. Use
+`[recording]` for chunked IQ files on a retuning input.
+
 ## CPU
 
 One 192 kS/s passband in one Raspberry Pi 4 core is a target, not a measured

@@ -449,6 +449,9 @@ fn cw_segments_cli_replay_uses_epoch_and_enforces_static_and_scheduled_coverage(
         trusted_band_hz: None,
         analytic_guard_hz: 0.,
         iq_swapped: false,
+        input: None,
+        band: None,
+        chunk: None,
     };
     use manta_input::recording_format::MetadataRecord;
     let metadata = MetadataRecord::Header(native_header).to_line()
@@ -537,6 +540,9 @@ fn cw_segments_scheduled_recordings_must_share_one_epoch() {
             trusted_band_hz: None,
             analytic_guard_hz: 0.,
             iq_swapped: false,
+            input: None,
+            band: None,
+            chunk: None,
         };
         let metadata = MetadataRecord::Header(header).to_line()
             + &MetadataRecord::End {

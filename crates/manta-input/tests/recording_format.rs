@@ -20,6 +20,9 @@ fn header(fs: f64) -> RecordingHeader {
         trusted_band_hz: None,
         analytic_guard_hz: 0.0,
         iq_swapped: false,
+        input: None,
+        band: None,
+        chunk: None,
     }
 }
 

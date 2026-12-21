@@ -35,6 +35,8 @@ pub(crate) const KNOWN_TABLES: &[&str] = &[
     "wsjtx_output",
     "callsign_lookup",
     "input",
+    "band_set",
+    "recording",
     "spot",
     "detector",
     "decode",
@@ -194,6 +196,8 @@ pub(crate) struct Loaded {
     /// MAN-13: every input, named, in config order; `inputs[0].input ==
     /// input`. One entry for a single `[input]` table (or none at all).
     pub inputs: Vec<NamedInput>,
+    pub band_sets: Option<Vec<BandSet>>,
+    pub recording: Option<RecordingConfig>,
     /// Top-level tables present after the overlay (for "ignored" notes).
     pub present: BTreeSet<String>,
     /// The whole document after the `MANTA_*` overlay, untyped: which keys
@@ -227,6 +231,8 @@ impl std::fmt::Debug for Loaded {
             spot,
             input,
             inputs,
+            band_sets,
+            recording,
             present,
             raw: _,
             env_vars,
@@ -247,6 +253,8 @@ impl std::fmt::Debug for Loaded {
             .field("spot", spot)
             .field("input", input)
             .field("inputs", inputs)
+            .field("band_sets", band_sets)
+            .field("recording", recording)
             .field("present", present)
             .field("raw", &format_args!("<redacted>"))
             .field("env_vars", env_vars)
@@ -713,18 +721,10 @@ fn cw_policy(t: &InputToml) -> std::result::Result<manta_engine::cw_segments::Po
         .transpose()?;
     let mut daily = Vec::new();
     for (i, e) in t.cw_schedule.iter().enumerate() {
-        let b = e.at_utc.as_bytes();
-        if b.len() != 5 || b[2] != b':' || ![b[0], b[1], b[3], b[4]].iter().all(u8::is_ascii_digit)
-        {
-            return Err(prefix(format!("cw_schedule[{i}].at_utc must be HH:MM UTC")));
-        }
-        let h = (b[0] - b'0') as u16 * 10 + (b[1] - b'0') as u16;
-        let m = (b[3] - b'0') as u16 * 10 + (b[4] - b'0') as u16;
-        if h > 23 || m > 59 {
-            return Err(prefix(format!("cw_schedule[{i}].at_utc must be HH:MM UTC")));
-        }
+        let minute = parse_utc_minute(&e.at_utc)
+            .ok_or_else(|| prefix(format!("cw_schedule[{i}].at_utc must be HH:MM UTC")))?;
         daily.push((
-            h * 60 + m,
+            minute,
             ranges(&e.segments_hz, &format!("cw_schedule[{i}].segments_hz"))?,
         ));
     }
@@ -747,6 +747,244 @@ fn cw_policy(t: &InputToml) -> std::result::Result<manta_engine::cw_segments::Po
         ));
     }
     Policy::new(base, daily, overrides).map_err(prefix)
+}
+
+fn parse_utc_minute(value: &str) -> Option<u16> {
+    let b = value.as_bytes();
+    if b.len() != 5 || b[2] != b':' || ![b[0], b[1], b[3], b[4]].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let h = (b[0] - b'0') as u16 * 10 + (b[1] - b'0') as u16;
+    let m = (b[3] - b'0') as u16 * 10 + (b[4] - b'0') as u16;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BandSet {
+    pub name: String,
+    pub at_minute: u16,
+    pub receivers: BTreeMap<String, f64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BandSetToml {
+    name: String,
+    at_utc: String,
+    receivers: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordingConfig {
+    pub dir: PathBuf,
+    pub max_bands: usize,
+    pub chunk_minutes: u32,
+    pub history_days: u32,
+    pub contest_bands: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordingToml {
+    dir: PathBuf,
+    max_bands: usize,
+    #[serde(default = "default_chunk_minutes")]
+    chunk_minutes: u32,
+    #[serde(default = "default_history_days")]
+    history_days: u32,
+    #[serde(default)]
+    contest_bands: Vec<String>,
+}
+
+fn default_chunk_minutes() -> u32 {
+    60
+}
+fn default_history_days() -> u32 {
+    7
+}
+
+pub(crate) fn live_retunable(inputs: &[NamedInput]) -> Vec<bool> {
+    let mut eligible = vec![false; inputs.len()];
+    if inputs.len() < 2 {
+        return eligible;
+    }
+    for allocation in hpsdr_allocations(inputs) {
+        if allocation.members.len() == 1
+            && allocation.protocol != manta_input::hpsdr::HpsdrProtocol::One
+        {
+            continue;
+        }
+        for index in allocation.members {
+            let shared = &inputs[index].input.shared;
+            eligible[index] = shared.record_iq.is_none()
+                && !shared.record_required
+                && shared.center_freq_hz.is_none()
+                && shared.conditioning.iq_calibration.is_none()
+                && shared.digital_modes.is_empty()
+                && shared.spectrum.is_none()
+                && inputs[index].spawn_band_hz.is_none();
+        }
+    }
+    eligible
+}
+
+fn take_band_sets(
+    doc: &toml::Table,
+    inputs: &[NamedInput],
+    origin: &str,
+) -> Result<Option<Vec<BandSet>>> {
+    let Some(value) = doc.get("band_set") else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| anyhow!("{origin}: [[band_set]] must be an array of tables"))?;
+    if inputs.len() < 2 {
+        bail!("{origin}: [[band_set]] needs two or more [[input]] entries");
+    }
+    let live = live_retunable(inputs);
+    let mut sets: Vec<BandSet> = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let raw: BandSetToml = entry
+            .clone()
+            .try_into()
+            .map_err(|e| anyhow!("{origin}: [[band_set]] entry {}: {e}", i + 1))?;
+        if let Some(first) = sets.iter().position(|s| s.name == raw.name) {
+            bail!(
+                "{origin}: [[band_set]] entry {}: name {} is already used by entry {}",
+                i + 1,
+                crate::fmt::quoted(&raw.name),
+                first + 1
+            );
+        }
+        let minute = parse_utc_minute(&raw.at_utc).ok_or_else(|| {
+            anyhow!(
+                "{origin}: [[band_set]] {}: at_utc must be HH:MM UTC",
+                crate::fmt::quoted(&raw.name)
+            )
+        })?;
+        if let Some(previous) = sets.iter().find(|s| s.at_minute == minute) {
+            bail!(
+                "{origin}: [[band_set]] {}: at_utc {} is also the at_utc of {}",
+                crate::fmt::quoted(&raw.name),
+                raw.at_utc,
+                crate::fmt::quoted(&previous.name)
+            );
+        }
+        if raw.receivers.is_empty() {
+            bail!(
+                "{origin}: [[band_set]] {}: receivers is empty",
+                crate::fmt::quoted(&raw.name)
+            );
+        }
+        for (name, hz) in &raw.receivers {
+            let prefix = format!("{origin}: [[band_set]] {}", crate::fmt::quoted(&raw.name));
+            let Some(index) = inputs.iter().position(|n| n.name == *name) else {
+                bail!("{prefix}: receivers.{name} names no [[input]]");
+            };
+            if !hz.is_finite() || *hz < 1.0 || *hz > u32::MAX as f64 || hz.fract() != 0.0 {
+                bail!("{prefix}: receivers.{name} = {hz} must be a whole number of Hz from 1 to 4294967295");
+            }
+            let fixed = [
+                "record_iq",
+                "record_required",
+                "center_freq_hz",
+                "iq_calibrated_center_hz",
+                "bands",
+                "digital_modes",
+                "spectrum_udp",
+            ];
+            let entry_name = inputs[index].entry.as_deref().unwrap_or(name);
+            let raw_input = doc.get("input").and_then(|v| v.as_array()).and_then(|a| {
+                a.iter()
+                    .find(|v| v.get("name").and_then(toml::Value::as_str) == Some(entry_name))
+            });
+            if let Some(key) = fixed
+                .iter()
+                .find(|key| raw_input.and_then(|v| v.get(**key)).is_some())
+            {
+                bail!("{prefix}: input {} sets {key}, which keeps one centre frequency for the whole run; use [recording] to record inputs that retune", crate::fmt::quoted(name));
+            }
+            if !live[index] {
+                bail!("{prefix}: input {} cannot be retuned while running; only hpsdr inputs that open as protocol 1 can (several inputs on one radio, or protocol = \"1\")", crate::fmt::quoted(name));
+            }
+        }
+        sets.push(BandSet {
+            name: raw.name,
+            at_minute: minute,
+            receivers: raw.receivers,
+        });
+    }
+    Ok(Some(sets))
+}
+
+fn take_recording(
+    doc: &toml::Table,
+    inputs: &[NamedInput],
+    origin: &str,
+    base_dir: Option<&Path>,
+) -> Result<Option<RecordingConfig>> {
+    let Some(value) = doc.get("recording") else {
+        return Ok(None);
+    };
+    let raw: RecordingToml = value
+        .clone()
+        .try_into()
+        .map_err(|e| anyhow!("{origin}: [recording]: {e}"))?;
+    if inputs.len() < 2 {
+        bail!("{origin}: [recording] needs two or more [[input]] entries; record a single input with record_iq");
+    }
+    let dir = if raw.dir.is_relative() {
+        base_dir.unwrap_or(Path::new(".")).join(raw.dir)
+    } else {
+        raw.dir
+    };
+    if !dir.is_dir() {
+        bail!(
+            "{origin}: [recording] dir {} is not an existing directory",
+            crate::fmt::quoted(&dir.display().to_string())
+        );
+    }
+    if !(1..=16).contains(&raw.max_bands) {
+        bail!("{origin}: [recording] max_bands must be 1 to 16");
+    }
+    if raw.chunk_minutes == 0 || 60 % raw.chunk_minutes != 0 {
+        bail!("{origin}: [recording] chunk_minutes must divide 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 or 60)");
+    }
+    if !(1..=31).contains(&raw.history_days) {
+        bail!("{origin}: [recording] history_days must be 1 to 31");
+    }
+    let valid = manta_server::band::allocations()
+        .iter()
+        .map(|b| b.0)
+        .collect::<Vec<_>>();
+    for band in &raw.contest_bands {
+        if !valid.contains(&band.as_str()) {
+            bail!(
+                "{origin}: [recording] contest_bands names {}, which is not a band ({})",
+                crate::fmt::quoted(band),
+                valid.join(" ")
+            );
+        }
+    }
+    for input in inputs {
+        if input.input.shared.record_iq.is_some() {
+            bail!("{origin}: [recording] cannot be combined with record_iq on input {}; [recording] chooses which inputs to record", crate::fmt::quoted(&input.name));
+        }
+        if matches!(input.input.source, Some(SourceFromFile::File { .. })) {
+            bail!(
+                "{origin}: [recording] records live inputs; input {} is a file",
+                crate::fmt::quoted(&input.name)
+            );
+        }
+    }
+    Ok(Some(RecordingConfig {
+        dir,
+        max_bands: raw.max_bands,
+        chunk_minutes: raw.chunk_minutes,
+        history_days: raw.history_days,
+        contest_bands: raw.contest_bands,
+    }))
 }
 
 // Validate the Gregorian calendar and count days without a timezone dependency.
@@ -1383,6 +1621,8 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         }
     }
     let input = inputs[0].input.clone();
+    let band_sets = take_band_sets(&doc, &inputs, &origin)?;
+    let recording = take_recording(&doc, &inputs, &origin, base_dir.as_deref())?;
 
     let mut env_vars: Vec<String> = overlay.vars_by_table.into_values().flatten().collect();
     env_vars.sort();
@@ -1401,6 +1641,8 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         spot,
         input,
         inputs,
+        band_sets,
+        recording,
         present: doc.keys().cloned().collect(),
         raw: doc,
         env_vars,
@@ -1427,7 +1669,9 @@ fn known_tables_list() -> String {
     KNOWN_TABLES
         .iter()
         .map(|t| match *t {
-            "rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output" => format!("[[{t}]]"),
+            "rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output" | "band_set" => {
+                format!("[[{t}]]")
+            }
             _ => format!("[{t}]"),
         })
         .collect::<Vec<_>>()
@@ -1470,10 +1714,14 @@ fn check_top_level(doc: &toml::Table, origin: &str) -> Result<()> {
         }
         match (key.as_str(), value) {
             (
-                "rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output",
+                "rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output" | "band_set",
                 toml::Value::Array(_),
             ) => {}
-            (name @ ("rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output"), _) => {
+            (
+                name @ ("rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output"
+                | "band_set"),
+                _,
+            ) => {
                 bail!("{origin}: {name} must be written [[{name}]] (an array of tables)")
             }
             // MAN-13: several receivers, one entry each.
@@ -3047,6 +3295,111 @@ mod tests {
             Ok(_) => panic!("expected an error for {body:?}"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    const TWO_HPSDR: &str = "[[input]]\nname = 'rx1'\ntype = 'hpsdr'\nhost = '127.0.0.1'\nfreq_hz = 14025000.0\nrate_hz = 96000.0\n[[input]]\nname = 'rx2'\ntype = 'hpsdr'\nhost = '127.0.0.1'\nfreq_hz = 7025000.0\nrate_hz = 96000.0\n";
+
+    #[test]
+    fn band_set_accepts_a_day_and_night_set() {
+        let cfg = format!("{TWO_HPSDR}[[band_set]]\nname = 'day'\nat_utc = '07:00'\nreceivers = {{rx1 = 14025000}}\n[[band_set]]\nname = 'night'\nat_utc = '21:00'\nreceivers = {{rx1 = 3525000, rx2 = 1825000}}\n");
+        let loaded = load_file(&cfg).unwrap();
+        let sets = loaded.band_sets.unwrap();
+        assert_eq!(sets[0].at_minute, 420);
+        assert_eq!(sets[1].at_minute, 1260);
+        assert_eq!(sets[1].receivers["rx2"], 1_825_000.0);
+    }
+
+    #[test]
+    fn band_set_rejects_each_invalid_case() {
+        for (extra, expected) in [
+            ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={}\n", "receivers is empty"),
+            ("[[band_set]]\nname='a'\nat_utc='25:00'\nreceivers={rx1=1}\n", "at_utc must be HH:MM UTC"),
+            ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx9=1}\n", "names no [[input]]"),
+            ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx1=1.5}\n", "whole number of Hz"),
+            ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx1=1}\n[[band_set]]\nname='a'\nat_utc='22:00'\nreceivers={rx1=1}\n", "already used"),
+            ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx1=1}\n[[band_set]]\nname='b'\nat_utc='21:00'\nreceivers={rx1=1}\n", "also the at_utc"),
+        ] { assert!(err_of(&format!("{TWO_HPSDR}{extra}")).contains(expected), "{expected}"); }
+    }
+
+    #[test]
+    fn band_set_refuses_inputs_that_cannot_retune() {
+        let set = "[[band_set]]\nname='night'\nat_utc='21:00'\nreceivers={rx1=3525000}\n";
+        let kiwi = "[[input]]\nname='rx1'\ntype='kiwi'\nhost='h'\nfreq_hz=14025000.0\n[[input]]\nname='rx2'\ntype='kiwi'\nhost='h2'\nfreq_hz=7025000.0\n";
+        assert!(err_of(&format!("{kiwi}{set}")).contains("cannot be retuned while running"));
+        let lone = "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nprotocol='2'\nfreq_hz=14025000.0\nrate_hz=192000.0\n[[input]]\nname='rx2'\ntype='audio'\ncenter_freq_hz=7025000.0\n";
+        let err = err_of(&format!("{lone}{set}"));
+        assert!(err.contains("cannot be retuned while running"), "{err}");
+        for (key, value) in [
+            ("record_iq", "'capture.cf32'"),
+            ("record_required", "true"),
+            ("center_freq_hz", "14025000.0"),
+            ("iq_calibrated_center_hz", "14025000.0"),
+            ("bands", "['20m']"),
+            ("digital_modes", "[]"),
+            ("spectrum_udp", "'127.0.0.1:13064'"),
+        ] {
+            let cfg = TWO_HPSDR.replacen(
+                "rate_hz = 96000.0\n",
+                &format!("rate_hz = 96000.0\n{key} = {value}\n"),
+                1,
+            );
+            let err = err_of(&format!("{cfg}{set}"));
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn recording_accepts_the_example_and_applies_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = format!(
+            "{TWO_HPSDR}[recording]\ndir = '{}'\nmax_bands = 1\ncontest_bands = ['40m']\n",
+            dir.path().display()
+        );
+        let rec = load_file(&cfg).unwrap().recording.unwrap();
+        assert_eq!(rec.max_bands, 1);
+        assert_eq!(rec.chunk_minutes, 60);
+        assert_eq!(rec.history_days, 7);
+        assert_eq!(rec.contest_bands, ["40m"]);
+    }
+
+    #[test]
+    fn recording_rejects_each_invalid_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!(
+            "{TWO_HPSDR}[recording]\ndir = '{}'\nmax_bands = 1\n",
+            dir.path().display()
+        );
+        for (key, expected) in [
+            ("max_bands = 0", "max_bands must be 1 to 16"),
+            ("chunk_minutes = 7", "chunk_minutes must divide 60"),
+            ("history_days = 32", "history_days must be 1 to 31"),
+            ("contest_bands = ['41m']", "is not a band"),
+        ] {
+            let cfg = if key.starts_with("max_bands") {
+                base.replace("max_bands = 1", key)
+            } else {
+                format!("{base}{key}\n")
+            };
+            assert!(err_of(&cfg).contains(expected), "{expected}");
+        }
+        assert!(err_of(&base.replace(
+            &dir.path().display().to_string(),
+            "/definitely/missing/man687"
+        ))
+        .contains("is not an existing directory"));
+        let with_record_iq = TWO_HPSDR.replacen(
+            "rate_hz = 96000.0\n",
+            "rate_hz = 96000.0\nrecord_iq = 'capture.cf32'\n",
+            1,
+        );
+        let cfg = base.replacen(TWO_HPSDR, &with_record_iq, 1);
+        assert!(err_of(&cfg).contains("cannot be combined with record_iq"));
+        let file = "[[input]]\nname='f1'\ntype='file'\npath='x.wav'\ncenter_freq_hz=14025000.0\n[[input]]\nname='f2'\ntype='file'\npath='y.wav'\ncenter_freq_hz=7025000.0\n";
+        let err = err_of(&format!(
+            "{file}[recording]\ndir='{}'\nmax_bands=1\n",
+            dir.path().display()
+        ));
+        assert!(err.contains("records live inputs"), "{err}");
     }
 
     #[test]
@@ -6313,8 +6666,8 @@ mod tests {
         assert!(
             err.ends_with(
                 "-- manta reads [server], [[rbn_uplink]], [rbn_compare], [[skimmer_relay]], \
-                 [[wsjtx_relay]], [pskreporter], [[wsjtx_output]], [callsign_lookup], [input], [spot], \
-                 [detector], [decode]"
+                 [[wsjtx_relay]], [pskreporter], [[wsjtx_output]], [callsign_lookup], [input], \
+                 [[band_set]], [recording], [spot], [detector], [decode]"
             ),
             "{err}"
         );

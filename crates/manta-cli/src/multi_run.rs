@@ -63,6 +63,10 @@ impl Drop for UnwindRecordings {
 /// What `run` hands the multi-input path.
 pub(crate) struct MultiRun<'a> {
     pub inputs: &'a [ResolvedInput],
+    pub band_sets: Option<crate::band_sets::BandSets>,
+    pub selected_band_set: Option<String>,
+    pub retune_base_frequencies: Vec<Option<f64>>,
+    pub recording: Option<crate::config::RecordingConfig>,
     /// `--replay-epoch`/`input.replay_epoch`, for recordings' start times.
     pub replay_epoch: Option<i64>,
     pub hpsdr_allocations: Vec<crate::config::HpsdrAllocation>,
@@ -559,6 +563,42 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         },
         |index| input_loss_sink(m.inputs[index].name.clone(), metrics_slot.clone()),
     );
+    let retuner = {
+        let sets = m.band_sets.clone().unwrap_or_default();
+        let inputs = m
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| {
+                let base = m.retune_base_frequencies[index];
+                let tuner = base.and_then(|_| {
+                    grouped[index]
+                        .as_ref()
+                        .map(|member| Arc::new(member.tuner()) as Arc<dyn crate::band_sets::Tune>)
+                });
+                let base = base.unwrap_or_default();
+                let current = match &input.spec {
+                    LiveSourceSpec::Hpsdr(opts) => opts.freq.unwrap_or(base),
+                    _ => base,
+                };
+                (input.name.clone(), base, current, tuner)
+            })
+            .collect();
+        Arc::new(crate::band_sets::Retuner::new_with_current(
+            sets,
+            inputs,
+            m.selected_band_set.clone(),
+        ))
+    };
+    if m.band_sets.is_some() {
+        retuner.log_startup(SystemTime::now());
+    }
+    let chunks = m.recording.clone().map(|config| {
+        Arc::new(crate::chunk_recording::ChunkController::new(
+            config,
+            names.clone(),
+        ))
+    });
     let ftx = m
         .inputs
         .iter()
@@ -584,10 +624,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             let input_live = input.spec.is_reconnectable();
             let (capture, dial) = (input.capture_rate_hz, input.dial_freq_hz);
             let record_iq = input.record_iq.clone();
+            let chunks = chunks.clone();
             let record_required = input.record_required;
             let recordings = recordings.clone();
             let session_file = session_file.clone();
             let name = input.name.clone();
+            let chunk_name = input.name.clone();
             let replay = m.replay;
             let stop = stop.clone();
             let healthy = healthy.clone();
@@ -721,7 +763,13 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                     } else {
                         None
                     };
-                    let src = if let Some(path) = &record_iq {
+                    let src: Box<dyn manta_input::IqSource> = if let Some(controller) = &chunks {
+                        let namer = controller.namer();
+                        let notice: manta_input::RecordingNotice = Box::new(|message| tracing::warn!(target: "manta::chunk_recording", "{message}"));
+                        let (wrapped, control) = manta_input::start_chunked_recording(src, acquired_at, Some(notice), namer);
+                        controller.register(chunk_name, wrapped.center_freq_hz(), control);
+                        Box::new(wrapped)
+                    } else if let Some(path) = &record_iq {
                         let mut slots = recordings.lock().unwrap_or_else(PoisonError::into_inner);
                         let Some(slots) = slots.as_mut() else {
                             bail!(
@@ -762,6 +810,10 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         .collect();
 
     let opened = manta_engine::open_inputs(specs, stop.clone())?;
+    if let Some(controller) = &chunks {
+        let now = SystemTime::now();
+        controller.tick(now, &retuner.targets_at(now));
+    }
     for (index, (input, resolved)) in opened.inputs().iter().zip(m.inputs).enumerate() {
         tracing::info!(
             "{}",
@@ -1121,6 +1173,8 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                     startup_raw: setup.startup_raw,
                     lists: operator_lists.clone(),
                     uplinks: server.uplink_dry_run.clone(),
+                    retuner: Some(retuner.clone()),
+                    chunks: chunks.clone(),
                     drain_gate: drain_gate.clone(),
                     stop: stop.clone(),
                 },
@@ -1137,11 +1191,24 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     if reload_enabled {
         shared.operator_lists = Some(operator_lists);
     }
+    let live_retunable = m.retune_base_frequencies.iter().any(Option::is_some);
+    if schedule_thread_needed(
+        m.band_sets.is_some(),
+        chunks.is_some(),
+        reload_enabled,
+        live_retunable,
+    ) {
+        crate::band_sets::spawn_schedule(retuner.clone(), chunks.clone(), stop.clone())?;
+    }
     logging::note(&format!(
         "manta: listening on {n} inputs ({}); send SIGINT or SIGTERM to stop{}",
         names.join(", "),
         if reload_enabled {
-            ", SIGHUP to reload [spot] lists and dry_run"
+            if live_retunable {
+                ", SIGHUP to reload [spot] lists, dry_run and receiver frequencies"
+            } else {
+                ", SIGHUP to reload [spot] lists and dry_run"
+            }
         } else {
             ""
         }
@@ -1215,6 +1282,9 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             }
         },
         |spot| {
+            if let Some(chunks) = &chunks {
+                chunks.record(spot.freq_hz);
+            }
             if let Some((_, server)) = &server {
                 let truncated = server.bus.publish(spot.clone());
                 server
@@ -1338,6 +1408,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     // MAN-309: every input has ended, so every queue is closed; the writers
     // finalize during the drain and are collected after it, by one shared
     // deadline (one failing does not stop the others).
+    // MAN-687: scheduled chunks close here too and are finished by the
+    // same deadline after the drain, never on this thread before it.
+    let chunk_handles = chunks
+        .as_ref()
+        .map(|chunks| chunks.close_all())
+        .unwrap_or_default();
     let handles = take_recordings(&recordings);
     let recording_deadline = crate::recording::close_recordings(&handles);
     for thread in spectrum_threads {
@@ -1363,6 +1439,15 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         crate::shutdown_runtime_after_drain(rt, &server.tasks);
     }
     let recording_result = crate::recording::finish_recordings(handles, recording_deadline);
+    // D17: a chunk that did not complete is logged, never the run's error.
+    for handle in chunk_handles {
+        crate::recording::discard_empty_recording(handle, recording_deadline);
+    }
+    // Chunks reaped just before the stop finish on their own threads; wait
+    // for them within the same deadline and grace.
+    if let Some(chunks) = &chunks {
+        chunks.wait_finishing(crate::recording::recording_grace_end(recording_deadline));
+    }
     if let Some(failed) = ends.iter().find(|e| e.result.is_err()) {
         let e = failed.result.as_ref().err().map(|e| format!("{e:#}"));
         bail!(
@@ -1380,9 +1465,34 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
+/// Whether the `manta-schedule` thread runs. Besides band sets and chunked
+/// recording at startup, a SIGHUP reload can add band sets to a daemon that
+/// started without them, or retune a receiver while its radio reopens
+/// (`RetuneApplied::Deferred`): only that thread's tick applies the next
+/// switch or the retry.
+fn schedule_thread_needed(
+    band_sets: bool,
+    chunks: bool,
+    reload_enabled: bool,
+    live_retunable: bool,
+) -> bool {
+    band_sets || chunks || (reload_enabled && live_retunable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reloadable_daemon_with_a_retunable_input_runs_the_schedule_thread() {
+        // No band sets and no [recording] at startup: SIGHUP can still add
+        // band sets whose later switches only the schedule thread applies.
+        assert!(schedule_thread_needed(false, false, true, true));
+        assert!(!schedule_thread_needed(false, false, true, false));
+        assert!(!schedule_thread_needed(false, false, false, true));
+        assert!(schedule_thread_needed(true, false, false, false));
+        assert!(schedule_thread_needed(false, true, false, false));
+    }
 
     fn spot(callsign: &str, track_id: u32) -> manta_spot::Spot {
         manta_spot::Spot {

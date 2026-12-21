@@ -180,6 +180,11 @@ fn recording_finish_budget(
     )
 }
 
+/// MAN-687: when the shared publication grace after `deadline` ends.
+pub(crate) fn recording_grace_end(deadline: std::time::Instant) -> std::time::Instant {
+    deadline + RECORDING_PUBLICATION_GRACE
+}
+
 /// MAN-453: finishes one recording with what is left of `deadline` and of
 /// the publication grace after it.
 fn finish_by(

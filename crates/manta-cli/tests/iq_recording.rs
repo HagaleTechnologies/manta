@@ -146,6 +146,9 @@ fn a_run_records_its_input_and_decodes_exactly_as_without_recording() {
             trusted_band_hz: None,
             analytic_guard_hz: 0.0,
             iq_swapped: false,
+            input: None,
+            band: None,
+            chunk: None,
         }
     );
     assert_eq!(
@@ -386,6 +389,9 @@ fn recorded_gaps_replay_through_run_and_decode_without_splicing() {
         trusted_band_hz: None,
         analytic_guard_hz: 0.0,
         iq_swapped: false,
+        input: None,
+        band: None,
+        chunk: None,
     };
     let write = |name: &str, gap: Option<(u64, u64)>| {
         let p = dir.path().join(name);
@@ -1354,6 +1360,9 @@ fn a_stop_signal_during_a_recorded_gap_ends_a_realtime_replay_promptly() {
         trusted_band_hz: None,
         analytic_guard_hz: 0.0,
         iq_swapped: false,
+        input: None,
+        band: None,
+        chunk: None,
     };
     let gapped = dir.path().join("gapped.cf32");
     std::fs::write(&gapped, cf32_bytes(&samples)).unwrap();

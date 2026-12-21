@@ -32,7 +32,7 @@ const STOP_MARGIN_SECS: u64 = 5;
 
 /// The documented edits that turn `manta config init --out -` into
 /// manta.example.toml: a header that names the file, the station identity
-/// made active, and the prose describing both. Each `from` must occur
+/// made active, and the prose describing both, plus operator examples at the end. Each `from` must occur
 /// exactly once, so scaffold drift fails here instead of skipping an edit.
 const EXAMPLE_EDITS: &[(&str, &str)] = &[
     (
@@ -60,6 +60,31 @@ const EXAMPLE_EDITS: &[(&str, &str)] = &[
         "\n#station_callsign = \"N0CALL\"\n\
          # Edit the active line below; do not uncomment the reference line above.\n\
          station_callsign = \"N0CALL\"\n",
+    ),
+    (
+        "# Full UTC daily/dated semantics: docs/CONFIG.md.\n",
+        concat!(
+            "# Full UTC daily/dated semantics: docs/CONFIG.md.\n",
+            r#"# For two or more named protocol-1 HPSDR inputs, uncomment daily UTC sets:
+#[[band_set]]
+#name = "day"
+#at_utc = "07:00"
+#receivers = { rx1 = 14025000, rx2 = 21025000 }
+#
+#[[band_set]]
+#name = "night"
+#at_utc = "21:00"
+#receivers = { rx1 = 3525000, rx2 = 1825000 }
+#
+# To record a chosen subset of live inputs in UTC-aligned chunks:
+#[recording]
+#dir = "captures"
+#max_bands = 4
+#contest_bands = ["40m"]
+#chunk_minutes = 60
+#history_days = 7
+"#
+        ),
     ),
 ];
 
