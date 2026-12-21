@@ -1124,6 +1124,7 @@ fn ka9q_spec_is_rf_aware_and_reconnectable_and_named_ka9q() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn contest_names_reaches_the_pipeline_config() {
     for on in [false, true] {
         let spot = config::SpotFile {
@@ -1135,4 +1136,24 @@ fn contest_names_reaches_the_pipeline_config() {
             build_pipeline_config(0.0, &resolved, Default::default(), Engine::Legacy).unwrap();
         assert_eq!(cfg.contest_names, on);
     }
+=======
+fn spec_from_file_maps_an_sdrconnect_input() {
+    let loaded=loaded_from("[input]\ntype = \"sdrconnect\"\nhost = \"127.0.0.1\"\nport = 5455\nfreq_hz = 7030000\nlna_state = 4\n");
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    let LiveSourceSpec::Sdrconnect(opts) = r.spec else {
+        panic!("expected SDRconnect")
+    };
+    assert_eq!(opts.host, "127.0.0.1");
+    assert_eq!(opts.port, 5455);
+    assert_eq!(opts.freq, Some(7_030_000.0));
+    assert_eq!(opts.lna_state, Some(4));
+}
+#[test]
+fn an_input_array_entry_maps_an_sdrconnect_input() {
+    let loaded=loaded_from("[[input]]\nname = \"forty\"\ntype = \"sdrconnect\"\nhost = \"127.0.0.1\"\nfreq_hz = 7030000\n");
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    assert!(
+        matches!(&r.spec,LiveSourceSpec::Sdrconnect(opts) if opts.port==5454&&opts.lna_state.is_none())
+    );
+>>>>>>> 2cb1850c035825268399ed2cd1accc841eefc89a
 }

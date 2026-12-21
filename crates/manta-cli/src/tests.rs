@@ -3117,3 +3117,18 @@ fn track_closes_of_maps_every_reason_to_its_label() {
     }
     assert!(!text.contains("false_lease_hops"));
 }
+
+#[test]
+fn receiver_desc_names_the_sdrconnect_server() {
+    let opts = crate::source_spec::SdrconnectOpts {
+        host: "127.0.0.1".into(),
+        port: 5454,
+        freq: Some(7_030_000.0),
+        lna_state: None,
+        settings_tx: Default::default(),
+        settings_generation: Default::default(),
+    };
+    let d = receiver_desc(&LiveSourceSpec::Sdrconnect(opts));
+    assert_eq!(d.kind, doctor_checks::ReceiverKind::Sdrconnect);
+    assert_eq!(d.description, "SDRconnect server 127.0.0.1:5454");
+}

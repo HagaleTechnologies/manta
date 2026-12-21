@@ -621,6 +621,19 @@ fn spec_from_file(source: &config::SourceFromFile, cli_source_iq: bool) -> Resul
             freq: Some(*freq_hz),
             password: password.clone(),
         }),
+        config::SourceFromFile::Sdrconnect {
+            host,
+            port,
+            freq_hz,
+            lna_state,
+        } => LiveSourceSpec::Sdrconnect(crate::source_spec::SdrconnectOpts {
+            host: host.clone(),
+            port: *port,
+            freq: Some(*freq_hz),
+            lna_state: *lna_state,
+            settings_tx: Default::default(),
+            settings_generation: Default::default(),
+        }),
         config::SourceFromFile::Soapy {
             driver,
             freq_hz,

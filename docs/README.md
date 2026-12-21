@@ -21,6 +21,7 @@ Then:
   (MAN-316).
 - [RUNBOOKS/monitoring.md](RUNBOOKS/monitoring.md): a ready Grafana dashboard
   and Prometheus alerts.
+- [GUIDES/sdrconnect.md](GUIDES/sdrconnect.md): receiving SDRplay RSP IQ from SDRconnect headless.
 - [GUIDES/ka9q-radio.md](GUIDES/ka9q-radio.md): feeding manta one
   ka9q-radio (radiod) channel over multicast.
 - [GUIDES/multiple-receivers.md](GUIDES/multiple-receivers.md): one daemon

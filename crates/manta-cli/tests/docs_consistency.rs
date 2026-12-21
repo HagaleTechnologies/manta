@@ -519,6 +519,7 @@ fn readme_supported_receivers_mark_each_input_proven_or_untested() {
         ("protocol 2", "Untested on hardware"),
         ("ka9q-radio", "Untested on hardware"),
         ("KiwiSDR", "Untested on hardware"),
+        ("SDRconnect", "Untested on hardware"),
         ("Sound card", "Untested on hardware"),
         ("SoapySDR", "Untested on hardware"),
     ];
@@ -1643,6 +1644,7 @@ fn spec_documents_every_input_and_spot_key() {
                 "driver",
                 "rate_hz",
                 "gain_db",
+                "lna_state",
                 "group",
                 "ssrc",
                 "interface",
@@ -4656,4 +4658,15 @@ fn man17_record_and_runbook_link_each_other_and_their_neighbors() {
     assert!(!page.contains("with zero changes"));
     assert!(page.contains("docs/RUNBOOKS/aggregator-swap.md"));
     assert!(page.contains("verified:"));
+}
+
+#[test]
+fn sdrconnect_decision_record_names_its_sources_and_open_facts() {
+    let record = doc("docs/DECISIONS/2026-12-21-man686-sdrconnect-input.md");
+    assert!(record
+        .contains("https://sdrplay.com/wp-content/uploads/2026/04/SDRconnect_WebSocket_API.pdf"));
+    assert!(record.contains("e6ca8a926f8495cd964a7795500fe5f10caa155b5d0c279b71c01167800e98fe"));
+    for want in ["A1", "A2", "Untested on hardware", "## Consequences"] {
+        assert!(record.contains(want), "{want}");
+    }
 }

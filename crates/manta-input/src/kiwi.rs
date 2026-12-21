@@ -168,7 +168,7 @@ const MAX_PLAUSIBLE_SAMPLE_RATE_HZ: usize = TARGET_RATE_HZ;
 /// equivalent async call with `tokio::time::timeout`; there is no Tokio
 /// runtime here, so resolution plus every per-address connect attempt
 /// instead run on a detached thread (see `run_with_overall_timeout`).
-fn resolve_and_connect(host: &str, port: u16, center_freq_hz: f64) -> Result<TcpStream> {
+pub(crate) fn resolve_and_connect(host: &str, port: u16, center_freq_hz: f64) -> Result<TcpStream> {
     let owned_host = host.to_string();
     run_with_overall_timeout(host, port, center_freq_hz.to_bits(), move || {
         (owned_host.as_str(), port)

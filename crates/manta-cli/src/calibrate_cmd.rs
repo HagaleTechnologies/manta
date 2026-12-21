@@ -112,6 +112,7 @@ fn db(v: f64) -> String {
 pub(crate) fn apply_tune_hz(resolved: &mut Resolved, tune_hz: f64) -> Result<()> {
     match &mut resolved.spec {
         LiveSourceSpec::Kiwi(kiwi) => kiwi.freq = Some(tune_hz),
+        LiveSourceSpec::Sdrconnect(opts) => opts.freq = Some(tune_hz),
         LiveSourceSpec::Soapy(soapy) => soapy.freq = Some(tune_hz),
         LiveSourceSpec::Hpsdr(hpsdr) => {
             hpsdr.freq = Some(
@@ -1032,6 +1033,21 @@ mod tests {
         });
         let e = apply_tune_hz(&mut r, 9_998_500.0).unwrap_err();
         assert!(e.to_string().contains("cannot retune a recording"), "{e}");
+    }
+
+    #[test]
+    fn apply_tune_hz_retunes_an_sdrconnect_input() {
+        let opts = crate::source_spec::SdrconnectOpts {
+            host: "127.0.0.1".into(),
+            port: 5454,
+            freq: Some(7_030_000.0),
+            lna_state: None,
+            settings_tx: Default::default(),
+            settings_generation: Default::default(),
+        };
+        let mut r = resolved_with(LiveSourceSpec::Sdrconnect(opts));
+        apply_tune_hz(&mut r, 14_100_000.0).unwrap();
+        assert!(matches!(r.spec,LiveSourceSpec::Sdrconnect(opts) if opts.freq==Some(14_100_000.0)));
     }
 
     /// MAN-140 D17: a radiod channel is retuned in radiod, never by manta.

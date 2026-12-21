@@ -149,6 +149,20 @@ impl Ka9qOpts {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SdrconnectOpts {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) freq: Option<f64>,
+    pub(crate) lna_state: Option<u32>,
+    pub(crate) settings_tx: std::sync::Arc<
+        std::sync::OnceLock<
+            std::sync::mpsc::SyncSender<(u64, manta_input::sdrconnect::ReportedSettings)>,
+        >,
+    >,
+    pub(crate) settings_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
 /// Everything needed to (re)open the configured live input. MAN-73: a
 /// reconnectable kind (every variant but `File`) is re-opened by
 /// `ReconnectingSource` after a loss; `File` (deterministic replay) never
@@ -160,6 +174,7 @@ pub(crate) enum LiveSourceSpec {
     Soapy(SoapyOpts),
     Hpsdr(HpsdrOpts),
     Ka9q(Ka9qOpts),
+    Sdrconnect(SdrconnectOpts),
     AudioDevice(Option<String>),
     /// `source_iq` selects `WavIqSource` over `AudioIqSource`; see
     /// `open_audio_source`.
@@ -180,12 +195,21 @@ pub(crate) struct RawIq {
 }
 
 impl LiveSourceSpec {
+    pub(crate) fn max_backoff(&self) -> Option<std::time::Duration> {
+        if matches!(self, Self::Sdrconnect(_)) {
+            Some(std::time::Duration::from_secs(5))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn name(&self) -> &'static str {
         match self {
             LiveSourceSpec::Kiwi(_) => "kiwi",
             LiveSourceSpec::Soapy(_) => "soapy",
             LiveSourceSpec::Hpsdr(_) => "hpsdr",
             LiveSourceSpec::Ka9q(_) => "ka9q",
+            LiveSourceSpec::Sdrconnect(_) => "sdrconnect",
             LiveSourceSpec::AudioDevice(_) => "audio",
             LiveSourceSpec::File { .. } => "file",
         }
@@ -265,6 +289,62 @@ impl LiveSourceSpec {
                     freq,
                     &kiwi.password,
                 )?)
+            }
+            LiveSourceSpec::Sdrconnect(opts) => {
+                let freq = opts
+                    .freq
+                    .ok_or_else(|| anyhow!("SDRconnect frequency is required"))?;
+                let mut cfg = manta_input::SdrconnectConfig::new(&opts.host, freq.round() as u64);
+                cfg.port = opts.port;
+                cfg.lna_state = opts.lna_state;
+                cfg.settings_tx = opts.settings_tx.get().cloned();
+                cfg.settings_generation = opts.settings_generation.clone();
+                let src = manta_input::SdrconnectIqSource::connect(cfg)?.with_notice(Box::new(
+                    |notice| match notice {
+                        manta_input::sdrconnect::SdrconnectNotice::SlowIq {
+                            measured_sps,
+                            declared_sps,
+                        } => logging::warning(&format!(
+                            "SDRconnect IQ arrives at about {measured_sps:.0} S/s but the server reports device_sample_rate {declared_sps:.0} Hz; spot frequencies and times will be wrong"
+                        )),
+                        manta_input::sdrconnect::SdrconnectNotice::LnaStateChanged {
+                            reported,
+                            configured,
+                        } => logging::warning(&format!(
+                            "SDRconnect LNA state changed to {reported} by another client (lna_state = {} in the config); manta leaves it",
+                            configured.map_or("unset".to_string(), |n| n.to_string())
+                        )),
+                    },
+                ));
+                let rate_note = if src.server_rate_hz() as f64 == src.sample_rate() {
+                    String::new()
+                } else {
+                    format!(", resampled to {} S/s", src.sample_rate() as u64)
+                };
+                let lna_note = src
+                    .lna_state()
+                    .map_or("unknown".to_string(), |n| n.to_string());
+                let as_found = if opts.lna_state.is_none() {
+                    " as found"
+                } else {
+                    ""
+                };
+                let range_note = src.lna_range().map_or(String::new(), |(lo, hi)| {
+                    format!(" (radio range {lo} to {hi})")
+                });
+                logging::note(&format!(
+                    "SDRconnect {}:{} (API {}): tuned to {} Hz; IQ at {} S/s{}; LNA state {}{}{}",
+                    opts.host,
+                    opts.port,
+                    src.api_version().unwrap_or("version not reported"),
+                    freq.round() as u64,
+                    src.server_rate_hz(),
+                    rate_note,
+                    lna_note,
+                    as_found,
+                    range_note
+                ));
+                Box::new(src)
             }
             LiveSourceSpec::Soapy(soapy) => crate::soapy_opts::open(soapy)?,
             LiveSourceSpec::Hpsdr(hpsdr) => {
@@ -399,7 +479,9 @@ impl LiveSourceSpec {
                     manta_input::AUDIO_PASSBAND_HI_HZ,
                 ),
             ),
-            LiveSourceSpec::Ka9q(_) | LiveSourceSpec::File { .. } => return None,
+            LiveSourceSpec::Ka9q(_)
+            | LiveSourceSpec::Sdrconnect(_)
+            | LiveSourceSpec::File { .. } => return None,
         };
         let passband = match decimation_target(rate_hz, capture_rate_hz) {
             Some(target) => {
@@ -607,6 +689,11 @@ impl IqSource for FixedCenterFreqSource {
     /// the centre only, and the band is offsets from the centre.
     fn trusted_band_hz(&self) -> Option<(f64, f64)> {
         self.inner.trusted_band_hz()
+    }
+
+    /// MAN-686: forwarded with `trusted_band_hz`.
+    fn device_sample_rate_hz(&self) -> Option<f64> {
+        self.inner.device_sample_rate_hz()
     }
 
     /// MAN-273: forwarded with `trusted_band_hz`.
