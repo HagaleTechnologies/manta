@@ -278,19 +278,6 @@ impl SdrconnectIqSource {
         // radio; a rate pushed later in the handshake is checked below,
         // after the tune, when the resampler is built from it.
         output_rate(parse_rate(&rate_text)?)?;
-        let lna_range = if cfg.lna_state.is_some() {
-            let lo =
-                receive_property(&mut socket, &mut props, "lna_state_min", deadline)?.parse()?;
-            let hi =
-                receive_property(&mut socket, &mut props, "lna_state_max", deadline)?.parse()?;
-            Some((lo, hi))
-        } else {
-            let lo = optional_property(&mut socket, &mut props, "lna_state_min", deadline)?
-                .and_then(|s| s.parse().ok());
-            let hi = optional_property(&mut socket, &mut props, "lna_state_max", deadline)?
-                .and_then(|s| s.parse().ok());
-            lo.zip(hi)
-        };
         set_and_confirm(
             &mut socket,
             &mut props,
@@ -304,6 +291,23 @@ impl SdrconnectIqSource {
                 cfg.host, cfg.port, cfg.center_freq_hz
             )
         })?;
+        // LNA bounds depend on the destination band. Ignore pre-tune pushes.
+        props.remove("lna_state_min");
+        props.remove("lna_state_max");
+        let lna_range = if cfg.lna_state.is_some() {
+            let lo =
+                receive_property(&mut socket, &mut props, "lna_state_min", deadline)?.parse()?;
+            props.remove("lna_state_max");
+            let hi =
+                receive_property(&mut socket, &mut props, "lna_state_max", deadline)?.parse()?;
+            Some((lo, hi))
+        } else {
+            let lo = optional_property(&mut socket, &mut props, "lna_state_min", deadline)?
+                .and_then(|s| s.parse().ok());
+            let hi = optional_property(&mut socket, &mut props, "lna_state_max", deadline)?
+                .and_then(|s| s.parse().ok());
+            lo.zip(hi)
+        };
         let lna_state = if let Some(wanted) = cfg.lna_state {
             let (lo, hi) = lna_range.unwrap();
             if wanted < lo || wanted > hi {

@@ -687,3 +687,57 @@ fn an_lna_report_the_full_queue_refused_is_sent_on_a_later_read() {
     drop(source);
     handle.join().unwrap();
 }
+
+#[test]
+fn connect_reads_destination_lna_range_after_tune() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let mut tuned = false;
+        let mut commands = Vec::new();
+        while let Ok(Message::Text(text)) = ws.read() {
+            let env = wire::parse_text(&text).unwrap();
+            commands.push((env.event_type.clone(), env.property.clone()));
+            let (kind, value) = match (env.event_type.as_str(), env.property.as_str()) {
+                ("get_property", "can_control") => ("get_property_response", "true".to_string()),
+                ("get_property", "started") => ("get_property_response", "true".to_string()),
+                ("get_property", "device_sample_rate") => {
+                    ("get_property_response", "96000".to_string())
+                }
+                ("get_property", "lna_state_min") => ("get_property_response", "0".to_string()),
+                ("get_property", "lna_state_max") => (
+                    "get_property_response",
+                    if tuned { "6" } else { "9" }.to_string(),
+                ),
+                ("set_property", "device_center_frequency") => {
+                    tuned = true;
+                    ("property_changed", env.value.clone())
+                }
+                ("set_property", "lna_state") => ("property_changed", env.value.clone()),
+                ("iq_stream_enable", _) => break,
+                _ => continue,
+            };
+            let reply =
+                serde_json::json!({"event_type":kind,"property":env.property,"value":value});
+            ws.send(Message::Text(reply.to_string().into())).unwrap();
+        }
+        commands
+    });
+    let error = SdrconnectIqSource::connect(config(port, Some(7)))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("0 to 6"), "{error:?}");
+    let commands = server.join().unwrap();
+    let tune = commands
+        .iter()
+        .position(|c| c.0 == "set_property" && c.1 == "device_center_frequency")
+        .unwrap();
+    let range = commands
+        .iter()
+        .position(|c| c.0 == "get_property" && c.1 == "lna_state_max")
+        .unwrap();
+    assert!(tune < range);
+}

@@ -4,6 +4,7 @@
 pub mod cancel;
 pub mod check;
 pub mod config_file;
+pub mod gain_setup;
 pub mod input_levels;
 pub mod listen;
 pub use listen::{
