@@ -621,14 +621,16 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             inputs: &scheduled_inputs,
             band_sets,
             selected_band_set,
-            live_retunable: config::live_retunable(&loaded.inputs),
-            base_frequencies: resolved
+            retune_base_frequencies: resolved
                 .inputs
                 .iter()
-                .map(|input| match &input.spec {
-                    LiveSourceSpec::Hpsdr(opts) => opts.freq.unwrap_or_default(),
-                    _ => 0.0,
-                })
+                .zip(config::live_retunable(&loaded.inputs))
+                .map(
+                    |(input, live_retunable)| match (&input.spec, live_retunable) {
+                        (LiveSourceSpec::Hpsdr(opts), true) => opts.freq,
+                        _ => None,
+                    },
+                )
                 .collect(),
             recording: loaded.recording.clone(),
             replay_epoch: resolved.replay_epoch,

@@ -150,17 +150,20 @@ impl Retuner {
             .map(|i| i.tuner.is_some())
             .collect()
     }
-    pub fn desired_at(&self, now: SystemTime) -> Vec<f64> {
+    /// Recording uses the registered source centre for inputs without a tuner.
+    pub fn targets_at(&self, now: SystemTime) -> BTreeMap<String, f64> {
         let state = self.0.lock().unwrap();
         let overrides = state.sets.active_at(now).map(|s| &s.receivers);
         state
             .inputs
             .iter()
+            .filter(|i| i.tuner.is_some())
             .map(|i| {
-                overrides
+                let hz = overrides
                     .and_then(|o| o.get(&i.name))
                     .copied()
-                    .unwrap_or(i.base)
+                    .unwrap_or(i.base);
+                (i.name.clone(), hz)
             })
             .collect()
     }
@@ -240,10 +243,7 @@ pub(crate) fn spawn_schedule(
             while !stop.load(Ordering::Relaxed) {
                 let now = SystemTime::now();
                 if let Some(chunks) = &chunks {
-                    let desired = retuner.desired_at(now);
-                    let names = retuner.names();
-                    let target = names.into_iter().zip(desired).collect();
-                    chunks.tick(now, &target);
+                    chunks.tick(now, &retuner.targets_at(now));
                 }
                 let retunes = retuner.converge(now);
                 if let Some(chunks) = &chunks {
@@ -383,8 +383,8 @@ mod tests {
     fn the_last_set_of_the_day_carries_past_midnight() {
         let (retuner, _) = switcher(false);
         assert_eq!(
-            retuner.desired_at(at(6, 180)),
-            vec![3_525_000.0, 7_025_000.0]
+            retuner.targets_at(at(6, 180)),
+            BTreeMap::from([("rx1".into(), 3_525_000.0)])
         );
     }
     #[test]
@@ -398,8 +398,8 @@ mod tests {
     fn startup_opens_on_the_set_in_effect() {
         let (retuner, fake) = switcher(false);
         assert_eq!(
-            retuner.desired_at(at(5, 1200)),
-            vec![14_025_000.0, 7_025_000.0]
+            retuner.targets_at(at(5, 1200)),
+            BTreeMap::from([("rx1".into(), 14_025_000.0)])
         );
         assert!(retuner.converge(at(5, 1200)).is_empty());
         assert!(fake.0.lock().unwrap().is_empty());

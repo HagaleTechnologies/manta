@@ -65,8 +65,7 @@ pub(crate) struct MultiRun<'a> {
     pub inputs: &'a [ResolvedInput],
     pub band_sets: Option<crate::band_sets::BandSets>,
     pub selected_band_set: Option<String>,
-    pub live_retunable: Vec<bool>,
-    pub base_frequencies: Vec<f64>,
+    pub retune_base_frequencies: Vec<Option<f64>>,
     pub recording: Option<crate::config::RecordingConfig>,
     /// `--replay-epoch`/`input.replay_epoch`, for recordings' start times.
     pub replay_epoch: Option<i64>,
@@ -558,25 +557,18 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             .iter()
             .enumerate()
             .map(|(index, input)| {
-                let tuner = if m.live_retunable.get(index).copied().unwrap_or(false) {
+                let base = m.retune_base_frequencies[index];
+                let tuner = base.and_then(|_| {
                     grouped[index]
                         .as_ref()
                         .map(|member| Arc::new(member.tuner()) as Arc<dyn crate::band_sets::Tune>)
-                } else {
-                    None
-                };
+                });
+                let base = base.unwrap_or_default();
                 let current = match &input.spec {
-                    crate::source_spec::LiveSourceSpec::Hpsdr(opts) => {
-                        opts.freq.unwrap_or(m.base_frequencies[index])
-                    }
-                    _ => m.base_frequencies[index],
+                    LiveSourceSpec::Hpsdr(opts) => opts.freq.unwrap_or(base),
+                    _ => base,
                 };
-                (
-                    input.name.clone(),
-                    m.base_frequencies[index],
-                    current,
-                    tuner,
-                )
+                (input.name.clone(), base, current, tuner)
             })
             .collect();
         Arc::new(crate::band_sets::Retuner::new_with_current(
@@ -806,9 +798,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     let opened = manta_engine::open_inputs(specs, stop.clone())?;
     if let Some(controller) = &chunks {
         let now = SystemTime::now();
-        let desired = retuner.desired_at(now);
-        let targets = names.iter().cloned().zip(desired).collect();
-        controller.tick(now, &targets);
+        controller.tick(now, &retuner.targets_at(now));
     }
     for (index, (input, resolved)) in opened.inputs().iter().zip(m.inputs).enumerate() {
         tracing::info!(
@@ -1168,11 +1158,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     if reload_enabled {
         shared.operator_lists = Some(operator_lists);
     }
+    let live_retunable = m.retune_base_frequencies.iter().any(Option::is_some);
     if schedule_thread_needed(
         m.band_sets.is_some(),
         chunks.is_some(),
         reload_enabled,
-        &m.live_retunable,
+        live_retunable,
     ) {
         crate::band_sets::spawn_schedule(retuner.clone(), chunks.clone(), stop.clone())?;
     }
@@ -1180,7 +1171,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         "manta: listening on {n} inputs ({}); send SIGINT or SIGTERM to stop{}",
         names.join(", "),
         if reload_enabled {
-            if m.live_retunable.iter().any(|&yes| yes) {
+            if live_retunable {
                 ", SIGHUP to reload [spot] lists, dry_run and receiver frequencies"
             } else {
                 ", SIGHUP to reload [spot] lists and dry_run"
@@ -1438,9 +1429,9 @@ fn schedule_thread_needed(
     band_sets: bool,
     chunks: bool,
     reload_enabled: bool,
-    live_retunable: &[bool],
+    live_retunable: bool,
 ) -> bool {
-    band_sets || chunks || (reload_enabled && live_retunable.iter().any(|&yes| yes))
+    band_sets || chunks || (reload_enabled && live_retunable)
 }
 
 #[cfg(test)]
@@ -1451,11 +1442,11 @@ mod tests {
     fn a_reloadable_daemon_with_a_retunable_input_runs_the_schedule_thread() {
         // No band sets and no [recording] at startup: SIGHUP can still add
         // band sets whose later switches only the schedule thread applies.
-        assert!(schedule_thread_needed(false, false, true, &[false, true]));
-        assert!(!schedule_thread_needed(false, false, true, &[false, false]));
-        assert!(!schedule_thread_needed(false, false, false, &[true, true]));
-        assert!(schedule_thread_needed(true, false, false, &[false]));
-        assert!(schedule_thread_needed(false, true, false, &[false]));
+        assert!(schedule_thread_needed(false, false, true, true));
+        assert!(!schedule_thread_needed(false, false, true, false));
+        assert!(!schedule_thread_needed(false, false, false, true));
+        assert!(schedule_thread_needed(true, false, false, false));
+        assert!(schedule_thread_needed(false, true, false, false));
     }
 
     fn spot(callsign: &str, track_id: u32) -> manta_spot::Spot {

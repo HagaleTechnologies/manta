@@ -621,6 +621,41 @@ mod tests {
         controller.close_all();
     }
     #[test]
+    fn fixed_inputs_are_ranked_and_recorded_at_their_registered_centres() {
+        let dir = tempfile::tempdir().unwrap();
+        let (controller, mut sources) = controls(dir.path(), 2, 1, None);
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let retuner = crate::band_sets::Retuner::new_with_current(
+            Default::default(),
+            vec![
+                ("rx0".into(), 0.0, 0.0, None),
+                ("rx1".into(), 0.0, 0.0, None),
+            ],
+            None,
+        );
+        let targets = retuner.targets_at(now);
+        controller.record(14_026_000.0);
+        controller.plan(now, "boundary", &targets).unwrap();
+
+        let (day, hhmm, _) = stamp(now);
+        let selection: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(day).join(format!("selection_{hhmm}.json"))).unwrap(),
+        )
+        .unwrap();
+        let candidates = selection["candidates"].as_array().unwrap();
+        assert_eq!(candidates[0]["band"], "40m");
+        assert_eq!(candidates[0]["reason"], "contest");
+        assert_eq!(candidates[1]["band"], "20m");
+        assert_eq!(candidates[1]["spots_previous_period"], 1);
+
+        let mut buf = [num_complex::Complex32::default(); 2];
+        sources[0].0.read(&mut buf).unwrap();
+        let (header, _) = sources[0].1.open_chunk().unwrap();
+        assert_eq!(header.center_freq_hz, 7_025_000.0);
+        assert_eq!(header.band.as_deref(), Some("40m"));
+        controller.close_all();
+    }
+    #[test]
     fn a_boundary_that_is_also_a_band_switch_waits_for_the_new_centres() {
         let dir = tempfile::tempdir().unwrap();
         let (controller, mut sources) = controls(dir.path(), 2, 1, Some(3_525_000.0));

@@ -1306,8 +1306,10 @@ impl<S: IqSource + ?Sized> IqSource for ChunkedRecordingSource<S> {
         self.pending_gap = self.inner.take_discontinuity();
         self.pending_missing = self.inner.take_missing_samples();
         self.stalled = n == 0 && self.inner.take_stalled();
+        // Replay must close its tracks at the stall just as live decode does.
+        let discontinuity = self.pending_gap.or(self.stalled.then_some(0));
         let gap = merge_gap(
-            self.pending_gap.map(GapReport::Break),
+            discontinuity.map(GapReport::Break),
             self.pending_missing.map(GapReport::Splice),
         );
         self.read_boundary(gap, &buf[..n], n);

@@ -2,7 +2,7 @@
 use anyhow::Result;
 use manta_input::{
     metadata_path, read_recording_summary, start_chunked_recording, ChunkCommand, ChunkExtra,
-    ChunkInfo, ChunkNamer, IqSource, RecordingHeader, When,
+    ChunkInfo, ChunkNamer, IqSource, RecordedIqSource, RecordingHeader, When,
 };
 use num_complex::Complex32;
 use std::collections::VecDeque;
@@ -17,6 +17,7 @@ struct Script {
     centre: f64,
     gap: Option<u64>,
     missing: Option<u64>,
+    stalled: bool,
 }
 impl Script {
     fn new(steps: Vec<Step>) -> Self {
@@ -25,6 +26,7 @@ impl Script {
             centre: 7_025_000.0,
             gap: None,
             missing: None,
+            stalled: false,
         }
     }
 }
@@ -42,6 +44,7 @@ impl IqSource for Script {
         self.centre = hz;
         self.gap = gap;
         self.missing = missing;
+        self.stalled = samples.is_empty();
         buf[..samples.len()].copy_from_slice(&samples);
         Ok(samples.len())
     }
@@ -50,6 +53,9 @@ impl IqSource for Script {
     }
     fn take_missing_samples(&mut self) -> Option<u64> {
         self.missing.take()
+    }
+    fn take_stalled(&mut self) -> bool {
+        std::mem::take(&mut self.stalled)
     }
 }
 fn block(from: u32, n: u32) -> Vec<Complex32> {
@@ -147,6 +153,37 @@ fn chunks_split_the_stream_without_losing_or_repeating_samples() {
             3
         );
     }
+}
+#[test]
+fn a_stall_keeps_the_chunk_open_and_replays_as_a_break() {
+    let dir = tempfile::tempdir().unwrap();
+    let hz = 7_025_000.0;
+    let steps = vec![
+        step(hz, None, None, 0, 3),
+        step(hz, None, None, 3, 0),
+        step(hz, None, None, 3, 2),
+    ];
+    let (mut src, ctl) = start_chunked_recording(
+        Box::new(Script::new(steps)),
+        SystemTime::UNIX_EPOCH,
+        None,
+        namer(dir.path()),
+    );
+    let path = dir.path().join("stall.cf32");
+    ctl.post(start(path.clone()));
+    assert_eq!(read_one(&mut src), 3);
+    assert_eq!(read_one(&mut src), 0);
+    assert!(src.take_stalled());
+    assert_eq!(src.take_discontinuity(), None);
+    assert_eq!(read_one(&mut src), 2);
+    finish(ctl.close_all());
+
+    let mut replay = RecordedIqSource::open(&path).unwrap();
+    assert_eq!(replay.summary().sample_count, 5);
+    assert_eq!(read_one(&mut replay), 3);
+    assert_eq!(replay.take_discontinuity(), None);
+    assert_eq!(read_one(&mut replay), 2);
+    assert_eq!(replay.take_discontinuity(), Some(0));
 }
 #[test]
 fn chunk_start_times_follow_the_sample_clock_across_gaps() {
