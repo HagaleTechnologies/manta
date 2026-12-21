@@ -1168,7 +1168,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     if reload_enabled {
         shared.operator_lists = Some(operator_lists);
     }
-    if m.band_sets.is_some() || chunks.is_some() {
+    if schedule_thread_needed(
+        m.band_sets.is_some(),
+        chunks.is_some(),
+        reload_enabled,
+        &m.live_retunable,
+    ) {
         crate::band_sets::spawn_schedule(retuner.clone(), chunks.clone(), stop.clone())?;
     }
     logging::note(&format!(
@@ -1424,9 +1429,34 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
+/// Whether the `manta-schedule` thread runs. Besides band sets and chunked
+/// recording at startup, a SIGHUP reload can add band sets to a daemon that
+/// started without them, or retune a receiver while its radio reopens
+/// (`RetuneApplied::Deferred`): only that thread's tick applies the next
+/// switch or the retry.
+fn schedule_thread_needed(
+    band_sets: bool,
+    chunks: bool,
+    reload_enabled: bool,
+    live_retunable: &[bool],
+) -> bool {
+    band_sets || chunks || (reload_enabled && live_retunable.iter().any(|&yes| yes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reloadable_daemon_with_a_retunable_input_runs_the_schedule_thread() {
+        // No band sets and no [recording] at startup: SIGHUP can still add
+        // band sets whose later switches only the schedule thread applies.
+        assert!(schedule_thread_needed(false, false, true, &[false, true]));
+        assert!(!schedule_thread_needed(false, false, true, &[false, false]));
+        assert!(!schedule_thread_needed(false, false, false, &[true, true]));
+        assert!(schedule_thread_needed(true, false, false, &[false]));
+        assert!(schedule_thread_needed(false, true, false, &[false]));
+    }
 
     fn spot(callsign: &str, track_id: u32) -> manta_spot::Spot {
         manta_spot::Spot {
