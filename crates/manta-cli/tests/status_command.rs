@@ -84,6 +84,44 @@ fn status_summary_is_unchanged_by_a_field_this_build_does_not_know() {
     );
 }
 
+#[test]
+fn status_renders_protocol_1_lag_without_changing_exit_code() {
+    let mut body = status_body("ok");
+    body["sources"] = json!([{
+        "name": "20m", "healthy": true, "losses_total": 0,
+        "last_loss_reason": null, "last_loss_age_seconds": null,
+        "falling_behind": true
+    }]);
+    let active = status(&body, false);
+    assert_eq!(active.status.code(), Some(0), "{active:?}");
+    let active_text = String::from_utf8(active.stdout).unwrap();
+    assert!(active_text.contains("  20m"));
+    assert!(active_text.contains("    Falling behind\n"));
+
+    body["sources"][0]["falling_behind"] = json!(false);
+    let recovered = status(&body, false);
+    assert_eq!(recovered.status.code(), Some(0), "{recovered:?}");
+    assert!(!String::from_utf8(recovered.stdout)
+        .unwrap()
+        .contains("Falling behind"));
+
+    body["sources"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("falling_behind");
+    let old = status(&body, false);
+    assert_eq!(old.status.code(), Some(0), "{old:?}");
+    assert!(!String::from_utf8(old.stdout)
+        .unwrap()
+        .contains("Falling behind"));
+
+    body["sources"][0]["falling_behind"] = json!(true);
+    let json_output = status(&body, true);
+    assert_eq!(json_output.status.code(), Some(0), "{json_output:?}");
+    let value: Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(value["sources"][0]["falling_behind"], true);
+}
+
 /// MAN-541: the design's `rbn_compare` object, with the 20m warning held.
 fn rbn_compare_body() -> Value {
     let band = |band: &str, hz: f64, n: u64, ppm: Value, err: Value, over: Value, warning: bool| {

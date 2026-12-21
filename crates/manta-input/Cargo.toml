@@ -24,7 +24,11 @@ manta-dsp = { workspace = true }
 tungstenite = { workspace = true }
 rubato = { workspace = true }
 socket2 = { workspace = true }
+tracing = { workspace = true }
 soapysdr = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

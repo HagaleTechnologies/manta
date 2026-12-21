@@ -87,11 +87,52 @@ pub struct InputHealthCounters {
     dropped_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     gaps_detected: std::sync::Arc<std::sync::atomic::AtomicU64>,
     malformed_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Current-generation protocol-1 receive age. None for other inputs and
+    /// before the first valid packet; never shared between DDCs.
+    receive_lag: std::sync::Mutex<Option<ReceiveLag>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReceiveLag {
+    oldest: Option<std::time::Instant>,
+    last_over: Option<std::time::Instant>,
 }
 
 impl InputHealthCounters {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Current protocol-1 backlog advisory, independent of connection health.
+    pub fn falling_behind(&self) -> Option<bool> {
+        self.falling_behind_at(std::time::Instant::now())
+    }
+
+    pub(crate) fn falling_behind_at(&self, now: std::time::Instant) -> Option<bool> {
+        let lag = *self.receive_lag.lock().expect("input lag poisoned");
+        lag.map(|lag| {
+            lag.oldest.is_some_and(|t| {
+                now.saturating_duration_since(t) > std::time::Duration::from_secs(1)
+            }) || lag.last_over.is_some_and(|t| {
+                now.saturating_duration_since(t) < std::time::Duration::from_secs(2)
+            })
+        })
+    }
+
+    pub(crate) fn observe_receive_lag(&self, oldest: Option<std::time::Instant>, over: bool) {
+        let mut state = self.receive_lag.lock().expect("input lag poisoned");
+        let current = state.get_or_insert(ReceiveLag {
+            oldest: None,
+            last_over: None,
+        });
+        current.oldest = oldest;
+        if over {
+            current.last_over = Some(std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn clear_receive_lag(&self) {
+        *self.receive_lag.lock().expect("input lag poisoned") = None;
     }
 
     /// Complex hardware-rate samples evicted from this receiver's queue.
@@ -130,6 +171,7 @@ impl InputHealthCounters {
             malformed_packets: self.malformed_packets.clone(),
             lost_samples: Default::default(),
             queue_dropped_samples: Default::default(),
+            receive_lag: Default::default(),
         }
     }
 

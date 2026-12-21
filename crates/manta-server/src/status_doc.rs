@@ -157,6 +157,9 @@ pub struct SourceStatus {
     pub last_loss_reason: Option<String>,
     /// Whole seconds since the last loss; `null` before the first loss.
     pub last_loss_age_seconds: Option<f64>,
+    /// Current protocol-1 IQ backlog; omitted when no observation exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falling_behind: Option<bool>,
 }
 
 impl SourceStatus {
@@ -164,12 +167,16 @@ impl SourceStatus {
         metrics
             .source_snapshot_at(now)
             .into_iter()
-            .map(|s| SourceStatus {
-                name: s.name,
-                healthy: s.healthy,
-                losses_total: s.losses_total,
-                last_loss_reason: s.last_loss.map(|(reason, _)| reason.label().to_string()),
-                last_loss_age_seconds: s.last_loss.map(|(_, age)| age.as_secs_f64().round()),
+            .map(|s| {
+                let falling_behind = metrics.input_falling_behind(&s.name);
+                SourceStatus {
+                    name: s.name,
+                    healthy: s.healthy,
+                    losses_total: s.losses_total,
+                    last_loss_reason: s.last_loss.map(|(reason, _)| reason.label().to_string()),
+                    last_loss_age_seconds: s.last_loss.map(|(_, age)| age.as_secs_f64().round()),
+                    falling_behind,
+                }
             })
             .collect()
     }
@@ -467,6 +474,9 @@ pub fn render_human(doc: &StatusDoc) -> String {
                 s.losses_total,
                 last_loss
             ));
+            if s.falling_behind == Some(true) {
+                out.push_str("    Falling behind\n");
+            }
         }
         out.push('\n');
     }
@@ -978,6 +988,7 @@ mod tests {
             losses_total: 999_999,
             last_loss_reason: Some("no usable samples".to_string()),
             last_loss_age_seconds: Some(1_000_000.0),
+            falling_behind: None,
         }];
         let out = render_human(&wide);
         let row = out

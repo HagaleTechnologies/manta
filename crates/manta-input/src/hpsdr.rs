@@ -61,11 +61,9 @@
 //! jump is treated as a reordered datagram and delivered, and a jump no
 //! wall clock can explain (or a large backward jump) resyncs as a restart:
 //! one gap event, no sample count, because the true count is unknown. The
-//! wall clock a jump is judged against survives draining a paused backlog
-//! (PR #700 review): a reader pause parks the stream, and the hole the
-//! pause's buffer overflow leaves is judged against the pause's elapsed
-//! budget, not the microsecond interval between the backlog packets
-//! drained back-to-back after it. The
+//! wall clock a jump is judged against uses socket ingress time when
+//! available, so a backlog's hole is judged against its elapsed budget,
+//! not the microsecond interval between packets drained back-to-back. The
 //! arrival-cadence estimator this used to rely on (`GapDetector`, retired
 //! by MAN-634) measured reader scheduling, not loss: a 40 ms reader stall
 //! with zero true loss reported 44,460 phantom samples. Because a dropped
@@ -84,6 +82,7 @@
 //! link.
 
 pub mod discovery;
+mod receive_timestamp;
 
 use crate::stall::{
     NoUsableSamples, StallEpisode, UsableSampleBudget, NO_USABLE_SAMPLES_AFTER, SOFT_STALL_AFTER,
@@ -94,7 +93,7 @@ use num_complex::Complex32;
 use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Metis/Hermes discovery and control port. [`discovery`] broadcasts on
@@ -119,9 +118,8 @@ const IQ_FULL_SCALE: f32 = 8_388_607.0;
 /// error.
 const RCVBUF_BYTES: usize = 4 << 20;
 
-/// UDP read timeout: bounds how long a single socket read blocks, so
-/// `read()` stays responsive to repeated calls rather than hanging forever
-/// on a stalled link. Matches `KiwiIqSource`'s `READ_TIMEOUT` convention.
+/// UDP read timeout: bounds worker shutdown and control deadlines on a
+/// stalled link. Matches `KiwiIqSource`'s `READ_TIMEOUT` convention.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Bound on consecutive read timeouts before `read()` gives up with a real
@@ -129,19 +127,9 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_millis(250);
 /// `MAX_CONSECUTIVE_TIMEOUTS` convention (~10 s at 250 ms/timeout).
 pub(crate) const MAX_CONSECUTIVE_TIMEOUTS: u32 = 40;
 
-/// Bound on consecutive malformed datagrams (PR #75 review, round 1) before
-/// `pump_one_packet` gives up with a real `Err`, the same way
-/// `MAX_CONSECUTIVE_TIMEOUTS` bounds *silence*. Without this, a peer that
-/// continuously sends length-correct-but-bad-sync-bytes packets (corrupt
-/// hardware, or a spoofed stream) never trips the stall check -- that only
-/// advances on `WouldBlock`/`TimedOut` -- so `pump_one_packet` loops
-/// forever holding `Inner`'s mutex (blocking every other DDC's `read()` on
-/// the same device), never re-checking the keepalive after its single
-/// call at function entry, and consuming a core the whole time. No
-/// wall-clock deadline is used here (unlike `READ_TIMEOUT`) because
-/// malformed-packet arrival rate is attacker/peer-controlled and
-/// unbounded, unlike a timeout's fixed cadence -- a count bound is what
-/// actually caps worst-case work here.
+/// Bound on consecutive malformed datagrams before the receive worker
+/// reports a terminal error. A peer that sends malformed data continuously
+/// cannot hold the input open indefinitely.
 pub(crate) const MAX_CONSECUTIVE_MALFORMED: u32 = 10_000;
 
 /// MAN-489: the hard stall bound the new soft report must precede -- the
@@ -153,10 +141,6 @@ pub(crate) const MAX_CONSECUTIVE_MALFORMED: u32 = 10_000;
 /// failure owns the outage.
 pub(crate) const HARD_STALL_AFTER: Duration =
     Duration::from_millis(READ_TIMEOUT.as_millis() as u64 * MAX_CONSECUTIVE_TIMEOUTS as u64);
-
-/// MAN-489: how long a member that already reported its outage parks
-/// between silent pump windows, leaving the shared socket to siblings.
-const PUMP_HANDOFF: Duration = Duration::from_millis(5);
 
 /// Socket receive buffer size (PR #75 review, round 1): deliberately larger
 /// than [`METIS_PACKET_LEN`], not equal to it. A buffer sized exactly to
@@ -876,6 +860,8 @@ pub struct HpsdrSession {
     inner: Arc<Mutex<Inner>>,
     retired: Arc<AtomicBool>,
     authority: Arc<Mutex<()>>,
+    worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    wake: Arc<Condvar>,
     started_at: Instant,
 }
 
@@ -890,12 +876,22 @@ impl HpsdrSession {
     /// bounded window to tolerate a burst of lost stops (MAN-474).
     /// The pump observes retirement between bounded UDP reads.
     pub fn retire(&self) {
-        let entered = Instant::now();
         let _authority = self.authority.lock().expect("HPSDR retirement poisoned");
         if !self.retired.swap(true, Ordering::SeqCst) {
+            self.wake.notify_all();
+            if let Some(worker) = self.worker.lock().expect("HPSDR worker poisoned").take() {
+                let _ = worker.join();
+            }
+            let entered = Instant::now();
             let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
             for queue in &mut inner.queues {
                 queue.clear();
+            }
+            for spans in &mut inner.arrivals {
+                spans.clear();
+            }
+            for counter in &inner.counters {
+                counter.clear_receive_lag();
             }
             // MAN-634: a fresh generation starts a fresh counter, so the
             // tracker and the marks reset with the queues.
@@ -916,9 +912,18 @@ impl HpsdrSession {
     }
 }
 
+impl Drop for HpsdrSession {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.worker) == 1 {
+            self.retire();
+        }
+    }
+}
+
 struct Inner {
     socket: UdpSocket,
     queues: Vec<VecDeque<Complex32>>,
+    arrivals: Vec<VecDeque<(usize, Instant)>>,
     active: Vec<bool>,
     queue_limit: usize,
     queue_gaps: Vec<u64>,
@@ -958,17 +963,6 @@ struct Inner {
     /// stream (test observability).
     #[cfg_attr(not(test), allow(dead_code))]
     start_resends: u64,
-    /// Reused across every `pump_one_packet` call (PR #75 review, round 3)
-    /// rather than declared fresh per call: at the supported 8-DDC/192 kHz
-    /// ceiling this runs ~9,600 times/sec, so a fresh `[0u8; RECV_BUF_LEN]`
-    /// stack array each time zero-initializes ~600 MiB/s merely to receive
-    /// ~10 MiB/s of real UDP data -- real memory-bandwidth pressure on the
-    /// Pi4 CPU budget this driver has to fit (AGENTS.md). `recv()`
-    /// overwrites however many bytes it returns each call and every reader
-    /// only ever looks at `recv_buf[..n]`, so stale trailing bytes from a
-    /// previous, larger read are never observed -- reuse needs no
-    /// re-zeroing between calls.
-    recv_buf: [u8; RECV_BUF_LEN],
     /// Shared with every `HpsdrIqSource` handle for this device (a clone
     /// of the same `Arc`, MAN-55) -- flipped `true` the first time a
     /// datagram actually demuxes as valid IQ. A caller checking this
@@ -996,13 +990,6 @@ struct Inner {
     /// carry no samples, so they must not hide an IQ outage from the soft
     /// report.
     last_valid_packet: Instant,
-    /// MAN-489: time of the last received datagram of any kind, malformed
-    /// included (or of the open). The hard stall failure below measures
-    /// from this, not from `last_valid_packet`: the timeout count it
-    /// replaced only advanced while the socket stayed silent, so a
-    /// garbage-only stream a caller still wants (the acceptance fake's
-    /// start-up mode) must not hard-fail each bound and reconnect-loop.
-    last_datagram: Instant,
     /// MAN-489 review: receive time spent waiting with no datagram since
     /// `last_datagram`. Only active waits count -- a consumer parked
     /// while other inputs open is not radio silence -- and it lives on
@@ -1024,9 +1011,30 @@ struct Inner {
     /// test knob here): the bound that ends a malformed-only stream the
     /// silence bound above deliberately tolerates.
     usable: UsableSampleBudget,
-    /// The socket read timeout currently installed, so clamping a receive
-    /// window only touches the socket when the value actually changes.
-    read_timeout: Duration,
+    demanded: bool,
+    failure: Option<WorkerFailure>,
+}
+
+#[derive(Clone)]
+struct WorkerFailure {
+    message: String,
+    no_usable: bool,
+}
+
+impl WorkerFailure {
+    fn from_error(error: &anyhow::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            no_usable: error.is::<NoUsableSamples>(),
+        }
+    }
+    fn error(&self) -> anyhow::Error {
+        if self.no_usable {
+            NoUsableSamples::new(self.message.clone()).into()
+        } else {
+            anyhow::anyhow!(self.message.clone())
+        }
+    }
 }
 
 /// MAN-634: one fresh `LossMarks` per DDC, at `sample_rate_hz`.
@@ -1037,11 +1045,30 @@ fn fresh_marks(num_receivers: usize, sample_rate_hz: f64) -> Vec<crate::loss_mar
 }
 
 impl Inner {
-    fn enqueue(&mut self, index: usize, samples: impl IntoIterator<Item = Complex32>) {
+    fn consume_arrivals(&mut self, index: usize, mut n: usize) {
+        let now = Instant::now();
+        let mut over = false;
+        while n > 0 {
+            let Some((count, at)) = self.arrivals[index].pop_front() else {
+                break;
+            };
+            let used = n.min(count);
+            over |= now.duration_since(at) > Duration::from_secs(1);
+            if count > used {
+                self.arrivals[index].push_front((count - used, at));
+            }
+            n -= used;
+        }
+        let oldest = self.arrivals[index].front().map(|(_, at)| *at);
+        self.counters[index].observe_receive_lag(oldest, over);
+    }
+
+    fn enqueue(&mut self, index: usize, samples: impl IntoIterator<Item = Complex32>, at: Instant) {
         if !self.active[index] {
             return;
         }
         let queue = &mut self.queues[index];
+        let old_len = queue.len();
         // Insert without ever growing past the bound, even for a large batch.
         let mut dropped = 0;
         let mut pushed = 0u64;
@@ -1053,10 +1080,21 @@ impl Inner {
             queue.push_back(sample);
             pushed += 1;
         }
+        if dropped > 0 {
+            self.consume_arrivals(index, dropped.min(old_len));
+        }
+        let retained_new = (pushed as usize).saturating_sub(dropped.saturating_sub(old_len));
+        if retained_new > 0 {
+            self.arrivals[index].push_back((retained_new, at));
+        }
+        self.counters[index].observe_receive_lag(
+            self.arrivals[index].front().map(|(_, at)| *at),
+            Instant::now().duration_since(at) > Duration::from_secs(1),
+        );
         self.enqueued[index] = self.enqueued[index].saturating_add(pushed);
         if dropped > 0 {
-            self.queue_gaps[index] += dropped;
-            self.counters[index].record_queue_dropped(dropped);
+            self.queue_gaps[index] += dropped as u64;
+            self.counters[index].record_queue_dropped(dropped as u64);
             // MAN-634: the evicted samples will never be delivered, so a
             // wire-loss mark beyond them would never fire. Advancing the
             // mark frontier by the evicted count keeps the next mark
@@ -1066,200 +1104,82 @@ impl Inner {
             // #700 review), so a DDC nobody reads holds that one folded
             // mark plus at most one per packet its queue holds, however
             // long a sibling pumps.
-            self.marks[index].delivered(usize::try_from(dropped).unwrap_or(usize::MAX));
-            self.counters[index].record_lost(dropped);
+            self.marks[index].delivered(dropped);
+            self.counters[index].record_lost(dropped as u64);
         }
     }
 
-    /// Receive and demux Metis packets, filling every DDC's queue and
-    /// updating the gap detector, for at most `wait` of wall clock. All
-    /// consumer threads share this single socket, so whichever
-    /// `HpsdrIqSource::read` finds its own queue empty drives the pump.
-    /// Returns `true` once a valid packet was demuxed and enqueued, or
-    /// `false` when `wait` elapsed with no valid packet -- the caller then
-    /// re-checks its own deadlines (MAN-489) and pumps again, so the pump
-    /// never blocks past a soft report or hard stall deadline.
-    ///
-    /// MAN-22: a malformed, truncated, or adversarially-crafted UDP
-    /// datagram must not take the input pipeline down. Before this fix, a
-    /// length-correct-but-bad-sync-bytes datagram propagated a `bail!` out
-    /// of `demux_metis_packet` through this function's `?`, which unwound
-    /// all the way out of `manta-engine::listen`'s read loop and killed
-    /// the whole process — a single crafted 1032-byte packet was a full DoS.
-    /// Both malformed-length and malformed-content packets are now counted
-    /// and discarded, and the pump keeps going.
-    fn pump_for(&mut self, wait: Duration) -> Result<bool> {
-        let deadline = Instant::now() + wait;
-        loop {
-            // Re-checked every iteration (not just once at function entry)
-            // so a sustained run of timeouts or malformed packets doesn't
-            // starve the HL2 gateware watchdog of the periodic traffic it
-            // needs (PR #75 review, round 1) -- `send_keepalive_if_due`
-            // itself is a cheap no-op except once per `KEEPALIVE_INTERVAL`.
-            if self.retired.load(Ordering::SeqCst) {
-                bail!("HPSDR session retired");
+    fn receive_packet(
+        &mut self,
+        packet: &[u8],
+        demuxed: &mut [Vec<Complex32>],
+        valid: bool,
+        at: Instant,
+        waited: Duration,
+    ) -> Result<()> {
+        self.silent_waited = Duration::ZERO;
+        if !valid {
+            self.health.record_malformed();
+            self.consecutive_malformed += 1;
+            if self.demanded && self.usable.spend(waited) {
+                return Err(self.no_usable_samples());
             }
-            self.send_keepalive_if_due()?;
-            self.resend_start_if_stopped()?;
-            // Hard stall bound (MAN-489: was 40 consecutive read timeouts
-            // inside one unbounded pump call; the same budget as elapsed
-            // silence since the last received datagram of any kind, which
-            // a bounded pump call can no longer accumulate -- malformed
-            // arrivals kept the old counter from accumulating too). Only
-            // actively waited receive time counts (`silent_waited`), as
-            // the timeout count did: an unread, parked consumer is not
-            // radio silence.
-            // MAN-533 D4: typed, so the reconnect layer reports it as
-            // `no usable samples`; the text is unchanged.
-            if self.silent_waited >= self.hard_stall_after {
-                return Err(NoUsableSamples::new(format!(
-                    "HPSDR device stalled: no data for {} s",
-                    self.hard_stall_after.as_secs_f64()
-                ))
-                .into());
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(false);
-            };
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            // Clamp the receive to the wait window (and the usual 250 ms
-            // poll), so this call returns to its caller instead of
-            // blocking past its deadlines; only touch the socket when the
-            // value changes.
-            let want = remaining.min(READ_TIMEOUT);
-            if want != self.read_timeout {
-                self.socket
-                    .set_read_timeout(Some(want))
-                    .context("set HPSDR UDP read timeout")?;
-                self.read_timeout = want;
-            }
-
-            let waiting = Instant::now();
-            match self.socket.recv(&mut self.recv_buf) {
-                Ok(n) if n == METIS_PACKET_LEN => {
-                    // MAN-489: any datagram is "data" for the hard stall
-                    // bound above, valid or malformed -- the timeout count
-                    // it replaced never advanced while packets arrived.
-                    self.last_datagram = Instant::now();
-                    self.silent_waited = Duration::ZERO;
-                    let mut demuxed = vec![Vec::new(); self.num_receivers];
-                    match demux_metis_packet(&self.recv_buf[..n], self.num_receivers, &mut demuxed)
-                    {
-                        Ok(()) => {
-                            // MAN-634: the sequence tracker runs only on
-                            // packets that pass framing validation (PR #75
-                            // review, round 3): the counter describes valid
-                            // Metis packets specifically, and malformed
-                            // traffic during a real device gap must not
-                            // mask that gap once valid IQ resumes.
-                            let seq = u32::from_be_bytes([
-                                self.recv_buf[4],
-                                self.recv_buf[5],
-                                self.recv_buf[6],
-                                self.recv_buf[7],
-                            ]);
-                            let since_last = self.last_valid_packet.elapsed();
-                            match self.seq.observe(seq, since_last) {
-                                MetisSeqEvent::InOrder => {}
-                                // A restart resyncs with no attributable
-                                // count: one gap event and nothing else.
-                                MetisSeqEvent::Restart => self.health.record_gap(),
-                                MetisSeqEvent::Gap(k) => {
-                                    self.health.record_dropped(u64::from(k));
-                                    self.health.record_gap();
-                                    let lost = u64::from(k) * self.samples_per_packet;
-                                    for index in 0..self.num_receivers {
-                                        if self.active[index] {
-                                            self.marks[index].mark(self.enqueued[index], lost);
-                                            self.counters[index].record_lost(lost);
-                                        }
-                                    }
-                                }
-                            }
-                            // MAN-55: the first VALID Metis packet is the
-                            // only real evidence a live device is on the
-                            // other end -- UdpSocket::connect()/the
-                            // initial start-command send() both succeed
-                            // with no peer response required at all, so
-                            // "HpsdrDevice::open didn't error" proves
-                            // nothing about actual liveness. store()'d
-                            // unconditionally on every success rather than
-                            // only the first (Relaxed, no ordering
-                            // requirement with anything else -- a plain
-                            // liveness flag) -- redundant after the first
-                            // time, cheap enough not to bother special-
-                            // casing.
-                            self.confirmed_live.store(true, Ordering::Relaxed);
-                            if self.retired.load(Ordering::SeqCst) {
-                                bail!("HPSDR session retired");
-                            }
-                            for (index, samples) in demuxed.into_iter().enumerate() {
-                                self.enqueue(index, samples);
-                            }
-                            // MAN-489: shared outage evidence for every
-                            // member's soft report, and the anchor the
-                            // malformed bound resets on.
-                            self.last_valid_packet = Instant::now();
-                            self.consecutive_malformed = 0;
-                            // MAN-533: a valid packet always carries IQ.
-                            self.usable.note_delivery();
-                            self.start_resend_due = self.start_resend_after;
-                            return Ok(true);
-                        }
-                        Err(_) => {
-                            // Right length, but failed sync/framing
-                            // validation (e.g. adversarial or corrupt
-                            // payload). Discard and keep pumping rather
-                            // than propagating a fatal error for one bad
-                            // packet.
-                            self.health.record_malformed();
-                            self.consecutive_malformed += 1;
-                            if self.usable.spend(waiting.elapsed()) {
-                                return Err(self.no_usable_samples());
-                            }
-                        }
-                    }
-                }
-                Ok(_) => {
-                    // Length mismatch -- too short, or too long (now always
-                    // reported as a length mismatch rather than truncated
-                    // or WSAEMSGSIZE'd, per RECV_BUF_LEN's doc comment).
-                    self.last_datagram = Instant::now();
-                    self.silent_waited = Duration::ZERO;
-                    self.health.record_malformed();
-                    self.consecutive_malformed += 1;
-                    if self.usable.spend(waiting.elapsed()) {
-                        return Err(self.no_usable_samples());
-                    }
-                }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    let waited = waiting.elapsed();
-                    self.silent_waited += waited;
-                    if self.usable.spend(waited) {
-                        return Err(self.no_usable_samples());
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e).context("HPSDR UDP read"),
-            }
-
             if self.consecutive_malformed >= MAX_CONSECUTIVE_MALFORMED {
-                // MAN-533 D4: typed, text unchanged.
                 return Err(NoUsableSamples::new(format!(
-                    "HPSDR device stalled: {} consecutive malformed datagrams with no valid \
-                     Metis packet -- corrupt hardware or a spoofed/non-Metis stream",
-                    MAX_CONSECUTIVE_MALFORMED
-                ))
-                .into());
+                    "HPSDR device stalled: {} consecutive malformed datagrams with no valid Metis packet -- corrupt hardware or a spoofed/non-Metis stream",
+                    MAX_CONSECUTIVE_MALFORMED)).into());
+            }
+            return Ok(());
+        }
+        let seq = u32::from_be_bytes(
+            packet[4..8]
+                .try_into()
+                .expect("Metis packet length checked"),
+        );
+        let since_last = at.saturating_duration_since(self.last_valid_packet);
+        match self.seq.observe(seq, since_last) {
+            MetisSeqEvent::InOrder => {}
+            MetisSeqEvent::Restart => self.health.record_gap(),
+            MetisSeqEvent::Gap(k) => {
+                self.health.record_dropped(u64::from(k));
+                self.health.record_gap();
+                let lost = u64::from(k) * self.samples_per_packet;
+                for index in 0..self.num_receivers {
+                    if self.active[index] {
+                        self.marks[index].mark(self.enqueued[index], lost);
+                        self.counters[index].record_lost(lost);
+                    }
+                }
             }
         }
+        self.confirmed_live.store(true, Ordering::Relaxed);
+        for (index, samples) in demuxed.iter_mut().enumerate() {
+            self.enqueue(index, samples.drain(..), at);
+        }
+        self.last_valid_packet = at;
+        self.consecutive_malformed = 0;
+        self.usable.note_delivery();
+        self.start_resend_due = self.start_resend_after;
+        Ok(())
     }
 
+    fn receive_timeout(&mut self, waited: Duration) -> Result<()> {
+        if !self.demanded {
+            return Ok(());
+        }
+        self.silent_waited += waited;
+        if self.usable.spend(waited) {
+            return Err(self.no_usable_samples());
+        }
+        if self.silent_waited >= self.hard_stall_after {
+            return Err(NoUsableSamples::new(format!(
+                "HPSDR device stalled: no data for {} s",
+                self.hard_stall_after.as_secs_f64()
+            ))
+            .into());
+        }
+        Ok(())
+    }
     /// MAN-533: the error that ends a pump which kept receiving -- timeouts
     /// and malformed datagrams -- for the whole usable-sample budget
     /// without one valid Metis packet.
@@ -1271,34 +1191,6 @@ impl Inner {
         .into()
     }
 
-    /// Feed the radio's watchdog: the next pair of C&C frames once per
-    /// `keepalive_interval`. Never the start command (MAN-682): on the Red
-    /// Pitaya HPSDR server every start restarts the stream and drops
-    /// samples, so a healthy stream must never see a second one.
-    fn send_keepalive_if_due(&mut self) -> Result<()> {
-        if self.last_keepalive.elapsed() >= self.keepalive_interval {
-            self.send_next_cc_frames()?;
-            self.last_keepalive = Instant::now();
-        }
-        Ok(())
-    }
-
-    /// MAN-682: re-send the start command only when the stream has
-    /// actually stopped -- `start_resend_after` of actively waited pump
-    /// time with no valid Metis packet -- and then again every further
-    /// `start_resend_after` while the outage lasts.
-    fn resend_start_if_stopped(&mut self) -> Result<()> {
-        let spent = self.usable.spent();
-        if spent >= self.start_resend_due {
-            self.socket
-                .send(&build_start_command())
-                .context("re-send HPSDR start command to recover a stopped stream")?;
-            self.start_resends += 1;
-            self.start_resend_due = spent + self.start_resend_after;
-        }
-        Ok(())
-    }
-
     /// Send the next pair of C&C settings frames in `cc_frames`' rotation
     /// (MAN-55 Finding 1): general settings (sample rate, receiver count)
     /// and each configured receiver's tuned frequency, cycled continuously
@@ -1307,16 +1199,107 @@ impl Inner {
     /// fire-and-forget packet at connect time (module docs, "Sending
     /// cadence" section of the MAN-55 decision doc).
     fn send_next_cc_frames(&mut self) -> Result<()> {
+        let pkt = self.next_cc_packet();
+        self.socket
+            .send(&pkt)
+            .context("send HPSDR C&C tuning packet")?;
+        Ok(())
+    }
+
+    fn next_cc_packet(&mut self) -> [u8; METIS_PACKET_LEN] {
         let n = self.cc_frames.len();
         let a = self.cc_frames[self.cc_cursor % n];
         let b = self.cc_frames[(self.cc_cursor + 1) % n];
         let pkt = build_cc_packet(self.cc_seq, build_cc_usb_frame(a), build_cc_usb_frame(b));
-        self.socket
-            .send(&pkt)
-            .context("send HPSDR C&C tuning packet")?;
         self.cc_seq = self.cc_seq.wrapping_add(1);
         self.cc_cursor = (self.cc_cursor + 2) % n;
-        Ok(())
+        pkt
+    }
+}
+
+fn receive_worker(
+    socket: UdpSocket,
+    inner: Arc<Mutex<Inner>>,
+    retired: Arc<AtomicBool>,
+    wake: Arc<Condvar>,
+    receivers: usize,
+) {
+    let mut recv_buf = [0u8; RECV_BUF_LEN];
+    let clock = receive_timestamp::ReceiveClock::new();
+    let mut demuxed = vec![Vec::new(); receivers];
+    loop {
+        if retired.load(Ordering::SeqCst) {
+            break;
+        }
+        let (cc, resend_start) = {
+            let mut state = inner.lock().expect("HPSDR state poisoned");
+            let cc = if state.last_keepalive.elapsed() >= state.keepalive_interval {
+                state.last_keepalive = Instant::now();
+                Some(state.next_cc_packet())
+            } else {
+                None
+            };
+            let spent = state.usable.spent();
+            let resend = state.demanded && spent >= state.start_resend_due;
+            if resend {
+                state.start_resends += 1;
+                state.start_resend_due = spent + state.start_resend_after;
+            }
+            (cc, resend)
+        };
+        let tick = (|| -> Result<()> {
+            if let Some(packet) = cc {
+                socket
+                    .send(&packet)
+                    .context("send HPSDR C&C tuning packet")?;
+            }
+            if resend_start {
+                socket
+                    .send(&build_start_command())
+                    .context("re-send HPSDR start command")?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = tick {
+            inner.lock().expect("HPSDR state poisoned").failure =
+                Some(WorkerFailure::from_error(&error));
+            wake.notify_all();
+            break;
+        }
+        let waiting = Instant::now();
+        let received = receive_timestamp::recv(&socket, &mut recv_buf, &clock);
+        if retired.load(Ordering::SeqCst) {
+            break;
+        }
+        for samples in &mut demuxed {
+            samples.clear();
+        }
+        let valid = matches!(&received, Ok((n, _)) if *n == METIS_PACKET_LEN
+            && demux_metis_packet(&recv_buf[..*n], receivers, &mut demuxed).is_ok());
+        let result = {
+            let mut state = inner.lock().expect("HPSDR state poisoned");
+            match received {
+                Ok((n, at)) => {
+                    state.receive_packet(&recv_buf[..n], &mut demuxed, valid, at, waiting.elapsed())
+                }
+                Err(ref error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    state.receive_timeout(waiting.elapsed())
+                }
+                Err(error) => Err(error).context("HPSDR UDP read"),
+            }
+        };
+        wake.notify_all();
+        if let Err(error) = result {
+            inner.lock().expect("HPSDR state poisoned").failure =
+                Some(WorkerFailure::from_error(&error));
+            wake.notify_all();
+            break;
+        }
     }
 }
 
@@ -1347,13 +1330,26 @@ impl HpsdrDevice {
         // never reach the in-process queue, so the queue-drop counter stays
         // at zero while the input vanishes. A smaller grant is not an error
         // (MAN-558 finding 4).
-        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(RCVBUF_BYTES);
+        let requested = RCVBUF_BYTES;
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(requested);
+        match socket2::SockRef::from(&socket).recv_buffer_size() {
+            Ok(reported) => tracing::debug!(
+                requested_bytes = requested,
+                reported_bytes = reported,
+                "HPSDR protocol 1 receive buffer"
+            ),
+            Err(error) => {
+                tracing::debug!(requested_bytes = requested, reported_bytes = "unavailable", %error, "HPSDR protocol 1 receive buffer")
+            }
+        }
         socket
             .set_read_timeout(Some(READ_TIMEOUT))
             .context("set HPSDR UDP read timeout")?;
         socket
             .connect(peer)
             .with_context(|| format!("connect HPSDR UDP socket to {}:{}", cfg.host, cfg.port))?;
+        receive_timestamp::enable(&socket);
+        let reader_socket = socket.try_clone().context("clone HPSDR receive socket")?;
 
         // MAN-55 Finding 1: build every C&C setting this device needs
         // configured once, up front -- general settings plus one
@@ -1385,12 +1381,15 @@ impl HpsdrDevice {
             .collect();
         let retired = Arc::new(AtomicBool::new(false));
         let authority = Arc::new(Mutex::new(()));
+        let worker = Arc::new(Mutex::new(None));
+        let wake = Arc::new(Condvar::new());
 
         let inner = Arc::new(Mutex::new(Inner {
             socket,
             queues: (0..cfg.ddc_count)
                 .map(|_| VecDeque::with_capacity(2 * cfg.sample_rate_hz as usize))
                 .collect(),
+            arrivals: (0..cfg.ddc_count).map(|_| VecDeque::new()).collect(),
             active: vec![true; cfg.ddc_count],
             queue_limit: 2 * cfg.sample_rate_hz as usize,
             queue_gaps: vec![0; cfg.ddc_count],
@@ -1409,18 +1408,17 @@ impl HpsdrDevice {
             start_resend_after: START_RESEND_AFTER,
             start_resend_due: START_RESEND_AFTER,
             start_resends: 0,
-            recv_buf: [0u8; RECV_BUF_LEN],
             confirmed_live: confirmed_live.clone(),
             cc_frames,
             cc_cursor: 0,
             cc_seq: 0,
             last_valid_packet: Instant::now(),
-            last_datagram: Instant::now(),
             silent_waited: Duration::ZERO,
             consecutive_malformed: 0,
             hard_stall_after: HARD_STALL_AFTER,
             usable: UsableSampleBudget::new(NO_USABLE_SAMPLES_AFTER),
-            read_timeout: READ_TIMEOUT,
+            demanded: false,
+            failure: None,
         }));
 
         // PR #79 review, round 2 P1 + round 3 P1 + round 4 P2: send every
@@ -1471,6 +1469,29 @@ impl HpsdrDevice {
             (acquisition_start_offset, started_at)
         };
 
+        let worker_handle = std::thread::Builder::new()
+            .name("hpsdr-protocol-1-receive".into())
+            .spawn({
+                let inner = inner.clone();
+                let retired = retired.clone();
+                let wake = wake.clone();
+                let receivers = cfg.ddc_count;
+                move || receive_worker(reader_socket, inner, retired, wake, receivers)
+            });
+        let worker_handle = match worker_handle {
+            Ok(handle) => handle,
+            Err(error) => {
+                let mut stop = build_start_command();
+                stop[3] = 0;
+                let guard = inner.lock().expect("HPSDR state poisoned");
+                for _ in 0..proto2::STOP_REPEATS {
+                    let _ = guard.socket.send(&stop);
+                }
+                return Err(error).context("start HPSDR receive worker");
+            }
+        };
+        *worker.lock().expect("HPSDR worker poisoned") = Some(worker_handle);
+
         Ok((0..cfg.ddc_count)
             .map(|ddc_index| HpsdrIqSource {
                 inner: inner.clone(),
@@ -1484,6 +1505,8 @@ impl HpsdrDevice {
                     inner: inner.clone(),
                     retired: retired.clone(),
                     authority: authority.clone(),
+                    worker: worker.clone(),
+                    wake: wake.clone(),
                     started_at,
                 },
                 acquisition_start_offset,
@@ -1701,10 +1724,15 @@ impl IqSource for HpsdrIqSource {
                 for slot in buf.iter_mut().take(n) {
                     *slot = queue.pop_front().expect("checked len above");
                 }
+                inner.consume_arrivals(self.ddc_index, n);
                 inner.marks[self.ddc_index].delivered(n);
                 self.stall.note_delivery();
                 return Ok(n);
             }
+            if let Some(failure) = &inner.failure {
+                return Err(failure.error());
+            }
+            inner.demanded = true;
             // MAN-489: a delivering stream whose shared IQ flow stopped
             // reports the stop once, inside the 5 s bound, without losing
             // the session. `last_valid_packet` is the shared outage
@@ -1724,21 +1752,11 @@ impl IqSource for HpsdrIqSource {
             // empty gets to observe its own deadlines between this
             // member's attempts, instead of one reader monopolizing the
             // pump through the whole hard stall period after its report.
-            let got = inner.pump_for(READ_TIMEOUT)?;
-            drop(inner);
-            if !got {
-                // A silent window: park briefly so a sibling reader on
-                // this socket takes the pump before the next attempt.
-                // Mutex acquisition is not fair, so an immediate re-lock
-                // would let one member (armed for its own report or
-                // already reporting) monopolize the socket until the hard
-                // stall failure while a sibling waits to deliver queued
-                // samples or observe its own soft deadline. A few
-                // milliseconds per 250 ms window keeps every member's
-                // deadline checks well inside the report margin.
-                std::thread::sleep(PUMP_HANDOFF);
-                continue;
-            }
+            let (_guard, _) = self
+                .session
+                .wake
+                .wait_timeout(inner, READ_TIMEOUT)
+                .expect("HPSDR state poisoned while waiting");
         }
     }
 
@@ -1792,11 +1810,18 @@ impl Drop for HpsdrIqSource {
             let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
             inner.active[self.ddc_index] = false;
             inner.queues[self.ddc_index].clear();
+            inner.arrivals[self.ddc_index].clear();
+            inner.counters[self.ddc_index].clear_receive_lag();
             inner.queue_gaps[self.ddc_index] = 0;
             // MAN-634: this DDC's mark state goes with its queue: an
             // inactive DDC gets no further marks.
             inner.marks[self.ddc_index] = crate::loss_marks::LossMarks::new(self.sample_rate_hz);
             inner.enqueued[self.ddc_index] = 0;
+            let last_member = !inner.active.iter().any(|active| *active);
+            drop(inner);
+            if last_member && Arc::strong_count(&self.session.worker) == 1 {
+                self.session.retire();
+            }
         }
         // After releasing `inner`: `retire` takes the authority lock first.
         if self.retire_on_drop {
@@ -1831,6 +1856,10 @@ mod tests {
         let second = std::thread::spawn(move || b.retire());
         first.join().unwrap();
         second.join().unwrap();
+        assert!(
+            session.worker.lock().unwrap().is_none(),
+            "retirement joined the old receive worker"
+        );
         let mut datagram = [0; 65536];
         for _ in 0..proto2::STOP_REPEATS {
             let (n, _) = socket.recv_from(&mut datagram).unwrap();
@@ -1881,6 +1910,41 @@ mod tests {
         let mut sample = [Complex32::default(); 1];
         assert_eq!(replacement[0].read(&mut sample).unwrap(), 1);
         assert!((sample[0].re - 0.5).abs() <= 1.0 / IQ_FULL_SCALE);
+    }
+
+    #[test]
+    fn a_group_member_drop_leaves_the_receive_worker_running() {
+        let (mut sources, radio, peer) = open_red_pitaya_ddcs();
+        let dropped = sources.remove(0);
+        let session = sources[0].session();
+        drop(dropped);
+        assert!(!session.retired.load(Ordering::SeqCst));
+        assert!(session.worker.lock().unwrap().is_some());
+        let (packet, _) = fake_iq_packet(RP_DDCS, 0, 0);
+        radio.send_to(&packet, peer).unwrap();
+        let mut sample = [Complex32::default(); 1];
+        assert_eq!(sources[0].read(&mut sample).unwrap(), 1);
+        assert_eq!(sample_index(&sample[0]), 0);
+    }
+
+    #[test]
+    fn invalid_prestart_configuration_sends_no_control_and_spawns_no_receive_worker() {
+        let radio = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        radio.set_nonblocking(true).unwrap();
+        let cfg = HpsdrConfig {
+            host: "127.0.0.1".into(),
+            port: radio.local_addr().unwrap().port(),
+            ddc_count: 1,
+            sample_rate_hz: 96_000.0,
+            center_freq_hz: vec![f64::NAN],
+            auto_attenuation: None,
+        };
+        assert!(HpsdrDevice::open(cfg).is_err());
+        let mut packet = [0u8; RECV_BUF_LEN];
+        assert!(
+            radio.recv_from(&mut packet).is_err(),
+            "invalid open sent control traffic"
+        );
     }
 
     fn capacity_reply(status: u8, board: u8, count: u8) -> [u8; 60] {
@@ -1989,8 +2053,12 @@ mod tests {
             let mut inner = shared.lock().unwrap();
             inner.queue_limit = 4;
             inner.queues = (0..2).map(|_| VecDeque::with_capacity(4)).collect();
-            inner.enqueue(0, (0..7).map(|i| Complex32::new(i as f32, 0.0)));
-            inner.enqueue(1, [Complex32::new(9.0, 0.0)]);
+            inner.enqueue(
+                0,
+                (0..7).map(|i| Complex32::new(i as f32, 0.0)),
+                Instant::now(),
+            );
+            inner.enqueue(1, [Complex32::new(9.0, 0.0)], Instant::now());
             assert_eq!(inner.queues[0].len(), 4);
             assert_eq!(inner.queues[0].capacity(), 4);
         }
@@ -1999,10 +2067,11 @@ mod tests {
         let mut buf = [Complex32::default(); 2];
         assert_eq!(sources[0].read(&mut buf).unwrap(), 2);
         assert_eq!(buf.map(|s| s.re), [3.0, 4.0]);
-        shared
-            .lock()
-            .unwrap()
-            .enqueue(0, (7..12).map(|i| Complex32::new(i as f32, 0.0)));
+        shared.lock().unwrap().enqueue(
+            0,
+            (7..12).map(|i| Complex32::new(i as f32, 0.0)),
+            Instant::now(),
+        );
         assert_eq!(sources[0].take_discontinuity(), Some(3));
         assert_eq!(sources[0].take_discontinuity(), None);
         assert_eq!(sources[0].read(&mut buf).unwrap(), 2);
@@ -2026,7 +2095,7 @@ mod tests {
         );
         drop(sources.remove(0));
         let mut inner = shared.lock().unwrap();
-        inner.enqueue(0, [Complex32::default(); 20]);
+        inner.enqueue(0, [Complex32::default(); 20], Instant::now());
         assert!(inner.queues[0].is_empty());
         assert!(!inner.active[0]);
         drop(inner);
@@ -2591,8 +2660,8 @@ mod tests {
             let mut inner = sources[0].inner.lock().unwrap();
             inner.queue_limit = 2 * PER as usize;
         }
-        // DDC 0 reads (and so drives the pump); DDC 1 never does, so its
-        // queue evicts. Packets 2 and 3 of the stream are lost on the wire.
+        // DDC 0 reads after every worker delivery; DDC 1 never does, so
+        // its queue evicts. Packets 2 and 3 are lost on the wire.
         let packets: Vec<(u32, u64)> = vec![
             (0, 0),
             (1, PER),
@@ -2601,13 +2670,19 @@ mod tests {
             (6, 4 * PER),
             (7, 5 * PER),
         ];
-        for &(seq, first) in &packets {
-            let (pkt, _) = fake_iq_packet(2, seq, first);
-            device_socket.send_to(&pkt, client_addr).unwrap();
-        }
         let mut buf = vec![Complex32::new(0.0, 0.0); PER as usize];
         let mut seen_missing = Vec::new();
-        for _ in 0..packets.len() {
+        for (index, &(seq, first)) in packets.iter().enumerate() {
+            let (pkt, _) = fake_iq_packet(2, seq, first);
+            device_socket.send_to(&pkt, client_addr).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sources[0].inner.lock().unwrap().enqueued[0] < (index as u64 + 1) * PER {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not receive packet {seq}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(sources[0].read(&mut buf).unwrap(), PER as usize);
             seen_missing.push(sources[0].take_missing_samples());
             assert_eq!(sources[0].take_discontinuity(), None);
@@ -2759,6 +2834,140 @@ mod tests {
         assert_eq!(sources.len(), RP_DDCS);
         let client_addr = drain_initial_open_packets(&device_socket, RP_DDCS);
         (sources, device_socket, client_addr)
+    }
+
+    #[test]
+    fn receive_worker_drains_eight_ddcs_while_readers_are_parked() {
+        let (mut sources, radio, peer) = open_red_pitaya_ddcs();
+        // The train exceeds the tiny socket grant, but fits the 2-second
+        // per-DDC queues. No reader may drive acquisition in this test.
+        socket2::SockRef::from(&sources[0].inner.lock().unwrap().socket)
+            .set_recv_buffer_size(32768)
+            .unwrap();
+        let packets = 250u32;
+        let expected = packets as usize * RP_SAMPLES_PER_PACKET as usize;
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let sender_release = release.clone();
+        let queue_state = sources[0].inner.clone();
+        let sender = std::thread::spawn(move || {
+            for burst in 0..packets / RP_PACKETS_PER_BURST {
+                for i in 0..RP_PACKETS_PER_BURST {
+                    let seq = burst * RP_PACKETS_PER_BURST + i;
+                    let (packet, _) =
+                        fake_iq_packet(RP_DDCS, seq, u64::from(seq) * RP_SAMPLES_PER_PACKET);
+                    radio.send_to(&packet, peer).unwrap();
+                }
+                let want = (burst + 1) as usize
+                    * RP_PACKETS_PER_BURST as usize
+                    * RP_SAMPLES_PER_PACKET as usize;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let queued = queue_state.lock().unwrap().queues[0].len();
+                    if queued == want {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "receive worker queued {queued}/{want} samples in burst {burst}"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(RP_BURST_PAUSE);
+            }
+            sender_release.wait();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let queued = sources[0].inner.lock().unwrap().queues[0].len();
+            if queued == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker queued {queued}/{expected} samples before readers were released"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        release.wait();
+        sender.join().unwrap();
+        let mut buf = [Complex32::default(); 256];
+        for (ddc, source) in sources.iter_mut().enumerate() {
+            let mut got = 0usize;
+            while got < expected {
+                let n = source.read(&mut buf).unwrap();
+                for (offset, sample) in buf[..n].iter().enumerate() {
+                    assert_eq!(sample_index(sample), (got + offset) as u64, "DDC {ddc}");
+                }
+                got += n;
+            }
+            assert_eq!(
+                source.health_counters().unwrap().lost_samples(),
+                0,
+                "DDC {ddc}"
+            );
+        }
+    }
+
+    #[test]
+    fn receive_lag_crosses_one_second_and_clears_after_catchup() {
+        let counter = InputHealthCounters::new();
+        let now = Instant::now();
+        assert_eq!(counter.falling_behind_at(now), None);
+        counter.observe_receive_lag(Some(now - Duration::from_millis(999)), false);
+        assert_eq!(counter.falling_behind_at(now), Some(false));
+        counter.observe_receive_lag(Some(now - Duration::from_millis(1000)), false);
+        assert_eq!(counter.falling_behind_at(now), Some(false));
+        counter.observe_receive_lag(Some(now - Duration::from_millis(1001)), false);
+        assert_eq!(counter.falling_behind_at(now), Some(true));
+        counter.observe_receive_lag(None, true);
+        assert_eq!(
+            counter.falling_behind_at(now + Duration::from_secs(1)),
+            Some(true)
+        );
+        assert_eq!(
+            counter.falling_behind_at(now + Duration::from_secs(3)),
+            Some(false)
+        );
+        counter.clear_receive_lag();
+        assert_eq!(
+            counter.falling_behind_at(now + Duration::from_secs(3)),
+            None
+        );
+    }
+
+    #[test]
+    fn receive_lag_is_per_ddc_and_idle_has_no_observation() {
+        let (mut sources, _radio, _peer) = open_red_pitaya_ddcs();
+        let now = Instant::now();
+        for source in &sources {
+            assert_eq!(source.health_counters().unwrap().falling_behind(), None);
+        }
+        {
+            let mut state = sources[0].inner.lock().unwrap();
+            state.enqueue(0, [Complex32::default()], now - Duration::from_millis(1001));
+            state.enqueue(1, [Complex32::default()], now);
+        }
+        assert_eq!(
+            sources[0].health_counters().unwrap().falling_behind_at(now),
+            Some(true)
+        );
+        assert_eq!(
+            sources[1].health_counters().unwrap().falling_behind_at(now),
+            Some(false)
+        );
+        assert_eq!(
+            sources[2].health_counters().unwrap().falling_behind_at(now),
+            None
+        );
+        let mut sample = [Complex32::default(); 1];
+        assert_eq!(sources[0].read(&mut sample).unwrap(), 1);
+        assert_eq!(
+            sources[0]
+                .health_counters()
+                .unwrap()
+                .falling_behind_at(now + Duration::from_secs(3)),
+            Some(false)
+        );
     }
 
     /// One DDC's view of the stream so far.
@@ -4153,18 +4362,20 @@ mod tests {
         drain_initial_open_packets(&device_socket, 2);
 
         let sender_socket = device_socket.try_clone().unwrap();
-        let sender = std::thread::spawn(move || loop {
-            let mut buf = [0u8; METIS_PACKET_LEN];
-            let (n, from) = sender_socket
-                .recv_from(&mut buf)
-                .expect("expected a C&C packet within the keepalive window");
-            if n == METIS_PACKET_LEN && buf[2] == 0x01 && buf[3] == 0x02 {
-                let pkt = synth_metis_packet(0, 2, |_| Complex32::new(0.1, 0.1));
-                sender_socket.send_to(&pkt, from).unwrap();
-                return buf;
+        let sender = std::thread::spawn(move || {
+            loop {
+                let mut buf = [0u8; METIS_PACKET_LEN];
+                let (n, from) = sender_socket
+                    .recv_from(&mut buf)
+                    .expect("expected a C&C packet within the keepalive window");
+                if n == METIS_PACKET_LEN && buf[2] == 0x01 && buf[3] == 0x02 {
+                    let pkt = synth_metis_packet(0, 2, |_| Complex32::new(0.1, 0.1));
+                    sender_socket.send_to(&pkt, from).unwrap();
+                    return buf;
+                }
+                // Anything else is not the C&C packet -- keep waiting. (MAN-682:
+                // the keepalive no longer re-sends the start command.)
             }
-            // Anything else is not the C&C packet -- keep waiting. (MAN-682:
-            // the keepalive no longer re-sends the start command.)
         });
 
         let mut buf = vec![Complex32::new(0.0, 0.0); 4096];

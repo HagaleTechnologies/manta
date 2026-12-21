@@ -452,6 +452,36 @@ mod tests {
         assert_eq!(doc.schema_version, 1);
     }
 
+    #[test]
+    fn status_exposes_current_protocol_1_lag() {
+        let m = Metrics::new();
+        m.set_source_health("20m", true);
+        m.set_listener_up("telnet", true);
+        m.set_input_health(
+            "20m",
+            crate::metrics::InputHealth {
+                falling_behind: Some(true),
+                ..Default::default()
+            },
+        );
+        let now = std::time::Instant::now();
+        let read = || -> StatusDoc {
+            serde_json::from_str(&route("GET /status HTTP/1.1", &m, now).body).unwrap()
+        };
+        assert_eq!(read().sources[0].falling_behind, Some(true));
+        assert_eq!(route("GET /healthz HTTP/1.1", &m, now).status, "200 OK");
+        m.set_input_health(
+            "20m",
+            crate::metrics::InputHealth {
+                falling_behind: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(read().sources[0].falling_behind, Some(false));
+        m.set_input_health("20m", crate::metrics::InputHealth::default());
+        assert_eq!(read().sources[0].falling_behind, None);
+    }
+
     fn healthy_metrics() -> Metrics {
         let m = Metrics::new();
         m.set_source_health("file", true);
