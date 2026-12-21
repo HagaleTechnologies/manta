@@ -290,6 +290,45 @@ pub(crate) fn drain_floor(
     }
 }
 
+pub(crate) fn publish_sdrconnect_settings(
+    metrics: &Metrics,
+    name: &str,
+    rx: &mpsc::Receiver<(u64, manta_input::sdrconnect::ReportedSettings)>,
+    generation: &std::sync::atomic::AtomicU64,
+    latest: &mut Option<(u64, manta_input::sdrconnect::ReportedSettings)>,
+) {
+    while let Ok((n, status)) = rx.try_recv() {
+        if n == generation.load(std::sync::atomic::Ordering::Acquire) {
+            *latest = Some((n, status));
+        }
+    }
+    if latest
+        .as_ref()
+        .is_some_and(|(n, _)| *n != generation.load(std::sync::atomic::Ordering::Acquire))
+    {
+        *latest = None;
+    }
+    if let Some((_, status)) = latest.as_ref() {
+        let settings = status
+            .lna_state
+            .map(|value| {
+                vec![RadioSettingStatus {
+                    name: "lna_state".into(),
+                    value: serde_json::json!(value),
+                    unit: None,
+                    provenance: "reported".into(),
+                }]
+            })
+            .unwrap_or_default();
+        metrics.update_input_level(name, |row| {
+            if row.available && row.settings != settings {
+                row.settings = settings;
+                row.bands.clear();
+            }
+        });
+    }
+}
+
 pub(crate) fn publish_ka9q_settings(
     metrics: &Metrics,
     name: &str,
@@ -674,6 +713,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sdrconnect_settings_publish_the_reported_lna_state() {
+        let metrics = Metrics::new();
+        metrics.set_input_levels(InputLevelStatus {
+            name: "sdrconnect".into(),
+            available: true,
+            clipping: ClippingStatus::measured(None),
+            bands: vec![],
+            settings: vec![],
+        });
+        let (tx, rx) = mpsc::sync_channel(2);
+        let generation = std::sync::atomic::AtomicU64::new(1);
+        tx.send((
+            1,
+            manta_input::sdrconnect::ReportedSettings { lna_state: Some(4) },
+        ))
+        .unwrap();
+        publish_sdrconnect_settings(&metrics, "sdrconnect", &rx, &generation, &mut None);
+        let row = metrics.input_level("sdrconnect").unwrap();
+        assert_eq!(row.settings.len(), 1);
+        assert_eq!(row.settings[0].name, "lna_state");
+        assert_eq!(row.settings[0].value, serde_json::json!(4));
+        assert_eq!(row.settings[0].provenance, "reported");
+    }
+    #[test]
+    fn a_stale_generations_sdrconnect_report_is_dropped() {
+        let metrics = Metrics::new();
+        metrics.set_input_levels(InputLevelStatus {
+            name: "sdrconnect".into(),
+            available: true,
+            clipping: ClippingStatus::measured(None),
+            bands: vec![],
+            settings: vec![],
+        });
+        let (tx, rx) = mpsc::sync_channel(2);
+        let generation = std::sync::atomic::AtomicU64::new(2);
+        tx.send((
+            1,
+            manta_input::sdrconnect::ReportedSettings { lna_state: Some(4) },
+        ))
+        .unwrap();
+        publish_sdrconnect_settings(&metrics, "sdrconnect", &rx, &generation, &mut None);
+        assert!(metrics
+            .input_level("sdrconnect")
+            .unwrap()
+            .settings
+            .is_empty());
+    }
     #[test]
     fn old_radio_connection_cannot_restore_settings() {
         let metrics = Metrics::new();

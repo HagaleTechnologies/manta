@@ -2846,6 +2846,10 @@ fn receiver_desc(spec: &LiveSourceSpec) -> doctor_checks::ReceiverDesc {
                 ),
             },
         ),
+        LiveSourceSpec::Sdrconnect(opts) => (
+            ReceiverKind::Sdrconnect,
+            format!("SDRconnect server {}:{}", opts.host, opts.port),
+        ),
         LiveSourceSpec::Ka9q(ka9q) => (
             ReceiverKind::Ka9q,
             format!(

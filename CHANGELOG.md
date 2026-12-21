@@ -24,6 +24,8 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
+
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
   confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
   separate transmissions of it (6 dB SNR or more, within 100 Hz and the

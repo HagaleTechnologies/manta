@@ -36,7 +36,7 @@ impl RawIqFormat {
         }
     }
 
-    fn decode(self, frame: &[u8]) -> Complex32 {
+    pub(crate) fn decode(self, frame: &[u8]) -> Complex32 {
         match self {
             RawIqFormat::Cf32 => Complex32::new(
                 f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]),

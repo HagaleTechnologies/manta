@@ -537,6 +537,7 @@ pub(crate) enum InputKind {
     Soapy,
     Hpsdr,
     Ka9q,
+    Sdrconnect,
 }
 
 impl InputKind {
@@ -548,6 +549,7 @@ impl InputKind {
             InputKind::Soapy => "soapy",
             InputKind::Hpsdr => "hpsdr",
             InputKind::Ka9q => "ka9q",
+            InputKind::Sdrconnect => "sdrconnect",
         }
     }
 
@@ -592,6 +594,7 @@ impl InputKind {
                 "auto_attenuation",
             ],
             InputKind::Ka9q => &["group", "port", "ssrc", "interface"],
+            InputKind::Sdrconnect => &["host", "port", "freq_hz", "lna_state"],
         }
     }
 }
@@ -632,6 +635,7 @@ struct InputToml {
     driver: Option<String>,
     rate_hz: Option<f64>,
     gain_db: Option<f64>,
+    lna_state: Option<u32>,
     group: Option<String>,
     // i64, not u32, so a negative or too-large value gets the range message
     // rather than serde's.
@@ -1001,6 +1005,12 @@ pub(crate) enum SourceFromFile {
         freq_hz: f64,
         password: String,
     },
+    Sdrconnect {
+        host: String,
+        port: u16,
+        freq_hz: f64,
+        lna_state: Option<u32>,
+    },
     Soapy {
         driver: String,
         freq_hz: f64,
@@ -1065,6 +1075,18 @@ impl std::fmt::Debug for SourceFromFile {
                 .field("freq_hz", freq_hz)
                 .field("password", &format_args!("<redacted>"))
                 .finish(),
+            SourceFromFile::Sdrconnect {
+                host,
+                port,
+                freq_hz,
+                lna_state,
+            } => f
+                .debug_struct("Sdrconnect")
+                .field("host", host)
+                .field("port", port)
+                .field("freq_hz", freq_hz)
+                .field("lna_state", lna_state)
+                .finish(),
             SourceFromFile::Soapy {
                 driver,
                 freq_hz,
@@ -1122,6 +1144,7 @@ impl SourceFromFile {
             SourceFromFile::Soapy { .. } => InputKind::Soapy,
             SourceFromFile::Hpsdr { .. } => InputKind::Hpsdr,
             SourceFromFile::Ka9q { .. } => InputKind::Ka9q,
+            SourceFromFile::Sdrconnect { .. } => InputKind::Sdrconnect,
         }
     }
 
@@ -1129,6 +1152,7 @@ impl SourceFromFile {
     pub(crate) fn freq_hz(&self) -> Option<f64> {
         match self {
             SourceFromFile::Kiwi { freq_hz, .. }
+            | SourceFromFile::Sdrconnect { freq_hz, .. }
             | SourceFromFile::Soapy { freq_hz, .. }
             | SourceFromFile::Hpsdr { freq_hz, .. } => Some(*freq_hz),
             _ => None,
@@ -2425,6 +2449,12 @@ fn validate_input(
             looped: t.looped.unwrap_or(false),
             raw: raw_iq(&t)?,
         },
+        InputKind::Sdrconnect => SourceFromFile::Sdrconnect {
+            port: port(5454)?,
+            host: req(t.host.clone(), "host", name)?,
+            freq_hz: finite_positive("freq_hz", req(t.freq_hz, "freq_hz", name)?)?,
+            lna_state: t.lna_state,
+        },
         InputKind::Kiwi => SourceFromFile::Kiwi {
             port: port(8073)?,
             host: req(t.host.clone(), "host", name)?,
@@ -2508,7 +2538,7 @@ fn validate_input(
 /// D5: every source key set belongs to `input.type`, and a source key
 /// needs a type.
 fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
-    let set: [(&str, bool); 23] = [
+    let set: [(&str, bool); 24] = [
         ("receivers", t.receivers.is_some()),
         ("device", t.device.is_some()),
         ("path", t.path.is_some()),
@@ -2526,6 +2556,7 @@ fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
         ("driver", t.driver.is_some()),
         ("rate_hz", t.rate_hz.is_some()),
         ("gain_db", t.gain_db.is_some()),
+        ("lna_state", t.lna_state.is_some()),
         ("group", t.group.is_some()),
         ("ssrc", t.ssrc.is_some()),
         ("interface", t.interface.is_some()),
@@ -2536,7 +2567,7 @@ fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
     let Some(kind) = t.kind else {
         if let Some((key, _)) = set.iter().find(|(_, is_set)| *is_set) {
             return Err(format!(
-                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q)"
+                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect)"
             ));
         }
         return Ok(());
@@ -5474,7 +5505,7 @@ mod tests {
         assert!(
             err.ends_with(
                 "[input]: input.group needs input.type (one of audio, file, kiwi, soapy, hpsdr, \
-                 ka9q)"
+                 ka9q, sdrconnect)"
             ),
             "{err}"
         );

@@ -613,6 +613,13 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     } else {
         None
     };
+    let sdrconnect_settings_rx = if let LiveSourceSpec::Sdrconnect(opts) = spec {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let _ = opts.settings_tx.set(tx);
+        Some((rx, opts.settings_generation.clone()))
+    } else {
+        None
+    };
     let dial_freq_hz = resolved.dial_freq_hz;
     // The resolved (CLI > env > file) capture rate, for the first open
     // and every reopen below: binding the CLI's raw value here dropped a
@@ -1103,6 +1110,10 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             initial_healthy,
             on_health,
         )
+        .with_max_backoff(
+            spec.max_backoff()
+                .unwrap_or(std::time::Duration::from_secs(60)),
+        )
         .with_loss_sink(source_loss_sink(
             name,
             spot_server.as_ref().map(|server| server.metrics.clone()),
@@ -1274,6 +1285,27 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 crate::input_levels::publish_ka9q_settings(&metrics, &name, &rx, &generation);
+            }
+        });
+    }
+    if let (Some((rx, generation)), Some(server), Some(rt)) = (
+        sdrconnect_settings_rx,
+        spot_server.as_ref(),
+        server_runtime.as_ref(),
+    ) {
+        let metrics = server.metrics.clone();
+        let name = source_name.to_owned();
+        rt.spawn(async move {
+            let mut latest = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                crate::input_levels::publish_sdrconnect_settings(
+                    &metrics,
+                    &name,
+                    &rx,
+                    &generation,
+                    &mut latest,
+                );
             }
         });
     }

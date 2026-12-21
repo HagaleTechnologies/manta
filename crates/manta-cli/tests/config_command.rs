@@ -1776,3 +1776,56 @@ fn cw_segments_decode_rejects_ambiguous_input_policies() {
         .unwrap();
     assert!(fails(&out).contains("different CW coverage"));
 }
+
+#[test]
+fn config_check_summarises_an_sdrconnect_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path=write_cfg(dir.path(),"sdrc.toml","[input]\ntype = \"sdrconnect\"\nhost = \"192.168.1.20\"\nfreq_hz = 7030000\nlna_state = 4\n");
+    assert!(succeeds(&check_file(&path)).contains(
+        "input: type=sdrconnect host=192.168.1.20 port=5454 freq_hz=7030000 lna_state=4"
+    ));
+}
+#[test]
+fn sdrconnect_requires_host_and_freq_hz() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "sdrc.toml",
+        "[input]\ntype = \"sdrconnect\"\nfreq_hz = 7030000\n",
+    );
+    assert!(fails(&check_file(&path)).contains("input.host is required"));
+    std::fs::write(
+        &path,
+        "[input]\ntype = \"sdrconnect\"\nhost = \"localhost\"\n",
+    )
+    .unwrap();
+    assert!(fails(&check_file(&path)).contains("input.freq_hz is required"));
+}
+#[test]
+fn bands_on_an_sdrconnect_input_does_not_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path=write_cfg(dir.path(),"sdrc.toml","[input]\ntype = \"sdrconnect\"\nhost = \"localhost\"\nfreq_hz = 7030000\nbands = \"40m\"\n");
+    assert!(fails(&check_file(&path)).contains("input.bands does not apply"));
+}
+#[test]
+fn lna_state_applies_only_to_sdrconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "sdrc.toml",
+        "[input]\ntype = \"audio\"\nlna_state = 4\n",
+    );
+    assert!(fails(&check_file(&path)).contains("input.lna_state does not apply"));
+}
+#[test]
+fn lna_state_must_be_a_non_negative_integer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "sdrc.toml",
+        "[input]\ntype = \"sdrconnect\"\nhost = \"localhost\"\nfreq_hz = 7030000\nlna_state = -1\n",
+    );
+    assert!(!check_file(&path).status.success());
+    std::fs::write(&path,"[input]\ntype = \"sdrconnect\"\nhost = \"localhost\"\nfreq_hz = 7030000\nlna_state = 2.5\n").unwrap();
+    assert!(!check_file(&path).status.success());
+}

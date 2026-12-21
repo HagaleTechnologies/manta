@@ -811,6 +811,7 @@ pub(crate) enum ReceiverKind {
     Soapy,
     Hpsdr,
     Ka9q,
+    Sdrconnect,
 }
 
 impl ReceiverKind {
@@ -823,6 +824,7 @@ impl ReceiverKind {
             ReceiverKind::Soapy => "SoapySDR",
             ReceiverKind::Hpsdr => "HPSDR",
             ReceiverKind::Ka9q => "ka9q-radio",
+            ReceiverKind::Sdrconnect => "SDRconnect",
         }
     }
 
@@ -847,6 +849,7 @@ impl ReceiverKind {
                 "let manta discover the radio, pin it with --hpsdr-mac/input.mac, or check \
                  --hpsdr-host/input.host; the radio must be powered on and on this network"
             }
+            ReceiverKind::Sdrconnect => "Check that SDRconnect is running with its WebSocket server enabled on HOST:PORT and the RSP selected",
             ReceiverKind::Ka9q => {
                 "check --ka9q-group/input.group and --ka9q-ssrc/input.ssrc against the radiod \
                  channel section, that radiod is running, and that its ttl is at least 1 when \

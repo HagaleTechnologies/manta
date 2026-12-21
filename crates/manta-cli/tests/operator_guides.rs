@@ -13,6 +13,7 @@ const GUIDES: &[&str] = &[
     "docs/GUIDES/ka9q-radio.md",
     "docs/GUIDES/n1mm-spectrum.md",
     "docs/GUIDES/pskreporter-and-lan-loggers.md",
+    "docs/GUIDES/sdrconnect.md",
 ];
 
 fn repo_root() -> PathBuf {
