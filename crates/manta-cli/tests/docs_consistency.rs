@@ -1677,6 +1677,7 @@ fn spec_documents_every_input_and_spot_key() {
                 "bust_suppression",
                 "signoff_self_id_copies",
                 "known_call_copies",
+                "contest_names",
             ],
         ),
     ];

@@ -23,6 +23,10 @@
 //! call-shaped word (`[A-Z0-9/]{3,15}`, not a `grammar` convention). A run is
 //! a maximal sequence of identical call words in one turn.
 //!
+//! Contest names (MAN-712): an opt-in exchange option treats nine
+//! prefix-shaped names as fillers only inside this window; unframed
+//! `CQ9A TEST` cannot identify CQ9A by itself.
+//!
 //! Turns. A turn ends after a turn-end word, and after a word whose
 //! `ExchangeWord::ends_turn` is set (an `AR`/`SK` prosign, or a silence the
 //! caller measured). No frame or mention is read across a turn end, so a
@@ -332,7 +336,31 @@ enum Back {
     None,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub(crate) contest_names: bool,
+}
+
+fn is_cq_name(call: &str) -> bool {
+    call.strip_prefix("CQ")
+        .is_some_and(|name| crate::context::CONTEST_NAMES.contains(&name))
+}
+
+fn heads_split_call(name: &str, words: &[ExchangeWord<'_>], i: usize) -> bool {
+    if words[i].ends_turn {
+        return false;
+    }
+    let Some(next) = words.get(i + 1) else {
+        return false;
+    };
+    let next = next.text.to_ascii_uppercase();
+    next.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && !next.starts_with(name)
+        && grammar::is_plausible(&format!("{name}{next}"))
+}
+
 struct Window<'w, 'a> {
+    opts: Options,
     words: &'w [ExchangeWord<'a>],
     toks: Vec<Tok>,
     /// MAN-490: per word, the position of its one embedded `AR`/`SK` glyph
@@ -425,8 +453,15 @@ impl Window<'_, '_> {
     /// MAN-104: a `TEST` at `start` is a run station's trailing sign-off
     /// (`TU TEST`, `<mycall> TEST`) when the word before it, in its turn, is
     /// a sign-off word or a plausible call other than `call`.
+    fn unframed_cq_name(&self, i: usize) -> bool {
+        self.opts.contest_names
+            && self.toks[i] == Tok::Call
+            && is_cq_name(&self.upper(i))
+            && self.back(self.call_run_start(i), &self.upper(i)).0 == Back::None
+    }
+
     fn test_is_a_sign_off(&self, start: usize, call: &str) -> bool {
-        if !self.joined_to_previous(start) {
+        if !self.joined_to_previous(start) || self.unframed_cq_name(start - 1) {
             return false;
         }
         let prev = self.upper(start - 1);
@@ -561,10 +596,37 @@ pub(crate) fn interpret_with_damage(
     damage: &[Option<usize>],
     complete: bool,
 ) -> Vec<Occurrence> {
+    interpret_with_options(words, damage, complete, Options::default())
+}
+
+/// MAN-712: exchange interpretation with optional prefix-shaped contest names.
+pub(crate) fn interpret_with_options(
+    words: &[ExchangeWord<'_>],
+    damage: &[Option<usize>],
+    complete: bool,
+    opts: Options,
+) -> Vec<Occurrence> {
     let w = Window {
         words,
-        toks: words.iter().map(|w| classify(w.text)).collect(),
+        toks: words
+            .iter()
+            .enumerate()
+            .map(|(i, word)| {
+                let tok = classify(word.text);
+                if opts.contest_names
+                    && tok == Tok::Other
+                    && crate::context::CONTEST_NAMES
+                        .contains(&word.text.to_ascii_uppercase().as_str())
+                    && !heads_split_call(&word.text.to_ascii_uppercase(), words, i)
+                {
+                    Tok::Filler
+                } else {
+                    tok
+                }
+            })
+            .collect(),
         damage,
+        opts,
     };
     let n = words.len();
     let mut out: Vec<Occurrence> = Vec::new();
@@ -663,7 +725,9 @@ pub(crate) fn interpret_with_damage(
             }
         // 3b. MAN-607: `<call> TEST` (`TU K1ABC TEST`) is the
         // running station identifying before its next CQ.
-        } else if fwd == Some(Tok::Test) {
+        } else if fwd == Some(Tok::Test)
+            && !(w.opts.contest_names && back == Back::None && is_cq_name(&call))
+        {
             for i in a..=b {
                 push(i, Role::SelfId, Some(Frame::Cq), Basis::BeforeTest, fwd_end);
             }
@@ -1608,5 +1672,76 @@ mod tests {
         assert_eq!(Addressee.as_str(), "addressee");
         assert_eq!(RelayedMention.as_str(), "relayed_mention");
         assert_eq!(Uncertain.as_str(), "uncertain");
+    }
+    fn roles_opt(text: &str, on: bool) -> Vec<Row> {
+        rows(&interpret_with_options(
+            &words(text),
+            &[],
+            true,
+            Options { contest_names: on },
+        ))
+    }
+    #[test]
+    fn contest_name_continues_a_cq_frame_only_with_the_option() {
+        for text in [
+            "CQ 9A K1ABC",
+            "CQ OM K1ABC",
+            "CQ 9A TEST K1ABC",
+            "CQ 9A CQ 9A K1ABC",
+        ] {
+            assert!(
+                roles_opt(text, true)
+                    .iter()
+                    .any(|(c, r, t, _)| c == "K1ABC" && *r == SelfId && *t == CQ),
+                "{text}"
+            );
+            assert_eq!(roles_opt(text, false), roles(text, true));
+        }
+        assert!(roles_opt("CQ 9A K1ABC", false)
+            .iter()
+            .any(|(c, r, _, _)| c == "K1ABC" && *r == Uncertain));
+        for text in ["GM OM K1ABC", "TNX OM DE K1ABC"] {
+            assert_eq!(roles_opt(text, true), roles_opt(text, false));
+        }
+    }
+    #[test]
+    fn contest_name_before_a_split_call_fragment_is_not_a_filler() {
+        for (text, call) in [("CQ 9A 3SMS", "3SMS"), ("CQ OM 3CW", "3CW")] {
+            assert!(roles_opt(text, true)
+                .iter()
+                .all(|(c, r, _, _)| c != call || *r != SelfId));
+        }
+        for (text, call) in [("CQ 9A 9A1A", "9A1A"), ("CQ 9A 4X1ABC", "4X1ABC")] {
+            assert!(roles_opt(text, true)
+                .iter()
+                .any(|(c, r, t, _)| c == call && *r == SelfId && *t == CQ));
+        }
+    }
+    #[test]
+    fn unframed_cq_name_is_not_a_test_self_id() {
+        let rows = roles_opt("CQ9A TEST K1ABC", true);
+        assert!(rows.iter().any(|(c, r, _, _)| c == "CQ9A" && *r != SelfId));
+        assert!(rows
+            .iter()
+            .any(|(c, r, t, _)| c == "K1ABC" && *r == SelfId && *t == CQ));
+        for text in ["TU CQ9A TEST", "CQ CQ9A", "CQ TEST CQ9A"] {
+            assert!(roles_opt(text, true)
+                .iter()
+                .any(|(c, r, t, _)| c == "CQ9A" && *r == SelfId && *t == CQ));
+        }
+        assert!(roles_opt("CQ7WWA TEST", true)
+            .iter()
+            .any(|(c, r, t, _)| c == "CQ7WWA" && *r == SelfId && *t == CQ));
+        let off = roles_opt("CQ9A TEST K1ABC", false);
+        assert!(off
+            .iter()
+            .any(|(c, r, t, _)| c == "CQ9A" && *r == SelfId && *t == CQ));
+    }
+    #[test]
+    fn contest_names_stay_dxcc_prefixes() {
+        for name in crate::context::CONTEST_NAMES {
+            assert!(!is_keyword(name));
+            assert!(grammar::is_prefixed(&format!("{name}/DL1ABC")));
+        }
     }
 }

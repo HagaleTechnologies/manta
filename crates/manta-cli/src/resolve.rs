@@ -185,6 +185,8 @@ pub(crate) struct SpotResolved {
     pub(crate) signoff_self_id_copies: u32,
     /// `[spot] known_call_copies` (MAN-684).
     pub(crate) known_call_copies: u32,
+    /// [spot] contest_names (MAN-712).
+    pub(crate) contest_names: bool,
 }
 
 /// MAN-316: `--cty-sha256`/`--scp-sha256`, the only list flags beyond
@@ -260,6 +262,7 @@ pub(crate) fn resolve_spot_pinned(
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
         known_call_copies: spot.known_call_copies,
+        contest_names: spot.contest_names,
     }
 }
 

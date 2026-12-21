@@ -24,6 +24,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
   confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
   separate transmissions of it (6 dB SNR or more, within 100 Hz and the

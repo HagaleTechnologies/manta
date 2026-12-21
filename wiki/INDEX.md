@@ -1,5 +1,7 @@
 # manta wiki index
 
+- [How are prefix-shaped contest names after CQ handled?](../docs/DECISIONS/2026-12-21-man712-prefix-contest-names.md) — MAN-712 records the opt-in rule and grading gate.
+
 - [How are contest sign-offs, TU-then-CQ, pile-up callers and prefixed or portable calls spotted?](../docs/DECISIONS/2026-12-20-man644-contest-and-portable-calls.md) — MAN-644: a DXCC-prefix grammar, three contest-turn role rules, canonical sign-off and `CQ` splits, and a slash join; the decision records the baseline busts and what stays out of scope.
 - [How are exact repeated calls recovered across misplaced word boundaries?](../docs/DECISIONS/2026-12-20-man640-exact-repeated-calls.md) — MAN-640: a bounded post-DE pair restores two clean copies before spot admission; the decision records its tests and audio replay limit.
 

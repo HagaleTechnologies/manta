@@ -1122,3 +1122,17 @@ fn ka9q_spec_is_rf_aware_and_reconnectable_and_named_ka9q() {
     // The `source` label of manta_source_health and manta_input_*.
     assert_eq!(spec.name(), "ka9q");
 }
+
+#[test]
+fn contest_names_reaches_the_pipeline_config() {
+    for on in [false, true] {
+        let spot = config::SpotFile {
+            contest_names: on,
+            ..Default::default()
+        };
+        let resolved = resolve_spot(vec![], None, None, None, None, None, &spot);
+        let (cfg, _) =
+            build_pipeline_config(0.0, &resolved, Default::default(), Engine::Legacy).unwrap();
+        assert_eq!(cfg.contest_names, on);
+    }
+}
