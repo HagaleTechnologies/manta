@@ -245,8 +245,19 @@ pub(crate) struct ReconnectingSource<E: ReconnectEnv = RealEnv> {
     /// through the same `iq_swap` setting), so a recording made through
     /// this wrapper is marked as already swapped.
     iq_swapped: bool,
+    /// MAN-686: the first connection's `device_sample_rate_hz`; a reopen
+    /// reporting another value ends the run like a changed `fs`.
+    device_sample_rate_hz: Option<f64>,
     backoff: Duration,
     max_backoff: Duration,
+    /// MAN-686: set by a cap below the shared 60 s ceiling. A failed
+    /// attempt's own open time then counts against the next wait, so
+    /// attempts start at most `max_backoff` apart.
+    pace_from_attempt_start: bool,
+    /// When the reopen in flight started (paced sources only).
+    attempt_started: Option<Instant>,
+    /// Open time of the last failed attempt, taken off the next wait.
+    open_time_credit: Duration,
     /// Whether the current `inner` has returned at least one real sample
     /// since it was (re)opened -- decides `Disconnected` vs
     /// `NeverConnected` the next time it errors, mirroring `uplink.rs`'s
@@ -327,6 +338,7 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
         let trusted_band_hz = first.trusted_band_hz();
         let analytic_guard_hz = first.analytic_guard_hz();
         let iq_swapped = first.iq_swapped();
+        let device_sample_rate_hz = first.device_sample_rate_hz();
         let last_ok = env.now();
         let input_health = InputHealthTotals::for_source(first.as_ref());
         ReconnectingSource {
@@ -345,8 +357,12 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
             trusted_band_hz,
             analytic_guard_hz,
             iq_swapped,
+            device_sample_rate_hz,
             backoff: INITIAL_BACKOFF,
             max_backoff: Duration::from_secs(60),
+            pace_from_attempt_start: false,
+            attempt_started: None,
+            open_time_credit: Duration::ZERO,
             productive: false,
             reopened: false,
             resumption_anchor: None,
@@ -373,6 +389,7 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
     /// is not a loss) and before the unhealthy edge.
     pub(crate) fn with_max_backoff(mut self, cap: Duration) -> Self {
         self.max_backoff = cap;
+        self.pace_from_attempt_start = cap < Duration::from_secs(60);
         self
     }
 
@@ -488,11 +505,15 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
     fn attempt_failed(&mut self, cause: &str) {
         self.backoff =
             next_backoff(self.backoff, &AttemptOutcome::NeverConnected).min(self.max_backoff);
+        if let Some(started) = self.attempt_started.take() {
+            self.open_time_credit = self.env.now().saturating_duration_since(started);
+        }
+        let wait = self.backoff.saturating_sub(self.open_time_credit);
         crate::logging::warning(&format!(
             "source {} reconnect attempt failed: {}; retrying in {}s",
             self.name,
             cause,
-            self.backoff.as_secs()
+            wait.as_secs_f64().ceil() as u64
         ));
     }
 }
@@ -534,10 +555,16 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
         loop {
             if self.inner.is_none() {
                 if self.reopen.is_none() {
-                    if !self.env.sleep(self.backoff, &self.stop) {
+                    let wait = self
+                        .backoff
+                        .saturating_sub(std::mem::take(&mut self.open_time_credit));
+                    if !self.env.sleep(wait, &self.stop) {
                         // Ctrl-C during the outage: end of stream, with the
                         // outage left pending (MAN-258).
                         return Ok(self.end_during_outage());
+                    }
+                    if self.pace_from_attempt_start {
+                        self.attempt_started = Some(self.env.now());
                     }
                     match self.spawn_reopen() {
                         Ok(pending) => self.reopen = Some(pending),
@@ -562,6 +589,19 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                                 self.name,
                                 src.sample_rate(),
                                 self.fs
+                            );
+                        }
+                        // MAN-686 (D6): a resampling source can keep its
+                        // output rate while its device rate changes.
+                        if src.device_sample_rate_hz() != self.device_sample_rate_hz {
+                            let rate =
+                                |r: Option<f64>| r.map_or("none".to_string(), |r| r.to_string());
+                            anyhow::bail!(
+                                "source {} reopened with a different device sample rate \
+                                 ({} Hz, expected {} Hz)",
+                                self.name,
+                                rate(src.device_sample_rate_hz()),
+                                rate(self.device_sample_rate_hz)
                             );
                         }
                         if src.center_freq_hz() != self.center_freq_hz {
@@ -646,6 +686,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                 Ok(n) => {
                     if !self.productive {
                         self.productive = true;
+                        self.attempt_started = None;
                         self.backoff = INITIAL_BACKOFF; // ladder resets on recovery
                         if let Some(resumed_at) = self.resumption_anchor.take() {
                             let outage = resumed_at.duration_since(self.last_ok);
@@ -680,12 +721,21 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                         totals.retire_current();
                     }
                     self.backoff = next_backoff(self.backoff, &outcome).min(self.max_backoff);
+                    // A reopen that failed before its first sample is still
+                    // one attempt: its handshake and read count against the
+                    // next wait, as a failed open's do.
+                    if let Some(started) = self.attempt_started.take() {
+                        self.open_time_credit = self.env.now().saturating_duration_since(started);
+                    }
                     let reason = loss_reason(&e);
                     crate::logging::warning(&format!(
                         "source {} lost: {}; reconnecting in {}s",
                         self.name,
                         crate::fmt::cause_text(&e),
-                        self.backoff.as_secs()
+                        self.backoff
+                            .saturating_sub(self.open_time_credit)
+                            .as_secs_f64()
+                            .ceil() as u64
                     ));
                     // MAN-533 D9: the reason is recorded on every loss, a
                     // never-productive source's repeats included, and
@@ -734,6 +784,7 @@ mod tests {
     struct ScriptedSource {
         fs: f64,
         center_freq_hz: f64,
+        device_rate: Option<f64>,
         script: VecDeque<anyhow::Result<Vec<Complex32>>>,
     }
 
@@ -742,14 +793,23 @@ mod tests {
             ScriptedSource {
                 fs,
                 center_freq_hz,
+                device_rate: None,
                 script: script.into(),
             }
+        }
+
+        fn with_device_rate(mut self, rate: f64) -> Self {
+            self.device_rate = Some(rate);
+            self
         }
     }
 
     impl IqSource for ScriptedSource {
         fn sample_rate(&self) -> f64 {
             self.fs
+        }
+        fn device_sample_rate_hz(&self) -> Option<f64> {
+            self.device_rate
         }
         fn center_freq_hz(&self) -> f64 {
             self.center_freq_hz
@@ -1524,6 +1584,112 @@ mod tests {
         src.read(&mut b).unwrap();
         assert_eq!(src.read(&mut b).unwrap(), 8);
         assert_eq!(handle.sleeps_secs(), vec![1, 2, 4, 5, 5, 5, 5]);
+    }
+
+    /// MAN-686: a failed attempt that spent 4 s opening (a slow handshake)
+    /// shortens the next wait by those 4 s, so paced attempts start at
+    /// most the cap apart.
+    #[test]
+    fn a_capped_source_counts_a_slow_attempt_against_its_next_wait() {
+        let first = scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("lost")]);
+        let env = FakeEnv::new();
+        let handle = env.clone();
+        let clock = env.clone();
+        let mut script: VecDeque<anyhow::Result<ScriptedSource>> = (0..4)
+            .map(|_| Err(anyhow::anyhow!("slow refusal")))
+            .collect();
+        script.push_back(Ok(scripted(FS, CENTER, vec![ok_chunk(8)])));
+        let opener: Opener = Box::new(move || {
+            clock.advance(Duration::from_secs(4));
+            match script.pop_front().expect("scripted") {
+                Ok(src) => Ok(Box::new(src) as SendSource),
+                Err(e) => Err(e),
+            }
+        });
+        let (health, _) = health_recorder();
+        let mut src = ReconnectingSource::with_env(
+            "sdrconnect",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            env,
+        )
+        .with_max_backoff(Duration::from_secs(5));
+        let mut b = buf(8);
+        src.read(&mut b).unwrap();
+        assert_eq!(src.read(&mut b).unwrap(), 8);
+        // Waits 2, 4, 5 and 5 s, each less the failed attempt's 4 s.
+        assert_eq!(handle.sleeps_secs(), vec![1, 0, 0, 1, 1]);
+    }
+
+    /// MAN-686: a reopen that connects after 4 s but fails its first read
+    /// is one slow failed attempt too; its time counts against the next
+    /// wait.
+    #[test]
+    fn a_capped_source_counts_a_reopen_that_fails_before_its_first_sample() {
+        let first = scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("lost")]);
+        let env = FakeEnv::new();
+        let handle = env.clone();
+        let clock = env.clone();
+        let mut script: VecDeque<ScriptedSource> = VecDeque::from(vec![
+            scripted(FS, CENTER, vec![err_chunk("closed before IQ")]),
+            scripted(FS, CENTER, vec![ok_chunk(8)]),
+        ]);
+        let opener: Opener = Box::new(move || {
+            clock.advance(Duration::from_secs(4));
+            Ok(Box::new(script.pop_front().expect("scripted")) as SendSource)
+        });
+        let (health, _) = health_recorder();
+        let mut src = ReconnectingSource::with_env(
+            "sdrconnect",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            env,
+        )
+        .with_max_backoff(Duration::from_secs(5));
+        let mut b = buf(8);
+        src.read(&mut b).unwrap();
+        assert_eq!(src.read(&mut b).unwrap(), 8);
+        // The 2 s wait after the failed first read, less its 4 s attempt.
+        assert_eq!(handle.sleeps_secs(), vec![1, 0]);
+    }
+
+    /// MAN-686 (D6): an SDRconnect server that moved from 125,000 to
+    /// 120,000 S/s still resamples to 96,000 S/s; the reopen check sees
+    /// the device rate and ends the run.
+    #[test]
+    fn reopened_source_with_a_different_device_rate_is_a_fatal_error() {
+        let first =
+            scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("lost")]).with_device_rate(125_000.0);
+        let (opener, _calls) = opener_from(VecDeque::from(vec![Ok(scripted(
+            FS,
+            CENTER,
+            vec![ok_chunk(8)],
+        )
+        .with_device_rate(120_000.0))]));
+        let (health, _log) = health_recorder();
+        let mut src = ReconnectingSource::with_env(
+            "sdrconnect",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            FakeEnv::new(),
+        );
+        let mut b = buf(8);
+        src.read(&mut b).unwrap();
+        let err = src.read(&mut b).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("device sample rate (120000 Hz, expected 125000 Hz)"),
+            "got: {err}"
+        );
     }
 
     #[test]

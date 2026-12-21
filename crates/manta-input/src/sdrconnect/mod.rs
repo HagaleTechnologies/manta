@@ -12,7 +12,7 @@ use rubato::{Fft, FixedSync, Resampler};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    mpsc::SyncSender,
+    mpsc::{SyncSender, TrySendError},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -73,6 +73,9 @@ pub struct SdrconnectIqSource {
     api_version: Option<String>,
     lna_state: Option<u32>,
     lna_range: Option<(u32, u32)>,
+    /// The latest report the full settings queue had no room for; sent
+    /// again on the next read, so the last reported value is never lost.
+    unsent: Option<ReportedSettings>,
     acquisition_offset: Duration,
     last_iq: Instant,
     first_iq: Option<Instant>,
@@ -129,10 +132,14 @@ fn receive_property(
             }
             Ok(Message::Close(_)) => bail!("SDRconnect closed during handshake"),
             Ok(_) => {}
+            // A signal (manta's own SIGINT or SIGHUP) interrupts the timed
+            // read with EINTR; nothing was read, so it is not a failure.
             Err(tungstenite::Error::Io(e))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => return Err(e).context("SDRconnect handshake read"),
         }
@@ -171,10 +178,14 @@ fn optional_property(
             }
             Ok(Message::Close(_)) => bail!("SDRconnect closed during handshake"),
             Ok(_) => {}
+            // A signal (manta's own SIGINT or SIGHUP) interrupts the timed
+            // read with EINTR; nothing was read, so it is not a failure.
             Err(tungstenite::Error::Io(e))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => return Err(e).context("SDRconnect handshake read"),
         }
@@ -214,6 +225,13 @@ fn set_and_confirm(
             Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
         );
     }
+}
+fn parse_rate(text: &str) -> Result<usize> {
+    let rate: f64 = text.parse().context("SDRconnect device_sample_rate")?;
+    if !rate.is_finite() || rate < 0.0 {
+        bail!("invalid SDRconnect device_sample_rate {text}")
+    }
+    Ok(rate.round() as usize)
 }
 fn output_rate(rate: usize) -> Result<usize> {
     if !(8_000..=20_000_000).contains(&rate) {
@@ -256,12 +274,10 @@ impl SdrconnectIqSource {
         }
         let started = receive_property(&mut socket, &mut props, "started", deadline)?;
         let rate_text = receive_property(&mut socket, &mut props, "device_sample_rate", deadline)?;
-        let rate_f: f64 = rate_text.parse().context("SDRconnect device_sample_rate")?;
-        if !rate_f.is_finite() || rate_f < 0.0 {
-            bail!("invalid SDRconnect device_sample_rate {rate_text}")
-        }
-        let rate_in = rate_f.round() as usize;
-        let rate_out = output_rate(rate_in)?;
+        // The first reported rate is checked here, before manta tunes the
+        // radio; a rate pushed later in the handshake is checked below,
+        // after the tune, when the resampler is built from it.
+        output_rate(parse_rate(&rate_text)?)?;
         let lna_range = if cfg.lna_state.is_some() {
             let lo =
                 receive_property(&mut socket, &mut props, "lna_state_min", deadline)?.parse()?;
@@ -318,6 +334,10 @@ impl SdrconnectIqSource {
                 props.remove("started");
             }
         }
+        // D3: a device_sample_rate push during the handshake replaces the
+        // value read above, so the resampler is built from the last one.
+        let rate_in = parse_rate(props.get("device_sample_rate").unwrap_or(&rate_text))?;
+        let rate_out = output_rate(rate_in)?;
         let resampler = if rate_in == rate_out {
             None
         } else {
@@ -330,10 +350,7 @@ impl SdrconnectIqSource {
         let acquisition_offset = entered.elapsed();
         send(&mut socket, wire::stream_enable("iq_stream_enable", true))?;
         let generation = cfg.settings_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(tx) = &cfg.settings_tx {
-            let _ = tx.try_send((generation, ReportedSettings { lna_state }));
-        }
-        Ok(Self {
+        let mut source = Self {
             socket,
             cfg,
             generation,
@@ -346,6 +363,7 @@ impl SdrconnectIqSource {
             api_version: props.get("api_version").cloned(),
             lna_state,
             lna_range,
+            unsent: None,
             acquisition_offset,
             last_iq: Instant::now(),
             first_iq: None,
@@ -356,7 +374,27 @@ impl SdrconnectIqSource {
             budget: UsableSampleBudget::new(NO_USABLE_SAMPLES_AFTER),
             health: Arc::new(InputHealthCounters::new()),
             notice: None,
-        })
+        };
+        source.report(ReportedSettings { lna_state });
+        Ok(source)
+    }
+    /// Publishes `settings` for this connection's generation. When the
+    /// queue is full the report is kept and sent again on the next read,
+    /// replacing any older report still waiting, so the latest value
+    /// reaches the status page.
+    fn report(&mut self, settings: ReportedSettings) {
+        let Some(tx) = &self.cfg.settings_tx else {
+            return;
+        };
+        self.unsent = match tx.try_send((self.generation, settings)) {
+            Err(TrySendError::Full((_, settings))) => Some(settings),
+            Ok(()) | Err(TrySendError::Disconnected(_)) => None,
+        };
+    }
+    fn flush_settings(&mut self) {
+        if let Some(settings) = self.unsent.take() {
+            self.report(settings);
+        }
     }
     pub fn api_version(&self) -> Option<&str> {
         self.api_version.as_deref()
@@ -440,12 +478,7 @@ impl SdrconnectIqSource {
                         if let Ok(n) = e.value.parse::<u32>() {
                             if self.lna_state != Some(n) {
                                 self.lna_state = Some(n);
-                                if let Some(tx) = &self.cfg.settings_tx {
-                                    let _ = tx.try_send((
-                                        self.generation,
-                                        ReportedSettings { lna_state: Some(n) },
-                                    ));
-                                }
+                                self.report(ReportedSettings { lna_state: Some(n) });
                                 if let Some(cb) = &self.notice {
                                     cb(SdrconnectNotice::LnaStateChanged {
                                         reported: n,
@@ -501,6 +534,19 @@ impl IqSource for SdrconnectIqSource {
     fn center_freq_hz(&self) -> f64 {
         self.cfg.center_freq_hz as f64
     }
+    /// The server's own rate, so a reopen at another server rate that
+    /// resamples to the same output rate still ends the run (D6).
+    fn device_sample_rate_hz(&self) -> Option<f64> {
+        Some(self.rate_in as f64)
+    }
+    /// Clipped to the trusted band when resampling, as the trait asks of a
+    /// source whose trusted band is narrower than its Nyquist span.
+    fn rf_passband_hz(&self) -> (f64, f64) {
+        self.trusted_band_hz().unwrap_or_else(|| {
+            let half = self.rate_out as f64 / 2.0;
+            (-half, half)
+        })
+    }
     fn trusted_band_hz(&self) -> Option<(f64, f64)> {
         if self.rate_in == self.rate_out {
             None
@@ -538,12 +584,16 @@ impl IqSource for SdrconnectIqSource {
                 self.stall.report();
                 return Ok(0);
             }
+            self.flush_settings();
             let before = Instant::now();
             match self.socket.read() {
                 Ok(msg) => {
                     self.consecutive_timeouts = 0;
                     self.handle(msg)?;
                 }
+                // EINTR from a signal (the stop request's SIGINT among them)
+                // read nothing: not a lost connection, and not a timeout.
+                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),

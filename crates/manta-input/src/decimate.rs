@@ -206,6 +206,12 @@ impl IqSource for DecimatingSource {
         self.trusted_half.map(|_| self.rf_passband_hz())
     }
 
+    /// MAN-686: forwarded, so a reconnecting wrapper sees the device rate
+    /// of a decimated SDRconnect input.
+    fn device_sample_rate_hz(&self) -> Option<f64> {
+        self.inner.device_sample_rate_hz()
+    }
+
     /// MAN-273: forwarded -- the inner source's DC rim stays at DC after
     /// decimation (the near-DC Hilbert leak survives resampling), and the
     /// guard's being non-zero also keeps `listen`'s mirror-image veto on

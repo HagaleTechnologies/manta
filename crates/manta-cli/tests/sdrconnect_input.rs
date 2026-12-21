@@ -269,14 +269,15 @@ fn sdrconnect_restart_reconnects_within_30_s_and_records_the_gap() {
             _ => None,
         })
         .collect();
-    let counted: Vec<_> = gaps.iter().filter(|(n, _)| *n > 0).collect();
-    assert_eq!(counted.len(), 1, "{metadata}");
-    assert!(gaps.iter().all(|(_, spliced)| !spliced), "{metadata}");
+    // Exactly one record: the SIGINT that stops the run is not a second
+    // loss (it once left a zero-length gap record at shutdown).
+    assert_eq!(gaps.len(), 1, "{metadata}");
+    assert!(gaps[0].0 > 0 && !gaps[0].1, "{metadata}");
     let closed = fake.closed_at.lock().unwrap().unwrap();
     let measured = (enabled[1].duration_since(closed).as_secs_f64() * 96_000.0).round() as u64;
     assert!(
-        counted[0].0.abs_diff(measured) <= 96_000,
+        gaps[0].0.abs_diff(measured) <= 96_000,
         "recorded {} vs measured {measured}; {metadata}",
-        counted[0].0
+        gaps[0].0
     );
 }

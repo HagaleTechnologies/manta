@@ -691,6 +691,11 @@ impl IqSource for FixedCenterFreqSource {
         self.inner.trusted_band_hz()
     }
 
+    /// MAN-686: forwarded with `trusted_band_hz`.
+    fn device_sample_rate_hz(&self) -> Option<f64> {
+        self.inner.device_sample_rate_hz()
+    }
+
     /// MAN-273: forwarded with `trusted_band_hz`.
     fn analytic_guard_hz(&self) -> f64 {
         self.inner.analytic_guard_hz()

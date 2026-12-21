@@ -571,3 +571,119 @@ fn resampled_passband_is_flat_to_the_trusted_edge() {
         "inner={inner}, stop={stop}"
     );
 }
+
+/// A server that reports `first_rate`, then pushes `pushed_rate` while it
+/// confirms the tune, and after `iq_stream_enable` streams IQ with an
+/// `lna_state` push between messages.
+fn rate_push_and_lna_burst(
+    first_rate: &'static str,
+    pushed_rate: &'static str,
+) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let text = |event: &str, property: &str, value: &str| {
+            Message::Text(
+                serde_json::json!({"event_type":event,"property":property,"value":value})
+                    .to_string()
+                    .into(),
+            )
+        };
+        let mut rate = first_rate;
+        while let Ok(Message::Text(t)) = ws.read() {
+            let env = wire::parse_text(&t).unwrap();
+            let reply = match (env.event_type.as_str(), env.property.as_str()) {
+                ("get_property", "can_control" | "started") => "true",
+                ("get_property", "device_sample_rate") => rate,
+                ("get_property", "lna_state") => "2",
+                ("set_property", "device_center_frequency") => {
+                    rate = pushed_rate;
+                    if ws
+                        .send(text("property_changed", "device_sample_rate", rate))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = ws.send(text("property_changed", &env.property, &env.value));
+                    continue;
+                }
+                ("iq_stream_enable", _) => {
+                    let mut iq = vec![2, 0];
+                    for _ in 0..4_096 {
+                        iq.extend([0, 0x40, 0, 0xc0]);
+                    }
+                    for message in [
+                        Message::Binary(iq.clone().into()),
+                        text("property_changed", "lna_state", "9"),
+                        Message::Binary(iq.clone().into()),
+                        Message::Binary(iq.into()),
+                    ] {
+                        if ws.send(message).is_err() {
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                    return;
+                }
+                _ => continue,
+            };
+            if ws
+                .send(text("get_property_response", &env.property, reply))
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn a_rate_pushed_during_the_handshake_replaces_the_rate_read_before_it() {
+    let (port, handle) = rate_push_and_lna_burst("96000", "192000");
+    let source = SdrconnectIqSource::connect(config(port, None)).unwrap();
+    assert_eq!(source.server_rate_hz(), 192_000);
+    assert_eq!(source.sample_rate(), 192_000.0);
+    drop(source);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_resampled_source_reports_its_trusted_band_as_its_passband() {
+    let (port, handle) = rate_push_and_lna_burst("125000", "125000");
+    let source = SdrconnectIqSource::connect(config(port, None)).unwrap();
+    let edge = 0.4526 * 96_000.0;
+    assert_eq!(source.trusted_band_hz(), Some((-edge, edge)));
+    assert_eq!(source.rf_passband_hz(), (-edge, edge));
+    assert_eq!(source.device_sample_rate_hz(), Some(125_000.0));
+    drop(source);
+    handle.join().unwrap();
+    let (port, handle) = rate_push_and_lna_burst("96000", "96000");
+    let source = SdrconnectIqSource::connect(config(port, None)).unwrap();
+    assert_eq!(source.rf_passband_hz(), (-48_000.0, 48_000.0));
+    drop(source);
+    handle.join().unwrap();
+}
+
+#[test]
+fn an_lna_report_the_full_queue_refused_is_sent_on_a_later_read() {
+    let (port, handle) = rate_push_and_lna_burst("96000", "96000");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut cfg = config(port, None);
+    cfg.settings_tx = Some(tx);
+    let mut source = SdrconnectIqSource::connect(cfg).unwrap();
+    let mut out = vec![Complex32::default(); 4_096];
+    // The first IQ message, then the push of 9 while the queue still
+    // holds the connect-time report of 2.
+    assert_eq!(source.read(&mut out).unwrap(), 4_096);
+    assert_eq!(source.read(&mut out).unwrap(), 4_096);
+    assert_eq!(rx.try_recv().unwrap().1.lna_state, Some(2));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(source.read(&mut out).unwrap(), 4_096);
+    assert_eq!(rx.try_recv().unwrap().1.lna_state, Some(9));
+    drop(source);
+    handle.join().unwrap();
+}
