@@ -63,6 +63,11 @@ impl Drop for UnwindRecordings {
 /// What `run` hands the multi-input path.
 pub(crate) struct MultiRun<'a> {
     pub inputs: &'a [ResolvedInput],
+    pub band_sets: Option<crate::band_sets::BandSets>,
+    pub selected_band_set: Option<String>,
+    pub live_retunable: Vec<bool>,
+    pub base_frequencies: Vec<f64>,
+    pub recording: Option<crate::config::RecordingConfig>,
     /// `--replay-epoch`/`input.replay_epoch`, for recordings' start times.
     pub replay_epoch: Option<i64>,
     pub hpsdr_allocations: Vec<crate::config::HpsdrAllocation>,
@@ -546,6 +551,49 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         },
         |index| input_loss_sink(m.inputs[index].name.clone(), metrics_slot.clone()),
     );
+    let retuner = {
+        let sets = m.band_sets.clone().unwrap_or_default();
+        let inputs = m
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| {
+                let tuner = if m.live_retunable.get(index).copied().unwrap_or(false) {
+                    grouped[index]
+                        .as_ref()
+                        .map(|member| Arc::new(member.tuner()) as Arc<dyn crate::band_sets::Tune>)
+                } else {
+                    None
+                };
+                let current = match &input.spec {
+                    crate::source_spec::LiveSourceSpec::Hpsdr(opts) => {
+                        opts.freq.unwrap_or(m.base_frequencies[index])
+                    }
+                    _ => m.base_frequencies[index],
+                };
+                (
+                    input.name.clone(),
+                    m.base_frequencies[index],
+                    current,
+                    tuner,
+                )
+            })
+            .collect();
+        Arc::new(crate::band_sets::Retuner::new_with_current(
+            sets,
+            inputs,
+            m.selected_band_set.clone(),
+        ))
+    };
+    if m.band_sets.is_some() {
+        retuner.log_startup(SystemTime::now());
+    }
+    let chunks = m.recording.clone().map(|config| {
+        Arc::new(crate::chunk_recording::ChunkController::new(
+            config,
+            names.clone(),
+        ))
+    });
     let ftx = m
         .inputs
         .iter()
@@ -571,10 +619,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             let input_live = input.spec.is_reconnectable();
             let (capture, dial) = (input.capture_rate_hz, input.dial_freq_hz);
             let record_iq = input.record_iq.clone();
+            let chunks = chunks.clone();
             let record_required = input.record_required;
             let recordings = recordings.clone();
             let session_file = session_file.clone();
             let name = input.name.clone();
+            let chunk_name = input.name.clone();
             let replay = m.replay;
             let stop = stop.clone();
             let healthy = healthy.clone();
@@ -707,7 +757,13 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                     } else {
                         None
                     };
-                    let src = if let Some(path) = &record_iq {
+                    let src: Box<dyn manta_input::IqSource> = if let Some(controller) = &chunks {
+                        let namer = controller.namer();
+                        let notice: manta_input::RecordingNotice = Box::new(|message| tracing::warn!(target: "manta::chunk_recording", "{message}"));
+                        let (wrapped, control) = manta_input::start_chunked_recording(src, acquired_at, Some(notice), namer);
+                        controller.register(chunk_name, wrapped.center_freq_hz(), control);
+                        Box::new(wrapped)
+                    } else if let Some(path) = &record_iq {
                         let mut slots = recordings.lock().unwrap_or_else(PoisonError::into_inner);
                         let Some(slots) = slots.as_mut() else {
                             bail!(
@@ -748,6 +804,12 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         .collect();
 
     let opened = manta_engine::open_inputs(specs, stop.clone())?;
+    if let Some(controller) = &chunks {
+        let now = SystemTime::now();
+        let desired = retuner.desired_at(now);
+        let targets = names.iter().cloned().zip(desired).collect();
+        controller.tick(now, &targets);
+    }
     for (index, (input, resolved)) in opened.inputs().iter().zip(m.inputs).enumerate() {
         tracing::info!(
             "{}",
@@ -1088,6 +1150,8 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                     startup_raw: setup.startup_raw,
                     lists: operator_lists.clone(),
                     uplinks: server.uplink_dry_run.clone(),
+                    retuner: Some(retuner.clone()),
+                    chunks: chunks.clone(),
                     drain_gate: drain_gate.clone(),
                     stop: stop.clone(),
                 },
@@ -1104,11 +1168,18 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     if reload_enabled {
         shared.operator_lists = Some(operator_lists);
     }
+    if m.band_sets.is_some() || chunks.is_some() {
+        crate::band_sets::spawn_schedule(retuner.clone(), chunks.clone(), stop.clone())?;
+    }
     logging::note(&format!(
         "manta: listening on {n} inputs ({}); send SIGINT or SIGTERM to stop{}",
         names.join(", "),
         if reload_enabled {
-            ", SIGHUP to reload [spot] lists and dry_run"
+            if m.live_retunable.iter().any(|&yes| yes) {
+                ", SIGHUP to reload [spot] lists, dry_run and receiver frequencies"
+            } else {
+                ", SIGHUP to reload [spot] lists and dry_run"
+            }
         } else {
             ""
         }
@@ -1182,6 +1253,9 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             }
         },
         |spot| {
+            if let Some(chunks) = &chunks {
+                chunks.record(spot.freq_hz);
+            }
             if let Some((_, server)) = &server {
                 let truncated = server.bus.publish(spot.clone());
                 server
@@ -1305,6 +1379,9 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     // MAN-309: every input has ended, so every queue is closed; the writers
     // finalize during the drain and are collected after it, by one shared
     // deadline (one failing does not stop the others).
+    if let Some(chunks) = &chunks {
+        chunks.close_all();
+    }
     let handles = take_recordings(&recordings);
     let recording_deadline = crate::recording::close_recordings(&handles);
     for thread in spectrum_threads {

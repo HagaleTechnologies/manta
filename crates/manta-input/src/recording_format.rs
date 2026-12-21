@@ -56,6 +56,24 @@ pub enum EndReason {
     Backpressure,
 }
 
+/// Why and how one scheduled IQ chunk was selected.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChunkInfo {
+    pub started_by: String,
+    pub chunk_start_utc: String,
+    pub chunk_minutes: u32,
+    pub reason: String,
+    pub rank: usize,
+    pub of: usize,
+    pub max_bands: usize,
+    pub spots_previous_period: u64,
+    pub previous_period_s: u64,
+    pub recorded_seconds_window: f64,
+    pub window_days: u32,
+    pub contest_bands: Vec<String>,
+    pub summary: String,
+}
+
 /// The first metadata record.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordingHeader {
@@ -79,6 +97,12 @@ pub struct RecordingHeader {
     /// swap are written exactly as before and older readers ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub iq_swapped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<Box<ChunkInfo>>,
 }
 
 impl RecordingHeader {
@@ -110,6 +134,9 @@ impl RecordingHeader {
             trusted_band_hz: src.trusted_band_hz().map(|(lo, hi)| [lo, hi]),
             analytic_guard_hz: src.analytic_guard_hz(),
             iq_swapped: src.iq_swapped(),
+            input: None,
+            band: None,
+            chunk: None,
         }
     }
 

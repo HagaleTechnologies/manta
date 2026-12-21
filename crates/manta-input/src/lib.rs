@@ -30,14 +30,15 @@ pub use raw::{RawIqFormat, RawIqSource};
 
 pub mod recording_format;
 pub use recording_format::{
-    is_native_recording, metadata_path, partial_metadata_path, read_recording_summary, EndReason,
-    RecordedIqSource, RecordingHeader, RecordingSummary,
+    is_native_recording, metadata_path, partial_metadata_path, read_recording_summary, ChunkInfo,
+    EndReason, RecordedIqSource, RecordingHeader, RecordingSummary,
 };
 
 pub mod recording;
 pub use recording::{
-    start_recording, start_required_recording, RecordingHandle, RecordingNotice, RecordingOutcome,
-    RecordingSource, CLOSE_FAILURE,
+    start_chunked_recording, start_recording, start_required_recording, ChunkCommand, ChunkControl,
+    ChunkExtra, ChunkNamer, ChunkedRecordingSource, ClosedChunk, RecordingHandle, RecordingNotice,
+    RecordingOutcome, RecordingSource, When, CLOSE_FAILURE,
 };
 
 mod overflow;

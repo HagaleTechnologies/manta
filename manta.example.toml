@@ -382,6 +382,23 @@ station_callsign = "N0CALL"
 #spectrum_name = "manta 20m"
 
 
+# --- Daily band sets ---------------------------------------------------------
+# With two or more [[input]] entries, switch protocol-1 receivers at UTC times.
+# Repeat this table for each daily set. Unnamed receivers use input.freq_hz.
+#[[band_set]]
+#name = "night"                     # no default; unique set name
+#at_utc = "21:00"                   # no default; HH:MM UTC
+#receivers = { rx1 = 3525000 }      # no default; input name to whole Hz
+
+# --- Scheduled IQ recording --------------------------------------------------
+# Choose at most max_bands live inputs for each UTC-aligned chunk.
+#[recording]
+#dir = "captures"                   # no default; existing directory
+#max_bands = 4                      # no default; 1 to 16
+#contest_bands = []                 # valid band names, chosen first
+#chunk_minutes = 60                 # divides 60
+#history_days = 7                  # trailing days for least-recorded ranking
+
 # --- Spot filters ------------------------------------------------------------
 
 [spot]
@@ -627,3 +644,21 @@ station_callsign = "N0CALL"
 # at_utc = "18:00"
 # segments_hz = [[14000000, 14030000]]
 # Full UTC daily/dated semantics: docs/CONFIG.md.
+# For two or more named protocol-1 HPSDR inputs, uncomment daily UTC sets:
+#[[band_set]]
+#name = "day"
+#at_utc = "07:00"
+#receivers = { rx1 = 14025000, rx2 = 21025000 }
+#
+#[[band_set]]
+#name = "night"
+#at_utc = "21:00"
+#receivers = { rx1 = 3525000, rx2 = 1825000 }
+#
+# To record a chosen subset of live inputs in UTC-aligned chunks:
+#[recording]
+#dir = "captures"
+#max_bands = 4
+#contest_bands = ["40m"]
+#chunk_minutes = 60
+#history_days = 7

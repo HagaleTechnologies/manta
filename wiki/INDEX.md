@@ -1,5 +1,7 @@
 # manta wiki index
 
+- [How do band sets retune protocol-1 receivers live, and how does [recording] choose bands?](../docs/DECISIONS/2026-12-21-man687-band-sets-and-scheduled-recording.md) — MAN-687: UTC band sets, per-receiver retune without a radio restart, and contest, activity and history based chunk selection.
+
 - [How are exact repeated calls recovered across misplaced word boundaries?](../docs/DECISIONS/2026-12-20-man640-exact-repeated-calls.md) — MAN-640: a bounded post-DE pair restores two clean copies before spot admission; the decision records its tests and audio replay limit.
 
 This in-repo wiki is manta's canonical wiki. GitHub's built-in Wiki tab is

@@ -18,11 +18,13 @@ const POLL: Duration = Duration::from_millis(100);
 type Health = Box<dyn FnMut(bool) + Send>;
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 type Opener = Box<dyn FnMut() -> Result<Opened> + Send>;
+type RetuneCallback = Box<dyn Fn(usize, f64) -> Result<()> + Send + Sync>;
 
 struct Opened {
     sources: Vec<SendSource>,
     started_at: Instant,
     retire: Box<dyn Fn() + Send + Sync>,
+    retune: Option<RetuneCallback>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +53,7 @@ struct Generation {
     retired: AtomicBool,
     productive: AtomicBool,
     retire: Box<dyn Fn() + Send + Sync>,
+    retune: Option<RetuneCallback>,
 }
 impl Generation {
     fn retire(&self) {
@@ -101,6 +104,7 @@ struct Group {
     totals: Vec<OnceLock<Arc<InputHealthTotals>>>,
     attached: Vec<AtomicBool>,
     clock: Clock,
+    frequencies: Mutex<Option<Arc<Mutex<Vec<f64>>>>>,
 }
 
 impl Group {
@@ -129,6 +133,7 @@ impl Group {
             health: Mutex::new(health),
             loss: Mutex::new(loss),
             clock,
+            frequencies: Mutex::new(None),
         })
     }
 
@@ -214,6 +219,7 @@ impl Group {
                 retired: AtomicBool::new(false),
                 productive: AtomicBool::new(false),
                 retire: opened.retire,
+                retune: opened.retune,
             });
             (generation, counters)
         });
@@ -356,6 +362,12 @@ pub(crate) struct Member {
     index: usize,
 }
 impl Member {
+    pub(crate) fn tuner(&self) -> MemberTuner {
+        MemberTuner {
+            group: self.group.clone(),
+            index: self.index,
+        }
+    }
     pub(crate) fn open(self) -> Result<GroupSource> {
         loop {
             let generation = self
@@ -382,6 +394,106 @@ impl Member {
                 stalled: false,
             });
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetuneApplied {
+    Live,
+    AtReconnect,
+}
+
+#[derive(Clone)]
+pub(crate) struct MemberTuner {
+    group: Arc<Group>,
+    index: usize,
+}
+
+impl MemberTuner {
+    pub(crate) fn retune(&self, hz: f64) -> Result<RetuneApplied> {
+        if !hz.is_finite() || hz < 1.0 || hz > u32::MAX as f64 || hz.fract() != 0.0 {
+            bail!(
+                "receiver frequency must be a whole number of Hz from 1 to {}",
+                u32::MAX
+            );
+        }
+        // Put the desired frequency in the reopen table before the network
+        // send. A generation can retire while that send is in flight.
+        let (generation, old_frequency, old_expected) = {
+            let mut state = self.group.state.lock().expect("HPSDR group poisoned");
+            let generation = match &state.phase {
+                Phase::Active(generation) => {
+                    if generation.retune.is_none() {
+                        bail!("protocol-2 receivers cannot be retuned while running");
+                    }
+                    Some(generation.clone())
+                }
+                Phase::Stopped | Phase::Failed(_, _) => {
+                    bail!("HPSDR receiver cannot be retuned while running")
+                }
+                _ => None,
+            };
+            let old_expected = state
+                .expected
+                .as_ref()
+                .map(|expected| expected[self.index].center);
+            let old_frequency = self
+                .group
+                .frequencies
+                .lock()
+                .expect("HPSDR frequencies poisoned")
+                .as_ref()
+                .map(|frequencies| {
+                    let mut values = frequencies.lock().expect("HPSDR frequencies poisoned");
+                    let old = values[self.index];
+                    values[self.index] = hz;
+                    old
+                });
+            if let Some(expected) = state.expected.as_mut() {
+                expected[self.index].center = hz;
+            }
+            (generation, old_frequency, old_expected)
+        };
+        let applied = if let Some(generation) = &generation {
+            let callback = generation
+                .retune
+                .as_ref()
+                .expect("checked protocol-1 callback");
+            match callback(self.index, hz) {
+                Ok(()) => RetuneApplied::Live,
+                Err(error) if !self.group.is_current(generation) => {
+                    // The replacement opens from the new frequency table.
+                    let _ = error;
+                    RetuneApplied::AtReconnect
+                }
+                Err(error) => {
+                    let mut state = self.group.state.lock().expect("HPSDR group poisoned");
+                    if !matches!(&state.phase, Phase::Active(active) if Arc::ptr_eq(active, generation))
+                    {
+                        return Ok(RetuneApplied::AtReconnect);
+                    }
+                    if let Some(old) = old_frequency {
+                        if let Some(frequencies) = self
+                            .group
+                            .frequencies
+                            .lock()
+                            .expect("HPSDR frequencies poisoned")
+                            .as_ref()
+                        {
+                            frequencies.lock().expect("HPSDR frequencies poisoned")[self.index] =
+                                old;
+                        }
+                    }
+                    if let (Some(expected), Some(old)) = (state.expected.as_mut(), old_expected) {
+                        expected[self.index].center = old;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            RetuneApplied::AtReconnect
+        };
+        Ok(applied)
     }
 }
 
@@ -506,6 +618,9 @@ impl IqSource for GroupSource {
             }
             let (generation, source) = self.current.as_mut().expect("adopted generation");
             let result = source.read(buf);
+            if result.as_ref().is_ok_and(|&n| n > 0) {
+                self.metadata.center = source.center_freq_hz();
+            }
             let inner_gap = source.take_discontinuity();
             // MAN-305: a short loss the inner source spliced over (a
             // protocol-2 packet drop) advances the clock without closing
@@ -728,6 +843,8 @@ pub(crate) fn prepare(
         changed: Condvar::new(),
     });
     for (group_index, allocation) in allocations.into_iter().enumerate() {
+        let frequencies = Arc::new(Mutex::new(allocation.frequencies.clone()));
+        let opener_frequencies = frequencies.clone();
         let indices = allocation.members.clone();
         let transforms: Vec<_> = indices
             .iter()
@@ -799,7 +916,10 @@ pub(crate) fn prepare(
                     port,
                     ddc_count: 1,
                     sample_rate_hz: allocation.rate,
-                    center_freq_hz: allocation.frequencies.clone(),
+                    center_freq_hz: opener_frequencies
+                        .lock()
+                        .expect("HPSDR frequencies poisoned")
+                        .clone(),
                     auto_attenuation: attenuation.clone(),
                 };
                 let opened = manta_input::hpsdr::open_receiver(&cfg, allocation.protocol)?;
@@ -819,6 +939,7 @@ pub(crate) fn prepare(
                     // protocol-1 receiver `open_receiver` returns
                     // (MAN-306), before this member's next wait reopens.
                     retire: Box::new(|| {}),
+                    retune: None,
                 });
             }
             let raw = manta_input::HpsdrDevice::open(manta_input::HpsdrConfig {
@@ -826,10 +947,14 @@ pub(crate) fn prepare(
                 port,
                 ddc_count: allocation.members.len(),
                 sample_rate_hz: allocation.rate,
-                center_freq_hz: allocation.frequencies.clone(),
+                center_freq_hz: opener_frequencies
+                    .lock()
+                    .expect("HPSDR frequencies poisoned")
+                    .clone(),
                 auto_attenuation: None,
             })?;
             let session = raw[0].session();
+            let tune_session = session.clone();
             let started_at = session.started_at();
             let sources = raw
                 .into_iter()
@@ -843,6 +968,7 @@ pub(crate) fn prepare(
                     sources,
                     started_at,
                     retire: Box::new(move || session.retire()),
+                    retune: Some(Box::new(move |index, hz| tune_session.retune(index, hz))),
                 }),
                 Err(e) => {
                     session.retire();
@@ -857,6 +983,10 @@ pub(crate) fn prepare(
             indices.iter().map(|&i| loss(i)).collect(),
             Arc::new(Instant::now),
         );
+        *group
+            .frequencies
+            .lock()
+            .expect("HPSDR frequencies poisoned") = Some(frequencies);
         for (index, global) in indices.into_iter().enumerate() {
             members[global] = Some(Member {
                 group: group.clone(),
@@ -874,6 +1004,142 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{mpsc, Barrier};
+
+    struct TunableSample {
+        center: f64,
+        target: Arc<Mutex<f64>>,
+        gap: bool,
+    }
+    impl IqSource for TunableSample {
+        fn sample_rate(&self) -> f64 {
+            48_000.0
+        }
+        fn center_freq_hz(&self) -> f64 {
+            self.center
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+            let next = *self.target.lock().unwrap();
+            if next != self.center {
+                self.center = next;
+                self.gap = true;
+            }
+            buf[0] = Complex32::new(1.0, 0.0);
+            Ok(1)
+        }
+        fn take_discontinuity(&mut self) -> Option<u64> {
+            std::mem::take(&mut self.gap).then_some(4800)
+        }
+    }
+
+    #[test]
+    fn a_retuned_member_reports_its_new_centre() {
+        let f = fixture();
+        let target = Arc::new(Mutex::new(7e6));
+        let opened_target = target.clone();
+        *f.group.opener.lock().unwrap() = Box::new(move || {
+            let callback_target = opened_target.clone();
+            Ok(Opened {
+                sources: (0..2)
+                    .map(|_| {
+                        Box::new(TunableSample {
+                            center: 7e6,
+                            target: opened_target.clone(),
+                            gap: false,
+                        }) as SendSource
+                    })
+                    .collect(),
+                started_at: Instant::now(),
+                retire: Box::new(|| {}),
+                retune: Some(Box::new(move |_, hz| {
+                    *callback_target.lock().unwrap() = hz;
+                    Ok(())
+                })),
+            })
+        });
+        let mut source = Member {
+            group: f.group.clone(),
+            index: 0,
+        }
+        .open()
+        .unwrap();
+        let tuner = Member {
+            group: f.group.clone(),
+            index: 0,
+        }
+        .tuner();
+        assert_eq!(tuner.retune(7.04e6).unwrap(), RetuneApplied::Live);
+        assert_eq!(source.center_freq_hz(), 7e6);
+        assert_eq!(source.read(&mut [Complex32::default(); 1]).unwrap(), 1);
+        assert_eq!(source.take_discontinuity(), Some(4800));
+        assert_eq!(source.center_freq_hz(), 7.04e6);
+    }
+
+    #[test]
+    fn a_protocol_2_member_refuses_a_retune() {
+        let f = fixture();
+        let mut source = Member {
+            group: f.group.clone(),
+            index: 0,
+        }
+        .open()
+        .unwrap();
+        source.read(&mut [Complex32::default(); 1]).unwrap();
+        let error = Member {
+            group: f.group.clone(),
+            index: 0,
+        }
+        .tuner()
+        .retune(7.04e6)
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("cannot be retuned while running"));
+    }
+
+    #[test]
+    fn a_reopen_after_a_retune_opens_at_the_new_frequency() {
+        let f = fixture();
+        let frequencies = Arc::new(Mutex::new(vec![7e6, 7e6]));
+        *f.group.frequencies.lock().unwrap() = Some(frequencies.clone());
+        let opened_frequencies = frequencies.clone();
+        *f.group.opener.lock().unwrap() = Box::new(move || {
+            let values = opened_frequencies.lock().unwrap().clone();
+            let retune_target = opened_frequencies.clone();
+            Ok(Opened {
+                sources: values
+                    .into_iter()
+                    .map(|hz| {
+                        Box::new(TunableSample {
+                            center: hz,
+                            target: Arc::new(Mutex::new(hz)),
+                            gap: false,
+                        }) as SendSource
+                    })
+                    .collect(),
+                started_at: Instant::now(),
+                retire: Box::new(|| {}),
+                retune: Some(Box::new(move |index, hz| {
+                    retune_target.lock().unwrap()[index] = hz;
+                    Ok(())
+                })),
+            })
+        });
+        let mut sources = open_pair(&f.group);
+        let tuner = Member {
+            group: f.group.clone(),
+            index: 0,
+        }
+        .tuner();
+        assert_eq!(tuner.retune(7.04e6).unwrap(), RetuneApplied::Live);
+        f.group.failed(&current(&f.group));
+        *f.time.lock().unwrap() += Duration::from_secs(2);
+        sources[0].read(&mut [Complex32::default(); 1]).unwrap();
+        assert_eq!(sources[0].center_freq_hz(), 7.04e6);
+        assert!(!matches!(
+            f.group.state.lock().unwrap().phase,
+            Phase::Failed(_, _)
+        ));
+    }
 
     struct Samples {
         fail: Arc<AtomicBool>,
@@ -964,6 +1230,7 @@ mod tests {
                     retire: Box::new(move || {
                         retired.fetch_add(1, Ordering::SeqCst);
                     }),
+                    retune: None,
                 })
             }),
             Arc::new(AtomicBool::new(false)),
@@ -1273,6 +1540,7 @@ mod tests {
                     retire: Box::new(move || {
                         retired.fetch_add(1, Ordering::SeqCst);
                     }),
+                    retune: None,
                 })
             }),
             Arc::new(AtomicBool::new(false)),
@@ -1490,6 +1758,7 @@ mod tests {
                     retire: Box::new(move || {
                         let _ = retired_tx.send(());
                     }),
+                    retune: None,
                 })
             }),
             stop.clone(),
@@ -1598,6 +1867,7 @@ mod tests {
                     })],
                     started_at: Instant::now(),
                     retire: Box::new(|| {}),
+                    retune: None,
                 })
             }),
             Arc::new(AtomicBool::new(false)),
@@ -1638,6 +1908,7 @@ mod tests {
                     })],
                     started_at: Instant::now(),
                     retire: Box::new(|| {}),
+                    retune: None,
                 })
             }),
             Arc::new(AtomicBool::new(false)),
@@ -1739,6 +2010,7 @@ mod tests {
                 retire: Box::new(move || {
                     retired.fetch_add(1, Ordering::Relaxed);
                 }),
+                retune: None,
             })
         });
         *f.time.lock().unwrap() += Duration::from_secs(2);
@@ -1782,6 +2054,7 @@ mod tests {
                 retire: Box::new(move || {
                     let _ = retired_tx.send(());
                 }),
+                retune: None,
             })
         });
         *f.time.lock().unwrap() += Duration::from_secs(1);

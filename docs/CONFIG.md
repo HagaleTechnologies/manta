@@ -105,7 +105,9 @@ and two servers on one port. Without `--config` or `MANTA_CONFIG` it checks
 **Reloading without a restart.** On Unix, `SIGHUP` to a `run` daemon (a config
 with a `[server]` table) re-reads the file and applies `[spot]` `allowlist`,
 `blocklist_path` and `notch_path`, and each `[[rbn_uplink]]` block's `dry_run`.
-Every other key, `cty_path`, `scp_path` and the list-refresh keys included,
+It also applies `[[band_set]]` edits and `freq_hz` edits for live-retunable
+protocol-1 inputs. `[recording].max_bands` and `contest_bands` apply at the
+next chunk. Every other key, `cty_path`, `scp_path` and the list-refresh keys included,
 needs a restart; a reload logs the changed keys it did not apply. A
 `refresh_lists` download replaces `cty.dat`, `MASTER.SCP` or, with
 `pattern_url` set, the callsign-pattern list on its own schedule, not on
@@ -452,7 +454,7 @@ flag (`--device`, `--source`, `--kiwi-host`, `--soapy-driver`, `--hpsdr-host`,
 | `name` | none; example `"20m"`; unset uses the input's `type` (`audio` when untyped) | live: `run`, `soak`, `doctor`, `calibrate`, `check` | The input's name in log lines and in `--input NAME`. Letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 32 characters. Required on every entry when there are several `[[input]]` entries (MAN-13). |
 | `device` | none; example `"USB Audio"`; unset uses the system's default input | live: `type = "audio"` | Part of the device's name; `manta devices` lists them. `--device` overrides it. |
 | `path` | none; example `"capture.wav"`; required for `type = "file"` | live: `type = "file"` | WAV recording replayed as if live. A named pipe (with `iq = true` and `iq_format`) is read as a live stream instead: another program writes IQ into it as it receives, spots take the current time, and manta exits when the writer closes the pipe (MAN-632). A relative path set in the file is relative to the file's directory; from `--source`, which overrides it, or `MANTA_INPUT_PATH` it is relative to the working directory. |
-| `record_iq` | none; example `"captures/session.cf32"`; unset records nothing | `run` only; any type | Records this input's IQ while decoding: little-endian cf32 at this path plus `PATH.meta.jsonl`. Never overwrites, so a restart needs a new name; the directory must exist. A relative path set in the file is relative to the file's directory; from `MANTA_INPUT_RECORD_IQ` or `--record-iq`, which overrides it for a single input, it is relative to the working directory. Each `[[input]]` takes its own; two inputs, or the streams of one `bands` plan, cannot share one. See [GUIDES/iq-recording.md](GUIDES/iq-recording.md). |
+| `record_iq` | none; example `"captures/session.cf32"`; unset records nothing | `run` only; any type | Records this input's IQ while decoding: little-endian cf32 at this path plus `PATH.meta.jsonl`. Never overwrites, so a restart needs a new name; the directory must exist. A relative path set in the file is relative to the file's directory; from `MANTA_INPUT_RECORD_IQ` or `--record-iq`, which overrides it for a single input, it is relative to the working directory. Each `[[input]]` takes its own; two inputs, or the streams of one `bands` plan, cannot share one. It cannot be combined with `[recording]`, which selects and rotates recordings. See [GUIDES/iq-recording.md](GUIDES/iq-recording.md). |
 | `record_required` | `false` | `run` only; any type; needs `record_iq` | When `true`, a recording that cannot continue (a write failure or a writer that falls behind) stops the run and exits 1 instead of decoding on without it; after a write failure the pair is closed at its last complete sample as `stopped` (MAN-617). `MANTA_INPUT_RECORD_REQUIRED` overrides it for a single input; `--record-required` turns it on for one input. Without `record_iq` it fails before any input opens. See [GUIDES/iq-recording.md](GUIDES/iq-recording.md). |
 | `spectrum_udp` | none; example `"127.0.0.1:13064"`; unset sends nothing | `run` only; any type with an RF frequency; `soak` and `doctor` ignore it with a note | Sends this input's spectrum to N1MM+'s Spectrum Display, which listens on UDP 13064, as CW Skimmer's "Send Spectrum via UDP" does: one XML `<Spectrum>` datagram about 3 times a second of stream time, each the mean of 125 channelizer hops over the input's passband (93.75 Hz bins). An IP address and port only: no host name, no port 0, and no unspecified, multicast or broadcast address. An input with no real RF frequency (rig audio without `center_freq_hz`) refuses to start. `MANTA_INPUT_SPECTRUM_UDP` sets it for a single `[input]`. Restart-only. Counted in `manta_spectrum_datagrams_total` and `manta_spectrum_dropped_total` when `[server]` is set. See [GUIDES/n1mm-spectrum.md](GUIDES/n1mm-spectrum.md). |
 | `spectrum_name` | none; example `"manta 20m"`; unset uses `manta <name>` | `run` only, with `spectrum_udp` | The source name N1MM+ lists for this feed: 1 to 64 characters, no control characters. Needs `spectrum_udp`. A `bands` entry that plans several streams refuses it (each stream then sends as `manta <stream name>`), and two inputs cannot send to one address under one name. `MANTA_INPUT_SPECTRUM_NAME` sets it and stays a string. Restart-only. |
@@ -469,7 +471,7 @@ flag (`--device`, `--source`, `--kiwi-host`, `--soapy-driver`, `--hpsdr-host`,
 | `password` | `""` | live: `type = "kiwi"` | KiwiSDR password; empty for a public receiver. `config check` prints only whether it is set. `--kiwi-password` overrides it. |
 | `driver` | none; example `"driver=rtlsdr"`; required for soapy | live: `type = "soapy"` (needs the build feature) | SoapySDR device arguments. `--soapy-driver` overrides it. |
 | `gain_db` | none; example `30.0`; unset uses the device's automatic gain | live: `type = "soapy"` (needs the build feature) | Receiver gain, dB. `--soapy-gain` overrides it. On an SDRplay this is an attenuation scale: a higher value is less sensitive, and `0` is the most sensitive setting. On the RSP1B measured, `40` already puts the IF stage at its maximum reduction and `46` to `48` failed to start the stream ([gain record](DECISIONS/2026-09-09-soapy-gain-is-inverted-attenuation-scale.md)). |
-| `freq_hz` | none; example `7030000.0`; required for kiwi, soapy and hpsdr unless `bands` is set | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"` | Receiver centre frequency, Hz. `--kiwi-freq-hz`, `--soapy-freq-hz` or `--hpsdr-freq-hz` overrides it. |
+| `freq_hz` | none; example `7030000.0`; required for kiwi, soapy and hpsdr unless `bands` is set | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"`; reloads on SIGHUP for live-retunable protocol-1 inputs | Receiver centre frequency, Hz. `--kiwi-freq-hz`, `--soapy-freq-hz` or `--hpsdr-freq-hz` overrides it. |
 | `bands` | none; example `["40m"]`; set instead of `freq_hz` | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"`; restart required | `"all"`, band names such as `"40m"`, or centre frequencies in kHz such as `"7030"` (a string, a number or a list of them). manta plans one stream per slice of each band's CW segment and runs each as an input. `"all"` is 160m to 10m, plus 6m when `tuning_range_hz` overlaps its segment (MAN-543). See [Band plans: bands](#band-plans-bands) (MAN-310). |
 | `tuning_range_hz` | `[0.0, 30000000.0]`; only with `bands` | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"`; restart required | The receiver's tuning range, `[low, high]` in Hz. A band outside it is skipped and a band partly outside it is clipped, each with a note. See [Band plans: bands](#band-plans-bands). |
 | `rate_hz` | none; example `192000.0`; required for soapy and hpsdr | live: `type = "soapy"` or `"hpsdr"` | Sample rate, Hz. `--soapy-rate-hz` or `--hpsdr-rate-hz` overrides it. |
@@ -742,6 +744,43 @@ per receiver. Each entry takes the keys above, plus `name`. A one-entry
   `manta_input_*{source}` counters, and with `live_port` set each input
   sends its own `bandState` record, named in its `source` field. See
   [DECISIONS/2026-10-15-man13-multi-input-daemon.md](DECISIONS/2026-10-15-man13-multi-input-daemon.md).
+
+## [[band_set]]
+
+Daily UTC band sets need at least two `[[input]]` entries. At each `at_utc`,
+manta retunes the named protocol-1 receivers without restarting the radio.
+Before the first time of a day, the previous day's last set remains active.
+An unnamed receiver uses its own `freq_hz`. Eligible receivers use HPSDR
+protocol 1, either in a group or explicitly with `protocol = "1"`.
+`record_iq`, `record_required`, `center_freq_hz`,
+`iq_calibrated_center_hz`, `bands`, `digital_modes` and `spectrum_udp`
+fix a centre for the run and exclude that input from a band set.
+
+| Key | Default | Wired | Notes |
+|---|---|---|---|
+| `name` | none; example `"night"` | `run`; reloads on SIGHUP | Unique name for logs. |
+| `at_utc` | none; example `"21:00"` | `run`; reloads on SIGHUP | Daily `HH:MM` UTC transition. |
+| `receivers` | none; example `{ rx1 = 3525000 }` | `run`; reloads on SIGHUP | Input name to whole-Hz centre frequency. At least one entry. |
+
+## [recording]
+
+Scheduled IQ recording needs at least two live inputs. It selects up to
+`max_bands` inputs at each UTC-aligned chunk boundary. Contest bands rank
+first, then recent spot activity, then least recorded time in the trailing
+window, then config order. Contest bands count against the cap. The output
+is `<dir>/<YYYYMMDD>/<input>_<HHMM>.cf32` with a `.meta.jsonl` sidecar.
+Names that exist gain `-2`, `-3` and so on. A `selection_HHMM.json` file
+lists every candidate and the reason for each choice. Chunk headers add
+`input`, `band` and `chunk`; a retune rolls the file at the new centre.
+`record_iq` cannot be combined with `[recording]`.
+
+| Key | Default | Wired | Notes |
+|---|---|---|---|
+| `dir` | none; example `"captures"` | `run` | Existing destination directory; manta creates UTC date folders. |
+| `max_bands` | none; example `4` | `run`; reloads on SIGHUP at next chunk | 1 to 16; hard recording cap. |
+| `contest_bands` | `[]` | `run`; reloads on SIGHUP at next chunk | Band names chosen first, within the cap. |
+| `chunk_minutes` | `60` | `run` | UTC-aligned chunk length; must divide 60. |
+| `history_days` | `7` | `run` | 1 to 31 trailing days of recorded-time history. |
 
 ## [spot]
 

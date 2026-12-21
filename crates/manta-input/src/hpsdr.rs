@@ -879,7 +879,54 @@ pub struct HpsdrSession {
     started_at: Instant,
 }
 
+/// The retuned DDC discards this much incoming IQ before exposing its new centre.
+const RETUNE_SETTLE: Duration = Duration::from_millis(100);
+
+struct PendingRetune {
+    center_hz: f64,
+    skip: u64,
+    discarded: u64,
+    ready: bool,
+}
+
 impl HpsdrSession {
+    /// Change one protocol-1 receiver's frequency without restarting the radio.
+    pub fn retune(&self, ddc_index: usize, freq_hz: f64) -> Result<()> {
+        let frame = build_rx_freq_cc(ddc_index, freq_hz)?;
+        let _authority = self.authority.lock().expect("HPSDR authority poisoned");
+        if self.retired.load(Ordering::SeqCst) {
+            bail!("HPSDR session retired");
+        }
+        let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
+        if ddc_index >= inner.num_receivers {
+            bail!("HPSDR receiver index {ddc_index} is out of range");
+        }
+        let cleared = inner.queues[ddc_index].len() as u64;
+        inner.queues[ddc_index].clear();
+        inner.marks[ddc_index].delivered(cleared as usize);
+        let prior = inner.retune[ddc_index].take().map_or(0, |p| p.discarded);
+        inner.retune[ddc_index] = Some(PendingRetune {
+            center_hz: freq_hz,
+            skip: (RETUNE_SETTLE.as_secs_f64() * inner.sample_rate_hz).round() as u64,
+            discarded: prior.saturating_add(cleared),
+            ready: false,
+        });
+        inner.cc_frames[ddc_index + 1] = frame;
+        let general = inner.cc_frames[0];
+        for _ in 0..INITIAL_BURST_REPEATS {
+            let packet = build_cc_packet(
+                inner.cc_seq,
+                build_cc_usb_frame(general),
+                build_cc_usb_frame(frame),
+            );
+            inner
+                .socket
+                .send(&packet)
+                .context("send HPSDR retune C&C packet")?;
+            inner.cc_seq = inner.cc_seq.wrapping_add(1);
+        }
+        Ok(())
+    }
     /// Actual acquisition trigger, captured immediately before the start send.
     pub fn started_at(&self) -> Instant {
         self.started_at
@@ -902,6 +949,7 @@ impl HpsdrSession {
             inner.seq.reset();
             inner.marks = fresh_marks(inner.num_receivers, inner.sample_rate_hz);
             inner.enqueued = vec![0; inner.num_receivers];
+            inner.retune.iter_mut().for_each(|pending| *pending = None);
             inner.confirmed_live.store(false, Ordering::Relaxed);
             let mut stop = build_start_command();
             stop[3] = 0;
@@ -919,6 +967,7 @@ impl HpsdrSession {
 struct Inner {
     socket: UdpSocket,
     queues: Vec<VecDeque<Complex32>>,
+    retune: Vec<Option<PendingRetune>>,
     active: Vec<bool>,
     queue_limit: usize,
     queue_gaps: Vec<u64>,
@@ -1046,6 +1095,18 @@ impl Inner {
         let mut dropped = 0;
         let mut pushed = 0u64;
         for sample in samples {
+            if let Some(pending) = self.retune[index].as_mut() {
+                if pending.skip > 0 {
+                    pending.skip -= 1;
+                    pending.discarded = pending.discarded.saturating_add(1);
+                    self.marks[index].delivered(1);
+                    self.enqueued[index] = self.enqueued[index].saturating_add(1);
+                    if pending.skip == 0 {
+                        pending.ready = true;
+                    }
+                    continue;
+                }
+            }
             if queue.len() == self.queue_limit {
                 queue.pop_front();
                 dropped += 1;
@@ -1391,6 +1452,7 @@ impl HpsdrDevice {
             queues: (0..cfg.ddc_count)
                 .map(|_| VecDeque::with_capacity(2 * cfg.sample_rate_hz as usize))
                 .collect(),
+            retune: (0..cfg.ddc_count).map(|_| None).collect(),
             active: vec![true; cfg.ddc_count],
             queue_limit: 2 * cfg.sample_rate_hz as usize,
             queue_gaps: vec![0; cfg.ddc_count],
@@ -1687,6 +1749,18 @@ impl IqSource for HpsdrIqSource {
                 bail!("HPSDR session retired");
             }
             if !inner.queues[self.ddc_index].is_empty() {
+                if inner.retune[self.ddc_index]
+                    .as_ref()
+                    .is_some_and(|p| p.ready)
+                {
+                    let pending = inner.retune[self.ddc_index].take().expect("checked ready");
+                    self.center_freq_hz = pending.center_hz;
+                    self.discontinuity = Some(
+                        self.discontinuity
+                            .unwrap_or(0)
+                            .saturating_add(pending.discarded.max(1)),
+                    );
+                }
                 let missed = std::mem::take(&mut inner.queue_gaps[self.ddc_index]);
                 if missed > 0 {
                     self.discontinuity = Some(self.discontinuity.unwrap_or(0) + missed);
@@ -1792,6 +1866,7 @@ impl Drop for HpsdrIqSource {
             let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
             inner.active[self.ddc_index] = false;
             inner.queues[self.ddc_index].clear();
+            inner.retune[self.ddc_index] = None;
             inner.queue_gaps[self.ddc_index] = 0;
             // MAN-634: this DDC's mark state goes with its queue: an
             // inactive DDC gets no further marks.
@@ -1807,6 +1882,172 @@ impl Drop for HpsdrIqSource {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retune_sends_the_new_word_for_one_receiver_and_no_start() {
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: "127.0.0.1".into(),
+            port: socket.local_addr().unwrap().port(),
+            ddc_count: 8,
+            sample_rate_hz: 48_000.0,
+            center_freq_hz: vec![14_025_000.0; 8],
+            auto_attenuation: None,
+        };
+        let sources = HpsdrDevice::open(cfg).unwrap();
+        drain_initial_open_packets(&socket, 8);
+        sources[0].session().retune(2, 7_040_000.0).unwrap();
+        for _ in 0..INITIAL_BURST_REPEATS {
+            let mut packet = [0; METIS_PACKET_LEN];
+            let (n, _) = socket.recv_from(&mut packet).unwrap();
+            assert_eq!(n, METIS_PACKET_LEN);
+            let frames = decode_cc_packet(&packet);
+            assert_eq!(frames[0].addr, 0);
+            assert_eq!(frames[1].addr, 4);
+            assert_eq!(frames[1].data, 7_040_000u32.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn retune_rejects_bad_requests_without_sending() {
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: "127.0.0.1".into(),
+            port: socket.local_addr().unwrap().port(),
+            ddc_count: 1,
+            sample_rate_hz: 48_000.0,
+            center_freq_hz: vec![7_000_000.0],
+            auto_attenuation: None,
+        };
+        let sources = HpsdrDevice::open(cfg).unwrap();
+        drain_initial_open_packets(&socket, 1);
+        let session = sources[0].session();
+        for (index, hz) in [
+            (1, 7_040_000.0),
+            (0, 7_040_000.5),
+            (0, -1.0),
+            (0, u32::MAX as f64 + 1.0),
+        ] {
+            assert!(session.retune(index, hz).is_err());
+        }
+        assert_eq!(
+            session.inner.lock().unwrap().cc_frames[1],
+            build_rx_freq_cc(0, 7_000_000.0).unwrap()
+        );
+        let mut packet = [0; METIS_PACKET_LEN];
+        assert!(socket.recv_from(&mut packet).is_err());
+    }
+
+    #[test]
+    fn keepalive_rotation_carries_a_retuned_word() {
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: "127.0.0.1".into(),
+            port: socket.local_addr().unwrap().port(),
+            ddc_count: 8,
+            sample_rate_hz: 48_000.0,
+            center_freq_hz: vec![14_025_000.0; 8],
+            auto_attenuation: None,
+        };
+        let sources = HpsdrDevice::open(cfg).unwrap();
+        drain_initial_open_packets(&socket, 8);
+        let session = sources[0].session();
+        session.retune(7, 7_040_000.0).unwrap();
+        let mut packet = [0; METIS_PACKET_LEN];
+        for _ in 0..INITIAL_BURST_REPEATS {
+            socket.recv_from(&mut packet).unwrap();
+        }
+        let mut seen = Vec::new();
+        {
+            let mut inner = session.inner.lock().unwrap();
+            for _ in 0..inner.cc_frames.len().div_ceil(2) {
+                inner.send_next_cc_frames().unwrap();
+            }
+        }
+        for _ in 0..session.inner.lock().unwrap().cc_frames.len().div_ceil(2) {
+            socket.recv_from(&mut packet).unwrap();
+            seen.extend(decode_cc_packet(&packet));
+        }
+        for (index, addr) in [2, 3, 4, 5, 6, 7, 8, 0x12].into_iter().enumerate() {
+            let frame = seen.iter().find(|f| f.addr == addr).expect("receiver word");
+            let expected = if index == 7 { 7_040_000 } else { 14_025_000 };
+            assert_eq!(frame.data, (expected as u32).to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn retune_keeps_the_other_seven_receivers_contiguous() {
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: "127.0.0.1".into(),
+            port: socket.local_addr().unwrap().port(),
+            ddc_count: 8,
+            sample_rate_hz: 48_000.0,
+            center_freq_hz: vec![14_025_000.0; 8],
+            auto_attenuation: None,
+        };
+        let mut sources = HpsdrDevice::open(cfg).unwrap();
+        drain_initial_open_packets(&socket, 8);
+        let session = sources[0].session();
+        {
+            let mut inner = session.inner.lock().unwrap();
+            for index in 0..8 {
+                inner.enqueue(index, (0..100).map(|n| Complex32::new(n as f32, 0.0)));
+            }
+        }
+        for source in &mut sources {
+            let mut buf = [Complex32::new(0.0, 0.0); 100];
+            assert_eq!(source.read(&mut buf).unwrap(), 100);
+            assert!(source.take_discontinuity().is_none());
+        }
+        session.retune(2, 7_040_000.0).unwrap();
+        assert_eq!(sources[2].center_freq_hz(), 14_025_000.0);
+        for n in 0..4800 {
+            let mut inner = session.inner.lock().unwrap();
+            for index in 0..8 {
+                inner.enqueue(index, [Complex32::new((n + 100) as f32, 0.0)]);
+            }
+        }
+        {
+            let mut inner = session.inner.lock().unwrap();
+            for index in 0..8 {
+                inner.enqueue(index, [Complex32::new(4900.0, 0.0)]);
+            }
+        }
+        for (index, source) in sources.iter_mut().enumerate() {
+            let mut buf = [Complex32::new(0.0, 0.0); 5000];
+            let n = source.read(&mut buf).unwrap();
+            if index == 2 {
+                assert_eq!(n, 1);
+                assert_eq!(buf[0].re, 4900.0);
+                assert_eq!(source.center_freq_hz(), 7_040_000.0);
+                assert_eq!(source.take_discontinuity(), Some(4800));
+            } else {
+                assert_eq!(n, 4801);
+                for (offset, sample) in buf[..n].iter().enumerate() {
+                    assert_eq!(
+                        sample.re,
+                        (offset + 100) as f32,
+                        "receiver {index}, sample {offset}"
+                    );
+                }
+                assert_eq!(source.center_freq_hz(), 14_025_000.0);
+                assert!(source.take_discontinuity().is_none());
+                assert!(source.take_missing_samples().is_none());
+            }
+        }
+    }
 
     #[test]
     fn retired_session_and_stale_handle_drops_cannot_control_a_replacement() {

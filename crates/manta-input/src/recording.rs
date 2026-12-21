@@ -10,7 +10,7 @@
 //! becomes a source error. `RecordingHandle` reports the outcome.
 
 use crate::recording_format::{
-    metadata_path, partial_metadata_path, EndReason, MetadataRecord, RecordingHeader,
+    metadata_path, partial_metadata_path, ChunkInfo, EndReason, MetadataRecord, RecordingHeader,
 };
 use crate::{InputHealthCounters, IqSource};
 use anyhow::Result;
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Frames per queued block.
 pub const RECORDING_BLOCK_FRAMES: usize = 4096;
@@ -244,6 +244,18 @@ fn start_recording_with<S: IqSource + ?Sized>(
     stop: Option<Arc<AtomicBool>>,
     spawn: SpawnWriter,
 ) -> Result<(RecordingSource<S>, RecordingHandle)> {
+    let header = RecordingHeader::for_source(&*inner, start);
+    start_file_recording(inner, path, header, notice, stop, spawn)
+}
+
+fn start_file_recording<S: IqSource + ?Sized>(
+    inner: Box<S>,
+    path: &Path,
+    header: RecordingHeader,
+    notice: Option<RecordingNotice>,
+    stop: Option<Arc<AtomicBool>>,
+    spawn: SpawnWriter,
+) -> Result<(RecordingSource<S>, RecordingHandle)> {
     let meta = metadata_path(path);
     let partial = partial_metadata_path(path);
     if path.exists() {
@@ -279,7 +291,6 @@ fn start_recording_with<S: IqSource + ?Sized>(
             return Err(e);
         }
     };
-    let header = RecordingHeader::for_source(&*inner, start);
     let publish_path = path.to_path_buf();
     let publish: Publish = Box::new(move || publish_metadata(&publish_path));
     let payload = std::io::BufWriter::with_capacity(1 << 20, payload);
@@ -967,6 +978,344 @@ impl RecordingHandle {
 impl Drop for RecordingHandle {
     fn drop(&mut self) {
         self.shared.close();
+    }
+}
+
+/// Selection details added to each scheduled recording header.
+#[derive(Debug, Clone)]
+pub struct ChunkExtra {
+    pub input: String,
+    pub band: String,
+    pub chunk: ChunkInfo,
+}
+
+/// When a scheduled command may begin writing.
+#[derive(Debug, Clone, Copy)]
+pub enum When {
+    Now,
+    CentreIs { hz: f64, give_up_after: Duration },
+}
+
+/// A command replaces any command that has not reached a read boundary.
+#[derive(Debug, Clone)]
+pub enum ChunkCommand {
+    Start {
+        path: PathBuf,
+        extra: Box<ChunkExtra>,
+        when: When,
+    },
+    Stop {
+        when: When,
+    },
+}
+
+/// A completed chunk whose writer may still be finishing.
+pub struct ClosedChunk {
+    pub header: RecordingHeader,
+    pub samples: u64,
+    pub handle: RecordingHandle,
+}
+
+struct ActiveChunk {
+    header: RecordingHeader,
+    samples: u64,
+    source: RecordingSource<EmptySource>,
+    handle: RecordingHandle,
+}
+
+struct PendingCommand {
+    command: ChunkCommand,
+    posted: Instant,
+}
+
+#[derive(Default)]
+struct ChunkState {
+    pending: Option<PendingCommand>,
+    active: Option<ActiveChunk>,
+    closed: Vec<ClosedChunk>,
+    closing: bool,
+}
+
+/// Thread-safe command and completion side of a chunked source.
+#[derive(Clone)]
+pub struct ChunkControl(Arc<Mutex<ChunkState>>);
+
+impl ChunkControl {
+    pub fn post(&self, command: ChunkCommand) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closing {
+            state.pending = Some(PendingCommand {
+                command,
+                posted: Instant::now(),
+            });
+        }
+    }
+
+    pub fn take_closed(&self) -> Vec<ClosedChunk> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).closed)
+    }
+
+    pub fn open_chunk(&self) -> Option<(RecordingHeader, u64)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .as_ref()
+            .map(|a| (a.header.clone(), a.samples))
+    }
+
+    pub fn close_all(&self) -> Vec<RecordingHandle> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.closing = true;
+        state.pending = None;
+        if let Some(active) = state.active.take() {
+            active.handle.close();
+            drop(active.source);
+            state.closed.push(ClosedChunk {
+                header: active.header,
+                samples: active.samples,
+                handle: active.handle,
+            });
+        }
+        state.closed.drain(..).map(|c| c.handle).collect()
+    }
+}
+
+/// Names a new chunk after a live centre change and supplies its new band.
+pub type ChunkNamer = Arc<dyn Fn(&str, f64) -> Result<(PathBuf, String)> + Send + Sync>;
+type ChunkNotice = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A source that records selected reads without interrupting decoding.
+pub struct ChunkedRecordingSource<S: ?Sized> {
+    inner: Box<S>,
+    control: ChunkControl,
+    start: SystemTime,
+    timeline_samples: u64,
+    pending_gap: Option<u64>,
+    pending_missing: Option<u64>,
+    stalled: bool,
+    notice: Option<ChunkNotice>,
+    namer: ChunkNamer,
+}
+
+/// Wrap a source for scheduled recording. File creation happens only after
+/// the first `Start` command reaches a read boundary.
+pub fn start_chunked_recording<S: IqSource + ?Sized>(
+    inner: Box<S>,
+    start: SystemTime,
+    notice: Option<RecordingNotice>,
+    namer: ChunkNamer,
+) -> (ChunkedRecordingSource<S>, ChunkControl) {
+    let control = ChunkControl(Arc::new(Mutex::new(ChunkState::default())));
+    (
+        ChunkedRecordingSource {
+            inner,
+            control: control.clone(),
+            start,
+            timeline_samples: 0,
+            pending_gap: None,
+            pending_missing: None,
+            stalled: false,
+            notice: notice.map(Arc::from),
+            namer,
+        },
+        control,
+    )
+}
+
+struct EmptySource;
+impl IqSource for EmptySource {
+    fn sample_rate(&self) -> f64 {
+        1.0
+    }
+    fn center_freq_hz(&self) -> f64 {
+        0.0
+    }
+    fn read(&mut self, _buf: &mut [Complex32]) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+impl<S: IqSource + ?Sized> ChunkedRecordingSource<S> {
+    fn close_active(state: &mut ChunkState) {
+        if let Some(active) = state.active.take() {
+            active.handle.close();
+            drop(active.source);
+            state.closed.push(ClosedChunk {
+                header: active.header,
+                samples: active.samples,
+                handle: active.handle,
+            });
+        }
+    }
+
+    fn open(&self, state: &mut ChunkState, path: PathBuf, extra: ChunkExtra, at: SystemTime) {
+        let mut header = RecordingHeader::for_source(&*self.inner, at);
+        header.input = Some(extra.input);
+        header.band = Some(extra.band);
+        header.chunk = Some(Box::new(extra.chunk));
+        let notice = self.notice.as_ref().map(|callback| {
+            let callback = Arc::clone(callback);
+            Box::new(move |msg: &str| callback(msg)) as RecordingNotice
+        });
+        match start_file_recording(
+            Box::new(EmptySource),
+            &path,
+            header.clone(),
+            notice,
+            None,
+            spawn_writer,
+        ) {
+            Ok((source, handle)) => {
+                state.active = Some(ActiveChunk {
+                    header,
+                    samples: 0,
+                    source,
+                    handle,
+                })
+            }
+            Err(e) => {
+                if let Some(callback) = &self.notice {
+                    callback(&format!(
+                        "IQ chunk {} could not start: {e:#}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn read_boundary(&mut self, gap: Option<GapReport>, samples: &[Complex32], n: usize) {
+        let rate = self.inner.sample_rate();
+        self.timeline_samples = self
+            .timeline_samples
+            .saturating_add(gap.map_or(0, GapReport::count));
+        let at = self.start + Duration::from_secs_f64(self.timeline_samples as f64 / rate);
+        let center = self.inner.center_freq_hz();
+        let mut state = self.control.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing {
+            return;
+        }
+        let ready = state.pending.as_ref().is_some_and(|pending| {
+            let when = match &pending.command {
+                ChunkCommand::Start { when, .. } | ChunkCommand::Stop { when } => *when,
+            };
+            match when {
+                When::Now => true,
+                When::CentreIs { hz, give_up_after } => {
+                    center == hz || pending.posted.elapsed() >= give_up_after
+                }
+            }
+        });
+        let centre_changed = state
+            .active
+            .as_ref()
+            .is_some_and(|a| a.header.center_freq_hz != center);
+        if centre_changed && !ready {
+            if let Some(active) = state.active.as_ref() {
+                let mut extra = ChunkExtra {
+                    input: active.header.input.clone().unwrap_or_default(),
+                    band: active.header.band.clone().unwrap_or_default(),
+                    chunk: *active.header.chunk.clone().expect("chunk header"),
+                };
+                extra.chunk.started_by = "retune".into();
+                match (self.namer)(&extra.input, center) {
+                    Ok((path, band)) => {
+                        extra.band = band;
+                        Self::close_active(&mut state);
+                        self.open(&mut state, path, extra, at);
+                    }
+                    Err(e) => {
+                        Self::close_active(&mut state);
+                        if let Some(callback) = &self.notice {
+                            callback(&format!("IQ retune chunk could not be named: {e:#}"));
+                        }
+                    }
+                }
+            }
+        }
+        if ready {
+            let pending = state.pending.take().expect("ready command");
+            Self::close_active(&mut state);
+            if let ChunkCommand::Start { path, extra, .. } = pending.command {
+                self.open(&mut state, path, *extra, at);
+            }
+        }
+        if let Some(active) = state.active.as_mut() {
+            // A gap at a roll belongs before the new header, not inside its file.
+            let report = if active.samples == 0 { None } else { gap };
+            active.source.enqueue(report, samples);
+            active.samples += n as u64;
+        }
+        if state.active.as_ref().is_some_and(|active| {
+            active
+                .source
+                .shared
+                .sender
+                .lock()
+                .is_ok_and(|sender| sender.is_none())
+        }) {
+            Self::close_active(&mut state);
+        }
+        self.timeline_samples = self.timeline_samples.saturating_add(n as u64);
+    }
+}
+
+impl<S: IqSource + ?Sized> IqSource for ChunkedRecordingSource<S> {
+    fn sample_rate(&self) -> f64 {
+        self.inner.sample_rate()
+    }
+    fn center_freq_hz(&self) -> f64 {
+        self.inner.center_freq_hz()
+    }
+    fn rf_passband_hz(&self) -> (f64, f64) {
+        self.inner.rf_passband_hz()
+    }
+    fn trusted_band_hz(&self) -> Option<(f64, f64)> {
+        self.inner.trusted_band_hz()
+    }
+    fn analytic_guard_hz(&self) -> f64 {
+        self.inner.analytic_guard_hz()
+    }
+    fn confirmed_live_handle(&self) -> Option<Arc<AtomicBool>> {
+        self.inner.confirmed_live_handle()
+    }
+    fn acquisition_start_offset(&self) -> Duration {
+        self.inner.acquisition_start_offset()
+    }
+    fn iq_swapped(&self) -> bool {
+        self.inner.iq_swapped()
+    }
+    fn health_counters(&self) -> Option<Arc<InputHealthCounters>> {
+        self.inner.health_counters()
+    }
+    fn take_unknown_gap(&mut self) -> bool {
+        self.inner.take_unknown_gap()
+    }
+    fn take_discontinuity(&mut self) -> Option<u64> {
+        self.pending_gap.take()
+    }
+    fn take_missing_samples(&mut self) -> Option<u64> {
+        self.pending_missing.take()
+    }
+    fn take_stalled(&mut self) -> bool {
+        std::mem::take(&mut self.stalled)
+    }
+    fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pending_gap = self.inner.take_discontinuity();
+        self.pending_missing = self.inner.take_missing_samples();
+        self.stalled = n == 0 && self.inner.take_stalled();
+        let gap = merge_gap(
+            self.pending_gap.map(GapReport::Break),
+            self.pending_missing.map(GapReport::Splice),
+        );
+        self.read_boundary(gap, &buf[..n], n);
+        if n == 0 && !self.stalled {
+            let mut state = self.control.0.lock().unwrap_or_else(|e| e.into_inner());
+            Self::close_active(&mut state);
+        }
+        Ok(n)
     }
 }
 
