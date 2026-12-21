@@ -3,7 +3,13 @@
 //! real allocation gate, see `cty.rs`). Deliberately permissive: 3-7
 //! alphanumeric characters with at least one digit, at least one letter,
 //! ending in a letter, plus an optional portable designator (`/P`, `/QRP`,
-//! `/MM`, `/AM`, `/M`, or `/<digit>`). A fixed list of non-callsign CW
+//! `/MM`, `/AM`, `/M`, or `/<digit>`), or instead an optional DXCC prefix
+//! before the home call (`9H/W5AU`, `KH6/W1ABC`, `F/G3XYZ`; MAN-644): 1-4
+//! letters and digits with at least one letter, strictly shorter than the
+//! home call, not itself call-shaped and not an exchange keyword, so two
+//! whole calls joined by a slash (`W5AU/W5AV`, `W5AU/K1ABC`) and a keyword
+//! before a call (`DE/K1ABC`) stay rejected. A call carries at most one
+//! slash. A fixed list of non-callsign CW
 //! conventions (`NON_CALLSIGN_TOKENS`) is rejected by exact match first,
 //! whatever cty.dat would say about it (MAN-105).
 //!
@@ -53,10 +59,49 @@ pub fn is_plausible(call: &str) -> bool {
     }
     if let Some(p) = portable {
         if !is_valid_portable(p) {
-            return false;
+            return is_prefixed(call);
         }
     }
     is_valid_base(base)
+}
+
+/// MAN-644: true if `call` is a DXCC-prefixed call, `<prefix>/<home>`
+/// (`9H/W5AU`): the part after the single `/` is not a portable designator
+/// but a valid home call that is not a CW convention, and the part before
+/// it is a valid prefix for that home call (see `is_valid_prefix`) that is
+/// not a convention either (`TU/W5AU`, `K/G3XYZ` stay rejected).
+pub fn is_prefixed(call: &str) -> bool {
+    let Some((prefix, home)) = call.split_once('/') else {
+        return false;
+    };
+    !is_valid_portable(home)
+        && !is_convention(prefix)
+        && !crate::exchange::is_keyword(prefix)
+        && !is_convention(home)
+        && is_valid_prefix(prefix, home)
+        && is_valid_base(home)
+}
+
+/// MAN-644: a DXCC prefix in front of `home`: 1-4 ASCII letters and digits
+/// with at least one letter, strictly shorter than `home`, and not itself
+/// a whole call shape (`W5AU/K1ABC` is two calls, not a prefixed one).
+fn is_valid_prefix(prefix: &str, home: &str) -> bool {
+    (1..=4).contains(&prefix.len())
+        && prefix.len() < home.len()
+        && prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+        && prefix.bytes().any(|b| b.is_ascii_alphabetic())
+        && !is_valid_base(prefix)
+}
+
+/// MAN-644: the licensee's own call inside `call`: the part after `/` for a
+/// DXCC-prefixed call (`9H/W5AU` -> `W5AU`), otherwise the part before any
+/// `/` (`W5AU/P` -> `W5AU`; an unslashed call is itself).
+pub fn home_call(call: &str) -> &str {
+    if is_prefixed(call) {
+        call.split_once('/').map_or(call, |(_, home)| home)
+    } else {
+        call.split('/').next().unwrap_or(call)
+    }
 }
 
 pub(crate) fn is_valid_portable(p: &str) -> bool {
@@ -122,6 +167,56 @@ mod tests {
         ] {
             assert!(is_plausible(call), "{call} should be plausible");
         }
+    }
+
+    #[test]
+    fn accepts_prefixed_calls() {
+        for call in [
+            "9H/W5AU",
+            "KH6/W1ABC",
+            "F/G3XYZ",
+            "EA8/DL1ABC",
+            "MD/K3LR",
+            "I/DL3NC",
+            "ES/W5AU",
+            "5N/W5AU",
+        ] {
+            assert!(is_plausible(call), "{call} should be plausible");
+            assert!(is_prefixed(call), "{call} should be prefix-form");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_prefixed_calls() {
+        for call in [
+            "W5AU/W5AV",
+            "VP2E/K5XX",
+            "12/W5AU",
+            "ABCDE/W5AU",
+            "9H/W5",
+            "TU/W5AU",
+            "K/G3XYZ",
+            "9H/W5AU/P",
+            // Two whole calls, and an exchange keyword before a call.
+            "W5AU/K1ABC",
+            "K1A/W5AUX",
+            "DE/K1ABC",
+            "CQ/W5AU",
+            "UP/W5AU",
+            "TNX/W5AU",
+        ] {
+            assert!(!is_plausible(call), "{call} should be rejected");
+        }
+    }
+
+    #[test]
+    fn home_call_is_the_licensees_call() {
+        for call in ["9H/W5AU", "W5AU/P", "W5AU"] {
+            assert_eq!(home_call(call), "W5AU", "{call}");
+        }
+        assert_eq!(home_call("KH6/W1ABC"), "W1ABC");
+        assert!(!is_prefixed("W5AU/P"));
+        assert!(!is_prefixed("W5AU"));
     }
 
     #[test]
