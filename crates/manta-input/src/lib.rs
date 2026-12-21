@@ -10,6 +10,9 @@ pub mod audio;
 mod audio_capture;
 pub use audio::{AudioIqSource, AUDIO_PASSBAND_HI_HZ, AUDIO_PASSBAND_LO_HZ, TARGET_RATE_HZ};
 
+pub mod sdrconnect;
+pub use sdrconnect::{SdrconnectConfig, SdrconnectIqSource};
+
 pub mod kiwi;
 pub use kiwi::KiwiIqSource;
 
@@ -216,6 +219,15 @@ pub trait IqSource {
     /// passband it reports to the trusted band, so the two never
     /// disagree.
     fn trusted_band_hz(&self) -> Option<(f64, f64)> {
+        None
+    }
+    /// MAN-686: the rate the device itself streams at, in S/s, for a
+    /// source that resamples it to `sample_rate()`. `None` (the default)
+    /// means the source reports no separate device rate. A reconnecting
+    /// wrapper ends the run when a reopen reports a different value, as it
+    /// does for a changed `sample_rate()`, because the device's sample
+    /// clock changed even though the resampled rate did not.
+    fn device_sample_rate_hz(&self) -> Option<f64> {
         None
     }
     /// MAN-273: offset from DC (and, symmetrically, from Nyquist) inside

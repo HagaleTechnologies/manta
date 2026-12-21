@@ -413,6 +413,10 @@ pub(crate) struct SpotFile {
     /// Distinct `TU <call>` sign-off transmissions before a call spots as
     /// a CQ; 0 (default) is off. Restart-only.
     pub signoff_self_id_copies: u32,
+    /// MAN-684: separate strong transmissions of a MASTER.SCP call's CQ/DE
+    /// self-ID within the hour that confirm it; 0 (default) is off,
+    /// otherwise 2 to 5. Restart-only.
+    pub known_call_copies: u32,
 }
 
 impl SpotFile {
@@ -454,6 +458,7 @@ struct SpotToml {
     station_memory_unlisted_copies: Option<u32>,
     bust_suppression: Option<bool>,
     signoff_self_id_copies: Option<u32>,
+    known_call_copies: Option<u32>,
 }
 
 fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(
@@ -509,6 +514,18 @@ fn check_list_url(key: &str, url: Option<String>) -> std::result::Result<Option<
     }
 }
 
+/// MAN-684: `[spot] known_call_copies` is 0 (off) or 2 to 5. One
+/// transmission is the single decode ARCHITECTURE §6 step 4 calls mostly
+/// garble, and 5 is the highest pattern-tier bar.
+fn check_known_call_copies(copies: u32) -> std::result::Result<u32, String> {
+    match copies {
+        0 | 2..=5 => Ok(copies),
+        n => Err(format!(
+            "known_call_copies must be 0 (off) or 2 to 5, got {n}"
+        )),
+    }
+}
+
 /// MAN-316: a `[spot]` pin key, through the flags' parser.
 fn check_pin(key: &str, pin: Option<String>) -> std::result::Result<Option<String>, String> {
     pin.map(|p| {
@@ -528,6 +545,7 @@ pub(crate) enum InputKind {
     Soapy,
     Hpsdr,
     Ka9q,
+    Sdrconnect,
 }
 
 impl InputKind {
@@ -539,6 +557,7 @@ impl InputKind {
             InputKind::Soapy => "soapy",
             InputKind::Hpsdr => "hpsdr",
             InputKind::Ka9q => "ka9q",
+            InputKind::Sdrconnect => "sdrconnect",
         }
     }
 
@@ -583,6 +602,7 @@ impl InputKind {
                 "auto_attenuation",
             ],
             InputKind::Ka9q => &["group", "port", "ssrc", "interface"],
+            InputKind::Sdrconnect => &["host", "port", "freq_hz", "lna_state"],
         }
     }
 }
@@ -623,6 +643,7 @@ struct InputToml {
     driver: Option<String>,
     rate_hz: Option<f64>,
     gain_db: Option<f64>,
+    lna_state: Option<u32>,
     group: Option<String>,
     // i64, not u32, so a negative or too-large value gets the range message
     // rather than serde's.
@@ -1222,6 +1243,12 @@ pub(crate) enum SourceFromFile {
         freq_hz: f64,
         password: String,
     },
+    Sdrconnect {
+        host: String,
+        port: u16,
+        freq_hz: f64,
+        lna_state: Option<u32>,
+    },
     Soapy {
         driver: String,
         freq_hz: f64,
@@ -1286,6 +1313,18 @@ impl std::fmt::Debug for SourceFromFile {
                 .field("freq_hz", freq_hz)
                 .field("password", &format_args!("<redacted>"))
                 .finish(),
+            SourceFromFile::Sdrconnect {
+                host,
+                port,
+                freq_hz,
+                lna_state,
+            } => f
+                .debug_struct("Sdrconnect")
+                .field("host", host)
+                .field("port", port)
+                .field("freq_hz", freq_hz)
+                .field("lna_state", lna_state)
+                .finish(),
             SourceFromFile::Soapy {
                 driver,
                 freq_hz,
@@ -1343,6 +1382,7 @@ impl SourceFromFile {
             SourceFromFile::Soapy { .. } => InputKind::Soapy,
             SourceFromFile::Hpsdr { .. } => InputKind::Hpsdr,
             SourceFromFile::Ka9q { .. } => InputKind::Ka9q,
+            SourceFromFile::Sdrconnect { .. } => InputKind::Sdrconnect,
         }
     }
 
@@ -1350,6 +1390,7 @@ impl SourceFromFile {
     pub(crate) fn freq_hz(&self) -> Option<f64> {
         match self {
             SourceFromFile::Kiwi { freq_hz, .. }
+            | SourceFromFile::Sdrconnect { freq_hz, .. }
             | SourceFromFile::Soapy { freq_hz, .. }
             | SourceFromFile::Hpsdr { freq_hz, .. } => Some(*freq_hz),
             _ => None,
@@ -1517,6 +1558,8 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         station_memory_unlisted_copies: spot_toml.station_memory_unlisted_copies.unwrap_or(0),
         bust_suppression: spot_toml.bust_suppression.unwrap_or(false),
         signoff_self_id_copies: spot_toml.signoff_self_id_copies.unwrap_or(0),
+        known_call_copies: check_known_call_copies(spot_toml.known_call_copies.unwrap_or(0))
+            .map_err(&spot_err)?,
     };
     let inputs = match doc.get("input") {
         Some(toml::Value::Array(entries)) if !entries.is_empty() => take_input_array(
@@ -2654,6 +2697,12 @@ fn validate_input(
             looped: t.looped.unwrap_or(false),
             raw: raw_iq(&t)?,
         },
+        InputKind::Sdrconnect => SourceFromFile::Sdrconnect {
+            port: port(5454)?,
+            host: req(t.host.clone(), "host", name)?,
+            freq_hz: finite_positive("freq_hz", req(t.freq_hz, "freq_hz", name)?)?,
+            lna_state: t.lna_state,
+        },
         InputKind::Kiwi => SourceFromFile::Kiwi {
             port: port(8073)?,
             host: req(t.host.clone(), "host", name)?,
@@ -2737,7 +2786,7 @@ fn validate_input(
 /// D5: every source key set belongs to `input.type`, and a source key
 /// needs a type.
 fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
-    let set: [(&str, bool); 23] = [
+    let set: [(&str, bool); 24] = [
         ("receivers", t.receivers.is_some()),
         ("device", t.device.is_some()),
         ("path", t.path.is_some()),
@@ -2755,6 +2804,7 @@ fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
         ("driver", t.driver.is_some()),
         ("rate_hz", t.rate_hz.is_some()),
         ("gain_db", t.gain_db.is_some()),
+        ("lna_state", t.lna_state.is_some()),
         ("group", t.group.is_some()),
         ("ssrc", t.ssrc.is_some()),
         ("interface", t.interface.is_some()),
@@ -2765,7 +2815,7 @@ fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
     let Some(kind) = t.kind else {
         if let Some((key, _)) = set.iter().find(|(_, is_set)| *is_set) {
             return Err(format!(
-                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q)"
+                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect)"
             ));
         }
         return Ok(());
@@ -3094,6 +3144,45 @@ mod tests {
             .unwrap()
             .spot;
         assert_eq!(s.signoff_self_id_copies, 3);
+    }
+
+    /// MAN-684: `known_call_copies` defaults off, reads 0 and 2 to 5, and
+    /// refuses 1 and anything above 5.
+    #[test]
+    fn known_call_copies_loads_and_checks_its_range() {
+        assert_eq!(load_file("[spot]\n").unwrap().spot.known_call_copies, 0);
+        for n in [0, 2, 5] {
+            let s = load_file(&format!("[spot]\nknown_call_copies = {n}\n"))
+                .unwrap()
+                .spot;
+            assert_eq!(s.known_call_copies, n);
+        }
+        for n in [1, 6] {
+            let err = err_of(&format!("[spot]\nknown_call_copies = {n}\n"));
+            assert!(
+                err.contains(&format!(
+                    "[spot]: known_call_copies must be 0 (off) or 2 to 5, got {n}"
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_known_call_copies_overrides_the_file() {
+        let loaded = load_env(
+            Some("[spot]\nknown_call_copies = 0\n"),
+            &[("MANTA_SPOT_KNOWN_CALL_COPIES", "2")],
+        )
+        .unwrap();
+        assert_eq!(loaded.spot.known_call_copies, 2);
+        let err = load_env(None, &[("MANTA_SPOT_KNOWN_CALL_COPIES", "1")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("known_call_copies must be 0 (off) or 2 to 5"),
+            "{err}"
+        );
     }
 
     /// MAN-607, MAN-609: both keys default off/strict and read their values.
@@ -5769,7 +5858,7 @@ mod tests {
         assert!(
             err.ends_with(
                 "[input]: input.group needs input.type (one of audio, file, kiwi, soapy, hpsdr, \
-                 ka9q)"
+                 ka9q, sdrconnect)"
             ),
             "{err}"
         );

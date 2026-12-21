@@ -717,6 +717,9 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
                 spot.signoff_self_id_copies
             ));
         }
+        if spot.known_call_copies > 0 {
+            line.push_str(&format!(" known_call_copies={}", spot.known_call_copies));
+        }
     }
 
     if let Some(path) = &spot.calls_heard_path {
@@ -825,6 +828,15 @@ fn input_summary(file: &crate::config::InputFile) -> String {
             }
             line
         }
+        Some(SourceFromFile::Sdrconnect {
+            host,
+            port,
+            freq_hz,
+            lna_state,
+        }) => format!(
+            "input: type=sdrconnect host={host} port={port} freq_hz={freq_hz} lna_state={}",
+            lna_state.map_or("unchanged".to_string(), |n| n.to_string())
+        ),
         Some(SourceFromFile::Ka9q {
             group,
             port,
@@ -1671,6 +1683,31 @@ mod tests {
         assert_eq!(line(&lines, "callsign_lookup:"), "callsign_lookup: none");
     }
 
+    /// MAN-684: `known_call_copies` is printed only when set, after
+    /// `signoff_self_id_copies`, so every existing summary is unchanged.
+    #[test]
+    fn spot_line_shows_known_call_copies_only_when_set() {
+        let base = "[spot]\nstation_memory_s = 600\n";
+        let without = line(&lines_of(base), "spot:");
+        assert!(!without.contains("known_call_copies"), "{without}");
+        assert!(without.ends_with(" station_memory_s=600"), "{without}");
+        let with = line(
+            &lines_of(&format!("{base}known_call_copies = 2\n")),
+            "spot:",
+        );
+        assert_eq!(with, format!("{without} known_call_copies=2"));
+        let both = line(
+            &lines_of(&format!(
+                "{base}signoff_self_id_copies = 3\nknown_call_copies = 2\n"
+            )),
+            "spot:",
+        );
+        assert!(
+            both.ends_with(" signoff_self_id_copies=3 known_call_copies=2"),
+            "{both}"
+        );
+    }
+
     #[test]
     fn summary_spot_line_lists_allowlist_and_resolved_paths() {
         let lines = lines_of("");
@@ -2384,6 +2421,7 @@ mod tests {
         ("input", "rate_hz"),
         ("input", "receivers"),
         ("input", "gain_db"),
+        ("input", "lna_state"),
         ("input", "group"),
         ("input", "ssrc"),
         ("input", "interface"),
@@ -2768,10 +2806,15 @@ mod tests {
             InputKind::Soapy,
             InputKind::Hpsdr,
             InputKind::Ka9q,
+            InputKind::Sdrconnect,
         ] {
             // MAN-310: `bands` replaces `freq_hz`, so each is tried alone.
             // MAN-309: the headerless-IQ keys need `iq = true`; checked below.
-            for skip in ["bands", "freq_hz"] {
+            for &skip in if kind == InputKind::Sdrconnect {
+                &["bands"][..]
+            } else {
+                &["bands", "freq_hz"][..]
+            } {
                 let body = format!(
                     "[input]\ntype = \"{}\"\n{}",
                     kind.name(),

@@ -1215,6 +1215,7 @@ fn build_pipeline_config(
         station_memory_unlisted_copies: spot.station_memory_unlisted_copies,
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
+        known_call_copies: spot.known_call_copies,
         detector,
         ..Default::default()
     };
@@ -2846,6 +2847,10 @@ fn receiver_desc(spec: &LiveSourceSpec) -> doctor_checks::ReceiverDesc {
                         .unwrap_or_default()
                 ),
             },
+        ),
+        LiveSourceSpec::Sdrconnect(opts) => (
+            ReceiverKind::Sdrconnect,
+            format!("SDRconnect server {}:{}", opts.host, opts.port),
         ),
         LiveSourceSpec::Ka9q(ka9q) => (
             ReceiverKind::Ka9q,

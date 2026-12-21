@@ -2377,16 +2377,18 @@ flush_gap_dits = 7.0
 #   soapy: driver*, freq_hz*, rate_hz*, gain_db   (build with --features soapy)
 #   hpsdr: host, mac, freq_hz*, rate_hz*, port, protocol, auto_attenuation (included in every build)
 #   ka9q:  group*, port, ssrc, interface
+#   sdrconnect: host*, freq_hz*, port, lna_state
 # Any source flag on the command line (--device, --source, --kiwi-host,
 # --soapy-driver, --hpsdr-host, --ka9q-group) replaces a typed [input]
 # table whole, its shared keys below included. Example:
-# type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | ka9q
+# type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | ka9q | sdrconnect
 # host = "<your-kiwi-host>"   # kiwi required; hpsdr optional (omit host and mac to discover)
 # mac = "02:11:22:33:44:55"   # hpsdr: pin by MAC instead of host; never set both
 # port = 8073                 # kiwi (default 8073), hpsdr (default 1024), ka9q (default 5004)
 # protocol = "auto"           # hpsdr: "auto" (default) asks the radio; "1" (Hermes-Lite 2) or "2" (ANAN) skips asking (--hpsdr-protocol)
 # auto_attenuation = false    # hpsdr protocol 2: raise the step attenuator on ADC overload, lower it after 10 min quiet
 # freq_hz = 7030000.0         # kiwi, soapy, hpsdr: RF center frequency, Hz
+# lna_state = 4            # sdrconnect: RF gain reduction state
 # password = ""               # kiwi (default "")
 # The other types' keys:
 # device = "USB Audio"        # audio: device-name substring; omit for the default device
@@ -2510,6 +2512,8 @@ station_memory_unlisted_copies = 0
 bust_suppression = false
 # Distinct TU <call> sign-off transmissions (600 s, 100 Hz) to spot as CQ; 0 = off.
 signoff_self_id_copies = 0
+# Strong (6 dB) CQ/DE transmissions of a MASTER.SCP call (1 h, 100 Hz) that confirm it; 0 = off, else 2-5.
+known_call_copies = 0
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.

@@ -592,7 +592,7 @@ json_port   = 7301
 metrics_port = 7302
 
 [input]
-type = "kiwi"               # audio | file | kiwi | soapy | hpsdr
+type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | sdrconnect
 host = "<your-kiwi-host>"   # a receiver from the public directory above
 port = 8073   # <your-kiwi-port>: replace if your receiver is not on 8073
 freq_hz = 7030000.0
@@ -815,6 +815,7 @@ Which receivers have run on real hardware is in [Supported receivers](#supported
 | KiwiSDR over the network | `listen --kiwi-host` — any receiver from the public directory at <https://kiwisdr.com/public/> | Network input |
 | OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios both connect); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | A Red Pitaya SDRlab 122-16 needs its receiver server rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)) and `iq_swap = true` ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)) |
 | RTL-SDR, Airspy, SDRplay, HackRF, anything SoapySDR drives | `listen --soapy-driver`, feature `soapy` — in the `manta-linux-x86_64-soapy.tar.gz` and `manta-linux-arm64-soapy.tar.gz` release archives ([SoapySDR on Linux x86_64](#soapysdr-on-linux-x86_64), [on Raspberry Pi OS](#soapysdr-on-raspberry-pi-os-arm64)) and the Docker image, **not** in the other archives or the install line above; from source, needs the SoapySDR system library, then `--features soapy` | Needs hardware soak |
+| SDRplay RSPs through SDRconnect headless or GUI | `[input] type = "sdrconnect"` in a config file; no build feature | Resamples to the next channelizer rate below the server's; built from SDRplay's published WebSocket API |
 | ka9q-radio (radiod) multicast IQ channel: RX-888, Airspy, anything radiod drives | `listen --ka9q-group`; no build feature | Protocol checked against ka9q-radio's docs and headers, not yet against a live radiod |
 
 The source frequency and rate flags end in `-hz`: `--kiwi-freq-hz`,
@@ -838,6 +839,7 @@ run. If you run manta on an untested receiver,
 | HPSDR protocol 1, Hermes-Lite 2 and other protocol 1 radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
 | HPSDR protocol 2, ANAN-class radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
 | ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | Untested on hardware | Checked against ka9q-radio's docs and headers, not a live radiod. [Send a report][hardware-report] |
+| SDRconnect headless, SDRplay RSPs (`type = "sdrconnect"`) | Untested on hardware | Built from SDRplay's published WebSocket API and tested against a simulated server only. [Send a report][hardware-report] |
 | KiwiSDR over the network (`--kiwi-host`) | Untested on hardware | Streams from public receivers; no on-air decode run recorded yet. [Send a report][hardware-report] |
 | Sound card, rig audio (`--device`) | Untested on hardware | The live W1AW copy through rig audio is still outstanding. [Send a report][hardware-report] |
 | SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | Untested on hardware | An SDRplay RSP1B decoded four callsigns within 6 to 40 Hz of simultaneous RBN spots. Recurring stream failures at 192 kS/s leave stability unproven. [Send a report][hardware-report] |
@@ -1144,6 +1146,8 @@ criteria.
   the whole passband at once.
 
 ## Documentation
+
+- [SDRconnect headless setup](docs/GUIDES/sdrconnect.md): run an SDRplay RSP directly through SDRconnect.
 
 [docs/README.md](docs/README.md) says where operators, contributors and
 researchers each start, and lists every runbook.
