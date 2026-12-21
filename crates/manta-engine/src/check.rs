@@ -86,7 +86,7 @@ fn eligible_channels(ch: &Channelizer, center: f64, passband: [f64; 2]) -> Vec<u
         .collect()
 }
 
-fn summarize_floor(bank: &FloorBank, eligible: &[usize]) -> NoiseFloorSummary {
+pub(crate) fn summarize_floor(bank: &FloorBank, eligible: &[usize]) -> NoiseFloorSummary {
     let mut values: Vec<_> = eligible.iter().map(|&k| bank.channel_floor_db(k)).collect();
     values.sort_by(f64::total_cmp);
     let n = values.len();

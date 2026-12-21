@@ -100,11 +100,43 @@ fn websocket_url(host: &str, port: u16) -> String {
         format!("ws://{host}:{port}/")
     }
 }
+/// Whether a primary-device event updates the property cache. While a
+/// response for `fresh` is awaited, pushes for that property are ignored,
+/// so a queued pre-tune notification cannot stand in for the response.
+fn caches(e: &wire::Envelope, fresh: Option<&str>) -> bool {
+    match e.event_type.as_str() {
+        "get_property_response" => true,
+        "property_changed" => fresh != Some(e.property.as_str()),
+        _ => false,
+    }
+}
 fn receive_property(
     socket: &mut WebSocket<std::net::TcpStream>,
     properties: &mut HashMap<String, String>,
     name: &str,
     deadline: Instant,
+) -> Result<String> {
+    receive_property_from(socket, properties, name, deadline, None)
+}
+/// Like `receive_property`, but the cached value and every `property_changed`
+/// push for `name` are ignored: only a primary `get_property_response` for
+/// `name` answers it. Call it only when no earlier request for `name` is
+/// outstanding on this socket, so the response answers this request.
+fn receive_fresh_property(
+    socket: &mut WebSocket<std::net::TcpStream>,
+    properties: &mut HashMap<String, String>,
+    name: &str,
+    deadline: Instant,
+) -> Result<String> {
+    properties.remove(name);
+    receive_property_from(socket, properties, name, deadline, Some(name))
+}
+fn receive_property_from(
+    socket: &mut WebSocket<std::net::TcpStream>,
+    properties: &mut HashMap<String, String>,
+    name: &str,
+    deadline: Instant,
+    fresh: Option<&str>,
 ) -> Result<String> {
     send(socket, wire::get_property(name))?;
     let mut next_query = Instant::now() + Duration::from_secs(1);
@@ -121,12 +153,7 @@ fn receive_property(
                 if e.event_type == "auth_request" {
                     bail!("SDRconnect asks for authentication; manta's sdrconnect input supports only a plain ws:// server without TLS or a password")
                 }
-                if wire::is_primary(&e)
-                    && matches!(
-                        e.event_type.as_str(),
-                        "property_changed" | "get_property_response"
-                    )
-                {
+                if wire::is_primary(&e) && caches(&e, fresh) {
                     properties.insert(e.property, e.value);
                 }
             }
@@ -155,6 +182,26 @@ fn optional_property(
     name: &str,
     deadline: Instant,
 ) -> Result<Option<String>> {
+    optional_property_from(socket, properties, name, deadline, None)
+}
+/// Like `optional_property`, with the answer rules of
+/// `receive_fresh_property`.
+fn optional_fresh_property(
+    socket: &mut WebSocket<std::net::TcpStream>,
+    properties: &mut HashMap<String, String>,
+    name: &str,
+    deadline: Instant,
+) -> Result<Option<String>> {
+    properties.remove(name);
+    optional_property_from(socket, properties, name, deadline, Some(name))
+}
+fn optional_property_from(
+    socket: &mut WebSocket<std::net::TcpStream>,
+    properties: &mut HashMap<String, String>,
+    name: &str,
+    deadline: Instant,
+    fresh: Option<&str>,
+) -> Result<Option<String>> {
     send(socket, wire::get_property(name))?;
     let until = (Instant::now() + Duration::from_millis(500)).min(deadline);
     while Instant::now() < until {
@@ -167,12 +214,7 @@ fn optional_property(
                 if e.event_type == "auth_request" {
                     bail!("SDRconnect asks for authentication; plain ws:// only")
                 }
-                if wire::is_primary(&e)
-                    && matches!(
-                        e.event_type.as_str(),
-                        "property_changed" | "get_property_response"
-                    )
-                {
+                if wire::is_primary(&e) && caches(&e, fresh) {
                     properties.insert(e.property, e.value);
                 }
             }
@@ -291,20 +333,18 @@ impl SdrconnectIqSource {
                 cfg.host, cfg.port, cfg.center_freq_hz
             )
         })?;
-        // LNA bounds depend on the destination band. Ignore pre-tune pushes.
-        props.remove("lna_state_min");
-        props.remove("lna_state_max");
+        // LNA bounds depend on the destination band. Only the replies to
+        // requests sent after the tune count; queued pushes are ignored.
         let lna_range = if cfg.lna_state.is_some() {
-            let lo =
-                receive_property(&mut socket, &mut props, "lna_state_min", deadline)?.parse()?;
-            props.remove("lna_state_max");
-            let hi =
-                receive_property(&mut socket, &mut props, "lna_state_max", deadline)?.parse()?;
+            let lo = receive_fresh_property(&mut socket, &mut props, "lna_state_min", deadline)?
+                .parse()?;
+            let hi = receive_fresh_property(&mut socket, &mut props, "lna_state_max", deadline)?
+                .parse()?;
             Some((lo, hi))
         } else {
-            let lo = optional_property(&mut socket, &mut props, "lna_state_min", deadline)?
+            let lo = optional_fresh_property(&mut socket, &mut props, "lna_state_min", deadline)?
                 .and_then(|s| s.parse().ok());
-            let hi = optional_property(&mut socket, &mut props, "lna_state_max", deadline)?
+            let hi = optional_fresh_property(&mut socket, &mut props, "lna_state_max", deadline)?
                 .and_then(|s| s.parse().ok());
             lo.zip(hi)
         };
