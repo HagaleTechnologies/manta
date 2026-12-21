@@ -59,9 +59,10 @@ validator-event variants (8 copies):
    - Rule 3c: `TU`, `TNX` or `QSL`, then a call run, then `CQ` makes every
      copy of the call a self-ID with frame `Cq` (basis `beforeCq`).
    - Next caller: a call after a `CQ` whose preceding word is another
-     station's self-ID in the same turn is not framed by that `CQ`. It stays
-     uncertain (basis `nextCaller`), so a pile-up caller after
-     `TU K5XX CQ` no longer spots as CQ.
+     plausible station's self-ID in the same turn is not framed by that
+     `CQ`. It stays uncertain (basis `nextCaller`), so a pile-up caller after
+     `TU K5XX CQ` no longer spots as CQ. A garbled word that fails
+     plausibility (`CQ NOISE CQ W1ABC`) leaves the `CQ` framing the call.
    - Rule 8b: in `<A> <B>`, B is a self-ID with frame `De` (basis
      `afterAddressee`) when B's run ends the turn (5 s of silence, or `K`,
      `KN`, `AR`, `SK`), A's run starts right after a real turn end inside the
@@ -82,7 +83,12 @@ validator-event variants (8 copies):
    been attempted, and the joined text has one `/`, is plausible, is
    allocated in `cty.dat` and is not blocklisted. The absorbed word's
    support-ledger observation is withdrawn so it does not stay as a rival of
-   the joined call.
+   the joined call. When the blocklist is the only reason the join is
+   refused, both words stay split, neither is a candidate, neither keeps a
+   ledger observation and neither joins a later word, so a blocklisted
+   `W5AU/P` sent cleanly as `W5AU /P` does not spot `W5AU`. A split the
+   join refuses for another reason (a corrected or damaged half, or a lone
+   `/` word) is not covered.
 
 ## Profile scope
 

@@ -39,7 +39,7 @@
 //!    contest fillers, a non-sign-off `TEST`, or `V V V`: `self_id`. A
 //!    `CQ` frames nothing for the next caller (MAN-644): when the framing run
 //!    starts with `CQ` and the word before it, in the same turn, is another
-//!    station's `self_id` (`TU W5AU CQ K1ABC`), the run is `uncertain`
+//!    plausible station's `self_id` (`TU W5AU CQ K1ABC`), the run is `uncertain`
 //!    (basis `NextCaller`). Rule 3b: `fwd` is `TEST` (`TU K1ABC TEST`):
 //!    `self_id`, spot type `Cq` (MAN-607). Rule 3c: `back` is a sign-off
 //!    and `fwd` is `CQ` (`TU <call> CQ`): `self_id`, spot type `Cq`, the
@@ -589,13 +589,17 @@ pub(crate) fn interpret_with_damage(
         // MAN-644: a `CQ` that closes another station's self-ID in this turn
         // (`TU W5AU CQ <call>`) frames nothing for the call after it: that
         // call is the next caller. The word before the `CQ` must itself be a
-        // self-ID occurrence, so `W1ABC CQ TEST K5XX` keeps its CQ.
+        // self-ID occurrence of a plausible call, so `W1ABC CQ TEST K5XX`
+        // and `CQ NOISE CQ W1ABC` keep their CQ.
         if back == Back::Cq
             && w.toks[frame_start] == Tok::Cq
             && w.joined_to_previous(frame_start)
-            && out
-                .iter()
-                .any(|o| o.index == frame_start - 1 && o.role == Role::SelfId && o.call != call)
+            && out.iter().any(|o| {
+                o.index == frame_start - 1
+                    && o.role == Role::SelfId
+                    && o.call != call
+                    && grammar::is_plausible(&o.call)
+            })
         {
             back = Back::NextCaller;
         }
@@ -1488,6 +1492,17 @@ mod tests {
                 .map(|(c, r, t, _)| (c, r, t))
                 .collect::<Vec<_>>(),
             vec![r("W5AU", SelfId, None), r("K1ABC", SelfId, CQ)]
+        );
+    }
+
+    #[test]
+    fn an_implausible_word_before_a_cq_leaves_the_cq_framing_the_next_call() {
+        // `NOISE` is call-shaped enough to take a provisional self-ID but
+        // fails plausibility, so it is no station closing its turn.
+        let rows = roles3("CQ NOISE CQ W1ABC K");
+        assert!(
+            rows.contains(&r("W1ABC", SelfId, CQ)),
+            "W1ABC keeps its CQ: {rows:?}"
         );
     }
 

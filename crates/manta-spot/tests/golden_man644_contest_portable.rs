@@ -294,15 +294,25 @@ fn controls_keep_their_spots() {
 
     let spots = replay(canonical(0), "CQ DE W5AU W5AU K", 2.0);
     assert_spots(&spots, "CQ DE W5AU W5AU K", "W5AU", SpotType::Cq);
+
+    // A garbled word before a `CQ` is no station closing its turn, so the
+    // call after that `CQ` keeps its CQ spot.
+    let spots = replay(canonical(0), "CQ NOISE CQ W1ABC K", 6.0);
+    assert_spots(&spots, "CQ NOISE CQ W1ABC K", "W1ABC", SpotType::Cq);
 }
 
 /// AC6: the operator blocklist still blocks a portable or prefixed call,
-/// and blocking it never lets its home call spot instead.
+/// sent whole or split at the stroke, and blocking it never lets its home
+/// call spot instead.
 #[test]
 fn operator_blocklist_blocks_the_joined_call_and_its_home_call() {
     for (blocked, text) in [
         ("W5AU/P", "CQ DE W5AU/P W5AU/P K"),
+        ("W5AU/P", "CQ DE W5AU /P W5AU /P K"),
+        ("W5AU/P", "CQ DE W5AU/ P W5AU/ P K"),
         ("9H/W5AU", "CQ DE 9H/W5AU 9H/W5AU K"),
+        ("9H/W5AU", "CQ DE 9H/ W5AU 9H/ W5AU K"),
+        ("9H/W5AU", "CQ DE 9H /W5AU 9H /W5AU K"),
     ] {
         for (profile, validator) in [("canonical", canonical(0)), ("default", default_profile())] {
             let scene = format!("{text} / {profile} / blocklist {blocked}");

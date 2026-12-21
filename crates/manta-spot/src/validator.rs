@@ -354,6 +354,11 @@ struct Word {
     /// MAN-208: the rival that withheld this occurrence (`Reason::Variant`),
     /// latched with `refine_hint` so `refine_candidates` can report it.
     rival: Option<String>,
+    /// MAN-644: this word is half of a `/` call the decoder split
+    /// (`W5AU` `/P`) whose joined form the operator blocklisted, so it is
+    /// never a candidate and never a ledger observation: blocking
+    /// `W5AU/P` must not let `W5AU` spot instead.
+    slash_blocked: bool,
 }
 
 impl Word {
@@ -573,13 +578,16 @@ fn join_tail(
 /// every profile. They join only when the newest starts with `/` or the
 /// one before it ends with `/`, the earlier word does not end a turn,
 /// neither is corrected or damaged, the earlier one was never offered as a
-/// candidate, and the joined text has exactly one `/` and is a call `ok`
-/// accepts (plausible, allocated, not blocklisted). The joined word takes
-/// a fresh `seq`. Returns the absorbed earlier word's `seq`, text and span,
-/// so the caller can drop its support-ledger observation.
+/// candidate or withheld as `slash_blocked`, and the joined text has
+/// exactly one `/` and is a call `ok` accepts (plausible, allocated) that
+/// is not `blocked`. The joined word takes a fresh `seq`. When only `blocked` refuses the join, both words
+/// stay split and are marked `slash_blocked`. Either way it returns the
+/// earlier word's `seq`, text and span, so the caller can drop its
+/// support-ledger observation.
 fn join_slash(
     track: &mut TrackState,
     ok: &impl Fn(&str) -> bool,
+    blocked: &impl Fn(&str) -> bool,
 ) -> Option<(u64, String, (u64, u64))> {
     let n = track.words.len();
     if n < 2 {
@@ -595,10 +603,23 @@ fn join_slash(
         || second.damage_at.is_some()
         || first.attempted
         || first.last_spot_type.is_some()
+        || first.slash_blocked
         || joined.matches('/').count() != 1
         || !ok(&joined)
     {
         return None;
+    }
+    if blocked(&joined) {
+        let first = &track.words[n - 2];
+        let withheld = (
+            first.seq,
+            first.text.clone(),
+            (first.start_ts.min(first.end_ts), first.end_ts),
+        );
+        for word in track.words.range_mut(n - 2..) {
+            word.slash_blocked = true;
+        }
+        return Some(withheld);
     }
     let parts: Vec<Word> = track.words.drain(n - 2..).collect();
     let absorbed = (
@@ -2442,11 +2463,11 @@ impl Validator {
         // MAN-644: a portable suffix or DXCC prefix the decoder split at
         // its `/` joins in every profile; the absorbed word's ledger
         // observation goes with it, or a stale `W5AU` stays a rival of
-        // `W5AU/P`.
-        let ok_slash = |c: &str| {
-            grammar::is_plausible(c) && self.cty.is_allocated(c) && !self.blocklist.contains(c)
-        };
-        if let Some((seq, text, span)) = join_slash(track, &ok_slash) {
+        // `W5AU/P`. A blocklisted joined call stays split, and its halves
+        // lose their observations and candidacy instead.
+        let ok_slash = |c: &str| grammar::is_plausible(c) && self.cty.is_allocated(c);
+        let blocked_slash = |c: &str| self.blocklist.contains(c);
+        if let Some((seq, text, span)) = join_slash(track, &ok_slash, &blocked_slash) {
             self.ledger
                 .revise_occurrence(track_id, seq, &text, span, None);
         }
@@ -2458,6 +2479,7 @@ impl Validator {
         if grammar::is_plausible(&back.text)
             && self.cty.is_allocated(&back.text)
             && !self.blocklist.contains(&back.text)
+            && !back.slash_blocked
         {
             self.ledger.observe_span(
                 track_id,
@@ -3101,6 +3123,10 @@ impl Validator {
                 else {
                     continue;
                 };
+                // MAN-644: half of a blocklisted split `/` call.
+                if track.words[index].slash_blocked {
+                    continue;
+                }
                 // MAN-201 D8: a trailing `T` alone is not beacon evidence;
                 // `record_beacon_no_evidence` explains the unlisted call.
                 if !self.allowlist.contains(&candidate) {
@@ -3150,6 +3176,9 @@ impl Validator {
                 continue;
             };
             let word = &track.words[index];
+            if word.slash_blocked {
+                continue;
+            }
             // `[spot] signoff_self_id_copies`: every settled `TU <call>`
             // self-ID is remembered; one whose call has reached the
             // configured number of sign-off transmissions by its own end
@@ -4947,7 +4976,7 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
             let mut track = TrackState::default();
             track.words.push_back(first);
             track.words.push_back(second);
-            join_slash(&mut track, &ok).is_some()
+            join_slash(&mut track, &ok, &|_: &str| false).is_some()
         };
         assert!(joins(slash_word("W5AU"), slash_word("/P")));
         // No `/` at the boundary: nothing to join.
@@ -4976,6 +5005,11 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         let mut spotted = slash_word("W5AU");
         spotted.last_spot_type = Some(SpotType::Cq);
         assert!(!joins(spotted, slash_word("/P")));
+        // Never half of a blocklisted split call (`9H/` `W5AU` `/P` with
+        // `9H/W5AU` blocklisted keeps `W5AU` withheld).
+        let mut withheld = slash_word("W5AU");
+        withheld.slash_blocked = true;
+        assert!(!joins(withheld, slash_word("/P")));
     }
 
     #[test]
@@ -4992,6 +5026,29 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         assert_eq!(joined.text, "W5AU/P");
         assert_eq!(joined.confidences.len(), 6);
         assert_eq!(joined.start_ts, 1600);
+    }
+
+    #[test]
+    fn blocklisted_slash_split_withholds_both_halves() {
+        for (blocked, words) in [("W5AU/P\n", ["W5AU", "/P"]), ("9H/W5AU\n", ["9H/", "W5AU"])] {
+            let mut v =
+                Validator::new(FS, CTY_MALTA, None).with_blocklist(Blocklist::parse(blocked));
+            seed_meta(&mut v, 1);
+            run(
+                &transmission_events(1, &["CQ", "DE", words[0]], 1000),
+                &mut v,
+            );
+            run(&transmission_events(1, &[words[1]], 2500), &mut v);
+            assert_eq!(v.ledger.support(1, "W5AU", 5000).reps, 0, "{words:?}");
+            let track = &v.tracks[&1];
+            let halves: Vec<(&str, bool)> = track
+                .words
+                .iter()
+                .skip(2)
+                .map(|w| (w.text.as_str(), w.slash_blocked))
+                .collect();
+            assert_eq!(halves, [(words[0], true), (words[1], true)]);
+        }
     }
 
     #[test]
