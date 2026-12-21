@@ -48,6 +48,26 @@ fn signoff_self_id_copies_reaches_the_pipeline_config() {
     assert_eq!(cfg.signoff_self_id_copies, 3);
 }
 
+/// MAN-684: `known_call_copies` reaches the pipeline config.
+#[test]
+fn known_call_copies_reaches_the_pipeline_config() {
+    let spot = config::SpotFile {
+        known_call_copies: 2,
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &spot);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert_eq!(cfg.known_call_copies, 2);
+    let (off, _) = build_pipeline_config(
+        0.0,
+        &resolve_spot(vec![], None, None, None, None, None, &Default::default()),
+        Default::default(),
+        Engine::Legacy,
+    )
+    .unwrap();
+    assert_eq!(off.known_call_copies, 0);
+}
+
 #[test]
 fn repetition_fusion_reaches_the_pipeline_config() {
     for on in [false, true] {
