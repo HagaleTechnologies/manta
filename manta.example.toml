@@ -509,6 +509,13 @@ station_callsign = "N0CALL"
 # restart.
 #signoff_self_id_copies = 0
 
+# Spot a strong call on MASTER.SCP that calls CQ only once or twice an hour:
+# once its CQ/DE self-ID was copied exactly, on a track at 6 dB SNR or more,
+# in this many separate transmissions within 100 Hz and the last hour, it is
+# confirmed whatever its pattern tier. 0 is off (the default); otherwise 2
+# to 5. Changes need a restart.
+#known_call_copies = 0
+
 # Callsign-pattern list used in place of the copy built into manta (derived
 # from MASTER.SCP). One pattern per line, a leading + marks a common one, `#`
 # starts a comment: "+K5@@@". Relative to this file's directory. Unset: the

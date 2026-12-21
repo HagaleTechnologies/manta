@@ -689,6 +689,9 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
                 spot.signoff_self_id_copies
             ));
         }
+        if spot.known_call_copies > 0 {
+            line.push_str(&format!(" known_call_copies={}", spot.known_call_copies));
+        }
     }
 
     if let Some(path) = &spot.calls_heard_path {
@@ -1641,6 +1644,31 @@ mod tests {
         }
         let lines = lines_of("[input]\ntype = \"audio\"\n");
         assert_eq!(line(&lines, "callsign_lookup:"), "callsign_lookup: none");
+    }
+
+    /// MAN-684: `known_call_copies` is printed only when set, after
+    /// `signoff_self_id_copies`, so every existing summary is unchanged.
+    #[test]
+    fn spot_line_shows_known_call_copies_only_when_set() {
+        let base = "[spot]\nstation_memory_s = 600\n";
+        let without = line(&lines_of(base), "spot:");
+        assert!(!without.contains("known_call_copies"), "{without}");
+        assert!(without.ends_with(" station_memory_s=600"), "{without}");
+        let with = line(
+            &lines_of(&format!("{base}known_call_copies = 2\n")),
+            "spot:",
+        );
+        assert_eq!(with, format!("{without} known_call_copies=2"));
+        let both = line(
+            &lines_of(&format!(
+                "{base}signoff_self_id_copies = 3\nknown_call_copies = 2\n"
+            )),
+            "spot:",
+        );
+        assert!(
+            both.ends_with(" signoff_self_id_copies=3 known_call_copies=2"),
+            "{both}"
+        );
     }
 
     #[test]
