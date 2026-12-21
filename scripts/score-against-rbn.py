@@ -51,17 +51,35 @@ independent receiver holds the same call in the same amateur band within
 +-120 s and +-1000 Hz. Only what is left counts toward the false-spot rate.
 Precision, recall and the legacy `fp` list stay the strict figures.
 
+Bust rate (MAN-643): `--rbn-day` names one unzipped RBN daily CSV for the
+recording's UTC day. The report's canonical CW `cq` spots (no `mode` is CW,
+no `policyLevel` is canonical) join that day's CW CQ and DX rows as one more
+node, and MAN-642's RBN-consensus rule (`manta bench rbn-busts`, defaults
+fixed) grades them: a spot is a bust when at most 2 nodes heard its call all
+day and at least 6 heard a call one edit away within 500 Hz and 300 s. The
+grade adds `bust day:`, `RBN-consensus busts: B of N canonical CW CQ spots`
+and `bust rate:` (n/a when N is 0); without the flag the output is unchanged.
+`load_rbn_day` and `find_busts` below port the Rust benchmark -- keep them in
+sync with crates/manta-server/src/rbn_compare/bust.rs and
+crates/manta-cli/src/bench_rbn.rs.
+
 Usage:
   score-against-rbn.py <decode_report.json> <rbn_truth_csv> \
       --capture-start 2025-11-29T00:00:00Z --sample-rate-hz 192000 \
       [--also-heard-by peer.json 2025-11-29T00:00:00Z 48000]
+  score-against-rbn.py hour-0100.json rbn-0100.csv \
+      --capture-start 2026-12-17T01:00:00Z --sample-rate-hz 192000 \
+      --rbn-day rbn-20261217.csv
   score-against-rbn.py --node-log node/ --rbn 20261011.zip --spotter K5TR
 """
 import sys
 import json
 import csv
 import argparse
+import bisect
+import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -116,6 +134,10 @@ def load_manta_spots(path, capture_start, sample_rate_hz):
             "snr_db": s["snr"],
             "confidence": s["decodeConfidence"],
             "spot_type": s["spotType"],
+            # MAN-643: the bust rate counts only canonical CW spots. Older
+            # reports carry neither field: they are CW and canonical.
+            "mode": s.get("mode"),
+            "policy_level": s.get("policyLevel"),
         })
     return out
 
@@ -299,9 +321,257 @@ def load_receiver_report(path, capture_start, sample_rate_hz):
     return spots
 
 
+# MAN-643: the RBN-consensus bust rule of MAN-642's per-software benchmark
+# (`manta bench rbn-busts`), ported from crates/manta-server/src/rbn_compare/bust.rs
+# (`find_busts` and its DEFAULT_* constants) and crates/manta-cli/src/bench_rbn.rs
+# (`read_archive`). Keep them in sync: the hourly bust rate is only comparable with
+# the benchmark's table while both apply the same rule to the same rows.
+BUST_FEW_NODES = 2
+BUST_MANY_NODES = 6
+BUST_WITHIN_HZ = 500
+BUST_WITHIN_S = 300
+# The report joins the jury as one node under a label no RBN spotter can carry.
+REPORT_NODE = "manta (this report)"
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+# ASCII digits only, as Rust's parsers and `is_trailer` accept. The date pattern is
+# oracle.rs::parse_utc_timestamp's common form: trailing Zs after an optional zero offset.
+_RUST_F64 = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\Z", re.ASCII)
+_RBN_DATE = re.compile(r"(\d+)-(\d+)-(\d+)[T ](\d+):(\d+):(\d+)([+-]00:?00)?Z*\Z", re.ASCII)
+_RBN_TRAILER = re.compile(r"\(\d+ rows\)\Z", re.ASCII)
+
+
+def _ascii_upper(s):
+    """Rust's `to_ascii_uppercase`: only a-z change."""
+    return s.translate(_ASCII_UPPER)
+
+
+def levenshtein(a, b):
+    """Port of crates/manta-spot/src/variant.rs::levenshtein (per character)."""
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a):
+        curr = [i + 1] + [0] * len(b)
+        for j, cb in enumerate(b):
+            curr[j + 1] = min(prev[j + 1] + 1, curr[j] + 1, prev[j] + (ca != cb))
+        prev = curr
+    return prev[len(b)]
+
+
+def normalize_spotter(s):
+    """Port of rbn_compare/grade.rs::normalize_spotter: trimmed, uppercase, no `-#`."""
+    upper = _ascii_upper(s.strip())
+    return upper[:-2] if upper.endswith("-#") else upper
+
+
+def _round_half_away(x):
+    """Rust's f64::round: halves go away from zero."""
+    a = abs(x)
+    whole = math.floor(a)
+    r = whole + 1 if a - whole >= 0.5 else whole
+    return int(math.copysign(r, x)) if r else 0
+
+
+def _split_csv(line):
+    """Port of manta-cli's grade_cmd.rs::split_csv: quotes toggle, fields trimmed."""
+    fields, cur, quoted = [], [], False
+    line = line.rstrip("\r")
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if c == '"' and quoted and line[i + 1:i + 2] == '"':
+            cur.append('"')
+            i += 1
+        elif c == '"':
+            quoted = not quoted
+        elif c == "," and not quoted:
+            fields.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    fields.append("".join(cur).strip())
+    return fields
+
+
+def _rbn_unix_seconds(s):
+    """An RBN `date` as Unix seconds, UTC; None when it is not one."""
+    m = _RBN_DATE.match(s)
+    if not m:
+        return None
+    try:
+        y, mo, d, h, mi, se = (int(g) for g in m.groups()[:6])
+        when = datetime(y, mo, d, h, mi, se, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return (when - _EPOCH) // timedelta(seconds=1)
+
+
+def _utc(seconds):
+    return _EPOCH + timedelta(seconds=seconds)
+
+
+class RbnDayError(Exception):
+    """An --rbn-day file that cannot be the bust jury; `path` names it."""
+
+    def __init__(self, path, reason):
+        super().__init__("%s: %s" % (path, reason))
+        self.path = path
+        self.reason = reason
+
+
+def load_rbn_day(path):
+    """One unzipped RBN daily CSV, read as `manta bench rbn-busts` reads it: its CW
+    rows of mode CQ or DX, fields trimmed, the call uppercased, kHz rounded to Hz,
+    spotters normalized, RBN's `(N rows)` trailer skipped.
+
+    Returns {path, spots: [{spotter, call, freq_hz, time}] (time in Unix seconds),
+    spotters (distinct), first, last (earliest and latest time), day (UTC date of
+    the first row)}. Raises RbnDayError for a .zip, an unreadable or malformed
+    file, or one with no CW CQ or DX row."""
+    if path.lower().endswith(".zip"):
+        raise RbnDayError(path, "unzip RBN's daily archive first and pass its .csv")
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            body = f.read()
+    except OSError as e:
+        raise RbnDayError(path, "cannot read: %s" % (e.strerror or e)) from e
+    except UnicodeDecodeError as e:
+        raise RbnDayError(path, "cannot read: not UTF-8 text (%s)" % e.reason) from e
+    lines = enumerate(body.split("\n"), start=1)
+    header = None
+    for _, line in lines:
+        if line.strip():
+            header = _split_csv(line.lstrip("﻿"))
+            break
+    if header is None:
+        raise RbnDayError(path, "empty RBN CSV (no header row)")
+    missing = [n for n in ("callsign", "freq", "dx", "date", "mode", "tx_mode")
+               if n not in header]
+    if missing:
+        raise RbnDayError(path, "lacks column(s) %s" % ", ".join(missing))
+    col = {name: header.index(name) for name in ("callsign", "freq", "dx", "date", "mode", "tx_mode")}
+    spots = []
+    for number, line in lines:
+        if not line.strip() or _RBN_TRAILER.match(line.strip()):
+            continue
+        fields = _split_csv(line)
+
+        def field(name):
+            i = col[name]
+            return fields[i] if i < len(fields) else ""
+
+        if _ascii_upper(field("tx_mode")) != "CW" or _ascii_upper(field("mode")) not in ("CQ", "DX"):
+            continue
+        freq = float(field("freq")) if _RUST_F64.match(field("freq")) else None
+        if freq is None or not math.isfinite(freq):
+            raise RbnDayError(path, "line %d: bad freq '%s'" % (number, field("freq")))
+        when = _rbn_unix_seconds(field("date"))
+        if when is None:
+            raise RbnDayError(path, "line %d: bad date '%s'" % (number, field("date")))
+        call = _ascii_upper(field("dx").strip())
+        if not call:
+            raise RbnDayError(path, "line %d: empty dx" % number)
+        spots.append({"spotter": normalize_spotter(field("callsign")), "call": call,
+                      "freq_hz": _round_half_away(freq * 1000.0), "time": when})
+    if not spots:
+        raise RbnDayError(path, "holds no CW CQ or DX rows")
+    times = [s["time"] for s in spots]
+    return {
+        "path": path,
+        "spots": spots,
+        "spotters": len({s["spotter"] for s in spots}),
+        "first": min(times),
+        "last": max(times),
+        "day": _utc(spots[0]["time"]).date(),
+    }
+
+
+def find_busts(spots, candidates=None):
+    """Port of rbn_compare/bust.rs::find_busts with MAN-642's defaults.
+
+    `spots` are {spotter, call, freq_hz, time} dicts, every one a juror. A
+    candidate is a bust when its call was heard by at most BUST_FEW_NODES
+    distinct spotters across all of `spots`, and a call exactly one edit away was
+    heard by at least BUST_MANY_NODES within BUST_WITHIN_HZ and BUST_WITHIN_S of it
+    (inclusive). The rival heard by more nodes wins, then the smaller call.
+    `candidates` limits which indices are checked (None: all). Returns
+    [(index, rival, rival_nodes)] in index order."""
+    call_nodes = {}
+    for s in spots:
+        call_nodes.setdefault(s["call"], set()).add(s["spotter"])
+    by_time = sorted(range(len(spots)), key=lambda i: spots[i]["time"])
+    times = [spots[i]["time"] for i in by_time]
+    # Rust compares `str::len`, the UTF-8 byte length, in its pre-filter.
+    byte_len = [len(s["call"].encode("utf-8")) for s in spots]
+    indices = range(len(spots)) if candidates is None else sorted(set(candidates))
+    busts = []
+    for index in indices:
+        cand = spots[index]
+        if len(call_nodes[cand["call"]]) > BUST_FEW_NODES:
+            continue
+        first = bisect.bisect_left(times, cand["time"] - BUST_WITHIN_S)
+        last = bisect.bisect_right(times, cand["time"] + BUST_WITHIN_S)
+        nearby = {}
+        for other_index in by_time[first:last]:
+            other = spots[other_index]
+            if (abs(other["freq_hz"] - cand["freq_hz"]) > BUST_WITHIN_HZ
+                    or other["call"] == cand["call"]
+                    or abs(byte_len[other_index] - byte_len[index]) > 1):
+                continue
+            nearby.setdefault(other["call"], set()).add(other["spotter"])
+        best = None
+        # Python orders str by code point, which is Rust's (UTF-8 byte) order.
+        for rival in sorted(nearby):
+            count = len(nearby[rival])
+            if count < BUST_MANY_NODES or levenshtein(cand["call"], rival) != 1:
+                continue
+            if best is None or count > best[1] or (count == best[1] and rival < best[0]):
+                best = (rival, count)
+        if best is not None:
+            busts.append((index, best[0], best[1]))
+    return busts
+
+
+def is_bust_counted(spot):
+    """MAN-643's bust population: a CW `cq` spot that is not `permissive`, the spots
+    a manta node would put in RBN's archive. No `mode` is CW; no `policyLevel` is
+    canonical."""
+    return ((spot["mode"] is None or _ascii_upper(str(spot["mode"])) == "CW")
+            and spot["spot_type"] == "cq"
+            and spot["policy_level"] != "permissive")
+
+
+def grade_busts(manta_spots, rbn_day):
+    """The report's counted spots graded against one RBN day (load_rbn_day's
+    result), the report joining the jury as one node. Returns {day, counted,
+    busts, rate}: each bust is the spot dict plus `rival` and `rival_nodes`;
+    `rate` is None with nothing counted. Raises RbnDayError for a counted spot
+    outside the file's UTC day."""
+    counted = [s for s in manta_spots if is_bust_counted(s)]
+    for s in counted:
+        if s["time"].astimezone(timezone.utc).date() != rbn_day["day"]:
+            raise RbnDayError(rbn_day["path"], "a counted spot at %s is not on %s, the day "
+                              "this file holds" % (s["time"].isoformat(),
+                                                   rbn_day["day"].isoformat()))
+    jury = list(rbn_day["spots"])
+    first = len(jury)
+    for s in counted:
+        jury.append({"spotter": REPORT_NODE, "call": s["callsign"],
+                     "freq_hz": _round_half_away(float(s["freq_hz"])),
+                     "time": (s["time"] - _EPOCH) // timedelta(seconds=1)})
+    busts = [dict(counted[i - first], rival=rival, rival_nodes=nodes)
+             for i, rival, nodes in find_busts(jury, range(first, len(jury)))]
+    return {
+        "day": rbn_day,
+        "counted": len(counted),
+        "busts": busts,
+        "rate": len(busts) / len(counted) if counted else None,
+    }
+
+
 def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
                  spotters=None, min_spotters=1, freq_tol_hz=500.0, time_tol_s=90.0,
-                 *, receiver_reports=()):
+                 *, receiver_reports=(), rbn_day=None):
     """Scores one `manta decode --json` report against an RBN truth CSV.
 
     Returns a dict: `n_manta` (manta spots), `n_truth` (unique call+kHz truth
@@ -320,7 +590,13 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
     `receiver_reports` is a sequence of (path, capture_start, sample_rate_hz)
     triples, one per independent receiver; ReceiverReportError for a peer
     report that is the primary report, a repeat, unreadable or malformed.
+
+    MAN-643: `bust` is None unless `rbn_day` names an unzipped RBN daily CSV;
+    then it is grade_busts' {day, counted, busts, rate}, the report's canonical
+    CW `cq` spots graded by MAN-642's RBN-consensus bust rule. RbnDayError for
+    a day file that cannot be used.
     """
+    day = load_rbn_day(rbn_day) if rbn_day is not None else None
     receiver_reports = tuple(receiver_reports)
     check_independent(decode_report, receiver_reports)
     peer_spots = []
@@ -372,6 +648,7 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
         "corroborated_not_in_rbn": corroborated,
         "false_spots": false_spots,
         "false_spot_rate": len(false_spots) / n_manta if n_manta else 0.0,
+        "bust": grade_busts(manta_spots, day) if day is not None else None,
     }
 
 
@@ -420,7 +697,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # --node-log refuses these: they describe a decode report, not a node log.
 DECODE_REPORT_ONLY = ("--capture-start", "--sample-rate-hz", "--time-tol-s",
-                      "--min-spotters", "--show-samples", "--also-heard-by")
+                      "--min-spotters", "--show-samples", "--also-heard-by", "--rbn-day")
 
 
 def resolve_manta(explicit, environ=None, repo_root=None):
@@ -535,6 +812,10 @@ def main(argv=None):
                     metavar=("REPORT", "CAPTURE_START", "SAMPLE_RATE_HZ"),
                     help="Independent receiver's decode report, ISO-8601 capture start and "
                          "sample rate in Hz (repeatable; decode-report mode).")
+    ap.add_argument("--rbn-day", metavar="CSV", default=None,
+                    help="One unzipped RBN daily CSV holding the recording's UTC day: adds the "
+                         "RBN-consensus bust rate of the report's canonical CW CQ spots "
+                         "(MAN-643; decode-report mode).")
     node = ap.add_argument_group("replaying a node's log (MAN-301; graded by `manta grade`)")
     node.add_argument("--node-log", nargs="+", metavar="PATH",
                       help="SpotMessage JSON Lines files or directories (spots-*.jsonl) to grade")
@@ -594,11 +875,13 @@ def main(argv=None):
         r = score_report(args.decode_report, args.rbn_truth_csv, args.capture_start,
                          args.sample_rate_hz, spotters=spotters, min_spotters=args.min_spotters,
                          freq_tol_hz=args.freq_tol_hz, time_tol_s=args.time_tol_s,
-                         receiver_reports=receiver_reports)
+                         receiver_reports=receiver_reports, rbn_day=args.rbn_day)
     except ReceiverReportError as e:
         if e.reason.startswith("--also-heard-by"):
             ap.error("%s: %s" % (e.reason, e.path))
         ap.error("--also-heard-by report %s: %s" % (e.path, e.reason))
+    except RbnDayError as e:
+        ap.error("--rbn-day %s: %s" % (e.path, e.reason))
     n_manta, n_truth, excluded = r["n_manta"], r["n_truth"], r["excluded"]
     tp, fn_keys = r["tp"], r["fn_keys"]
     rbn_near, corroborated = r["rbn_near"], r["corroborated_not_in_rbn"]
@@ -614,6 +897,13 @@ def main(argv=None):
     spotters_desc = ", ".join(sorted(spotters)) if spotters else "all"
     print(f"spotters: {spotters_desc}")
     print(f"min_spotters: {args.min_spotters}")
+    bust = r["bust"]
+    if bust is not None:
+        day = bust["day"]
+        first, last = _utc(day["first"]), _utc(day["last"])
+        last_fmt = "%H:%M:%S" if last.date() == first.date() else "%Y-%m-%d %H:%M:%S"
+        print(f"bust day: {day['path']}, {len(day['spots'])} CW CQ and DX spots from "
+              f"{day['spotters']} spotters, {first:%Y-%m-%d %H:%M:%S}Z to {last.strftime(last_fmt)}Z")
     print(f"manta spots: {n_manta}")
     print(f"RBN truth rows excluded (callsign shape manta's grammar can never accept): {excluded}")
     print(f"RBN truth unique call+kHz bins in window: {n_truth}")
@@ -623,13 +913,16 @@ def main(argv=None):
     print(f"  corroborated, not in RBN: {len(corroborated)}")
     print(f"false positives: {len(false_spots)}")
     print(f"false-spot rate: {r['false_spot_rate']:.3%}")
+    if bust is not None:
+        print(f"RBN-consensus busts: {len(bust['busts'])} of {bust['counted']} canonical CW CQ spots")
+        print("bust rate: " + ("n/a" if bust["rate"] is None else f"{bust['rate']:.3%}"))
     print(f"false negatives: {len(fn_keys)}")
     print(f"precision: {precision:.3%}")
     print(f"recall:    {recall:.3%}")
 
-    def spot_rows(spots):
+    def spot_rows(spots, extra=lambda s: ""):
         for s in spots[:n]:
-            print(f"  {s['callsign']:12s} {s['freq_hz']/1000:9.2f} kHz  {s['time'].isoformat()}  conf={s['confidence']:.2f} type={s['spot_type']}")
+            print(f"  {s['callsign']:12s} {s['freq_hz']/1000:9.2f} kHz  {s['time'].isoformat()}  conf={s['confidence']:.2f} type={s['spot_type']}{extra(s)}")
 
     n = args.show_samples
     if n:
@@ -644,6 +937,10 @@ def main(argv=None):
 
         print(f"\n--- sample false positives (no supporting observation; up to {n}) ---")
         spot_rows(false_spots)
+
+        if bust is not None:
+            print(f"\n--- sample RBN-consensus busts (up to {n}) ---")
+            spot_rows(bust["busts"], lambda s: f"  rival={s['rival']} nodes={s['rival_nodes']}")
 
         print(f"\n--- sample false negatives (strict RBN reference; up to {n}) ---")
         for k in list(fn_keys)[:n]:
