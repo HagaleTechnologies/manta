@@ -369,8 +369,16 @@ fn chunk_pair_exists(chunk: &Path) -> bool {
     chunk.exists() && (partial_metadata_path(chunk).exists() || metadata_path(chunk).exists())
 }
 
+/// Each daemon test here decodes four or eight loopback receivers. Run
+/// together on a 3-4 vCPU CI runner they saturate it: receivers lose
+/// samples (a spliced gap near SIGHUP) and the spot waits starve, as in
+/// multi_input_hpsdr.rs (MAN-454). Each daemon test holds this for its
+/// whole body.
+static HEAVY: Mutex<()> = Mutex::new(());
+
 #[test]
 fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let radio = Radio::start();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("manta.toml");
@@ -456,8 +464,12 @@ fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
         },
         || http(metrics, "/healthz"),
     );
+    // The retune starts a new segment, so the call must repeat at the new
+    // centre before it spots. An idle 4-core host spots about 21 s after
+    // the switch. This 90 s wait, 3.75 loops of the 24 s fixture, starts
+    // after the health check, and a decoder that stopped still fails it.
     wait(
-        Duration::from_secs(30),
+        Duration::from_secs(90),
         || {
             daemon.spots.lock().unwrap().iter().any(|spot| {
                 spot["frequency"]
@@ -480,6 +492,7 @@ fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
 #[cfg(unix)]
 #[test]
 fn reload_retunes_one_receiver_and_the_other_seven_record_without_a_gap() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let radio = Radio::start();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("manta.toml");
@@ -563,6 +576,7 @@ fn reload_retunes_one_receiver_and_the_other_seven_record_without_a_gap() {
 
 #[test]
 fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let radio = Radio::start();
     let dir = tempfile::tempdir().unwrap();
     let rec_dir = dir.path().join("rec");
