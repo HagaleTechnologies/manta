@@ -24,12 +24,8 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
-<<<<<<< HEAD
 - MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
-=======
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
-
->>>>>>> 2cb1850c035825268399ed2cd1accc841eefc89a
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
   confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
   separate transmissions of it (6 dB SNR or more, within 100 Hz and the
