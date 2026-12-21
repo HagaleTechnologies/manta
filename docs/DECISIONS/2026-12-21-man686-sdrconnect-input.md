@@ -46,4 +46,8 @@ SDRconnect can feed manta without the bench Python bridge. The published API doe
 - D8: `a_capped_source_retries_every_5_s_once_the_ladder_reaches_the_cap`, `a_capped_source_counts_a_slow_attempt_against_its_next_wait`, `sdrconnect_restart_reconnects_within_30_s_and_records_the_gap` (a 3 s outage; exactly one gap record, because the signal that stops the run is not read as a loss).
 - D9 and D11: `a_message_larger_than_the_bound_is_rejected_not_buffered`, `a_silent_server_reports_a_stall_then_no_usable_samples`, `slow_iq_raises_one_rate_notice`, `iq_at_the_declared_rate_raises_no_notice`.
 - D14: The fake servers bind `127.0.0.1:0` in `crates/manta-input/src/sdrconnect/tests.rs` and `crates/manta-cli/tests/common/sdrconnect.rs`.
+  The CLI fake uses absolute send deadlines to avoid accumulating sleep overruns.
+  On Linux, an extra 80 ms per sleep made the W1AW test time out with per-frame
+  sleeps. The same test passed with absolute deadlines. The restart timing
+  fields and constructor compile only on Unix, where the restart test runs.
 - D15: The hardware follow-up is recorded above; no live RSP was available for this implementation.

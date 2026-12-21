@@ -8,7 +8,10 @@ use tungstenite::Message;
 pub struct FakeSdrconnect {
     pub port: u16,
     pub commands: Arc<Mutex<Vec<(String, String, String)>>>,
+    // Timing observations for the Unix-only restart test.
+    #[cfg(unix)]
     pub iq_enabled_at: Arc<Mutex<Vec<Instant>>>,
+    #[cfg(unix)]
     pub closed_at: Arc<Mutex<Option<Instant>>>,
     lna_change_requested: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -22,6 +25,7 @@ impl FakeSdrconnect {
         Self::start_mode(rate, samples, false, false)
     }
 
+    #[cfg(unix)]
     pub fn start_restarting() -> Self {
         Self::start_mode(96_000, None, true, false)
     }
@@ -49,9 +53,13 @@ impl FakeSdrconnect {
         let port = listener.local_addr().unwrap().port();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let seen = commands.clone();
+        #[cfg(unix)]
         let iq_enabled_at = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(unix)]
         let iq_times = iq_enabled_at.clone();
+        #[cfg(unix)]
         let closed_at = Arc::new(Mutex::new(None));
+        #[cfg(unix)]
         let close_time = closed_at.clone();
         let lna_change_requested = Arc::new(AtomicBool::new(false));
         let change_requested = lna_change_requested.clone();
@@ -116,9 +124,12 @@ impl FakeSdrconnect {
                             let _ = ws.send(Message::Text(response.to_string().into()));
                         }
                         "iq_stream_enable" => {
-                            iq_times.lock().unwrap().push(Instant::now());
+                            let paced_from = Instant::now();
+                            #[cfg(unix)]
+                            iq_times.lock().unwrap().push(paced_from);
                             if let Some(samples) = samples.as_ref() {
                                 let mut changed_lna = false;
+                                let mut sent = 0usize;
                                 for chunk in samples.chunks(4096) {
                                     let mut frame = vec![2, 0];
                                     for sample in chunk {
@@ -141,16 +152,21 @@ impl FakeSdrconnect {
                                         let _ = ws.send(Message::Text(changed.to_string().into()));
                                         changed_lna = true;
                                     }
-                                    std::thread::sleep(Duration::from_secs_f64(
-                                        chunk.len() as f64 / rate as f64 / 2.0,
-                                    ));
+                                    // Twice the declared rate on average.
+                                    sent += chunk.len();
+                                    sleep_until(
+                                        paced_from
+                                            + Duration::from_secs_f64(
+                                                sent as f64 / rate as f64 / 2.0,
+                                            ),
+                                    );
                                 }
                             } else {
                                 let mut frame = vec![2, 0];
                                 for _ in 0..4096 {
                                     frame.extend([0, 0, 0, 0]);
                                 }
-                                for _ in 0..if restart {
+                                for frames in 1..=if restart {
                                     if session == 0 {
                                         25
                                     } else {
@@ -162,7 +178,7 @@ impl FakeSdrconnect {
                                     if ws.send(Message::Binary(frame.clone().into())).is_err() {
                                         break;
                                     }
-                                    std::thread::sleep(Duration::from_millis(42));
+                                    sleep_until(paced_from + Duration::from_millis(42) * frames);
                                 }
                             }
                             break;
@@ -170,6 +186,7 @@ impl FakeSdrconnect {
                         _ => {}
                     }
                 }
+                #[cfg(unix)]
                 if restart && session == 0 {
                     *close_time.lock().unwrap() = Some(Instant::now());
                 }
@@ -178,13 +195,25 @@ impl FakeSdrconnect {
         Self {
             port,
             commands,
+            #[cfg(unix)]
             iq_enabled_at,
+            #[cfg(unix)]
             closed_at,
             lna_change_requested,
             join: Some(join),
         }
     }
 }
+
+/// Pace frames against one schedule so sleep overshoot does not accumulate.
+/// If a frame is late, send the next one without sleeping.
+fn sleep_until(due: Instant) {
+    let now = Instant::now();
+    if due > now {
+        std::thread::sleep(due - now);
+    }
+}
+
 impl Drop for FakeSdrconnect {
     fn drop(&mut self) {
         if let Some(join) = self.join.take() {
