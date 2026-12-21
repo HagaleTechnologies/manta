@@ -111,10 +111,15 @@ def score_hour(scorer, hour, base_dir):
                                 policy="canonical")
         return len(r["tp"]), len(r["false_spots"])
 
+    names = [member["name"] for member in members]
+    if ENSEMBLE in names or len(set(names)) != len(names):
+        raise ValueError("%s: member names must be distinct and not %r, got %s"
+                         % (report_path, ENSEMBLE, ", ".join(names)))
     out = {ENSEMBLE: score(report_path)}
     with tempfile.TemporaryDirectory(prefix="manta-ensemble-gate-") as tmp:
-        for member in members:
-            member_path = os.path.join(tmp, "%s.json" % member["name"])
+        for k, member in enumerate(members):
+            # By index: a member name read from the report never becomes a path.
+            member_path = os.path.join(tmp, "member-%d.json" % k)
             with open(member_path, "w") as f:
                 json.dump({"spots": member["spots"]}, f)
             out[member["name"]] = score(member_path)
@@ -211,7 +216,12 @@ def run_check(before_text, after_text, sample_rate_hz, expect_sources, duration=
 
     up_b = series(before, "manta_uptime_seconds").get(())
     up_a = series(after, "manta_uptime_seconds").get(())
-    if up_b is not None and up_a is not None and up_a > up_b:
+    if up_b is not None and up_a is not None and up_a <= up_b:
+        # Counters restart from zero with the process, so no delta is valid.
+        print("interval: unknown (manta_uptime_seconds %.1f to %.1f)" % (up_b, up_a), file=out)
+        print("FAIL: manta restarted between the scrapes", file=out)
+        return 1
+    if up_b is not None and up_a is not None:
         interval = up_a - up_b
         print("interval: %.1f s (manta_uptime_seconds %.1f to %.1f)" % (interval, up_b, up_a),
               file=out)

@@ -209,6 +209,23 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_gate({"spots": []})
 
+    def test_duplicate_or_reserved_member_names_are_refused(self):
+        k9jb = spot("K9JB", 14025.0, 20, "canonical")
+        for names in (["primary", "primary"], ["primary", "ensemble"]):
+            members = [{"name": n, "decoderGroup": 0, "spots": [k9jb]} for n in names]
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                self.run_gate({"spots": [k9jb], "ensemble": {"members": members}})
+
+    def test_a_member_name_never_becomes_a_path(self):
+        k9jb = spot("K9JB", 14025.0, 20, "canonical")
+        report = {"spots": [k9jb, spot("W6RIF", 14005.0, 30, "canonical")],
+                  "ensemble": {"members": [
+                      {"name": "primary", "decoderGroup": 0, "spots": [k9jb]},
+                      {"name": "../../escaped", "decoderGroup": 1, "spots": [k9jb]}]}}
+        status, out = self.run_gate(report)
+        self.assertEqual(status, 0, out)
+        self.assertIn("../../escaped", out)
+
 
 def scrape(uptime, drops, buckets, busy=None, shared=None):
     """A `/metrics` body. `drops` maps source -> (queue, lost); `buckets`
@@ -281,6 +298,12 @@ class RunCheckTests(unittest.TestCase):
         status, out = self.check(BEFORE, after(drops=drops))
         self.assertEqual(status, 1)
         self.assertIn("FAIL: source 40m dropped 2 samples", out)
+
+    def test_a_restart_between_the_scrapes_fails(self):
+        restarted = after().replace("manta_uptime_seconds 3720.4", "manta_uptime_seconds 60.0")
+        status, out = self.check(BEFORE, restarted)
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL: manta restarted between the scrapes", out)
 
     def test_too_few_sources_fail(self):
         status, out = self.check(BEFORE, after(), expect=9)
