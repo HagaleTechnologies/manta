@@ -86,6 +86,7 @@ mod grade_paired;
 mod grade_transcript;
 mod health_cmd;
 mod hpsdr_group;
+mod input_levels;
 mod list_cache;
 mod list_http;
 mod list_refresh;
@@ -2507,6 +2508,24 @@ fn publish_attenuation(
 ) {
     if let Some(s) = a.snapshot() {
         metrics.set_input_attenuation(source, input_attenuation_of(s));
+        metrics.update_input_level(source, |row| {
+            if !row.available {
+                return;
+            }
+            if !row.settings.iter().any(|setting| {
+                setting.name == "attenuator" && setting.value == serde_json::json!(s.db)
+            }) {
+                row.bands.clear();
+            }
+            row.settings.retain(|setting| setting.name != "attenuator");
+            row.settings
+                .push(manta_server::status_doc::RadioSettingStatus {
+                    name: "attenuator".into(),
+                    value: serde_json::json!(s.db),
+                    unit: Some("dB".into()),
+                    provenance: "set".into(),
+                });
+        });
     }
 }
 
@@ -3823,6 +3842,53 @@ fn run_command() -> Result<std::process::ExitCode> {
                     manta_engine::MAX_DURATION.as_secs()
                 );
             }
+            // A configuration-only doctor invocation reads the daemon's own
+            // six-hour history, without binding its listener or radio again.
+            let explicit_signal_option = std::env::args_os().skip(2).any(|arg| {
+                let arg = arg.to_string_lossy();
+                arg.starts_with('-')
+                    && arg != "--config"
+                    && !arg.starts_with("--config=")
+                    && arg != "--json"
+            });
+            let mut history_unavailable = false;
+            if !explicit_signal_option {
+                let (config_path, server) = daemon_client::daemon_server_config(config.as_deref())?;
+                if config_path.is_some() && server.is_some_and(|server| server.metrics_port != 0) {
+                    match daemon_client::run_status(config_path.as_deref(), None, 1) {
+                        Ok(reply) => {
+                            let checks = doctor_checks::live_floor_checks(&reply.doc);
+                            let mut sink = doctor_checks::Sink::new(json);
+                            for check in checks {
+                                sink.push(check);
+                            }
+                            sink.written()?;
+                            if json {
+                                #[derive(serde::Serialize)]
+                                #[serde(rename_all = "camelCase")]
+                                struct LiveDoctorJson<'a> {
+                                    checks: &'a [doctor_checks::Check],
+                                    checks_status: doctor_checks::Status,
+                                }
+                                outln!(
+                                    "{}",
+                                    serde_json::to_string(&LiveDoctorJson {
+                                        checks: &sink.checks,
+                                        checks_status: doctor_checks::worst(&sink.checks),
+                                    })?
+                                )?;
+                            } else {
+                                outln!()?;
+                                outln!("{}", doctor_checks::summary(&sink.checks))?;
+                            }
+                            return Ok(std::process::ExitCode::SUCCESS);
+                        }
+                        Err(_) => {
+                            history_unavailable = true;
+                        }
+                    }
+                }
+            }
             let Prepared {
                 config_path,
                 loaded,
@@ -3900,6 +3966,12 @@ fn run_command() -> Result<std::process::ExitCode> {
             let rf_aware = spec.is_rf_aware();
             let receiver = receiver_desc(spec);
             let mut sink = doctor_checks::Sink::new(json);
+            if history_unavailable {
+                sink.push(doctor_checks::Check::skip(
+                    "noise floor",
+                    "daemon history unavailable",
+                ));
+            }
             doctor_checks::run_setup_checks(
                 &doctor_checks::SetupInputs {
                     config_path: config_path.as_deref(),

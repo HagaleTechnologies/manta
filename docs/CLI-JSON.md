@@ -19,6 +19,12 @@ stdout. It is a debugging and scripting format:
 Other commands' `--json` (`bench`, `check`, `calibrate`, `devices`,
 `status`) are not described here.
 
+With a running daemon, configuration-only `doctor --json` emits `checks`
+and `checksStatus` without a signal report. Each band has a `noise floor`
+check. A flat 360-minute window is `WARN` with advice to check the antenna,
+filters and preamp. Incomplete or ineligible history is `SKIP`; a moving
+complete window is `PASS`.
+
 ## Naming
 
 - Every key is camelCase.

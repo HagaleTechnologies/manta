@@ -468,6 +468,42 @@ mod tests {
     }
 
     #[test]
+    fn input_level_warnings_do_not_affect_healthz() {
+        let m = healthy_metrics();
+        m.set_input_levels(crate::status_doc::InputLevelStatus {
+            name: "file".into(),
+            available: true,
+            clipping: crate::status_doc::ClippingStatus::measured(Some(0.002)),
+            bands: Vec::new(),
+            settings: Vec::new(),
+        });
+        let now = std::time::Instant::now();
+        assert_eq!(route("GET /healthz HTTP/1.1", &m, now).status, "200 OK");
+        assert!(route("GET /status HTTP/1.1", &m, now)
+            .body
+            .contains("Add attenuation or lower gain."));
+    }
+
+    #[test]
+    fn source_loss_clears_input_warnings_before_status_is_read() {
+        let m = healthy_metrics();
+        m.set_input_levels(crate::status_doc::InputLevelStatus {
+            name: "file".into(),
+            available: true,
+            clipping: crate::status_doc::ClippingStatus::measured(Some(0.002)),
+            bands: Vec::new(),
+            settings: Vec::new(),
+        });
+        m.set_source_health("file", false);
+        let doc: StatusDoc = serde_json::from_str(
+            &route("GET /status HTTP/1.1", &m, std::time::Instant::now()).body,
+        )
+        .unwrap();
+        assert!(!doc.input_levels[0].available);
+        assert!(doc.input_levels[0].clipping.warning.is_none());
+    }
+
+    #[test]
     fn get_healthz_returns_503_with_reasons_when_unhealthy() {
         let m = healthy_metrics();
         m.set_listener_up("telnet", false);

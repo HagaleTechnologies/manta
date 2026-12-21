@@ -149,7 +149,8 @@ class ReplayTest(unittest.TestCase):
         manta = self.stub(os.path.join(self.tmp, "bin", "manta"))
         for opt, value in (("--capture-start", "2026-10-11T00:00:00Z"),
                            ("--sample-rate-hz", "192000"), ("--time-tol-s", "90"),
-                           ("--min-spotters", "2"), ("--show-samples", "5")):
+                           ("--min-spotters", "2"), ("--show-samples", "5"),
+                           ("--rbn-day", self.csv)):
             out = self.run_script(["--node-log", self.node, "--rbn", self.csv,
                                    "--manta", manta, opt, value])
             self.assertEqual(out.returncode, 2, opt)

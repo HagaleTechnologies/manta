@@ -149,13 +149,13 @@ this change. See [the MAN-244 decision](../DECISIONS/2026-10-10-man244-release-g
      `test` leg, Windows included (MAN-156), then renders the man pages
      every `build` archive ships (see "What each artifact contains") from
      one native Linux build, with the same default features as every
-     standard build leg, after the tag checks and before the matrix starts) → `build` (builds and packages all five
-     targets — macOS x86_64/arm64, Windows x86_64, Linux x86_64/arm64 —
+     standard build leg, after the tag checks and before the matrix starts) → `build` (builds and packages all four
+     targets — macOS arm64, Windows x86_64, Linux x86_64/arm64 —
      and, in the two Linux legs, the Debian packages `manta-linux-x86_64.deb`
      and `manta-linux-arm64.deb` (MAN-540; see "The Debian packages" below),
      and needs only `validate-tag`) and, beside it, `build-soapy` (the
-     sixth archive, `manta-linux-x86_64-soapy.tar.gz`, MAN-82) and
-     `build-soapy-arm64` (the seventh, `manta-linux-arm64-soapy.tar.gz`,
+     fifth archive, `manta-linux-x86_64-soapy.tar.gz`, MAN-82) and
+     `build-soapy-arm64` (the sixth, `manta-linux-arm64-soapy.tar.gz`,
      MAN-539; see "The SoapySDR archives" below; both also need only
      `validate-tag`, and each renders its own man pages from the binary it
      packages) → two jobs
@@ -164,7 +164,7 @@ this change. See [the MAN-244 decision](../DECISIONS/2026-10-10-man244-release-g
      `ghcr.io/hagaletechnologies/manta:X.Y.Z`, then `publish-latest` runs
      after it; see below) and `release` (needs `build`, `build-soapy`
      and `build-soapy-arm64`, so a failed or skipped Soapy build publishes
-     no Release; writes `SHA256SUMS` over the seven archives and two Debian
+     no Release; writes `SHA256SUMS` over the six archives and two Debian
      packages, attests their
      build provenance, then creates the
      GitHub Release from those files and `SHA256SUMS`; MAN-80, see
@@ -173,7 +173,7 @@ this change. See [the MAN-244 decision](../DECISIONS/2026-10-10-man244-release-g
      requests. `release` does not wait for the image; see "If the image
      publish fails" below.
 
-   The release workflow builds all five targets and both Soapy archives cold: no build cache is restored
+   The release workflow builds all four targets and both Soapy archives cold: no build cache is restored
    (MAN-243, `docs/DECISIONS/2026-10-10-man243-ci-trust-boundary.md`).
    Platform builds therefore take longer than a warm CI run. On 2026-10-05 a
    cold dispatch took 1m47s–6m11s per target, while the Docker job took
@@ -207,7 +207,7 @@ The GitHub Release does not wait for the Docker image (MAN-298). Once the
 owner approves `ghcr-publish`, `docker-publish-release` and `release` run
 side by side, so a failed image push leaves the Release in place. The run
 then shows `docker-publish-release` failed, `publish-latest` skipped and
-`release` succeeded: the Release has its seven archives, two Debian packages
+`release` succeeded: the Release has its six archives, two Debian packages
 and `SHA256SUMS`,
 and GHCR has no `:X.Y.Z` image.
 
@@ -605,7 +605,7 @@ under it. See [the MAN-528 record](../DECISIONS/2026-11-10-man528-release-profil
   the two license files, and the unattended-service kit listed below. The
   binary links the MSVC C runtime **statically** (MAN-65 finding 2), so it
   needs no Visual C++ Redistributable installed — unpack and run.
-- **macOS** (`manta-macos-{x86_64,arm64}.tar.gz`) and **Linux**
+- **macOS** (`manta-macos-arm64.tar.gz`) and **Linux**
   (`manta-linux-{x86_64,arm64}.tar.gz`): the `manta` binary, `README.md`,
   the two license files, and the unattended-service kit. **Linux binaries
   need `libasound2` installed** (`sudo apt install libasound2` on
@@ -695,7 +695,7 @@ the image only when such a PR merges: review these PRs promptly.
 
 ## Verifying a downloaded release
 
-Every GitHub Release carries a `SHA256SUMS` file next to its seven
+Every GitHub Release carries a `SHA256SUMS` file next to its six
 archives and two Debian packages, and a GitHub build-provenance attestation
 covers each of them (MAN-80). Both checks below work unchanged on a `.deb`:
 `sha256sum -c --ignore-missing SHA256SUMS` prints `manta-linux-arm64.deb: OK`,

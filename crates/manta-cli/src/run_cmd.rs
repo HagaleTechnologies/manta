@@ -606,6 +606,13 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         });
     }
     let spec = &resolved.spec;
+    let radio_settings_rx = if let LiveSourceSpec::Ka9q(ka9q) = spec {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let _ = ka9q.settings_tx.set(tx);
+        Some((rx, ka9q.settings_generation.clone()))
+    } else {
+        None
+    };
     let dial_freq_hz = resolved.dial_freq_hz;
     // The resolved (CLI > env > file) capture rate, for the first open
     // and every reopen below: binding the CLI's raw value here dropped a
@@ -978,6 +985,15 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             // path (below) is what makes it catch a source
             // that has died during the drain that follows.
             server.metrics.arm_decode_watchdog();
+            server
+                .metrics
+                .set_input_levels(manta_server::status_doc::InputLevelStatus {
+                    name: source_name.to_owned(),
+                    available: false,
+                    clipping: manta_server::status_doc::ClippingStatus::measured(None),
+                    bands: Vec::new(),
+                    settings: Vec::new(),
+                });
             // MAN-73: for every reconnectable source kind, ALL
             // health reporting (including this initial value) is
             // now owned by `ReconnectingSource` below, which reads
@@ -1247,6 +1263,41 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     // Captured before `src` is moved into the pipeline, for the
     // readiness event below.
     let source_sample_rate_hz = src.sample_rate();
+    if let (Some((rx, generation)), Some(server), Some(rt)) = (
+        radio_settings_rx,
+        spot_server.as_ref(),
+        server_runtime.as_ref(),
+    ) {
+        let metrics = server.metrics.clone();
+        let name = source_name.to_owned();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                crate::input_levels::publish_ka9q_settings(&metrics, &name, &rx, &generation);
+            }
+        });
+    }
+    let input_level_observer = spot_server.as_ref().map(|server| {
+        let observer =
+            std::sync::Arc::new(manta_engine::input_levels::InputLevelObserver::default());
+        crate::input_levels::publish(&server.metrics, source_name, &observer);
+        if let Some(rt) = server_runtime.as_ref() {
+            let metrics = server.metrics.clone();
+            let name = source_name.to_owned();
+            let poll = observer.clone();
+            let kiwi_agc = matches!(spec, LiveSourceSpec::Kiwi(_));
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    crate::input_levels::publish(&metrics, &name, &poll);
+                    if kiwi_agc {
+                        crate::input_levels::publish_kiwi_agc(&metrics, &name);
+                    }
+                }
+            });
+        }
+        observer
+    });
     let mut pipeline_ready_logged = false;
     // MAN-122 review round 5 (P2): `stop` is moved into
     // `listen_with_observers` below, so the readiness observer needs
@@ -1314,11 +1365,48 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         .unzip(),
         None => (None, None),
     };
+    let floor_sink = spot_server.as_ref().map(|server| {
+        let delegate = server.live_addr.is_some().then(|| {
+            std::sync::Arc::new(live_state::LiveSink::new(
+                server.bus.clone(),
+                server.metrics.clone(),
+                &server.station_callsign,
+            )) as std::sync::Arc<dyn manta_engine::LiveStateSink>
+        });
+        let observers = input_level_observer.iter().cloned().collect();
+        let (sink, rx) = crate::input_levels::floor_channel(delegate, observers);
+        if let Some(rt) = server_runtime.as_ref() {
+            let metrics = server.metrics.clone();
+            let names = vec![source_name.to_owned()];
+            let clocks = vec![crate::input_levels::FloorClock::single(
+                source_sample_rate_hz,
+            )];
+            let replay = vec![!spec.is_reconnectable()];
+            let observers = input_level_observer.iter().cloned().collect::<Vec<_>>();
+            rt.spawn(async move {
+                let mut history = vec![crate::input_levels::FloorHistory::default()];
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    crate::input_levels::drain_floor(
+                        &metrics,
+                        &names,
+                        &clocks,
+                        &replay,
+                        &observers,
+                        &mut history,
+                        &rx,
+                    );
+                }
+            });
+        }
+        sink
+    });
     let listen_result = manta_engine::listen_with_observers(
         src,
         &cfg,
         stop,
         manta_engine::ListenObservers {
+            input_levels: input_level_observer,
             active_tracks: active_tracks.clone(),
             decode_latency: decode_latency.clone(),
             decode_quality: decode_quality.clone(),
@@ -1333,16 +1421,7 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             conditioning_report: None,
             rtty: Some(rtty_observer.clone()),
             // MAN-324: only with a live-state listener.
-            live_state: spot_server
-                .as_ref()
-                .filter(|server| server.live_addr.is_some())
-                .map(|server| {
-                    std::sync::Arc::new(live_state::LiveSink::new(
-                        server.bus.clone(),
-                        server.metrics.clone(),
-                        &server.station_callsign,
-                    )) as std::sync::Arc<dyn manta_engine::LiveStateSink>
-                }),
+            live_state: floor_sink,
             detector_confirmations: None,
             track_lifecycle: lifecycle.clone(),
             spectrum: spectrum_sink,

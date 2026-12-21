@@ -66,6 +66,42 @@ impl SourceClock {
     pub fn to_common(self, local: u64) -> u64 {
         self.offset.saturating_add(local.saturating_mul(self.scale))
     }
+
+    /// The inverse of [`SourceClock::to_common`] for a timestamp it
+    /// produced: `common` back on the input's own clock (MAN-688).
+    pub fn to_local(self, common: u64) -> u64 {
+        common.saturating_sub(self.offset) / self.scale.max(1)
+    }
+}
+
+impl SessionClock {
+    /// Each input's [`SourceClock`] for inputs at `rates` (Hz, in input
+    /// order) on a session at `common_rate_hz`: the clocks
+    /// [`listen_inputs`] stamps those inputs' timestamps with. The rates
+    /// must be ones [`common_rate_hz`] accepted, as [`OpenedInputs`] holds.
+    pub fn source_clocks(&self, common_rate_hz: f64, rates: &[f64]) -> Result<Vec<SourceClock>> {
+        let n = rates.len();
+        let offsets: Vec<u64> = match self {
+            SessionClock::Replay => vec![0; n],
+            SessionClock::Live { offsets } => {
+                if offsets.len() != n {
+                    bail!("{} live clock offsets for {n} inputs", offsets.len());
+                }
+                offsets
+                    .iter()
+                    .map(|d| (d.as_secs_f64() * common_rate_hz).round() as u64)
+                    .collect()
+            }
+        };
+        Ok(rates
+            .iter()
+            .zip(offsets)
+            .map(|(&fs, offset)| SourceClock {
+                scale: (common_rate_hz / fs).round() as u64,
+                offset,
+            })
+            .collect())
+    }
 }
 
 /// The session's common rate: the highest input rate. Every other rate
@@ -119,6 +155,7 @@ impl TrackIdSpace {
 /// What one input's front end publishes from its own thread.
 #[derive(Clone, Default)]
 pub struct InputObservers {
+    pub input_levels: Option<Arc<crate::input_levels::InputLevelObserver>>,
     /// Close counts and spawns only; other lifecycle fields stay zero on input fronts.
     pub track_lifecycle: Option<Arc<crate::TrackLifecycleObserver>>,
     /// Tracks holding a decoder on this input (the caller sums inputs).
@@ -466,18 +503,8 @@ pub fn listen_inputs(
 ) -> Result<Vec<InputEnd>> {
     let n = opened.inputs.len();
     let rate = opened.common_rate_hz;
-    let offsets: Vec<u64> = match &clock {
-        SessionClock::Replay => vec![0; n],
-        SessionClock::Live { offsets } => {
-            if offsets.len() != n {
-                bail!("{} live clock offsets for {n} inputs", offsets.len());
-            }
-            offsets
-                .iter()
-                .map(|d| (d.as_secs_f64() * rate).round() as u64)
-                .collect()
-        }
-    };
+    let rates: Vec<f64> = opened.inputs.iter().map(|i| i.sample_rate_hz).collect();
+    let clocks = clock.source_clocks(rate, &rates)?;
     let factors = opened
         .ppm
         .iter()
@@ -499,7 +526,6 @@ pub fn listen_inputs(
             replay_rx.push(rx);
             Outbox::Replay(tx)
         };
-        let fs = opened.inputs[index].sample_rate_hz;
         let mut input_cfg = cfg.clone();
         input_cfg.cw_policy = opened.cw_policies[index].clone();
         input_cfg.freq_correction_ppm = opened.ppm[index];
@@ -511,13 +537,11 @@ pub fn listen_inputs(
         input_cfg.conditioning = opened.conditioning[index].clone();
         let go = Go {
             cfg: input_cfg,
-            clock: SourceClock {
-                scale: (rate / fs).round() as u64,
-                offset: offsets[index],
-            },
+            clock: clocks[index],
             ids: TrackIdSpace::for_input(index, n),
             factor: factors[index],
             observers: FrontObservers {
+                input_levels: opened.observers[index].input_levels.clone(),
                 track_lifecycle: opened.observers[index].track_lifecycle.clone(),
                 active_tracks: opened.observers[index].active_tracks.clone(),
                 static_crashes: opened.observers[index].static_crashes.clone(),

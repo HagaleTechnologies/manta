@@ -9,6 +9,9 @@
 //! `Validator` applies them as words complete, before any role latches.
 //! MAN-638: `split_trailer` also splits a `K` or `E` fused onto a US 1x1
 //! special-event call (`W2TK`), and runs whatever the `resegment` profile.
+//! MAN-644: `split_signoff` splits a sign-off run fused into one word
+//! (`ES73DE` -> `ES` `73` `DE`) and `split_cq_trailer` a `CQ` fused onto a
+//! call (`K5XXCQ` -> `K5XX` `CQ`), both under `resegment` only.
 //!
 //! Both directions only ever produce a call the caller's `ok_call` accepts
 //! (plausible, allocated, not blocklisted), and never consume an exchange
@@ -19,6 +22,50 @@ use std::ops::Range;
 
 use crate::context::FUSED_FILLER;
 use crate::exchange::{self, TokClass};
+
+/// Find two identical calls directly after a DE token. The midpoint can be
+/// inside a completed word, but the second copy must end at a word boundary.
+pub(crate) fn exact_pair_len(words: &[&str], ok_call: impl Fn(&str) -> bool) -> Option<usize> {
+    if words.is_empty() || words.len() > 12 || words.iter().any(|w| !joinable(w)) {
+        return None;
+    }
+    let payload: String = words.concat();
+    let n = payload.len();
+    if !(8..=12).contains(&n) || !n.is_multiple_of(2) {
+        return None;
+    }
+    let half = n / 2;
+    if payload[..half] != payload[half..] || !ok_call(&payload[..half]) {
+        return None;
+    }
+    let mut boundary = 0;
+    let changed = words.iter().take(words.len() - 1).any(|w| {
+        boundary += w.len();
+        boundary != half
+    });
+    changed.then_some(half)
+}
+
+#[cfg(test)]
+mod exact_pair_tests {
+    use super::exact_pair_len;
+
+    #[test]
+    fn exact_pair_requires_unique_framed_match() {
+        let plausible = |c: &str| c == "WA0GTR" || c == "N1BBR";
+        assert_eq!(
+            exact_pair_len(
+                &["W", "A", "0", "G", "T", "R", "W", "A", "0", "GT", "R"],
+                plausible
+            ),
+            Some(6)
+        );
+        assert_eq!(exact_pair_len(&["N1BB", "RN1BB", "R"], plausible), Some(5));
+        assert_eq!(exact_pair_len(&["WA0GTR", "WA0GTR"], plausible), None);
+        assert_eq!(exact_pair_len(&["WA0GTR", "WA0GTS"], plausible), None);
+        assert_eq!(exact_pair_len(&["KX2", "P"], plausible), None);
+    }
+}
 
 /// The most fragments `join_len` will glue into one call.
 pub const MAX_JOIN: usize = 5;
@@ -198,6 +245,63 @@ pub fn split_trailer(
         return None;
     }
     Some(vec![0..3, 3..4])
+}
+
+/// MAN-644: the pieces a sign-off run is made of. No piece is a prefix of
+/// another, so a left-to-right parse is unique.
+const SIGN_OFF_PIECES: [&str; 7] = ["TU", "TNX", "ES", "73", "72", "GL", "DE"];
+
+/// MAN-644: split a word that fuses a sign-off run ending in `DE`
+/// (`ES73DE`, `73DE`, `TNXES73DE`) into its pieces. `ES73DE` is a
+/// plausible, allocated Estonian call, so `decompose` keeps it whole; a
+/// sign-off run that ends in `DE` is a sign-off, not a call. `None` unless
+/// the whole word parses into two or more `SIGN_OFF_PIECES`, the last is
+/// `DE`, and `keep_whole` (MASTER.SCP or the allowlist) does not hold the
+/// word.
+pub fn split_signoff(word: &str, keep_whole: impl Fn(&str) -> bool) -> Option<Vec<Range<usize>>> {
+    if !word.is_ascii() || !word.ends_with("DE") {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    while at < word.len() {
+        let p = SIGN_OFF_PIECES
+            .iter()
+            .find(|p| word[at..].starts_with(**p))?;
+        pieces.push(at..at + p.len());
+        at += p.len();
+    }
+    if pieces.len() < 2 || keep_whole(word) {
+        return None;
+    }
+    Some(pieces)
+}
+
+/// MAN-644: split a `CQ` fused onto the end of a call (`K5XXCQ` ->
+/// `K5XX` `CQ`, from `TU K5XX CQ` sent tight). Only an ASCII word of 5 or
+/// more characters ending in `CQ` whose letters after its last digit
+/// number four or more (the call's suffix plus `CQ`: US and most other
+/// calls have at most three suffix letters, so `K5ACQ`, `W2TCQ` and
+/// `OH2BCQ` stay whole), when `ok_call` accepts the head and `keep_whole`
+/// does not hold the word.
+pub fn split_cq_trailer(
+    word: &str,
+    ok_call: impl Fn(&str) -> bool,
+    keep_whole: impl Fn(&str) -> bool,
+) -> Option<Vec<Range<usize>>> {
+    let n = word.len();
+    if !word.is_ascii() || n < 5 || !word.ends_with("CQ") {
+        return None;
+    }
+    let last_digit = word.bytes().rposition(|b| b.is_ascii_digit())?;
+    let tail = &word.as_bytes()[last_digit + 1..];
+    if tail.len() < 4 || !tail.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    if keep_whole(word) || !ok_call(&word[..n - 2]) {
+        return None;
+    }
+    Some(vec![0..n - 2, n - 2..n])
 }
 
 /// Words a fused contest or QSO exchange is made of (`decompose`).
@@ -414,6 +518,52 @@ mod tests {
 
     fn trailer(w: &str) -> Option<Vec<&str>> {
         split_trailer(w, ok, |c: &str| c == "K0IK").map(|v| v.into_iter().map(|r| &w[r]).collect())
+    }
+
+    fn signoff(w: &str) -> Option<Vec<&str>> {
+        split_signoff(w, |c: &str| c == "TU73DE").map(|v| v.into_iter().map(|r| &w[r]).collect())
+    }
+
+    fn cq_trailer(w: &str) -> Option<Vec<&str>> {
+        split_cq_trailer(w, ok, |c: &str| c == "K5ABCQ")
+            .map(|v| v.into_iter().map(|r| &w[r]).collect())
+    }
+
+    #[test]
+    fn split_signoff_splits_only_whole_signoff_runs_ending_in_de() {
+        assert_eq!(signoff("ES73DE"), Some(vec!["ES", "73", "DE"]));
+        assert_eq!(signoff("73DE"), Some(vec!["73", "DE"]));
+        assert_eq!(signoff("TNXES73DE"), Some(vec!["TNX", "ES", "73", "DE"]));
+        assert_eq!(signoff("GL72DE"), Some(vec!["GL", "72", "DE"]));
+        // `1` is no sign-off piece.
+        assert_eq!(signoff("ES1DE"), None);
+        // One piece is no run.
+        assert_eq!(signoff("DE"), None);
+        // A call before `DE` is `split_fused`'s and `decompose`'s.
+        assert_eq!(signoff("K5XXDE"), None);
+        // The run must end in `DE`.
+        assert_eq!(signoff("ES73"), None);
+        assert_eq!(signoff("TU73"), None);
+        // A word `keep_whole` holds stays whole.
+        assert_eq!(signoff("TU73DE"), None);
+        assert_eq!(signoff(""), None);
+    }
+
+    #[test]
+    fn split_cq_trailer_needs_a_four_letter_suffix_and_an_unlisted_word() {
+        assert_eq!(cq_trailer("K5XXCQ"), Some(vec!["K5XX", "CQ"]));
+        assert_eq!(cq_trailer("W1ABCCQ"), Some(vec!["W1ABC", "CQ"]));
+        // Three letters or fewer after the digit: a call's own suffix.
+        assert_eq!(cq_trailer("K5ACQ"), None);
+        assert_eq!(cq_trailer("W2TCQ"), None);
+        assert_eq!(cq_trailer("OH2BCQ"), None);
+        assert_eq!(cq_trailer("DL1CQ"), None);
+        assert_eq!(cq_trailer("W1CQ"), None);
+        // A word `keep_whole` holds stays whole.
+        assert_eq!(cq_trailer("K5ABCQ"), None);
+        // The head must be an accepted call.
+        assert_eq!(cq_trailer("TESTCQ"), None);
+        assert_eq!(cq_trailer("K5XX"), None);
     }
 
     #[test]

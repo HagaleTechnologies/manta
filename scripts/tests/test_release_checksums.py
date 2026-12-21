@@ -32,7 +32,7 @@ RUNBOOK = "docs/RUNBOOKS/release.md"
 RUNBOOK_HEADING = "## Verifying a downloaded release"
 RUNBOOK_LINK = RUNBOOK + "#verifying-a-downloaded-release"
 RETRY_HEADING = "## If the image publish fails"
-# The release's seven archives: the build matrix's five, build-soapy's one (MAN-82) and
+# The release's six archives: the build matrix's four, build-soapy's one (MAN-82) and
 # build-soapy-arm64's one (MAN-539); sorted under any collation.
 ARCHIVES = (
     "manta-linux-arm64-soapy.tar.gz",
@@ -40,11 +40,10 @@ ARCHIVES = (
     "manta-linux-x86_64-soapy.tar.gz",
     "manta-linux-x86_64.tar.gz",
     "manta-macos-arm64.tar.gz",
-    "manta-macos-x86_64.tar.gz",
     "manta-windows-x86_64.zip",
 )
 # MAN-540: build's two Linux legs also upload <artifact>.deb in the same artifact, so the release
-# job publishes, checksums and attests nine files. Sorted in byte order, which is not every locale's
+# job publishes, checksums and attests eight files. Sorted in byte order, which is not every locale's
 # collation order, so ChecksumStepExecutionTests.run_step runs the step under LC_ALL=C.
 DEBS = ("manta-linux-arm64.deb", "manta-linux-x86_64.deb")
 RELEASE_FILES = tuple(sorted(ARCHIVES + DEBS))
@@ -165,6 +164,29 @@ def run(cmd, cwd, env=None):
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
 
 
+class OperatorDocsTests(unittest.TestCase):
+    def test_readme_download_statuses(self):
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as file:
+            readme = file.read()
+        table = readme.split("### Download a release", 1)[1].split("On Linux,", 1)[0]
+        rows = [line for line in table.splitlines() if line.startswith("| ") and "`manta-" in line]
+        expected = {
+            "manta-linux-x86_64.tar.gz": "Supported",
+            "manta-linux-arm64.tar.gz": "Experimental",
+            "manta-macos-arm64.tar.gz": "Supported",
+            "manta-windows-x86_64.zip": "Supported",
+            "manta-linux-x86_64-soapy.tar.gz": "Supported",
+            "manta-linux-arm64-soapy.tar.gz": "Experimental",
+            "manta-linux-x86_64.deb": "Supported",
+            "manta-linux-arm64.deb": "Experimental",
+        }
+        actual = {re.search(r"`(manta-[^`]+)`", row).group(1): row.split("|")[-2].strip() for row in rows}
+        self.assertEqual(actual, expected)
+        self.assertEqual(set(actual), set(RELEASE_FILES))
+        self.assertIn("[Report your results][hardware-report]", table)
+        self.assertRegex(readme, r"(?m)^\[hardware-report\]: https://github.com/HagaleTechnologies/manta/issues/new\?template=hardware_report\.md$")
+
+
 class ReleaseJobTests(unittest.TestCase):
     def test_release_job_permissions_are_exactly_contents_id_token_and_attestations(self):
         job = wf.job_block(wf.read(WORKFLOW), "release")
@@ -263,6 +285,15 @@ class ReleaseJobTests(unittest.TestCase):
                       "the Release body must carry decision D7's label")
         self.assertEqual(with_field(step, "generate_release_notes"), "true",
                          "the body is prepended to the generated notes")
+
+    def test_release_notes_list_platform_support(self):
+        body = " ".join((with_field(publish_step(), "body") or "").split())
+        self.assertIn("**Supported:** macOS arm64 (Apple Silicon), Linux x86-64 and Windows x86-64.", body)
+        self.assertIn("**Experimental:** Linux arm64", body)
+        for variant in ("standard", "SoapySDR", "Debian package"):
+            self.assertIn(variant, body)
+        self.assertIn("https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md", body)
+        self.assertLess(body.index(D7_PHRASE.capitalize()), body.index("**Supported:**"))
 
     def test_release_notes_point_soapy_users_at_their_archive(self):
         # MAN-82, MAN-539: the notes keep the alpha label, the verification link and the ALSA

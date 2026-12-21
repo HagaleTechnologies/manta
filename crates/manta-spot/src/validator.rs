@@ -239,6 +239,10 @@ impl From<Spot> for SpotJson {
 
 #[derive(Default)]
 struct Word {
+    /// Local proof that this word is the second half of one exact, clean
+    /// post-DE pair. The first half is checked again at admission.
+    exact_pair: bool,
+    exact_pair_claimed: bool,
     refine_hypothesis: Option<&'static str>,
     decoded_wpm: f32,
     text: String,
@@ -353,6 +357,11 @@ struct Word {
     /// MAN-208: the rival that withheld this occurrence (`Reason::Variant`),
     /// latched with `refine_hint` so `refine_candidates` can report it.
     rival: Option<String>,
+    /// MAN-644: this word is half of a `/` call the decoder split
+    /// (`W5AU` `/P`) whose joined form the operator blocklisted, so it is
+    /// never a candidate and never a ledger observation: blocking
+    /// `W5AU/P` must not let `W5AU` spot instead.
+    slash_blocked: bool,
 }
 
 impl Word {
@@ -405,6 +414,28 @@ fn split_trailer_word(
     }
 }
 
+/// MAN-644: split a fused sign-off run ending in `DE` (`ES73DE`,
+/// `resegment::split_signoff`) into its pieces. `resegment` only.
+fn split_signoff_word(word: Word, keep_whole: &impl Fn(&str) -> bool) -> Vec<Word> {
+    match crate::resegment::split_signoff(&word.text, keep_whole) {
+        Some(ranges) => split_at(word, ranges),
+        None => vec![word],
+    }
+}
+
+/// MAN-644: split a `CQ` fused onto a call (`K5XXCQ`,
+/// `resegment::split_cq_trailer`) into its own word. `resegment` only.
+fn split_cq_trailer_word(
+    word: Word,
+    ok_call: &impl Fn(&str) -> bool,
+    keep_whole: &impl Fn(&str) -> bool,
+) -> Vec<Word> {
+    match crate::resegment::split_cq_trailer(&word.text, ok_call, keep_whole) {
+        Some(ranges) => split_at(word, ranges),
+        None => vec![word],
+    }
+}
+
 /// Cut `word` at `ranges` (byte ranges of its text, in order), as
 /// `split_word` documents.
 fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>) -> Vec<Word> {
@@ -441,6 +472,51 @@ fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>) -> Vec<Word> {
             ..Word::default()
         })
         .collect()
+}
+
+/// Combine slices of original decoder words without inventing character
+/// evidence. Each half keeps its own closed sample span.
+fn merge_exact_parts(parts: Vec<Word>) -> Word {
+    let mut joined = Word {
+        start_ts: parts[0].start_ts,
+        end_ts: parts.last().expect("nonempty parts").end_ts,
+        ends_turn: parts.last().expect("nonempty parts").ends_turn,
+        ..Word::default()
+    };
+    for part in parts {
+        joined.text.push_str(&part.text);
+        joined.confidences.extend(part.confidences);
+        joined.char_alternatives.extend(part.char_alternatives);
+        joined.alternatives.extend(part.alternatives);
+        for f in [part.freq_lo_hz, part.freq_hi_hz].into_iter().flatten() {
+            joined.note_freq(f);
+        }
+    }
+    joined
+}
+
+fn split_exact_pair(words: Vec<Word>, midpoint: usize) -> (Word, Word) {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut offset = 0;
+    for word in words {
+        let end = offset + word.text.len();
+        if end <= midpoint {
+            left.push(word);
+        } else if offset >= midpoint {
+            right.push(word);
+        } else {
+            let cut = midpoint - offset;
+            let mut pieces = split_at(word, vec![0..cut, cut..end - offset]);
+            left.push(pieces.remove(0));
+            right.push(pieces.remove(0));
+        }
+        offset = end;
+    }
+    let first = merge_exact_parts(left);
+    let mut second = merge_exact_parts(right);
+    second.exact_pair = true;
+    (first, second)
 }
 
 /// MAN-607: join the newest words of `track` when they spell one call
@@ -500,6 +576,83 @@ fn join_tail(
     track.words.push_back(merged);
 }
 
+/// MAN-644: join the two newest words of `track` across a `/` the decoder
+/// split off (`W5AU` `/P`, `W5AU/` `P`, `9H/` `W5AU`, `9H` `/W5AU`), in
+/// every profile. They join only when the newest starts with `/` or the
+/// one before it ends with `/`, the earlier word does not end a turn,
+/// neither is corrected or damaged, the earlier one was never offered as a
+/// candidate or withheld as `slash_blocked`, and the joined text has
+/// exactly one `/` and is a call `ok` accepts (plausible, allocated) that
+/// is not `blocked`. The joined word takes a fresh `seq`. When only `blocked` refuses the join, both words
+/// stay split and are marked `slash_blocked`. Either way it returns the
+/// earlier word's `seq`, text and span, so the caller can drop its
+/// support-ledger observation.
+fn join_slash(
+    track: &mut TrackState,
+    ok: &impl Fn(&str) -> bool,
+    blocked: &impl Fn(&str) -> bool,
+) -> Option<(u64, String, (u64, u64))> {
+    let n = track.words.len();
+    if n < 2 {
+        return None;
+    }
+    let (first, second) = (&track.words[n - 2], &track.words[n - 1]);
+    let joined = format!("{}{}", first.text, second.text);
+    if !(second.text.starts_with('/') || first.text.ends_with('/'))
+        || first.ends_turn
+        || first.corrected
+        || second.corrected
+        || first.damage_at.is_some()
+        || second.damage_at.is_some()
+        || first.attempted
+        || first.last_spot_type.is_some()
+        || first.slash_blocked
+        || joined.matches('/').count() != 1
+        || !ok(&joined)
+    {
+        return None;
+    }
+    if blocked(&joined) {
+        let first = &track.words[n - 2];
+        let withheld = (
+            first.seq,
+            first.text.clone(),
+            (first.start_ts.min(first.end_ts), first.end_ts),
+        );
+        for word in track.words.range_mut(n - 2..) {
+            word.slash_blocked = true;
+        }
+        return Some(withheld);
+    }
+    let parts: Vec<Word> = track.words.drain(n - 2..).collect();
+    let absorbed = (
+        parts[0].seq,
+        parts[0].text.clone(),
+        (parts[0].start_ts.min(parts[0].end_ts), parts[0].end_ts),
+    );
+    let mut merged = Word {
+        start_ts: parts[0].start_ts,
+        end_ts: parts[1].end_ts,
+        ends_turn: parts[1].ends_turn,
+        episode: parts[0].episode,
+        decoded_wpm: parts[1].decoded_wpm,
+        ..Word::default()
+    };
+    for p in parts {
+        merged.text.push_str(&p.text);
+        merged.confidences.extend(p.confidences);
+        merged.char_alternatives.extend(p.char_alternatives);
+        merged.alternatives.extend(p.alternatives);
+        for f in [p.freq_lo_hz, p.freq_hi_hz].into_iter().flatten() {
+            merged.note_freq(f);
+        }
+    }
+    merged.seq = track.next_word_seq;
+    track.next_word_seq += 1;
+    track.words.push_back(merged);
+    Some(absorbed)
+}
+
 const TURN_SILENCE_SECONDS: f64 = 5.0;
 
 /// One candidate from `Validator::candidates`: the call, its spot type, the
@@ -548,6 +701,8 @@ struct PendingBeacon {
 
 #[derive(Default)]
 struct TrackState {
+    /// Completed post-DE words awaiting a bounded exact-pair decision.
+    pending_exact_pair: Option<Vec<Word>>,
     words: VecDeque<Word>,
     current: Word,
     freq_hz: f64,
@@ -1840,7 +1995,14 @@ impl Validator {
         // context rescans see the resolved call.
         {
             let track = self.tracks.get_mut(&track_id).expect("track present above");
+            if let Some(pos) = track.words.iter().position(|w| w.seq == word_seq) {
+                if let Some(next) = track.words.get_mut(pos + 1) {
+                    next.exact_pair = false;
+                }
+            }
             if let Some(word) = track.words.iter_mut().find(|w| w.seq == word_seq) {
+                word.exact_pair = false;
+                word.exact_pair_claimed = true;
                 word.refine_hypothesis = Some(refined.hypothesis);
                 word.text = refined.call.clone();
                 word.confidences = refined.confidences.clone();
@@ -2368,6 +2530,188 @@ impl Validator {
         self.suppression_counts.clone()
     }
 
+    fn push_prepared_word(&mut self, track_id: u32, mut piece: Word) -> Vec<Spot> {
+        let known = |c: &str| self.scp.as_ref().is_some_and(|s| s.contains(c));
+        let ok_join = |c: &str| {
+            grammar::is_plausible(c)
+                && self.cty.is_allocated(c)
+                && !self.blocklist.contains(c)
+                && known(c)
+        };
+        let track = self.tracks.entry(track_id).or_default();
+        piece.seq = track.next_word_seq;
+        piece.decoded_wpm = track.wpm;
+        piece.episode = track
+            .words
+            .back()
+            .map_or(0, |prev| prev.episode + u32::from(prev.ends_turn));
+        track.next_word_seq += 1;
+        track.words.push_back(piece);
+        if self.resegment {
+            join_tail(track, &ok_join, &known);
+        }
+        // MAN-644: a portable suffix or DXCC prefix the decoder split at
+        // its `/` joins in every profile; the absorbed word's ledger
+        // observation goes with it, or a stale `W5AU` stays a rival of
+        // `W5AU/P`. A blocklisted joined call stays split, and its halves
+        // lose their observations and candidacy instead.
+        let ok_slash = |c: &str| grammar::is_plausible(c) && self.cty.is_allocated(c);
+        let blocked_slash = |c: &str| self.blocklist.contains(c);
+        if let Some((seq, text, span)) = join_slash(track, &ok_slash, &blocked_slash) {
+            self.ledger
+                .revise_occurrence(track_id, seq, &text, span, None);
+        }
+        let track = self.tracks.get_mut(&track_id).expect("just pushed");
+        if track.words.len() > WORD_WINDOW {
+            track.words.pop_front();
+        }
+        let back = track.words.back().expect("just pushed");
+        if grammar::is_plausible(&back.text)
+            && self.cty.is_allocated(&back.text)
+            && !self.blocklist.contains(&back.text)
+            && !back.slash_blocked
+        {
+            self.ledger.observe_span(
+                track_id,
+                &back.text,
+                back.seq,
+                (back.start_ts.min(back.end_ts), back.end_ts),
+                confidence::geo_mean(&back.confidences),
+            );
+        }
+        Vec::new()
+    }
+
+    fn flush_exact_pair(&mut self, track_id: u32) -> Vec<Spot> {
+        let pending = self
+            .tracks
+            .get_mut(&track_id)
+            .and_then(|t| t.pending_exact_pair.take());
+        pending
+            .into_iter()
+            .flatten()
+            .flat_map(|w| self.push_prepared_word(track_id, w))
+            .collect()
+    }
+
+    fn complete_raw_word(&mut self, track_id: u32, word: Word) -> Vec<Spot> {
+        let pieces: Vec<Word> = {
+            let ok_call = |c: &str| {
+                grammar::is_plausible(c) && self.cty.is_allocated(c) && !self.blocklist.contains(c)
+            };
+            let known = |c: &str| self.scp.as_ref().is_some_and(|s| s.contains(c));
+            let keep_whole = |c: &str| known(c) || self.allowlist.contains(c);
+            let pieces = if self.resegment {
+                // MAN-644: a fused sign-off run (`ES73DE`) or a `CQ` fused
+                // onto a call (`K5XXCQ`) splits after `split_word`.
+                split_word(word, &ok_call, &known)
+                    .into_iter()
+                    .flat_map(|p| split_signoff_word(p, &keep_whole))
+                    .flat_map(|p| split_cq_trailer_word(p, &ok_call, &keep_whole))
+                    .collect()
+            } else {
+                vec![word]
+            };
+            pieces
+                .into_iter()
+                .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole))
+                .collect()
+        };
+        let split_frame = pieces.len() > 1;
+        let mut spots = Vec::new();
+        for piece in pieces {
+            if !self.resegment {
+                spots.extend(self.push_prepared_word(track_id, piece));
+                continue;
+            }
+            let pending = self
+                .tracks
+                .get(&track_id)
+                .is_some_and(|t| t.pending_exact_pair.is_some());
+            if pending {
+                let protected = piece.corrected
+                    || piece.damage_at.is_some()
+                    || piece.ends_turn
+                    || (piece.text.len() == 3
+                        && grammar::is_plausible(&piece.text)
+                        && self.cty.is_allocated(&piece.text)
+                        && !self.blocklist.contains(&piece.text))
+                    || !piece
+                        .text
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    || !matches!(
+                        exchange::tok_class(&piece.text),
+                        exchange::TokClass::Call
+                            | exchange::TokClass::Other
+                            | exchange::TokClass::Serial
+                            | exchange::TokClass::T
+                    );
+                if !protected {
+                    let track = self.tracks.get_mut(&track_id).expect("pending track");
+                    track
+                        .pending_exact_pair
+                        .as_mut()
+                        .expect("pending")
+                        .push(piece);
+                    let pending = track.pending_exact_pair.as_ref().expect("pending");
+                    let texts: Vec<&str> = pending.iter().map(|w| w.text.as_str()).collect();
+                    let chars = texts.iter().map(|w| w.len()).sum::<usize>();
+                    let midpoint = crate::resegment::exact_pair_len(&texts, |call| {
+                        grammar::is_plausible(call)
+                            && self.cty.is_allocated(call)
+                            && !self.blocklist.contains(call)
+                    });
+                    let clean = pending.iter().all(|w| {
+                        !w.corrected
+                            && w.damage_at.is_none()
+                            && !w.ends_turn
+                            && w.confidences.iter().all(|c| c.is_finite() && *c > 0.0)
+                    });
+                    let allowed = midpoint.is_some_and(|half| {
+                        let confidences: Vec<f32> = pending
+                            .iter()
+                            .flat_map(|w| w.confidences.iter().copied())
+                            .collect();
+                        confidence::geo_mean(&confidences[..half]) >= 0.80
+                            && confidence::geo_mean(&confidences[half..]) >= 0.80
+                            && !pending.iter().any(|w| {
+                                (self.scp.as_ref().is_some_and(|s| s.contains(&w.text))
+                                    || self.allowlist.contains(&w.text))
+                                    && w.text != texts.concat()[..half]
+                            })
+                    });
+                    if clean && allowed {
+                        let words = self
+                            .tracks
+                            .get_mut(&track_id)
+                            .expect("track")
+                            .pending_exact_pair
+                            .take()
+                            .expect("pending");
+                        let (first, second) =
+                            split_exact_pair(words, midpoint.expect("allowed midpoint"));
+                        spots.extend(self.push_prepared_word(track_id, first));
+                        spots.extend(self.push_prepared_word(track_id, second));
+                    } else if !clean || chars >= 12 || pending.len() >= 12 {
+                        spots.extend(self.flush_exact_pair(track_id));
+                    }
+                    continue;
+                }
+                spots.extend(self.flush_exact_pair(track_id));
+            }
+            let is_de = piece.text == "DE" && !piece.corrected && !piece.ends_turn && !split_frame;
+            spots.extend(self.push_prepared_word(track_id, piece));
+            if is_de {
+                self.tracks
+                    .get_mut(&track_id)
+                    .expect("track")
+                    .pending_exact_pair = Some(Vec::new());
+            }
+        }
+        spots
+    }
+
     /// Feeds one decoder event in. Returns zero or more validated spots
     /// (almost always zero -- a spot only comes out on the event that
     /// completes a passing candidate's word).
@@ -2396,8 +2740,17 @@ impl Validator {
                             }
                             // MAN-201 D3: a first character arriving after
                             // `TURN_SILENCE_SECONDS` of silence ends the
-                            // previous word's turn.
-                            if let Some(back) = track.words.back_mut() {
+                            // previous word's turn. While MAN-640 holds a
+                            // post-`DE` payload, the previous word is the
+                            // newest held word, not the stale `DE` at
+                            // `track.words.back()`.
+                            if let Some(back) =
+                                track.pending_exact_pair.as_mut().and_then(|p| p.last_mut())
+                            {
+                                if sample_ts.saturating_sub(back.end_ts) >= turn_silence_samples {
+                                    back.ends_turn = true;
+                                }
+                            } else if let Some(back) = track.words.back_mut() {
                                 if sample_ts.saturating_sub(back.end_ts) >= turn_silence_samples {
                                     back.ends_turn = true;
                                 }
@@ -2424,7 +2777,11 @@ impl Validator {
                         // boundary. With nothing buffered it retracts the
                         // word just completed (MAN-201).
                         if buffer_empty {
-                            if let Some(back) = track.words.back_mut() {
+                            if let Some(back) =
+                                track.pending_exact_pair.as_mut().and_then(|p| p.last_mut())
+                            {
+                                back.corrected = true;
+                            } else if let Some(back) = track.words.back_mut() {
                                 back.corrected = true;
                             }
                         }
@@ -2440,6 +2797,10 @@ impl Validator {
                                 None => (current.text.chars().count(), false),
                                 Some((pos, _)) => (pos, true),
                             });
+                        } else if let Some(back) =
+                            track.pending_exact_pair.as_mut().and_then(|p| p.last_mut())
+                        {
+                            back.ends_turn = true;
                         } else if let Some(back) = track.words.back_mut() {
                             back.ends_turn = true;
                         }
@@ -2455,7 +2816,6 @@ impl Validator {
             } => {
                 self.advance_clock(*sample_ts);
                 let track = self.tracks.entry(*track_id).or_default();
-                let mut newly_completed: Vec<(String, u64, u64, u64, f32)> = Vec::new();
                 if !track.current.text.is_empty() {
                     let mut word = std::mem::take(&mut track.current);
                     // MAN-272: scan the word that just completed, so "most
@@ -2482,73 +2842,17 @@ impl Validator {
                             word.ends_turn = true;
                         }
                     }
-                    let resegment = self.resegment;
-                    let (cty, blocklist, scp) = (&self.cty, &self.blocklist, &self.scp);
-                    let ok_call = |c: &str| {
-                        grammar::is_plausible(c) && cty.is_allocated(c) && !blocklist.contains(c)
-                    };
-                    let known = |c: &str| scp.as_ref().is_some_and(|s| s.contains(c));
-                    let ok_join = |c: &str| ok_call(c) && known(c);
                     word.end_ts = *sample_ts;
-                    // MAN-607: a fused word becomes several, oldest first.
-                    let pieces = if resegment {
-                        split_word(word, &ok_call, &known)
-                    } else {
-                        vec![word]
-                    };
-                    // MAN-638: whatever the profile, a `K` or `E` fused onto
-                    // a 1x1 call becomes its own word before the ledger or a
-                    // role sees it. Keep whole calls on MASTER.SCP or the
-                    // operator allowlist intact for candidate discovery.
-                    let keep_whole = |c: &str| known(c) || self.allowlist.contains(c);
-                    let pieces: Vec<Word> = pieces
-                        .into_iter()
-                        .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole))
-                        .collect();
-                    for mut piece in pieces {
-                        piece.seq = track.next_word_seq;
-                        piece.decoded_wpm = track.wpm;
-                        // MAN-207 D6: the previous word's `ends_turn` is final
-                        // once a later word is pushed.
-                        piece.episode = track
-                            .words
-                            .back()
-                            .map_or(0, |prev| prev.episode + u32::from(prev.ends_turn));
-                        track.next_word_seq += 1;
-                        track.words.push_back(piece);
-                        // MAN-607: a call split across words is joined.
-                        if resegment {
-                            join_tail(track, &ok_join, &known);
-                        }
-                        if track.words.len() > WORD_WINDOW {
-                            track.words.pop_front();
-                        }
-                        let back = track.words.back().expect("just pushed");
-                        newly_completed.push((
-                            back.text.clone(),
-                            back.seq,
-                            back.start_ts.min(back.end_ts),
-                            back.end_ts,
-                            confidence::geo_mean(&back.confidences),
-                        ));
-                    }
+                    // The payload immediately after DE is held until an exact
+                    // pair is proved or the bounded match becomes impossible.
+                    let mut spots = self.complete_raw_word(*track_id, word);
+                    self.tracks.entry(*track_id).or_default().last_sample_ts = *sample_ts;
+                    spots.extend(self.try_spot(*track_id, *sample_ts, false));
+                    spots
+                } else {
+                    track.last_sample_ts = *sample_ts;
+                    self.try_spot(*track_id, *sample_ts, false)
                 }
-                track.last_sample_ts = *sample_ts;
-                // MAN-100/MAN-531: only grammar/cty-plausible, unblocked
-                // words may supply variant support. A blocked reading
-                // must not veto an eligible call.
-                // MAN-614: each piece of a split word is observed at its
-                // own end, so copies from one fused word stay disjoint.
-                for (text, seq, start_ts, end_ts, geo) in newly_completed {
-                    if grammar::is_plausible(&text)
-                        && self.cty.is_allocated(&text)
-                        && !self.blocklist.contains(&text)
-                    {
-                        self.ledger
-                            .observe_span(*track_id, &text, seq, (start_ts, end_ts), geo);
-                    }
-                }
-                self.try_spot(*track_id, *sample_ts, false)
             }
             DecoderEvent::SpeedUpdate { track_id, wpm } => {
                 let track = self.tracks.entry(*track_id).or_default();
@@ -2589,7 +2893,17 @@ impl Validator {
                 // released here: `meta_ts` runs ahead of a word the MAN-317
                 // prior still holds, which is no silence (V8 with
                 // `prior = "on"`).
+                let pending_tail = track.pending_exact_pair.as_mut().and_then(|p| p.last_mut());
+                let silent_pending = track.current.text.is_empty()
+                    && pending_tail.is_some_and(|back| {
+                        let quiet_from = back.end_ts.max(*last_char_ts);
+                        let silent = !back.ends_turn
+                            && meta_ts.saturating_sub(quiet_from) >= turn_silence_samples;
+                        back.ends_turn |= silent;
+                        silent
+                    });
                 let silent_tail = track.current.text.is_empty()
+                    && track.pending_exact_pair.as_ref().is_none_or(Vec::is_empty)
                     && track.words.back_mut().is_some_and(|back| {
                         let quiet_from = back.end_ts.max(*last_char_ts);
                         let silent = !back.ends_turn
@@ -2597,8 +2911,10 @@ impl Validator {
                         back.ends_turn |= silent;
                         silent
                     });
-                if silent_tail {
-                    return self.try_spot(*track_id, sample_ts, false);
+                if silent_tail || silent_pending {
+                    let mut spots = self.flush_exact_pair(*track_id);
+                    spots.extend(self.try_spot(*track_id, sample_ts, false));
+                    return spots;
                 }
                 // Retry: a candidate held back by the has_meta gate is
                 // otherwise only ever re-evaluated by a later
@@ -2652,7 +2968,8 @@ impl Validator {
                 // deferred beacon it captures is then judged (or migrated)
                 // with the rest below.
                 let close_ts = self.tracks.get(track_id).map_or(0, |t| t.last_sample_ts);
-                let mut spots = self.try_spot(*track_id, close_ts, true);
+                let mut spots = self.flush_exact_pair(*track_id);
+                spots.extend(self.try_spot(*track_id, close_ts, true));
                 let closure_spots = match closure {
                     ClosureKind::SignalEnded => {
                         // MAN-100 message-distinctness (Codex review, PR
@@ -2896,6 +3213,10 @@ impl Validator {
                 else {
                     continue;
                 };
+                // MAN-644: half of a blocklisted split `/` call.
+                if track.words[index].slash_blocked {
+                    continue;
+                }
                 // MAN-201 D8: a trailing `T` alone is not beacon evidence;
                 // `record_beacon_no_evidence` explains the unlisted call.
                 if !self.allowlist.contains(&candidate) {
@@ -2945,6 +3266,9 @@ impl Validator {
                 continue;
             };
             let word = &track.words[index];
+            if word.slash_blocked {
+                continue;
+            }
             // `[spot] signoff_self_id_copies`: every settled `TU <call>`
             // self-ID is remembered; one whose call has reached the
             // configured number of sign-off transmissions by its own end
@@ -3612,8 +3936,44 @@ impl Validator {
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
         }
+        // A repaired post-DE pair supplies two real, disjoint copies even
+        // when strict message counting folds the exchange into one.
+        let local_repeat = matches!(spot_type, SpotType::Cq | SpotType::De)
+            && self.tracks.get(&track_id).is_some_and(|track| {
+                let Some((idx, second)) = track
+                    .words
+                    .iter()
+                    .enumerate()
+                    .find(|(_, w)| w.seq == resolved_word_seq)
+                else {
+                    return false;
+                };
+                if !second.exact_pair
+                    || second.exact_pair_claimed
+                    || second.text != candidate
+                    || idx == 0
+                {
+                    return false;
+                }
+                let first = &track.words[idx - 1];
+                first.text == second.text
+                    && first.episode == second.episode
+                    && first.end_ts < second.start_ts
+                    && first.confidences.iter().all(|c| c.is_finite() && *c > 0.0)
+                    && second.confidences.iter().all(|c| c.is_finite() && *c > 0.0)
+                    && confidence::geo_mean(&first.confidences) >= 0.80
+                    && confidence::geo_mean(&second.confidences) >= 0.80
+            });
+        if local_repeat {
+            confidence = confidence.max(confidence::c_call(&char_confidences, 2));
+            if let Some(track) = self.tracks.get_mut(&track_id) {
+                if let Some(word) = track.words.iter_mut().find(|w| w.seq == resolved_word_seq) {
+                    word.exact_pair_claimed = true;
+                }
+            }
+        }
         let at = at.with_call_confidence(confidence);
-        let repeated = reps >= self.level.required_reps(tier);
+        let repeated = reps >= self.level.required_reps(tier) || local_repeat;
         let emission_state = if repeated || memory_ok || signoff_ok || known_ok {
             EmissionState::Confirmed
         } else {
@@ -4405,10 +4765,12 @@ fn insert_by_age(pending: &mut Vec<PendingBeacon>, pb: PendingBeacon) -> Option<
 
 /// MAN-318: the call a lookup is asked about: `call` without a valid
 /// portable designator (`W1AW/P` -> `W1AW`), the rule
-/// `cty::exact_match_base_len` uses.
+/// `cty::exact_match_base_len` uses. MAN-644: a DXCC-prefixed call looks up
+/// its home call (`9H/W5AU` -> `W5AU`).
 fn lookup_key(call: &str) -> &str {
     match call.split_once('/') {
         Some((base, portable)) if grammar::is_valid_portable(portable) => base,
+        Some(_) if grammar::is_prefixed(call) => grammar::home_call(call),
         _ => call,
     }
 }
@@ -4630,6 +4992,278 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         }
         assert!(spots.is_empty(), "{spots:?}");
         assert_eq!(v.ledger.support(1, "IO0A", 2200).reps, 1);
+    }
+
+    // ---- MAN-644: prefixed calls and the slash join ----
+
+    const CTY_MALTA: &str = "\
+United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
+    K,W,N,AA,AB,AC;
+Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
+    9H;
+";
+
+    #[test]
+    fn lookup_key_of_a_prefixed_call_is_its_home_call() {
+        assert_eq!(lookup_key("9H/W5AU"), "W5AU");
+        assert_eq!(lookup_key("W5AU/P"), "W5AU");
+        assert_eq!(lookup_key("W5AU"), "W5AU");
+        // Not a valid prefixed or portable form: the call as sent.
+        assert_eq!(lookup_key("W5AU/W5AV"), "W5AU/W5AV");
+    }
+
+    /// The texts of track 1's words after `words` arrive as one turn.
+    fn slash_joined(v: Validator, words: &[&str]) -> Vec<String> {
+        let mut v = v;
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, words, 1000), &mut v);
+        v.tracks[&1].words.iter().map(|w| w.text.clone()).collect()
+    }
+
+    fn slash_word(text: &str) -> Word {
+        Word {
+            text: text.to_string(),
+            confidences: vec![0.95; text.len()],
+            start_ts: 100,
+            end_ts: 200,
+            ..Word::default()
+        }
+    }
+
+    #[test]
+    fn slash_join_joins_only_within_a_turn_into_an_accepted_call() {
+        // Every split form joins, in the default profile and under
+        // `resegment`.
+        for resegment in [false, true] {
+            let v = || Validator::new(FS, CTY_MALTA, None).with_resegment(resegment);
+            for (words, joined) in [
+                (&["CQ", "DE", "W5AU", "/P"][..], "W5AU/P"),
+                (&["CQ", "DE", "W5AU/", "P"][..], "W5AU/P"),
+                (&["CQ", "DE", "9H/", "W5AU"][..], "9H/W5AU"),
+                (&["CQ", "DE", "9H", "/W5AU"][..], "9H/W5AU"),
+            ] {
+                let texts = slash_joined(v(), words);
+                assert_eq!(
+                    texts.last().map(String::as_str),
+                    Some(joined),
+                    "{words:?} (resegment {resegment}): {texts:?}"
+                );
+                assert!(!texts.iter().any(|t| t == "W5AU"), "{texts:?}");
+            }
+        }
+        // A joined text the grammar rejects stays split.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_MALTA, None),
+            &["CQ", "DE", "NOISE/", "W1AW"],
+        );
+        assert_eq!(&texts[2..], ["NOISE/", "W1AW"]);
+        // A joined text `cty.dat` does not allocate stays split.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_FIXTURE, None),
+            &["CQ", "DE", "9H/", "W5AU"],
+        );
+        assert_eq!(&texts[2..], ["9H/", "W5AU"]);
+        // A blocklisted joined call stays split.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_MALTA, None).with_blocklist(Blocklist::parse("W5AU/P\n")),
+            &["CQ", "DE", "W5AU", "/P"],
+        );
+        assert_eq!(&texts[2..], ["W5AU", "/P"]);
+        // Two slashes never join.
+        let texts = slash_joined(
+            Validator::new(FS, CTY_MALTA, None),
+            &["CQ", "DE", "9H/W5AU", "/P"],
+        );
+        assert_eq!(&texts[2..], ["9H/W5AU", "/P"]);
+
+        // The word-level conditions, on `join_slash` directly.
+        let ok = |c: &str| grammar::is_plausible(c) && cty::Table::parse(CTY_MALTA).is_allocated(c);
+        let joins = |first: Word, second: Word| {
+            let mut track = TrackState::default();
+            track.words.push_back(first);
+            track.words.push_back(second);
+            join_slash(&mut track, &ok, &|_: &str| false).is_some()
+        };
+        assert!(joins(slash_word("W5AU"), slash_word("/P")));
+        // No `/` at the boundary: nothing to join.
+        assert!(!joins(slash_word("W5AU"), slash_word("P")));
+        // Never across a turn end.
+        let mut ended = slash_word("W5AU");
+        ended.ends_turn = true;
+        assert!(!joins(ended, slash_word("/P")));
+        // Never a corrected or damaged word, on either side.
+        let mut corrected = slash_word("W5AU");
+        corrected.corrected = true;
+        assert!(!joins(corrected, slash_word("/P")));
+        let mut corrected = slash_word("/P");
+        corrected.corrected = true;
+        assert!(!joins(slash_word("W5AU"), corrected));
+        let mut damaged = slash_word("9H/");
+        damaged.damage_at = Some(1);
+        assert!(!joins(damaged, slash_word("W5AU")));
+        let mut damaged = slash_word("W5AU");
+        damaged.damage_at = Some(0);
+        assert!(!joins(slash_word("9H/"), damaged));
+        // Never a word already offered as a candidate or spotted.
+        let mut attempted = slash_word("W5AU");
+        attempted.attempted = true;
+        assert!(!joins(attempted, slash_word("/P")));
+        let mut spotted = slash_word("W5AU");
+        spotted.last_spot_type = Some(SpotType::Cq);
+        assert!(!joins(spotted, slash_word("/P")));
+        // Never half of a blocklisted split call (`9H/` `W5AU` `/P` with
+        // `9H/W5AU` blocklisted keeps `W5AU` withheld).
+        let mut withheld = slash_word("W5AU");
+        withheld.slash_blocked = true;
+        assert!(!joins(withheld, slash_word("/P")));
+    }
+
+    #[test]
+    fn slash_join_moves_ledger_evidence_to_the_joined_call() {
+        let mut v = Validator::new(FS, CTY_MALTA, None);
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, &["CQ", "DE", "W5AU"], 1000), &mut v);
+        let now = 5000;
+        assert_eq!(v.ledger.support(1, "W5AU", now).reps, 1);
+        run(&transmission_events(1, &["/P"], 2500), &mut v);
+        assert_eq!(v.ledger.support(1, "W5AU", now).reps, 0);
+        assert_eq!(v.ledger.support(1, "W5AU/P", now).reps, 1);
+        let joined = v.tracks[&1].words.back().expect("joined word");
+        assert_eq!(joined.text, "W5AU/P");
+        assert_eq!(joined.confidences.len(), 6);
+        assert_eq!(joined.start_ts, 1600);
+    }
+
+    #[test]
+    fn blocklisted_slash_split_withholds_both_halves() {
+        for (blocked, words) in [("W5AU/P\n", ["W5AU", "/P"]), ("9H/W5AU\n", ["9H/", "W5AU"])] {
+            let mut v =
+                Validator::new(FS, CTY_MALTA, None).with_blocklist(Blocklist::parse(blocked));
+            seed_meta(&mut v, 1);
+            run(
+                &transmission_events(1, &["CQ", "DE", words[0]], 1000),
+                &mut v,
+            );
+            run(&transmission_events(1, &[words[1]], 2500), &mut v);
+            assert_eq!(v.ledger.support(1, "W5AU", 5000).reps, 0, "{words:?}");
+            let track = &v.tracks[&1];
+            let halves: Vec<(&str, bool)> = track
+                .words
+                .iter()
+                .skip(2)
+                .map(|w| (w.text.as_str(), w.slash_blocked))
+                .collect();
+            assert_eq!(halves, [(words[0], true), (words[1], true)]);
+        }
+    }
+
+    #[test]
+    fn recovered_exact_pair_has_two_disjoint_spans() {
+        let mut v = Validator::new(FS, CTY_FIXTURE, None).with_resegment(true);
+        seed_meta(&mut v, 1);
+        run(
+            &transmission_events(1, &["DE", "N1BB", "RN1BB", "R"], 1000),
+            &mut v,
+        );
+        let words = &v.tracks.get(&1).unwrap().words;
+        let pair: Vec<&Word> = words.iter().filter(|w| w.text == "N1BBR").collect();
+        assert_eq!(pair.len(), 2);
+        assert!(pair[0].seq < pair[1].seq);
+        assert!(pair[0].end_ts < pair[1].start_ts);
+        assert!(!pair[0].exact_pair && pair[1].exact_pair);
+        assert_eq!(pair[0].confidences.len(), 5);
+        assert_eq!(pair[1].confidences.len(), 5);
+    }
+
+    #[test]
+    fn failed_exact_pair_releases_original_words_in_order() {
+        let mut v = Validator::new(FS, CTY_FIXTURE, None).with_resegment(true);
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, &["DE", "K1ABC", "K"], 1000), &mut v);
+        let words = &v.tracks[&1].words;
+        assert_eq!(
+            words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+            ["DE", "K1ABC", "K"]
+        );
+        assert!(words
+            .iter()
+            .map(|w| w.seq)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .all(|p| p[0] < p[1]));
+        assert!(words.iter().all(|w| !w.exact_pair));
+
+        let mut v = Validator::new(FS, CTY_FIXTURE, None).with_resegment(true);
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, &["DE", "K1ABC"], 1000), &mut v);
+        assert_eq!(v.tracks[&1].pending_exact_pair.as_ref().unwrap().len(), 1);
+        v.ingest(&DecoderEvent::TrackMeta {
+            track_id: 1,
+            sample_ts: (7.0 * FS) as u64,
+            snr_2500_db: 20.0,
+            freq_hz: 14_000_000.0,
+            last_char_ts: 2600,
+        });
+        assert!(v.tracks[&1].pending_exact_pair.is_none());
+        assert_eq!(
+            v.tracks[&1]
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>(),
+            ["DE", "K1ABC"]
+        );
+
+        let mut v = Validator::new(FS, CTY_FIXTURE, None).with_resegment(true);
+        v.record_decisions(true);
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, &["DE", "K1ABC"], 1000), &mut v);
+        v.ingest(&DecoderEvent::TrackClosed {
+            track_id: 1,
+            closure: ClosureKind::SignalEnded,
+        });
+        assert!(v.take_decisions().iter().any(|d| d.call == "K1ABC"));
+    }
+
+    #[test]
+    fn exact_pair_never_crosses_tracks_or_a_turn_end() {
+        let first = ["DE", "W", "A", "0", "G", "T", "R"];
+        let second = ["W", "A", "0", "GT", "R"];
+        let mut v = Validator::new(FS, CTY_FIXTURE, None).with_resegment(true);
+        seed_meta(&mut v, 1);
+        seed_meta(&mut v, 2);
+        run(&transmission_events(1, &first, 1000), &mut v);
+        run(&transmission_events(2, &second, 3000), &mut v);
+        for track_id in [1, 2] {
+            v.flush_exact_pair(track_id);
+            assert!(v.tracks[&track_id].words.iter().all(|w| !w.exact_pair));
+        }
+
+        let mut v = Validator::new(FS, CTY_FIXTURE, None).with_resegment(true);
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, &first, 1000), &mut v);
+        v.ingest(&DecoderEvent::char_decoded(
+            1,
+            3000,
+            Glyph::Prosign(Prosign::Ar),
+            0.95,
+        ));
+        run(&transmission_events(1, &second, 3100), &mut v);
+        v.flush_exact_pair(1);
+        assert!(v.tracks[&1].words.iter().all(|w| !w.exact_pair));
+
+        let mut v = Validator::new(FS, CTY_FIXTURE, None).with_resegment(true);
+        seed_meta(&mut v, 1);
+        run(&transmission_events(1, &first, 1000), &mut v);
+        v.ingest(&DecoderEvent::char_decoded(
+            1,
+            3000,
+            Glyph::Prosign(Prosign::Err),
+            0.95,
+        ));
+        run(&transmission_events(1, &second, 3100), &mut v);
+        v.flush_exact_pair(1);
+        assert!(v.tracks[&1].words.iter().all(|w| !w.exact_pair));
     }
 
     #[test]

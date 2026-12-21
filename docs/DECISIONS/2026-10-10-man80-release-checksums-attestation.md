@@ -6,9 +6,10 @@ Status: implemented in the branch; hosted acceptance pending (MAN-84's first rel
 ## Decision
 
 Every GitHub Release that `release-publish.yml` creates carries a
-`SHA256SUMS` asset and a SLSA build-provenance attestation over its five
-archives. Operators check a download with `sha256sum -c` (or `shasum` on
-macOS, `Get-FileHash` on Windows) and `gh attestation verify`; the commands
+`SHA256SUMS` asset and a SLSA build-provenance attestation over its eight
+release downloads (six archives and two Debian packages). Operators check a
+download with `sha256sum -c` (or `shasum` on macOS, `Get-FileHash` on Windows)
+and `gh attestation verify`; the commands
 are in the
 [release runbook](../RUNBOOKS/release.md#verifying-a-downloaded-release),
 and README's Installation notes point there.
@@ -17,7 +18,7 @@ and README's Installation notes point there.
   dependency build scripts and `cross` containers. Keeping `id-token: write`
   out of those jobs limits who can mint a signing token. The attestation
   still names the tag-triggered run of `release-publish.yml`.
-- **The subjects are the five archives, read from `SHA256SUMS`**
+- **The subjects are the eight release downloads, read from `SHA256SUMS`**
   (`subject-checksums: dist/SHA256SUMS`), so the published file is the
   single source of the digests both checks use. `SHA256SUMS` itself is not
   a subject.
@@ -50,7 +51,8 @@ and README's Installation notes point there.
 
 The `release` job's permissions are exactly `contents: write`,
 `id-token: write` and `attestations: write`. The download step now takes
-only `pattern: manta-*`, the five build legs' artifacts.
+only `pattern: manta-*`, the four `build` legs' artifacts plus the
+`build-soapy` and `build-soapy-arm64` artifacts.
 `docker/build-push-action` also uploads a `*.dockerbuild` build record to
 the run by default (`DOCKER_BUILD_RECORD_UPLOAD`). The unfiltered download
 used before MAN-80 also fetched it. That action's README warns that this can
@@ -118,7 +120,7 @@ At MAN-84's first release, the owner confirms these and records the run URL
 with MAN-84's evidence:
 
 - `SHA256SUMS` is an asset.
-- The run summary lists five attestation subjects.
+- The run summary lists eight attestation subjects.
 - `sha256sum -c --ignore-missing SHA256SUMS` prints `OK` for a downloaded
   archive.
 - The runbook's `gh attestation verify` block, version check included,

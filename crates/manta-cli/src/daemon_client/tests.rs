@@ -331,6 +331,7 @@ fn doc_with(
             targets: vec![],
         },
         inputs: vec![],
+        input_levels: vec![],
         sources: Vec::new(),
         rbn_compare: None,
     }

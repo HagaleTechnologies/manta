@@ -90,6 +90,7 @@ pub fn channel_status(group: Ipv4Addr, data_port: u16, agc: bool) -> ChannelStat
         rtp_pt: Some(111),
         encoding: Some(Encoding::F32Le.wire_value()),
         data_dest: Some(SocketAddr::V4(SocketAddrV4::new(group, data_port))),
+        ..Default::default()
     }
 }
 

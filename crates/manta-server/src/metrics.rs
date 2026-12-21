@@ -1062,6 +1062,7 @@ impl FtxStats {
 
 #[derive(Default)]
 pub struct Metrics {
+    input_levels: RwLock<BTreeMap<String, crate::status_doc::InputLevelStatus>>,
     spots_total: AtomicU64,
     spots_dropped_lagged_total: AtomicU64,
     spots_suppressed_by_filter_total: AtomicU64,
@@ -1213,6 +1214,48 @@ pub struct Metrics {
     /// MAN-324: set once by `enable_live`; `None` renders no
     /// `manta_live_*` family at all.
     live: OnceLock<LiveMetrics>,
+}
+
+impl Metrics {
+    /// Replace one source's passive input measurements. Warnings are advisory.
+    pub fn set_input_levels(&self, row: crate::status_doc::InputLevelStatus) {
+        self.input_levels
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(row.name.clone(), row);
+    }
+
+    pub fn input_levels(&self) -> Vec<crate::status_doc::InputLevelStatus> {
+        self.input_levels
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn input_level(&self, name: &str) -> Option<crate::status_doc::InputLevelStatus> {
+        self.input_levels
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    pub fn update_input_level(
+        &self,
+        name: &str,
+        update: impl FnOnce(&mut crate::status_doc::InputLevelStatus),
+    ) {
+        if let Some(row) = self
+            .input_levels
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(name)
+        {
+            update(row);
+        }
+    }
 }
 
 /// MAN-324: the live-state stream's families, kept apart from the spot
@@ -2212,6 +2255,14 @@ impl Metrics {
                 None
             }
         };
+        if !healthy {
+            self.update_input_level(source, |row| {
+                row.available = false;
+                row.clipping = crate::status_doc::ClippingStatus::measured(None);
+                row.bands.clear();
+                row.settings.clear();
+            });
+        }
         let mut outages = self
             .source_outages
             .lock()

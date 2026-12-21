@@ -32,6 +32,7 @@ the git history and `docs/DECISIONS/`.
   default, so decoder output is unchanged unless set. Not yet graded
   against RBN on live recordings. See
   [the decision record](docs/DECISIONS/2026-12-20-man684-known-call-copies.md).
+- MAN-688: Status shows decoder-input clipping, per-band floor history and reported radiod gain settings. Configuration-only doctor reads the running daemon's floor warnings.
 
 - MAN-608: `manta decode --json --key-transitions` adds each track's raw key
   decisions as `KeyTransition` events, timing numbers only, so a track's

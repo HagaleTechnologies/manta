@@ -36,6 +36,8 @@ pub const STATUS_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusDoc {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_levels: Vec<InputLevelStatus>,
     pub schema_version: u32,
     pub version: String,
     pub uptime_seconds: u64,
@@ -77,6 +79,68 @@ pub struct StatusDoc {
     /// enabled (additive, so `schema_version` stays 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rbn_compare: Option<RbnCompareStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LevelWarning {
+    pub code: String,
+    pub message: String,
+    pub advice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClippingStatus {
+    pub window_seconds: u64,
+    pub full_scale_fraction: Option<f64>,
+    pub warning: Option<LevelWarning>,
+}
+
+impl ClippingStatus {
+    pub fn measured(fraction: Option<f64>) -> Self {
+        Self::measured_with_warning(fraction, fraction.map(|n| n > 0.001))
+    }
+
+    pub fn measured_with_warning(fraction: Option<f64>, warning: Option<bool>) -> Self {
+        let fraction = fraction.filter(|n| n.is_finite() && (0.0..=1.0).contains(n));
+        Self {
+            window_seconds: 60,
+            full_scale_fraction: fraction,
+            warning: fraction
+                .filter(|_| warning == Some(true))
+                .map(|_| LevelWarning {
+                    code: "clipping".into(),
+                    message: "Clipping.".into(),
+                    advice: "Add attenuation or lower gain.".into(),
+                }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BandLevelStatus {
+    pub band: String,
+    pub noise_floor_dbfs: Option<f64>,
+    pub history_minutes: u16,
+    pub range_db: Option<f64>,
+    pub history_state: String,
+    pub warning: Option<LevelWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RadioSettingStatus {
+    pub name: String,
+    pub value: serde_json::Value,
+    pub unit: Option<String>,
+    pub provenance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputLevelStatus {
+    pub name: String,
+    pub available: bool,
+    pub clipping: ClippingStatus,
+    pub bands: Vec<BandLevelStatus>,
+    pub settings: Vec<RadioSettingStatus>,
 }
 
 /// MAN-533: one live source's row in `GET /status`'s `sources`.
@@ -271,6 +335,7 @@ impl StatusDoc {
             },
             inputs: InputHearingSnapshot::rows(metrics, now),
             sources: SourceStatus::rows(metrics, now),
+            input_levels: metrics.input_levels(),
             rbn_compare: metrics.rbn_skew_snapshot_at(now),
         }
     }
@@ -429,6 +494,127 @@ pub fn render_human(doc: &StatusDoc) -> String {
         out.push('\n');
     }
 
+    if !doc.input_levels.is_empty() {
+        out.push_str("Input levels:\n");
+        for row in &doc.input_levels {
+            out.push_str(&format!("  {}\n", escape_for_terminal(&row.name)));
+            if !row.available {
+                if !doc.sources.iter().any(|source| {
+                    source.name == row.name && !source.healthy && source.losses_total > 0
+                }) {
+                    out.push_str("    Full scale: waiting for one complete minute\n");
+                    out.push_str("    Noise floor: waiting for a band measurement\n");
+                } else {
+                    out.push_str("    Input levels unavailable while the source is down\n");
+                }
+            } else {
+                match row.clipping.full_scale_fraction {
+                    Some(fraction) => {
+                        let percent = fraction * 100.0;
+                        let level = if percent > 0.0 && percent < 0.0005 {
+                            "<0.001%".to_string()
+                        } else {
+                            format!("{percent:.3}%")
+                        };
+                        out.push_str(&format!(
+                            "    Full scale: {level} in the last complete minute (stream time)\n"
+                        ));
+                        if let Some(warning) = row
+                            .clipping
+                            .warning
+                            .as_ref()
+                            .filter(|w| w.code == "clipping")
+                        {
+                            out.push_str(&format!(
+                                "    WARN: {} {}\n",
+                                escape_for_terminal(&warning.message),
+                                escape_for_terminal(&warning.advice)
+                            ));
+                        }
+                    }
+                    None => out.push_str("    Full scale: waiting for one complete minute\n"),
+                }
+                if row.bands.is_empty() {
+                    out.push_str("    Noise floor: waiting for a band measurement\n");
+                }
+                for band in &row.bands {
+                    if let Some(level) = band.noise_floor_dbfs {
+                        out.push_str(&format!(
+                            "    {} noise floor: {:.1} dBFS per channel\n",
+                            escape_for_terminal(&band.band),
+                            level
+                        ));
+                    }
+                    if let Some(warning) = band
+                        .warning
+                        .as_ref()
+                        .filter(|w| w.code == "receiver_noise_limited")
+                    {
+                        out.push_str(&format!(
+                            "    WARN: {} {}\n",
+                            escape_for_terminal(&warning.message),
+                            escape_for_terminal(&warning.advice)
+                        ));
+                    } else if band.history_state == "collecting" {
+                        out.push_str(&format!(
+                            "    Noise floor history: {} of 360 minutes collected\n",
+                            band.history_minutes
+                        ));
+                    } else if let Some(reason) = match band.history_state.as_str() {
+                        "agc" => Some("unavailable while AGC is on"),
+                        "replay" => Some("unavailable for file or replay input"),
+                        "silence" => Some("signal at the digital silence floor"),
+                        _ => None,
+                    } {
+                        out.push_str(&format!("    Noise floor history: {reason}\n"));
+                    }
+                }
+            }
+            if row.settings.is_empty() {
+                out.push_str("    Radio settings unavailable\n");
+            } else {
+                for setting in &row.settings {
+                    let label = match setting.name.as_str() {
+                        "rf_gain" => "RF gain",
+                        "gain" => "Gain",
+                        "attenuator" => "Attenuator",
+                        "lna_gain" => "LNA (preamp) gain",
+                        "mixer_gain" => "Mixer gain",
+                        "if_gain" => "IF gain",
+                        "output_gain" => "Output gain",
+                        "preamp" => "Preamp",
+                        "rf_agc" => "RF AGC",
+                        "agc" => "AGC",
+                        _ => &setting.name,
+                    };
+                    let value = if let Some(v) = setting.value.as_bool() {
+                        if v {
+                            "on".to_string()
+                        } else {
+                            "off".to_string()
+                        }
+                    } else if let Some(v) = setting.value.as_f64() {
+                        format!("{v}")
+                    } else {
+                        escape_for_terminal(&setting.value.to_string())
+                    };
+                    out.push_str(&format!(
+                        "    {}: {}{} ({})\n",
+                        escape_for_terminal(label),
+                        value,
+                        setting
+                            .unit
+                            .as_ref()
+                            .map(|u| format!(" {}", escape_for_terminal(u)))
+                            .unwrap_or_default(),
+                        escape_for_terminal(&setting.provenance)
+                    ));
+                }
+            }
+        }
+        out.push('\n');
+    }
+
     // MAN-541: before the uplink section, which returns early.
     if let Some(rc) = &doc.rbn_compare {
         render_rbn_skew(&mut out, rc);
@@ -565,6 +751,64 @@ fn render_rbn_skew(out: &mut String, rc: &RbnCompareStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipping_warning_has_a_strict_unrounded_threshold() {
+        assert!(ClippingStatus::measured(Some(0.001)).warning.is_none());
+        assert!(ClippingStatus::measured(Some(0.0010001)).warning.is_some());
+        assert!(ClippingStatus::measured(Some(0.0)).warning.is_none());
+    }
+
+    #[test]
+    fn starting_input_shows_waiting_levels() {
+        let metrics = Metrics::new();
+        metrics.set_input_levels(InputLevelStatus {
+            name: "radio".into(),
+            available: false,
+            clipping: ClippingStatus::measured(None),
+            bands: Vec::new(),
+            settings: Vec::new(),
+        });
+        let text = render_human(&StatusDoc::from_metrics(&metrics));
+        assert!(text.contains("Full scale: waiting for one complete minute"));
+        assert!(text.contains("Noise floor: waiting for a band measurement"));
+    }
+
+    #[test]
+    fn input_levels_render_under_the_source_with_settings() {
+        let metrics = Metrics::new();
+        metrics.set_input_levels(InputLevelStatus {
+            name: "lowbands".into(),
+            available: true,
+            clipping: ClippingStatus::measured(Some(0.002)),
+            bands: vec![BandLevelStatus {
+                band: "80m".into(),
+                noise_floor_dbfs: Some(-92.4),
+                history_minutes: 360,
+                range_db: Some(0.4),
+                history_state: "complete".into(),
+                warning: Some(LevelWarning {
+                    code: "receiver_noise_limited".into(),
+                    message: "Receiver-noise-limited.".into(),
+                    advice: "Check the antenna, filters and preamp.".into(),
+                }),
+            }],
+            settings: vec![RadioSettingStatus {
+                name: "preamp".into(),
+                value: serde_json::json!(false),
+                unit: None,
+                provenance: "reported".into(),
+            }],
+        });
+        let doc = StatusDoc::from_metrics(&metrics);
+        let text = render_human(&doc);
+        assert!(text.contains("lowbands\n    Full scale: 0.200%"));
+        assert!(text.contains("80m noise floor: -92.4"));
+        assert!(
+            text.contains("WARN: Receiver-noise-limited. Check the antenna, filters and preamp.")
+        );
+        assert!(text.contains("Preamp: off (reported)"));
+    }
 
     fn metrics_fixture() -> Metrics {
         let m = Metrics::new();

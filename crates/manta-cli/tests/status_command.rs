@@ -144,3 +144,93 @@ fn status_exit_code_ignores_a_skew_warning() {
     let output = status(&body, false);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
+
+fn level_body() -> Value {
+    let mut body = status_body("ok");
+    body["input_levels"] = json!([{
+        "name":"lowbands", "available":true,
+        "clipping":{"window_seconds":60,"full_scale_fraction":0.002,
+            "warning":{"code":"clipping","message":"Clipping.","advice":"Add attenuation or lower gain."}},
+        "bands":[{"band":"80m","noise_floor_dbfs":-92.4,"history_minutes":360,
+            "range_db":0.4,"history_state":"complete",
+            "warning":{"code":"receiver_noise_limited","message":"Receiver-noise-limited.",
+                "advice":"Check the antenna, filters and preamp."}}],
+        "settings":[
+            {"name":"rf_gain","value":0.0,"unit":"dB","provenance":"reported"},
+            {"name":"attenuator","value":6.0,"unit":"dB","provenance":"set"},
+            {"name":"preamp","value":false,"unit":null,"provenance":"configured"},
+            {"name":"rf_agc","value":true,"unit":null,"provenance":"reported"}]
+    }]);
+    body
+}
+
+#[test]
+fn status_places_floor_warning_and_radio_settings_under_their_input() {
+    let body = level_body();
+    let output = status(&body, false);
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("lowbands\n    Full scale: 0.200%"), "{text}");
+    assert!(
+        text.contains("80m noise floor: -92.4 dBFS per channel"),
+        "{text}"
+    );
+    assert!(
+        text.contains("WARN: Receiver-noise-limited. Check the antenna, filters and preamp."),
+        "{text}"
+    );
+    assert!(text.contains("RF gain: 0 dB (reported)"), "{text}");
+    assert!(text.contains("Attenuator: 6 dB (set)"), "{text}");
+    assert!(text.contains("Preamp: off (configured)"), "{text}");
+    assert!(text.contains("RF AGC: on (reported)"), "{text}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status(&body, true).stdout).unwrap(),
+        body
+    );
+}
+
+#[test]
+fn status_accepts_schema_one_without_input_levels() {
+    let body = status_body("ok");
+    let text = String::from_utf8(status(&body, false).stdout).unwrap();
+    assert!(!text.contains("Input levels:"));
+}
+
+#[test]
+fn status_exit_code_ignores_input_level_warnings() {
+    let output = status(&level_body(), false);
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn doctor_reads_live_floor_warnings_without_opening_a_receiver() {
+    for json_output in [false, true] {
+        let body = level_body();
+        let (addr, requests) = fake_server(http_reply("200 OK", &body.to_string()), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("station.toml");
+        std::fs::write(&config, format!("[server]\nstation_callsign = \"W1AW\"\nmetrics_bind_addr = \"127.0.0.1\"\nmetrics_port = {}\ntelnet_port = 0\njson_port = 0\n", addr.port())).unwrap();
+        let mut cmd = common::manta();
+        cmd.args(["doctor", "--config"]).arg(&config);
+        if json_output {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("GET /status HTTP/1.1"));
+        let text = String::from_utf8(output.stdout).unwrap();
+        if json_output {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["checksStatus"], "WARN");
+            assert_eq!(value["checks"][0]["name"], "noise floor");
+        } else {
+            assert!(
+                text.contains("WARN  noise floor: lowbands 80m: Receiver-noise-limited."),
+                "{text}"
+            );
+            assert!(!text.contains("metrics port"));
+            assert!(!text.contains("receiver:"));
+        }
+    }
+}
