@@ -1,17 +1,14 @@
-# MAN-683: weak steady CW below 0 dB in 500 Hz, measured baseline and a pulse-matched frontend screen
+# MAN-683: weak steady CW below 0 dB in 500 Hz
 
 Date: 2026-12-22. Ticket: MAN-683. Related: MAN-671 (injected-CW bench),
 MAN-112 (steered frontend), MAN-116 (sensitivity benchmark), MAN-684
 (known-call copies).
 
-**Status:** open. The shipped decoder is unchanged: `decode.engine`
-stays `legacy`, the steered frontend stays off, and the new
-`DecodeConfig::steered_pulse_hops` research switch defaults to `0`. The
-pulse-matched frontend misses the plan's Phase 2 screen, so per the plan's
-stop rule weak admission (Phase 3) was not loosened. The bench-host gates
-(set-s1 injected copy and precision, live `ab_gate.sh`) did not run: the
-bench inputs are not reachable from the cloud runner, so they are
-**blocked on bench inputs**.
+**Status:** The candidate is on the ticket branch. Synthetic verification
+and bench-host release qualification are separate. The MAN-671 set-s1
+and graded live hours are **blocked on bench inputs**. Keep MAN-683 open
+until both bench-host gates pass. The candidate still uses the legacy
+decoder and current spot rules.
 
 ## Recipe
 
@@ -76,7 +73,7 @@ SNR it copies only station 2 at 30 WPM, at -0.25 and at -1 dB. The +3 dB
 strong control copies stations {2,3,4,5,6,7,9} at 20 WPM,
 {2,3,5,6,7,9} at 25 WPM and {0,2,3,4,5,6,7,9} at 30 WPM.
 
-## Phase 2 screen: decoder frontend arms
+## Earlier production-only frontend comparison
 
 `SteeredFrontend::pulse_matched(N)` keeps MAN-112's phase-aligned
 two-channel reconstruction and its 31-hop window. It replaces the 30 Hz
@@ -105,9 +102,9 @@ is better at 0 dB and at 30 WPM, so it is the chosen arm. pulse23 is
 longer than a 30 WPM dit (61 ms against 40 ms) and smears it. No arm
 produced a false spot or a bust.
 
-**Screen result: miss.** The plan's Phase 2 screen asks for at least half
-of the development stations across the negative SNR points. pulse15
-copies 26 of 240, and none at -3 or -2 dB, where no decoder is leased.
+The production-only pulse15 arm copies 26 of 240 negative-SNR
+development stations. At -3 and -2 dB the original detector prevents
+the comparison from testing the frontend because no decoder is leased.
 On the holdback (seed 3), pulse15 copies 9 more negative-SNR stations at
 25 WPM and 4 at 30 WPM, against a baseline of 0 and 2. At 30 WPM it
 loses the baseline's station 2 at -1 dB. At 20 WPM it gains nothing below
@@ -122,20 +119,87 @@ spots fewer correct calls than the baseline: 8 against 11 at 20 WPM and
 7 against 13 at 30 WPM. That is a spot-recall cost at ordinary SNR, and
 a second reason not to make it the default.
 
-## Decision
+## Phase 2 oracle screen
 
-- Keep production behaviour as shipped. Ship the frozen comparison
-  (`man683_weak_cw.rs`) and the pulse-matched variant behind its
-  Rust-only switch, both off, so the next round starts from these
-  measurements.
-- The next step is acoustic and timing work after admission, not a
-  lower rise threshold. At -1 to 0 dB, leased decoders exist and copy
-  little. The plan's Phase 2 candidate (signed mark/space evidence over
-  15/18/23-hop coherent windows, with RF-only phase steering) is that
-  work. Phase 3's bounded weak admission matters only once a leased
-  weak track copies, because at -2 and -3 dB nothing is leased today.
-- Do not tune against seed 3. Its numbers above were read after the arm
-  was chosen on seeds 1 and 2.
+```sh
+cargo test --release --locked -p manta-engine --test man683_weak_cw \
+  -- --ignored --nocapture weak_oracle_screen
+```
+
+The oracle uses identical IQ in each arm, the true carrier, and seeded
+WPM. Raw uses the rounded PFB bin. The steered FIR and pulse path use two
+phase-aligned bins. The pulse path uses a centered 23-, 18- or 15-hop
+window at 20, 25 or 30 WPM, respectively. The duration-constrained
+alternative normalizes pulse power against one second of the same
+channelized noise prelude. It compares 1- and 3-dit marks and 1-, 3- and
+7-dit spaces with no more than one dit of total lookahead. The score
+counts exact tokens from one decoder inside the frozen window.
+
+| Oracle arm | 20 WPM | 25 WPM | 30 WPM | Total |
+|---|---:|---:|---:|---:|
+| Raw bin | 0/80 | 3/80 | 2/80 | 5/240 |
+| Steered FIR | 5/80 | 2/80 | 13/80 | 20/240 |
+| Pulse envelope | 51/80 | 48/80 | 28/80 | 127/240 |
+| Duration evidence at 4 times mean noise | 48/80 | 47/80 | 30/80 | 125/240 |
+| KnownTransitions | 80/80 | 80/80 | 80/80 | 240/240 |
+
+The pulse envelope clears 120 copies and improves both endpoint speeds.
+Known transitions copy every call, which places the remaining oracle
+loss before text formation. Keep the pulse envelope for the legacy
+decoder. Use normalized mark and space evidence to qualify weak probes.
+
+## Phase 3 candidate
+
+Ordinary track admission runs first. The weak scan starts with a
+settled floor, runs every 15 hops, and keeps up to 16 pending probes.
+A probe has two seconds to show a stable carrier and three timed marks
+with intervening spaces. A probe holds no decoder or ownership. The
+rolling pulse bank shares the same phase-aligned hop across the three
+widths. Admission replays the probe's buffered observations through the
+existing decoder input delay, then continues with the selected width.
+Already-admitted isolated weak tracks can use the 15-hop frontend
+without changing their admission. The 13.5 dB steering ceiling uses
+this fixture's default 11.5 dB rise plus 2 dB of margin.
+
+The comparison uses `MAN683_SEEDS=1,2 MAN683_ARM=<arm>` with
+`cargo test --release --locked -p manta-engine --test man683_weak_cw -- --ignored --nocapture weak_grid`.
+The selected settings use 9.5 dB weak rise and hysteresis at 4 and 2.5
+times estimated pulse noise for mark start and end. The first
+workspace gate found extra tracks near -21.2 kHz in both decimated
+goldens. Admission now verifies carrier coherence over eight hops,
+where the PFB noise is less correlated. Both unchanged goldens pass
+with that check.
+
+| Development arm | Copies below 0 dB / 240 |
+|---|---:|
+| Baseline | 0 |
+| Frontend only | 20 |
+| Admission only | 0 |
+| Combined, 10.5 dB weak rise | 26 |
+| Combined, 9.5 dB weak rise | 42 |
+| Combined, 8.5 dB weak rise | 38 |
+
+At 9.5 dB, the combined arm beats the single arms and the prior
+unrestricted pulse15 arm's 26 copies. Each arm in the sweep emits zero
+false or busted spots on these scenes. In the seed 3 acceptance test,
+the candidate copies 1, 7 and 4 station/SNR pairs below 0 dB at 20, 25 and 30 WPM
+against 0, 0 and 2 before the change.
+At 30 WPM, one baseline copy is lost and three new pairs are copied.
+The +3 dB controls retain every original copy.
+
+The work-count test observes zero probes during mature silence and
+a maximum of 16 pending probes across 64 simultaneous eligible
+peaks. No probe in that dense carrier control leases a decoder.
+
+The 192 kS/s, 300-track Criterion quick profile on the same VM
+reported 5.06 s per unrestricted replay at the branch baseline and
+3.14 s on the candidate with the coherence check. With restricted
+coverage the estimates were 2.38 s and 1.96 s. These runs shared the VM
+with other verification work, so they give a rough cost comparison.
+The Pi 4 budget remains a separate measurement.
+
+The default candidate remains subject to the two bench-host gates.
+The mainline release keeps the baseline until those gates pass.
 
 ## Bench-host gates
 

@@ -1092,6 +1092,35 @@ track's queue is bounded by `unkeyed_close_hops` and by
 
 ---
 
+### 2.9 Weak keyed-CW candidate (MAN-683)
+
+The MAN-683 candidate applies to the legacy path when no other frontend
+is selected. Ordinary rise, confirmation and ownership run first.
+After the detector floor has filled, every 15 hops the weak scan checks
+unowned isolated peaks against the two ordinary power windows at 9.5 dB
+above the guarded rise floor. Source and interference vetoes still
+apply. The strongest eligible margins win the 16-probe budget, with
+channel order breaking ties. A rejected probe can retry after two
+seconds. A probe expires after two seconds without holding ownership
+or a decoder. A gap, crash or ordinary owner can cancel a probe.
+
+A probe selects a pulse width from 15, 18 and 23 hops using the measured
+carrier phase and at least three complete marks with consistent
+intervening spaces. Coherent power is scaled to the estimated pulse
+noise before it is compared to the mark and space thresholds. A
+probe also needs normalized carrier coherence greater than 0.24 at
+an eight-hop lag. Adjacent PFB hops share enough noise to pass a
+phase check on their own. A successful probe leases one decoder. Its replay starts after any hop
+already consumed on the ownership channels. The pulse envelope feeds
+the legacy demodulator, keeping the raw power and sample timestamp
+from the delayed observation. Cut or close drains pending observations
+at raw quality. Fresh matched keying can extend HANG outside crash
+suppression. The weak track closes on the existing hang expiry when
+keying ends.
+
+The [MAN-683 decision record](DECISIONS/2026-12-22-man683-weak-cw-sensitivity.md)
+sets the bench-host requirements before release.
+
 ## 3. Per-track demodulation
 
 Input: `a[m] = sqrt(max-power-owned-channel P)` — the linear envelope at

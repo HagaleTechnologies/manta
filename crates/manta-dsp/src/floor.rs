@@ -664,6 +664,19 @@ impl Gate {
         )
     }
 
+    /// MAN-683: the ordinary two-look and skirt checks at a lower rise
+    /// threshold. A weak probe uses this only on its scheduled scan.
+    pub fn weak_rise_margin_db(&self, k: usize, floor: &FloorBank, on_db: f64) -> Option<f64> {
+        let threshold = 10.0_f64.powf((floor.rise_floor_db[k] + on_db) / 10.0);
+        self.looks
+            .iter()
+            .filter(|look| look.rises(k, threshold) && !look.beside_stronger(k))
+            .map(|look| {
+                10.0 * (look.recent[k].min(look.previous[k]) / (threshold * look.m as f64)).log10()
+            })
+            .max_by(f64::total_cmp)
+    }
+
     /// The current EMA-smoothed power `S[k,m]` for channel `k`. SPEC §2.3.
     pub fn smoothed_db(&self, k: usize) -> f64 {
         self.smoothed_db[k]

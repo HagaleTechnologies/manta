@@ -54,6 +54,7 @@ pub mod refine;
 #[cfg(test)]
 mod static_crash_tests;
 mod track;
+mod weak_cw;
 pub use manta_dsp::crash::CRASH_MIN_LIVE_CHANNELS;
 /// MAN-234: the input sample guard's limit (SPEC §1.3 step 0), for the
 /// CLI's wording.

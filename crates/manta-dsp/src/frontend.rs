@@ -14,8 +14,130 @@ const HOP_RATE_HZ: f64 = CHANNEL_SPACING_HZ * CHANNELS_PER_PHASE_CYCLE;
 pub struct SteeredFrontend {
     taps: [f32; TAPS],
     history: [Complex32; TAPS],
+    steering: Steering,
+    pulse: Option<PulseSum>,
+}
+
+#[derive(Default)]
+struct Steering {
     phase: f64,
     last_pos: Option<f64>,
+}
+
+impl Steering {
+    fn align(
+        &mut self,
+        x_home: Complex32,
+        x_partner: Complex32,
+        home: usize,
+        partner: usize,
+        pos: f64,
+        m: u64,
+    ) -> Complex32 {
+        let rotate = |x: Complex32, k: usize| {
+            x * odd_channel_sign_correction(m, k)
+                * Complex32::from_polar(
+                    1.0,
+                    (std::f64::consts::TAU * (k % 4) as f64 * (m % 4) as f64
+                        / CHANNELS_PER_PHASE_CYCLE) as f32,
+                )
+        };
+        if let Some(previous) = self.last_pos {
+            self.phase = (self.phase + std::f64::consts::TAU * previous / CHANNELS_PER_PHASE_CYCLE)
+                .rem_euclid(std::f64::consts::TAU);
+        } else {
+            self.phase = (std::f64::consts::TAU * pos * m as f64 / CHANNELS_PER_PHASE_CYCLE)
+                .rem_euclid(std::f64::consts::TAU);
+        }
+        self.last_pos = Some(pos);
+        (rotate(x_home, home) + rotate(x_partner, partner))
+            * Complex32::from_polar(1.0, -self.phase as f32)
+    }
+}
+
+/// A symmetric coherent boxcar. Even lengths have half-weight ends.
+struct PulseSum {
+    hops: usize,
+    interior: num_complex::Complex64,
+}
+
+impl PulseSum {
+    fn new(hops: usize) -> Self {
+        Self {
+            hops,
+            interior: num_complex::Complex64::default(),
+        }
+    }
+
+    fn update(&mut self, history: &[Complex32; TAPS], sample: Complex32, m: u64) -> f32 {
+        let radius = (self.hops - 1) / 2;
+        let left = GROUP_DELAY_HOPS - radius;
+        let right = GROUP_DELAY_HOPS + radius;
+        let widen = |x: Complex32| num_complex::Complex64::new(f64::from(x.re), f64::from(x.im));
+        let next = |idx| {
+            if idx == TAPS {
+                widen(sample)
+            } else {
+                widen(history[idx])
+            }
+        };
+        // Recompute infrequently to bound roundoff over long streams.
+        if m.is_multiple_of(256) {
+            self.interior = (left..=right).map(|i| next(i + 1)).sum();
+        } else {
+            self.interior += next(right + 1) - widen(history[left]);
+        }
+        let mut weighted = self.interior;
+        if self.hops.is_multiple_of(2) {
+            weighted += (next(left) + next(right + 2)) * 0.5;
+        }
+        (weighted.norm() / self.hops as f64) as f32
+    }
+}
+
+/// MAN-683: evaluate three pulse lengths on the same phase-aligned sample
+/// with a shared history. All outputs refer to the same delayed hop.
+pub struct PulseBank {
+    steering: Steering,
+    history: [Complex32; TAPS],
+    pulses: [PulseSum; 3],
+}
+
+impl Default for PulseBank {
+    fn default() -> Self {
+        Self {
+            steering: Steering::default(),
+            history: [Complex32::default(); TAPS],
+            pulses: Self::LENGTHS.map(PulseSum::new),
+        }
+    }
+}
+
+impl PulseBank {
+    /// The rounded one-dit lengths for 30, 25 and 20 WPM.
+    pub const LENGTHS: [usize; 3] = [15, 18, 23];
+
+    /// Supply two aligned PFB channels as in [`SteeredFrontend::push`].
+    pub fn push(
+        &mut self,
+        x_home: Complex32,
+        x_partner: Complex32,
+        home: usize,
+        partner: usize,
+        pos: f64,
+        m: u64,
+    ) -> [f32; 3] {
+        let sample = self
+            .steering
+            .align(x_home, x_partner, home, partner, pos, m);
+        let amplitudes = self
+            .pulses
+            .each_mut()
+            .map(|pulse| pulse.update(&self.history, sample, m));
+        self.history.rotate_left(1);
+        self.history[TAPS - 1] = sample;
+        amplitudes
+    }
 }
 impl Default for SteeredFrontend {
     fn default() -> Self {
@@ -36,8 +158,8 @@ impl Default for SteeredFrontend {
         Self {
             taps,
             history: [Complex32::new(0.0, 0.0); TAPS],
-            phase: 0.0,
-            last_pos: None,
+            steering: Steering::default(),
+            pulse: None,
         }
     }
 }
@@ -75,12 +197,23 @@ impl SteeredFrontend {
         f
     }
 
+    /// The equivalent coherent boxcar with a rolling complex accumulator.
+    pub fn rolling_pulse_matched(hops: usize) -> Self {
+        let mut frontend = Self::default();
+        if hops > 0 {
+            frontend.pulse = Some(PulseSum::new(hops.min(TAPS - 1)));
+        }
+        frontend
+    }
+
     /// A fresh frontend with this one's taps: clears the sample history
     /// and the NCO, as a new track's frontend starts.
     pub fn reset(&mut self) {
         self.history = [Complex32::new(0.0, 0.0); TAPS];
-        self.phase = 0.0;
-        self.last_pos = None;
+        self.steering = Steering::default();
+        if let Some(pulse) = &mut self.pulse {
+            pulse.interior = num_complex::Complex64::default();
+        }
     }
 
     /// Absolute-frame reconstruction avoids a phase discontinuity when the
@@ -94,26 +227,18 @@ impl SteeredFrontend {
         pos: f64,
         m: u64,
     ) -> f32 {
-        let rotate = |x: Complex32, k: usize| {
-            x * odd_channel_sign_correction(m, k)
-                * Complex32::from_polar(
-                    1.0,
-                    (std::f64::consts::TAU * (k % 4) as f64 * (m % 4) as f64
-                        / CHANNELS_PER_PHASE_CYCLE) as f32,
-                )
-        };
-        if let Some(previous) = self.last_pos {
-            self.phase = (self.phase + std::f64::consts::TAU * previous / CHANNELS_PER_PHASE_CYCLE)
-                .rem_euclid(std::f64::consts::TAU);
-        } else {
-            self.phase = (std::f64::consts::TAU * pos * m as f64 / CHANNELS_PER_PHASE_CYCLE)
-                .rem_euclid(std::f64::consts::TAU);
-        }
-        self.last_pos = Some(pos);
-        let sample = (rotate(x_home, home) + rotate(x_partner, partner))
-            * Complex32::from_polar(1.0, -self.phase as f32);
+        let sample = self
+            .steering
+            .align(x_home, x_partner, home, partner, pos, m);
+        let pulse_amp = self
+            .pulse
+            .as_mut()
+            .map(|pulse| pulse.update(&self.history, sample, m));
         self.history.rotate_left(1);
         self.history[TAPS - 1] = sample;
+        if let Some(amp) = pulse_amp {
+            return amp;
+        }
         let mut value = num_complex::Complex64::new(0.0, 0.0);
         for (&x, &tap) in self.history.iter().zip(self.taps.iter().rev()) {
             value += num_complex::Complex64::new(x.re as f64, x.im as f64) * tap as f64;
@@ -125,6 +250,89 @@ impl SteeredFrontend {
 mod tests {
     use super::*;
     use crate::channelizer::Channelizer;
+    #[test]
+    fn rolling_pulses_match_centered_fir_near_channel_boundary() {
+        let fs = 48_000.0;
+        let pos = 10.49;
+        let hop_hz = fs / 128.0;
+        let iq: Vec<_> = (0..(fs as usize / 2))
+            .map(|i| {
+                let angle =
+                    |bin| (std::f64::consts::TAU * bin * CHANNEL_SPACING_HZ * i as f64 / fs) as f32;
+                let pulse = if (80..103).contains(&((i as f64 * hop_hz / fs) as usize)) {
+                    1.0
+                } else {
+                    0.0
+                };
+                Complex32::from_polar(pulse, angle(pos)) + Complex32::from_polar(5.0, angle(13.0))
+            })
+            .collect();
+        let mut ch = Channelizer::new(fs, 0.0).unwrap();
+        let mut bank = PulseBank::default();
+        let mut fir = PulseBank::LENGTHS.map(SteeredFrontend::pulse_matched);
+        let mut rolling = PulseBank::LENGTHS.map(SteeredFrontend::rolling_pulse_matched);
+        for hop in ch.process(&iq) {
+            let (l, r) = (hop.x[10], hop.x[11]);
+            let amplitudes = bank.push(l, r, 10, 11, pos, hop.m);
+            for (i, amp) in amplitudes.into_iter().enumerate() {
+                let expected = fir[i].push(l, r, 10, 11, pos, hop.m);
+                let single = rolling[i].push(l, r, 10, 11, pos, hop.m);
+                assert!(
+                    (amp - expected).abs() < 1e-6,
+                    "bank at {} length {}",
+                    hop.m,
+                    PulseBank::LENGTHS[i]
+                );
+                assert_eq!(single, amp);
+            }
+        }
+    }
+
+    #[test]
+    fn pulse_edges_stay_near_the_keyed_dit_and_gap() {
+        let fs = 48_000.0;
+        let pos = 10.49;
+        for dit in [15, 23] {
+            let mut ch = Channelizer::new(fs, 0.0).unwrap();
+            let hop_samples = ch.hop();
+            let starts = [80, 80 + 2 * dit];
+            let stops = [80 + dit, 80 + 5 * dit];
+            let iq: Vec<_> = (0..(stops[1] + 80) * hop_samples)
+                .map(|i| {
+                    let m = i / hop_samples;
+                    let marked =
+                        (starts[0]..stops[0]).contains(&m) || (starts[1]..stops[1]).contains(&m);
+                    let angle = |bin| {
+                        (std::f64::consts::TAU * bin * CHANNEL_SPACING_HZ * i as f64 / fs) as f32
+                    };
+                    Complex32::from_polar(f32::from(u8::from(marked)), angle(pos))
+                        + Complex32::from_polar(5.0, angle(13.0))
+                })
+                .collect();
+            let mut pulse = SteeredFrontend::rolling_pulse_matched(dit);
+            let pfb_center = ch.filter_len() / (2 * hop_samples);
+            let envelope: Vec<_> = ch
+                .process(&iq)
+                .iter()
+                .map(|h| pulse.push(h.x[10], h.x[11], 10, 11, pos, h.m))
+                .collect();
+            let threshold = envelope.iter().copied().fold(0.0_f32, f32::max) / 2.0;
+            let edges: Vec<_> = envelope
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    ((a[0] >= threshold) != (a[1] >= threshold))
+                        .then_some(i + 1 + pfb_center - GROUP_DELAY_HOPS)
+                })
+                .collect();
+            assert_eq!(edges.len(), 4, "{dit} hops: {edges:?}");
+            let truth = [starts[0], stops[0], starts[1], stops[1]];
+            for (got, want) in edges.into_iter().zip(truth) {
+                assert!(got.abs_diff(want) <= 3, "{dit} hops: {got} versus {want}");
+            }
+        }
+    }
+
     fn tone_power(offset: f64, steer: f64) -> f64 {
         let fs = 48000.0;
         let samples: Vec<_> = (0..48000)
@@ -231,7 +439,7 @@ mod tests {
         );
         f.reset();
         assert_eq!(f.taps, taps);
-        assert!(f.last_pos.is_none() && f.phase == 0.0);
+        assert!(f.steering.last_pos.is_none() && f.steering.phase == 0.0);
         assert!(f.history.iter().all(|x| x.norm_sqr() == 0.0));
     }
     #[test]
@@ -254,8 +462,8 @@ mod tests {
         for m in 0..100 {
             let pos = 10.0 + m as f64 * 0.0001;
             // Supply a sample in phase with the frontend's continuous NCO.
-            let phase = if let Some(previous) = f.last_pos {
-                f.phase + std::f64::consts::TAU * previous / CHANNELS_PER_PHASE_CYCLE
+            let phase = if let Some(previous) = f.steering.last_pos {
+                f.steering.phase + std::f64::consts::TAU * previous / CHANNELS_PER_PHASE_CYCLE
             } else {
                 0.0
             };
@@ -277,8 +485,8 @@ mod tests {
         let mut b = SteeredFrontend::default();
         for m in 0..100 {
             let pos = 10.4 + m as f64 * 0.002;
-            let phase = if let Some(previous) = a.last_pos {
-                a.phase + std::f64::consts::TAU * previous / CHANNELS_PER_PHASE_CYCLE
+            let phase = if let Some(previous) = a.steering.last_pos {
+                a.steering.phase + std::f64::consts::TAU * previous / CHANNELS_PER_PHASE_CYCLE
             } else {
                 0.0
             };

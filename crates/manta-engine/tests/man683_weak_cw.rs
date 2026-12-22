@@ -265,15 +265,16 @@ struct Outcome {
     false_spots: usize,
 }
 
-/// A decode arm: the shipped pipeline, or a research frontend on top of
-/// it. `MAN683_ARM` picks one for the grid: `baseline` (the default),
-/// `steered` (MAN-112's 31-tap FIR) or `pulse<N>` (the steered frontend
-/// with an `N`-hop coherent boxcar, `SteeredFrontend::pulse_matched`).
+/// The production default and its ablations, plus the earlier steered
+/// FIR and fixed pulse-width comparisons. `MAN683_ARM` selects the grid arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arm {
     Baseline,
     Steered,
     Pulse(u32),
+    Combined(Option<u32>),
+    WeakFrontend,
+    WeakAdmission,
 }
 
 impl Arm {
@@ -281,12 +282,17 @@ impl Arm {
         match s {
             "baseline" => Ok(Arm::Baseline),
             "steered" => Ok(Arm::Steered),
+            "weak-frontend" => Ok(Arm::WeakFrontend),
+            "weak-admission" => Ok(Arm::WeakAdmission),
+            "combined" => Ok(Arm::Combined(None)),
+            "combined105" => Ok(Arm::Combined(Some(105))),
+            "combined85" => Ok(Arm::Combined(Some(85))),
             _ => s
                 .strip_prefix("pulse")
                 .and_then(|n| n.parse().ok())
                 .filter(|&n: &u32| n > 0)
                 .map(Arm::Pulse)
-                .ok_or_else(|| format!("unknown arm `{s}` (baseline, steered or pulse<N>)")),
+                .ok_or_else(|| format!("unknown arm `{s}` (baseline, steered, pulse<N>, weak-frontend, weak-admission, combined, combined105 or combined85)")),
         }
     }
     fn from_env() -> Arm {
@@ -297,11 +303,21 @@ impl Arm {
     fn config(self) -> PipelineConfig {
         let mut cfg = PipelineConfig::default();
         match self {
-            Arm::Baseline => {}
+            Arm::Baseline => {
+                cfg.detector.weak_cw_on_db = None;
+                cfg.detector.weak_cw_frontend = false;
+            }
+            Arm::WeakFrontend => cfg.detector.weak_cw_on_db = None,
+            Arm::WeakAdmission => cfg.detector.weak_cw_frontend = false,
             Arm::Steered => cfg.decode.steered_frontend = true,
             Arm::Pulse(n) => {
                 cfg.decode.steered_frontend = true;
                 cfg.decode.steered_pulse_hops = n;
+            }
+            Arm::Combined(threshold) => {
+                if let Some(on_db) = threshold {
+                    cfg.detector.weak_cw_on_db = Some(on_db as f32 / 10.0);
+                }
             }
         }
         cfg
@@ -309,7 +325,7 @@ impl Arm {
 }
 
 fn decode(iq: &[Complex32], truth: &[Truth]) -> Outcome {
-    decode_with(iq, truth, Arm::Baseline)
+    decode_with(iq, truth, Arm::Combined(None))
 }
 
 fn decode_with(iq: &[Complex32], truth: &[Truth], arm: Arm) -> Outcome {
@@ -529,7 +545,7 @@ fn looped_scene(wpm: u32, seed: u64) -> Scene {
 
 /// AC2: no false or busted spot in the mixed scenes (the late single-CQ
 /// scene and the looped one, weak to strong) or in noise alone, on the
-/// shipped pipeline and on the measured research arm.
+/// baseline, research arm and combined candidate.
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -537,7 +553,7 @@ fn looped_scene(wpm: u32, seed: u64) -> Scene {
 )]
 fn preserves_spot_precision() {
     let seed = DEV_SEEDS[0];
-    for arm in [Arm::Baseline, Arm::Pulse(15)] {
+    for arm in [Arm::Baseline, Arm::Pulse(15), Arm::Combined(None)] {
         for wpm in [20, 30] {
             for s in [scene(wpm, seed), looped_scene(wpm, seed)] {
                 for snr in [-3.0, 0.0, STRONG_SNR_500] {
@@ -575,10 +591,8 @@ const BASELINE_STRONG: [(u32, &[usize]); 3] = [
 /// AC1: the ordinary legacy pipeline copies previously missed calls below
 /// 0 dB on the holdback: at least one (station, SNR) copy the baseline
 /// lacked at each of 20 and 30 WPM, no net loss at 25 WPM, every strong
-/// control copy kept and no false or busted spot. Red on the shipped
-/// decoder: the target a weak-CW candidate has to turn green.
+/// control copy kept and no false or busted spot.
 #[test]
-#[ignore = "MAN-683 target: red until a weak-CW candidate lands (see the decision record)"]
 fn copies_late_weak_calls() {
     let mut failures = Vec::new();
     for wpm in WPMS {
@@ -623,6 +637,116 @@ fn copies_late_weak_calls() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn weak_admission_preserves_a_stronger_neighbour() {
+    let fs = sensitivity::SAMPLE_RATE_HZ;
+    let mut s = scene(30, DEV_SEEDS[1]);
+    let mut iq = s.at(-3.0);
+    let mut strong = signals(30, DEV_SEEDS[1]).remove(0);
+    strong.offset_hz += 3.0 * manta_dsp::channelizer::CHANNEL_SPACING_HZ;
+    strong.text = sensitivity::payload("W1AW");
+    let (signal, _) = sensitivity::render_station(&strong, 10.0).expect("strong neighbour");
+    let gain = sensitivity::gain_for_snr_2500(9.0 - REF_BW_DB);
+    let start = (LEAD_S * fs) as usize;
+    for (dst, sample) in iq[start..].iter_mut().zip(&signal) {
+        *dst += sample * gain;
+    }
+    let j = s.truth.len();
+    s.truth.push(Truth {
+        call: "W1AW".to_string(),
+        freq_hz: sensitivity::CENTER_FREQ_HZ + strong.offset_hz,
+        start: start as u64,
+        end: (start + signal.len()) as u64,
+    });
+    let outcome = decode(&iq, &s.truth);
+    assert!(outcome.copies.contains(&j), "{outcome:?}");
+    assert!(outcome.copies.iter().any(|&i| i < j), "{outcome:?}");
+    assert_eq!((outcome.busts, outcome.false_spots), (0, 0));
+    assert_eq!(outcome.leases, outcome.leases_on_station);
+}
+
+/// AC4: weak replay and decoder drains agree on the same gap-aware IQ.
+#[test]
+fn weak_copy_is_read_schedule_invariant() {
+    const FS: f64 = sensitivity::SAMPLE_RATE_HZ;
+    struct GapSource<'a> {
+        iq: &'a [Complex32],
+        schedule: &'a [usize],
+        read_idx: usize,
+        cursor: usize,
+        cut: usize,
+        known: Option<u64>,
+        unknown: bool,
+    }
+
+    impl manta_input::IqSource for GapSource<'_> {
+        fn sample_rate(&self) -> f64 {
+            FS
+        }
+
+        fn center_freq_hz(&self) -> f64 {
+            sensitivity::CENTER_FREQ_HZ
+        }
+
+        fn read(&mut self, buf: &mut [Complex32]) -> anyhow::Result<usize> {
+            // Advance over the same two stretches of missing IQ regardless
+            // of where each read cuts the preceding block.
+            let cuts = [(38 * FS as usize, 2333), (39 * FS as usize, 1617)];
+            if let Some(&(at, len)) = cuts.get(self.cut) {
+                if self.cursor == at {
+                    self.cursor += len;
+                    if self.cut == 0 {
+                        self.known = Some(len as u64);
+                    } else {
+                        self.unknown = true;
+                    }
+                    self.cut += 1;
+                }
+            }
+            let end = cuts.get(self.cut).map_or(self.iq.len(), |&(at, _)| at);
+            let n = (end - self.cursor)
+                .min(buf.len())
+                .min(self.schedule[self.read_idx]);
+            self.read_idx = (self.read_idx + 1) % self.schedule.len();
+            buf[..n].copy_from_slice(&self.iq[self.cursor..self.cursor + n]);
+            self.cursor += n;
+            Ok(n)
+        }
+
+        fn take_missing_samples(&mut self) -> Option<u64> {
+            self.known.take()
+        }
+
+        fn take_unknown_gap(&mut self) -> bool {
+            std::mem::take(&mut self.unknown)
+        }
+    }
+
+    let s = scene(30, DEV_SEEDS[1]);
+    let iq = s.at(-3.0);
+    let run = |schedule| {
+        let mut source = GapSource {
+            iq: &iq[..(41.5 * FS) as usize],
+            schedule,
+            read_idx: 0,
+            cursor: 0,
+            cut: 0,
+            known: None,
+            unknown: false,
+        };
+        manta_engine::decode_source(&mut source, &PipelineConfig::default())
+            .expect("weak copy across gaps")
+    };
+    let fixed = run(&[4096]);
+    let irregular = run(&[97, 1500, 4000, 333, 1, 2048]);
+    assert!(!copied(&tokens(&fixed.events), &s.truth).is_empty());
+    assert_eq!(fixed.events, irregular.events);
+    assert_eq!(
+        serde_json::to_vec(&fixed.spots).unwrap(),
+        serde_json::to_vec(&irregular.spots).unwrap()
+    );
 }
 
 /// The full frozen grid on the development seeds and the holdback, one
@@ -671,5 +795,371 @@ fn weak_grid() {
             seeds.len(),
             seeds.len() * sensitivity::STATIONS_PER_RECORDING
         );
+    }
+}
+
+/// Phase 2's oracle screen. Truth supplies carrier, WPM and the scoring
+/// window. The coherent arms see the same IQ, never the transmitted text.
+mod oracle {
+    use super::*;
+    use manta_decode::decoder::TrackDecoder;
+    use manta_dsp::channelizer::{Channelizer, CHANNEL_SPACING_HZ};
+    use manta_dsp::frontend::{SteeredFrontend, GROUP_DELAY_HOPS};
+    use manta_engine::funnel::{
+        run_bypass, run_funnel, run_synthetic_bypass, Bypass, Opportunity, SyntheticTruth,
+        Tolerances,
+    };
+    use manta_testkit::funnel_truth::{envelope_at_hops, keying_segments};
+    use manta_testkit::keyer::KeyerSpec;
+
+    const FS: f64 = sensitivity::SAMPLE_RATE_HZ;
+    const CENTER: f64 = sensitivity::CENTER_FREQ_HZ;
+    const HOP_HZ: f64 = 375.0;
+
+    struct SliceSource {
+        iq: Vec<Complex32>,
+        cursor: usize,
+    }
+
+    impl manta_input::IqSource for SliceSource {
+        fn sample_rate(&self) -> f64 {
+            FS
+        }
+
+        fn center_freq_hz(&self) -> f64 {
+            CENTER
+        }
+
+        fn read(&mut self, buf: &mut [Complex32]) -> anyhow::Result<usize> {
+            let n = buf.len().min(self.iq.len() - self.cursor);
+            buf[..n].copy_from_slice(&self.iq[self.cursor..self.cursor + n]);
+            self.cursor += n;
+            Ok(n)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Survivor {
+        score: f32,
+        marks: u32,
+    }
+
+    impl Survivor {
+        const UNREACHABLE: Self = Self {
+            score: f32::NEG_INFINITY,
+            marks: 0,
+        };
+
+        fn advance(self, mark: bool, evidence: f32) -> Self {
+            Self {
+                score: self.score + if mark { evidence } else { 0.0 },
+                marks: (self.marks << 1) | u32::from(mark),
+            }
+        }
+    }
+
+    fn prefer(a: Survivor, b: Survivor) -> Survivor {
+        if b.score > a.score {
+            b
+        } else {
+            a
+        }
+    }
+
+    /// Compare alternate runs by accumulating signed power evidence.
+    /// A survivor is indexed by its current mark/space age. Silence can
+    /// extend past seven dits. Paths retain only the recent keying mask.
+    fn keying(power: &[f32], noise_power: f32, dit_hops: f64, threshold: f32) -> Vec<f32> {
+        let lag = dit_hops.round() as usize - GROUP_DELAY_HOPS;
+        let slack = (dit_hops * 0.2).round() as usize;
+        let one = dit_hops.round() as usize;
+        let three = (3.0 * dit_hops).round() as usize;
+        let seven = (7.0 * dit_hops).round() as usize;
+        let mut marks = vec![Survivor::UNREACHABLE; three + slack];
+        let mut spaces = vec![Survivor::UNREACHABLE; seven + slack];
+        *spaces.last_mut().unwrap() = Survivor {
+            score: 0.0,
+            marks: 0,
+        };
+        let end = |runs: &[Survivor], lengths: &[usize]| {
+            lengths.iter().fold(Survivor::UNREACHABLE, |best, &len| {
+                runs[len - slack - 1..len + slack]
+                    .iter()
+                    .copied()
+                    .fold(best, prefer)
+            })
+        };
+        let mut envelope = Vec::with_capacity(power.len());
+        let mut best = *spaces.last().unwrap();
+        for (i, &p) in power.iter().enumerate() {
+            let evidence = (p / noise_power.max(1e-18) - threshold).clamp(-4.0, 4.0);
+            let start_space = end(&marks, &[one, three]);
+            let long_space = *spaces.last().unwrap();
+            let start_mark = end(&spaces, &[one, three, seven]);
+            marks.rotate_right(1);
+            spaces.rotate_right(1);
+            marks[0] = start_mark;
+            spaces[0] = start_space;
+            let last_space = spaces.last_mut().unwrap();
+            *last_space = prefer(*last_space, long_space);
+            best = Survivor::UNREACHABLE;
+            for (runs, mark) in [(&mut marks, true), (&mut spaces, false)] {
+                for path in runs {
+                    *path = path.advance(mark, evidence);
+                    best = prefer(best, *path);
+                }
+            }
+            if i >= lag {
+                envelope.push(((best.marks >> lag) & 1) as f32);
+            }
+        }
+        // Drain pending observations using the best path at EOF.
+        for bit in (0..lag.min(power.len())).rev() {
+            envelope.push(((best.marks >> bit) & 1) as f32);
+        }
+        envelope
+    }
+
+    struct Carrier {
+        pos: f64,
+        home: usize,
+        partner: usize,
+        fir: SteeredFrontend,
+        pulse: SteeredFrontend,
+        raw_amp: Vec<f32>,
+        fir_amp: Vec<f32>,
+        pulse_amp: Vec<f32>,
+    }
+
+    impl Carrier {
+        fn new(freq_hz: f64, channels: usize, pulse_hops: usize) -> Self {
+            let signed_pos = (freq_hz - CENTER) / CHANNEL_SPACING_HZ;
+            let signed_home = signed_pos.round();
+            let signed_partner = if signed_pos >= signed_home {
+                signed_home + 1.0
+            } else {
+                signed_home - 1.0
+            };
+            let bin = |value: f64| (value as i64).rem_euclid(channels as i64) as usize;
+            Self {
+                pos: signed_pos,
+                home: bin(signed_home),
+                partner: bin(signed_partner),
+                fir: SteeredFrontend::default(),
+                pulse: SteeredFrontend::pulse_matched(pulse_hops),
+                raw_amp: Vec::new(),
+                fir_amp: Vec::new(),
+                pulse_amp: Vec::new(),
+            }
+        }
+
+        fn push(&mut self, hop: &manta_dsp::channelizer::HopOutput) {
+            let x = hop.x[self.home];
+            let y = hop.x[self.partner];
+            self.raw_amp.push(hop.power[self.home].sqrt());
+            self.fir_amp.push(
+                self.fir
+                    .push(x, y, self.home, self.partner, self.pos, hop.m),
+            );
+            self.pulse_amp.push(
+                self.pulse
+                    .push(x, y, self.home, self.partner, self.pos, hop.m),
+            );
+        }
+    }
+
+    fn copy(amp: &[f32], truth: &Truth, wpm: u32, hop_samples: u64) -> bool {
+        let first = truth.start.saturating_sub(2 * FS as u64) / hop_samples;
+        let last = ((truth.end + (LATENCY_S * FS) as u64) / hop_samples).min(amp.len() as u64);
+        let mut decoder = TrackDecoder::new(1, PipelineConfig::default().decode);
+        decoder.set_freq_hz(truth.freq_hz);
+        assert!(decoder.seed_speed_wpm(wpm as f32));
+        let mut events = vec![DecoderEvent::TrackPromoted {
+            track_id: 1,
+            sample_ts: first * hop_samples,
+            freq_hz: truth.freq_hz,
+        }];
+        for i in first..last {
+            let value = amp[i as usize];
+            decoder.push_hop_into(value, value * value, None, i * hop_samples, &mut events);
+        }
+        events.extend(decoder.finish());
+        !copied(&tokens(&events), std::slice::from_ref(truth)).is_empty()
+    }
+
+    #[test]
+    fn pulse_evidence_keeps_dit_and_gap_indices() {
+        for dit in [15, 23] {
+            // One dit, one intra-character space, one dah, then silence.
+            let expected: Vec<_> = (0..16 * dit)
+                .map(|i| {
+                    u32::from((8 * dit..9 * dit).contains(&i) || (10 * dit..13 * dit).contains(&i))
+                        as f32
+                })
+                .collect();
+            let power: Vec<_> = expected.iter().map(|a| 1.0 + a * 7.0).collect();
+            assert_eq!(keying(&power, 1.0, dit as f64, 3.0), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "MAN-683 Phase 2 oracle screen on the frozen development grid, run in release"]
+    fn weak_oracle_screen() {
+        let cfg = Arm::Baseline.config();
+        // The acoustic window includes two seconds before and after the
+        // known transmission. Copy scoring still uses the frozen fixture.
+        let tol = Tolerances {
+            window_s: 2.0,
+            ..Tolerances::default()
+        };
+        let mut totals = [[0; 6]; 3];
+        for seed in DEV_SEEDS {
+            for (speed_idx, wpm) in WPMS.into_iter().enumerate() {
+                let s = scene(wpm, seed);
+                let dit_hops = HOP_HZ * 1.2 / f64::from(wpm);
+                let sigs = signals(wpm, seed);
+                let ops: Vec<_> = s
+                    .truth
+                    .iter()
+                    .map(|t| Opportunity {
+                        call: t.call.clone(),
+                        freq_hz: t.freq_hz,
+                        first_s: t.start as f64 / FS,
+                        last_s: t.end as f64 / FS,
+                        rows: 1,
+                        snr_db: 0, // The input grid supplies SNR. Bypasses use neither this field nor a measured SNR.
+                        wpm: Some(wpm as f32),
+                    })
+                    .collect();
+                for snr in NEGATIVE_SNRS_500 {
+                    let iq = s.at(snr);
+                    let prod = run_funnel(
+                        Box::new(SliceSource {
+                            iq: iq.clone(),
+                            cursor: 0,
+                        }),
+                        &cfg,
+                        &ops,
+                        &tol,
+                        iq.len() as f64 / FS,
+                    )
+                    .expect("production funnel");
+                    let mut losses = BTreeMap::new();
+                    for line in &prod.records {
+                        if let Some(stage) = line.lost_at {
+                            *losses.entry(stage.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                    let mut bypass_copies = [0; 3];
+                    for (i, bypass) in [Bypass::KnownFrequency, Bypass::KnownTiming]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let (lines, _) = run_bypass(
+                            bypass,
+                            &iq,
+                            CENTER,
+                            &cfg,
+                            &prod.records,
+                            &prod.geometry,
+                            &tol,
+                        )
+                        .expect("frequency/timing bypass");
+                        assert_eq!(lines.len(), ops.len());
+                        assert!(lines.iter().all(|line| line.available));
+                        bypass_copies[i] = lines
+                            .iter()
+                            .filter(|line| {
+                                line.track_text.as_deref().is_some_and(|text| {
+                                    text.split_whitespace().any(|word| word == line.call)
+                                })
+                            })
+                            .count();
+                    }
+                    for (j, (op, sig)) in ops.iter().zip(&sigs).enumerate() {
+                        let spec = KeyerSpec::new(wpm as f32);
+                        let segs = keying_segments(&sig.text, &spec).expect("keying truth");
+                        let duration_s =
+                            segs.iter().map(|seg| seg.1).sum::<f64>() / 1000.0 + TAIL_S;
+                        let truth = SyntheticTruth {
+                            wpm: wpm as f32,
+                            envelope: envelope_at_hops(&segs, HOP_HZ, FS, onset_s(j), duration_s),
+                            words: Vec::new(),
+                        };
+                        let (line, _) = run_synthetic_bypass(
+                            Bypass::KnownTransitions,
+                            op,
+                            &truth,
+                            &cfg,
+                            &prod.records,
+                            &prod.geometry,
+                            &tol,
+                        )
+                        .expect("transition bypass");
+                        assert!(line.available);
+                        if line
+                            .track_text
+                            .as_deref()
+                            .is_some_and(|text| text.split_whitespace().any(|word| word == op.call))
+                        {
+                            bypass_copies[2] += 1;
+                        }
+                    }
+                    assert_eq!(
+                        bypass_copies[2],
+                        ops.len(),
+                        "truth transitions must copy every call"
+                    );
+
+                    let mut channelizer = Channelizer::new(FS, CENTER).unwrap();
+                    let mut carriers: Vec<_> = s
+                        .truth
+                        .iter()
+                        .map(|t| {
+                            Carrier::new(
+                                t.freq_hz,
+                                channelizer.n_channels(),
+                                dit_hops.round() as usize,
+                            )
+                        })
+                        .collect();
+                    for chunk in iq.chunks(FS as usize) {
+                        for hop in channelizer.process(chunk) {
+                            for carrier in &mut carriers {
+                                carrier.push(&hop);
+                            }
+                        }
+                    }
+                    let hop_samples = channelizer.hop() as u64;
+                    let mut counts = [0; 6];
+                    for (carrier, truth) in carriers.iter().zip(&s.truth) {
+                        let pulse = &carrier.pulse_amp[GROUP_DELAY_HOPS..];
+                        // Actual PFB noise over a fixed prelude, including
+                        // adjacent-hop correlation and both steered bins.
+                        let power: Vec<_> = pulse.iter().map(|a| a * a).collect();
+                        let calibration = &power[188..563];
+                        let noise_power =
+                            calibration.iter().sum::<f32>() / calibration.len() as f32;
+                        counts[0] += usize::from(copy(&carrier.raw_amp, truth, wpm, hop_samples));
+                        counts[1] += usize::from(copy(
+                            &carrier.fir_amp[GROUP_DELAY_HOPS..],
+                            truth,
+                            wpm,
+                            hop_samples,
+                        ));
+                        counts[2] += usize::from(copy(pulse, truth, wpm, hop_samples));
+                        for (i, threshold) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+                            let evidence = keying(&power, noise_power, dit_hops, threshold);
+                            counts[i + 3] += usize::from(copy(&evidence, truth, wpm, hop_samples));
+                        }
+                    }
+                    for (total, count) in totals[speed_idx].iter_mut().zip(counts) {
+                        *total += count;
+                    }
+                    println!("ORACLE seed {seed} wpm {wpm} snr500 {snr:+.2} copies {counts:?} bypass {bypass_copies:?} production losses {losses:?}");
+                }
+            }
+        }
+        println!("ORACLE-TOTAL (raw, FIR, pulse, evidence thresholds 2/3/4): {totals:?}");
     }
 }

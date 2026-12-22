@@ -7,6 +7,11 @@
 /// literal SPEC table -- see the plan's Global Constraints).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectorConfig {
+    /// MAN-683: Rust-only control for weak-rise A/B experiments.
+    /// `None` keeps the ordinary detector alone.
+    pub weak_cw_on_db: Option<f32>,
+    /// MAN-683: Rust-only switch for testing weak admission with raw decode.
+    pub weak_cw_frontend: bool,
     /// Rise threshold in dB SNR. **Deviation from SPEC §9's literal 6.0 dB
     /// default (see `impl Default`).**
     pub on_snr_db: f32,
@@ -198,6 +203,8 @@ impl Default for DetectorConfig {
     /// `reacquire_ms = 0` restores the old behaviour.
     fn default() -> Self {
         DetectorConfig {
+            weak_cw_on_db: Some(9.5),
+            weak_cw_frontend: true,
             on_snr_db: 11.5,
             integrator_hops: [38, 38],
             off_snr_db: 3.0,
@@ -557,6 +564,7 @@ impl Lifecycle {
     }
 }
 
+use crate::weak_cw::{self, Probe};
 use manta_decode::decoder::{DecodeConfig, Engine, TrackDecoder};
 use manta_decode::events::{ClosureKind, DecoderEvent};
 use manta_dsp::channelizer::{
@@ -747,6 +755,15 @@ impl HopHistory {
     }
 }
 
+/// Frontend settings selected by the probe from RF and keyed durations.
+struct WeakTrack {
+    pos: f64,
+    dit: usize,
+    noise: f32,
+    keying: weak_cw::Keying,
+    fresh_mark: bool,
+}
+
 /// One tracked signal. Owns channels `{round(center)-1, round(center),
 /// round(center)+1}` per SPEC §2.5; `center` is a live, per-hop EMA of the
 /// fine-frequency-interpolated channel position (fast enough to follow
@@ -859,6 +876,7 @@ pub(crate) struct Track {
     /// default) or not yet constructed.
     refiner: Option<Refiner>,
     steered: Option<SteeredFrontend>,
+    weak: Option<WeakTrack>,
     /// The integer owned channel `refiner` was last fed from. A change
     /// here -- NOT a fractional `center` EMA nudge -- is what resets the
     /// refiner's FIR history/phase accumulator (SPEC v2 §3: "a change of
@@ -1676,6 +1694,7 @@ impl Track {
             has_emitted: false,
             refiner: None,
             steered: None,
+            weak: None,
             refiner_channel: None,
             refiner_hops_since_reset: 0,
             refiner_backlog: VecDeque::new(),
@@ -1790,7 +1809,8 @@ impl Track {
         freq_hz: f64,
         crash: bool,
     ) -> SmallVec<[DecoderInputEntry; 1]> {
-        let home = (self.center.round() as i64).rem_euclid(hop.power.len() as i64) as usize;
+        let steer_pos = self.weak.as_ref().map_or(self.center, |weak| weak.pos);
+        let home = (steer_pos.round() as i64).rem_euclid(hop.power.len() as i64) as usize;
         let raw_power = hop.power[if self.steered.is_some() { home } else { k }];
         if refine_bw_hz <= 0.0 && self.steered.is_none() {
             return smallvec![(
@@ -1808,7 +1828,7 @@ impl Track {
         // detector ownership/gating elsewhere) -- see the original MAN-168
         // wiring comment (Codex review, PR #161) for why `k` can flicker
         // independently of the true centroid.
-        let c = (self.center.round() as i64).rem_euclid(hop.power.len() as i64) as usize;
+        let c = home;
         let delta = (self.center - self.center.round()) as f32;
 
         let mut out: SmallVec<[DecoderInputEntry; 1]> = SmallVec::new();
@@ -1818,14 +1838,14 @@ impl Track {
 
         let refined_amp = if let Some(frontend) = &mut self.steered {
             let n = hop.power.len();
-            let partner = if self.center >= self.center.round() {
+            let partner = if steer_pos >= steer_pos.round() {
                 (c + 1) % n
             } else {
                 (c + n - 1) % n
             };
             // Absolute-frame reconstruction retains history on a home change.
             // No backlog drain/reset is needed in this path.
-            frontend.push(hop.x[c], hop.x[partner], c, partner, self.center, hop.m)
+            frontend.push(hop.x[c], hop.x[partner], c, partner, steer_pos, hop.m)
         } else {
             let refiner = self
                 .refiner
@@ -1837,61 +1857,54 @@ impl Track {
             refiner.set_delta(delta);
             refiner.push(hop.x[c] * odd_channel_sign_correction(hop.m, c))
         };
+        if let Some(weak) = &mut self.weak {
+            weak.fresh_mark = !crash
+                && weak
+                    .keying
+                    .observe(refined_amp * refined_amp, weak.noise, weak.dit);
+        }
         self.refiner_channel = Some(c);
-        self.refiner_hops_since_reset += 1;
-        let n = self.refiner_hops_since_reset;
-
-        self.refiner_backlog.push_back((
-            hop.power[c].sqrt(),
-            raw_power,
-            spectral_ref_power,
-            sample_ts,
-            snr_db,
-            freq_hz,
-            crash,
-        ));
         let delay = if self.steered.is_some() {
             manta_dsp::frontend::GROUP_DELAY_HOPS
         } else {
             GROUP_DELAY_HOPS
         };
-        debug_assert!(
-            self.refiner_backlog.len() <= delay + 1,
-            "refiner_backlog must never hold more than GROUP_DELAY_HOPS + 1 entries \
-             (one push then one pop per call once steady state is reached)"
-        );
-
-        let d = delay as u64;
-        if n > d {
-            let (
-                due_raw_amp,
-                due_raw_power,
-                due_spectral_ref_power,
-                due_ts,
-                due_snr_db,
-                due_freq_hz,
-                due_crash,
-            ) = self.refiner_backlog.pop_front().expect(
-                "backlog must hold an entry once n > GROUP_DELAY_HOPS: exactly one is \
-                     pushed per call and none are popped until this threshold",
-            );
-            let full_history_hops = 2 * d + 1; // == TAPS
-            let amp = if n >= full_history_hops {
-                refined_amp
-            } else {
-                due_raw_amp
-            };
-            out.push((
-                amp,
-                due_raw_power,
-                due_spectral_ref_power,
-                due_ts,
-                due_snr_db,
-                due_freq_hz,
-                due_crash,
-            ));
-        }
+        out.extend(self.record_refined_input(
+            (
+                hop.power[c].sqrt(),
+                raw_power,
+                spectral_ref_power,
+                sample_ts,
+                snr_db,
+                freq_hz,
+                crash,
+            ),
+            refined_amp,
+            delay,
+        ));
         out
+    }
+
+    /// Record the observed metadata here. Use the matching FIR amplitude
+    /// when its window is full and drain raw observations at boundaries.
+    fn record_refined_input(
+        &mut self,
+        raw: DecoderInputEntry,
+        refined_amp: f32,
+        delay: usize,
+    ) -> Option<DecoderInputEntry> {
+        self.refiner_hops_since_reset += 1;
+        self.refiner_backlog.push_back(raw);
+        debug_assert!(self.refiner_backlog.len() <= delay + 1);
+        let n = self.refiner_hops_since_reset;
+        if n <= delay as u64 {
+            return None;
+        }
+        let mut due = self.refiner_backlog.pop_front().unwrap();
+        if n > 2 * delay as u64 {
+            due.0 = refined_amp;
+        }
+        Some(due)
     }
 
     /// MAN-194: pop every buffered-but-undelivered `(raw_amp, raw_power,
@@ -2195,6 +2208,13 @@ impl Track {
         self.drain_refiner_into_pending();
         if let Some(refiner) = self.refiner.as_mut() {
             refiner.reset();
+        }
+        if let Some(steered) = &mut self.steered {
+            steered.reset();
+        }
+        if let Some(weak) = &mut self.weak {
+            weak.keying = weak_cw::Keying::default();
+            weak.fresh_mark = false;
         }
         self.refiner_hops_since_reset = 0;
         self.clean_hist.clear();
@@ -2711,6 +2731,9 @@ pub struct TrackManager {
     /// MAN-199: per channel, the last hop at which a track centred there
     /// queued decoder input. A lead-in starts after it.
     last_fed_hop: Vec<Option<u64>>,
+    weak_probes: Vec<Probe>,
+    weak_retry_after: Vec<u64>,
+    weak_last_ts: Option<u64>,
     /// MAN-208: per-track retained decoder inputs for refinement replay.
     refine_buf: crate::refine::RefineBuffers,
     refine_now_ts: u64,
@@ -2895,6 +2918,9 @@ impl TrackManager {
             history: HopHistory::new(LEAD_IN_HOPS),
             lead_in_hops: LEAD_IN_HOPS,
             last_fed_hop: vec![None; n_channels],
+            weak_probes: Vec::new(),
+            weak_retry_after: vec![0; n_channels],
+            weak_last_ts: None,
             comod: detector_cfg
                 .non_cw_filter
                 .then(|| CoModDetector::new(n_channels)),
@@ -3424,6 +3450,13 @@ impl TrackManager {
         // MAN-613: this hop's neighbour keying edges.
         let neighbour_hold = self.cfg.neighbour_mask;
         let hop_samples = (self.cw_fs * manta_decode::HOP_MS / 1000.0).round() as u64;
+        let weak_splice = self
+            .weak_last_ts
+            .replace(sample_ts)
+            .is_some_and(|prev_ts| prev_ts.checked_add(hop_samples) != Some(sample_ts));
+        if weak_splice {
+            self.weak_probes.clear();
+        }
         if neighbour_hold {
             neighbour_edge_peaks(&power_db_vals, &self.edge_past_db, &mut self.edge_peaks);
             if self.edge_past_db.len() == NEIGHBOUR_EDGE_LOOKBACK {
@@ -3510,6 +3543,8 @@ impl TrackManager {
 
         // Drive existing tracks; collect closures to apply after the loop
         // (avoids mutating `self.tracks` while iterating it).
+        let weak_frontend =
+            self.weak_enabled() && self.cfg.weak_cw_frontend && self.hop_counter >= 3750;
         let mut closed: Vec<u32> = Vec::new();
         // Codex review on PR #154, round 8: `Silent` (no character
         // decoded for `gc_hops`) does NOT imply an observed RF gap the
@@ -3541,6 +3576,15 @@ impl TrackManager {
             };
             let (k, k_dec) = Self::select_channels(track, &sel);
             let prev_state = track.lifecycle.state();
+            if weak_splice && track.weak.is_some() {
+                track.note_input_gap(sample_ts);
+            }
+            if suppress {
+                if let Some(weak) = &mut track.weak {
+                    weak.keying = weak_cw::Keying::default();
+                    weak.fresh_mark = false;
+                }
+            }
             // MAN-312: a crash's energy would drag the centroid toward
             // wherever the smear happens to peak this hop. MAN-108: a
             // DORMANT track's centroid and spot-frequency phase sum are
@@ -3571,6 +3615,16 @@ impl TrackManager {
                             }
                         }
                         track.observe_phase(z, power_db_vals[k] - self.floor.effective_floor_db(k));
+                        if let Some(weak) = &mut track.weak {
+                            // Unwrap the trusted centroid into the probe's channel.
+                            let wrapped = (track.center - weak.pos + n as f64 / 2.0)
+                                .rem_euclid(n as f64)
+                                - n as f64 / 2.0;
+                            let next = weak.pos + wrapped * 0.02;
+                            if wrapped.abs() < 0.12 && next.round() == weak.pos.round() {
+                                weak.pos = next;
+                            }
+                        }
                     }
                 }
             }
@@ -3608,7 +3662,14 @@ impl TrackManager {
                                       // ACTIVE/HANG keep the EMA rise.
             let rise_k = match prev_state {
                 LifecycleState::Candidate | LifecycleState::Dormant => rise[k],
-                _ => self.gate.ema_rise(k, &self.floor),
+                _ => {
+                    self.gate.ema_rise(k, &self.floor)
+                        || (!suppress
+                            && track
+                                .weak
+                                .as_mut()
+                                .is_some_and(|weak| std::mem::take(&mut weak.fresh_mark)))
+                }
             };
             let mut event = if suppress {
                 match prev_state {
@@ -3726,6 +3787,9 @@ impl TrackManager {
                     if isolated {
                         if let Some(c) = agreeing_median(positions) {
                             track.center = c;
+                            if weak_frontend && track.current_snr_db < self.cfg.on_snr_db + 2.0 {
+                                track.steered = Some(SteeredFrontend::rolling_pulse_matched(15));
+                            }
                         }
                     }
                     // SPEC §1.1/§5 (freq_hz's doc comment covers the §1.4
@@ -4088,6 +4152,16 @@ impl TrackManager {
             sample_ts,
         );
         self.recompute_ownership();
+        if past_warmup && self.cfg.weak_cw_on_db.is_some() && self.weak_enabled() {
+            self.advance_weak_probes(
+                hop,
+                prev_hop.as_ref(),
+                &rise,
+                sample_ts,
+                suppress || weak_splice,
+                &mut promoted_events,
+            );
+        }
         // MAN-199: `close_track` maps each reason to its `ClosureKind`
         // (round 10: only HangExpired is `SignalEnded`).
         let (merged_ids, merged_flush) = self.merge_converged();
@@ -4251,6 +4325,204 @@ impl TrackManager {
         if let Some(before) = before {
             self.trace_spawn_vetoes(rise, &before, past_warmup, suppress, &hop.power, sample_ts);
         }
+    }
+
+    fn weak_enabled(&self) -> bool {
+        self.cfg.non_cw_filter
+            && self.cfg.integrator_hops == [38, 38]
+            && self.decode_cfg.engine == Engine::Legacy
+            && !self.decode_cfg.steered_frontend
+            && self.decode_cfg.refine_bw_hz <= 0.0
+    }
+
+    fn weak_eligible(&self, k: usize, phase: Option<f64>, near: &CenterIndex) -> bool {
+        self.owner_of[k].is_none()
+            && self.birth_isolated(k, near)
+            && self.cw_spawn_admits(k, phase)
+            && !self.spawn_window_cooling_down(k)
+            && !self.rtty_vetoes_spawn(k)
+            && !self.comod_vetoes_spawn(k)
+            && !self.trusted_vetoes_spawn(k)
+            && self.rf_channels.as_ref().is_none_or(|rf| rf[k])
+            && !self.guard_vetoes_spawn(k)
+            && !self.digital_vetoes_spawn(k)
+    }
+
+    fn advance_weak_probes(
+        &mut self,
+        hop: &HopOutput,
+        prev: Option<&HopOutput>,
+        rise: &[bool],
+        sample_ts: u64,
+        suppress: bool,
+        events: &mut Vec<DecoderEvent>,
+    ) {
+        // The full detector floor ring precedes the experimental rise scan.
+        if self.hop_counter < 3750 || hop.x.is_empty() {
+            return;
+        }
+        if suppress {
+            self.weak_probes.clear();
+            return;
+        }
+
+        let now = self.hop_counter;
+        let scan = now.is_multiple_of(weak_cw::SCAN_HOPS);
+        if self.weak_probes.is_empty() && !scan {
+            return;
+        }
+        let mut near = self.center_index();
+        let mut probes = std::mem::take(&mut self.weak_probes);
+        probes.retain_mut(|probe| {
+            let k = probe.channel;
+            let phase = self.spawn_phase_position(k, hop, prev);
+            if now - probe.born >= weak_cw::EXPIRY_HOPS
+                || !self.weak_eligible(k, None, &near)
+                || self.mirror_vetoes_spawn(k, &hop.power)
+            {
+                self.weak_retry_after[k] = now + weak_cw::EXPIRY_HOPS;
+                return false;
+            }
+            let floor = self.floor.effective_floor_db(k);
+            let snr_db = (self.gate.smoothed_db(k) - floor) as f32;
+            let z = phase.and_then(|_| phase_lag_product(prev?, hop, k));
+            if let Some((pos, dit)) = probe.push(hop, sample_ts, snr_db, z) {
+                if self.weak_eligible(k, Some(pos), &near) && self.spawn_admits(k, Some(pos), &near)
+                {
+                    let id = self.lease_weak_probe(probe, pos, dit, sample_ts, events);
+                    near.insert(id, pos);
+                    return false;
+                }
+            }
+            true
+        });
+        self.weak_probes = probes;
+        let capacity = weak_cw::MAX_PROBES - self.weak_probes.len();
+        if capacity == 0 || !scan {
+            return;
+        }
+        let mut offers: Vec<(usize, f64)> = Vec::with_capacity(capacity);
+        for (k, &rising) in rise.iter().enumerate() {
+            if rising
+                || now < self.weak_retry_after[k]
+                || !self.is_local_peak(k)
+                || self.weak_probes.iter().any(|p| p.channel == k)
+            {
+                continue;
+            }
+            let Some(margin) = self.gate.weak_rise_margin_db(
+                k,
+                &self.floor,
+                f64::from(self.cfg.weak_cw_on_db.unwrap()),
+            ) else {
+                continue;
+            };
+            let phase = self.spawn_phase_position(k, hop, prev);
+            if phase.is_some()
+                && self.weak_eligible(k, phase, &near)
+                && !self.mirror_vetoes_spawn(k, &hop.power)
+            {
+                // We scan in channel order, so equal margins keep the
+                // earlier channel. Store only offers we can admit.
+                let at = offers.partition_point(|&(_, other)| other >= margin);
+                if at < capacity {
+                    if offers.len() == capacity {
+                        offers.pop();
+                    }
+                    offers.insert(at, (k, margin));
+                }
+            }
+        }
+        for (k, _) in offers {
+            let floor = 10_f32.powf(self.floor.effective_floor_db(k) as f32 / 10.0);
+            self.weak_probes.push(Probe::new(k, now, floor));
+        }
+    }
+
+    fn lease_weak_probe(
+        &mut self,
+        probe: &Probe,
+        pos: f64,
+        dit: usize,
+        sample_ts: u64,
+        events: &mut Vec<DecoderEvent>,
+    ) -> u32 {
+        let k = probe.channel;
+        let n = self.n_channels();
+        let id = self.spawn(k);
+        let fed = [(k + n - 1) % n, k, (k + 1) % n]
+            .into_iter()
+            .filter_map(|ch| self.last_fed_hop[ch])
+            .max();
+        let start = probe
+            .samples
+            .partition_point(|sample| fed.is_some_and(|last| sample.hop <= last));
+        let replay = &probe.samples[start..];
+        let first = replay.first().map_or(sample_ts, |sample| sample.sample_ts);
+        self.trace_spawn(id, k, first);
+        if let Some(trace) = &self.funnel {
+            trace.push(crate::funnel::TrackTraceRecord::Confirmed {
+                track_id: id,
+                sample_ts,
+            });
+        }
+        self.confirmations += 1;
+        let track = self.tracks.get_mut(&id).unwrap();
+        track.center = pos;
+        track.cw_admitted_hz = self
+            .cw_ranges
+            .as_ref()
+            .map(|_| track.freq_hz(self.center_freq_hz, self.channel_spacing_hz, n));
+        let freq_hz = track.freq_hz(self.center_freq_hz, self.channel_spacing_hz, n);
+        track.lifecycle.state = LifecycleState::Active;
+        track.qualified = true;
+        let mut decoder = TrackDecoder::new(id, self.decode_cfg.clone());
+        decoder.set_freq_hz(freq_hz);
+        decoder.seed_speed_wpm(450.0 / dit as f32);
+        track.decoder = Some(decoder);
+        if self.cfg.weak_cw_frontend {
+            track.weak = Some(WeakTrack {
+                pos,
+                dit,
+                noise: weak_cw::pulse_noise(probe.noise(), dit),
+                keying: weak_cw::Keying::default(),
+                fresh_mark: false,
+            });
+        }
+        let mut frontend = track
+            .weak
+            .as_ref()
+            .map(|_| SteeredFrontend::rolling_pulse_matched(dit));
+        let delay = manta_dsp::frontend::GROUP_DELAY_HOPS;
+        for sample in replay {
+            let entry = (
+                sample.raw_power.sqrt(),
+                sample.raw_power,
+                None,
+                sample.sample_ts,
+                sample.snr_db,
+                freq_hz,
+                false,
+            );
+            if let Some(frontend) = &mut frontend {
+                let amp = sample.filter(frontend, k, pos, n);
+                if let Some(due) = track.record_refined_input(entry, amp, delay) {
+                    track.queue_input(due);
+                }
+            } else {
+                track.queue_input(entry);
+            }
+        }
+        track.steered = frontend;
+        if let Some(last) = replay.last() {
+            self.last_fed_hop[k] = Some(last.hop);
+        }
+        events.push(DecoderEvent::TrackPromoted {
+            track_id: id,
+            sample_ts: first,
+            freq_hz,
+        });
+        id
     }
 
     /// MAN-172 / SPEC §2.5: a rising channel must be a local maximum of
@@ -4814,6 +5086,7 @@ impl TrackManager {
             if selected != self.cw_ranges {
                 let previous = std::mem::replace(&mut self.cw_ranges, selected);
                 self.cw_change = Some((hop_to_sample_ts(hops[start].m), previous));
+                self.weak_probes.clear();
             }
             out.extend(self.process_hops_inner(&hops[start..end], &hop_to_sample_ts));
             start = end;
@@ -4841,6 +5114,8 @@ impl TrackManager {
                 self.continuity_epoch += 1;
                 self.history.break_at_input_gap();
                 let ts = hop_to_sample_ts(h.m);
+                self.weak_probes.clear();
+                self.weak_last_ts = None;
                 for t in self.tracks.values_mut() {
                     t.note_input_gap(ts);
                 }
@@ -4895,7 +5170,7 @@ impl TrackManager {
                         // decoded a character goes DORMANT, not CLOSED, when
                         // its hang timer runs out. Batch-granular, like the
                         // GC reset above (SPEC §2.8 G precedent).
-                        if t.qualified {
+                        if t.qualified && t.weak.is_none() {
                             t.lifecycle.set_reacquirable();
                         }
                         // MAN-313: the unkeyed close's character timer and
@@ -5078,6 +5353,7 @@ impl TrackManager {
     /// Shared body of `finish` (`discontinuity == false`: genuine stream
     /// end, `SignalEnded`) and `finish_for_discontinuity` (`true`).
     fn close_all(&mut self, discontinuity: bool) -> Vec<DecoderEvent> {
+        self.weak_probes.clear();
         // The final partial detector block may contain diagnostic characters
         // newer than the last one-second recognition notification.
         if let Some(fsk) = &self.fsk {
@@ -5550,6 +5826,183 @@ pub(crate) fn event_track_id(e: &DecoderEvent) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    fn weak_test_hop(m: u64, phase: f32, amp: f32) -> HopOutput {
+        let mut x = vec![Complex32::default(); 64];
+        x[10] = Complex32::from_polar(amp, phase);
+        HopOutput {
+            m,
+            power: x.iter().map(|v| v.norm_sqr()).collect(),
+            x,
+        }
+    }
+
+    #[test]
+    fn weak_probe_requires_keyed_evidence_and_expires() {
+        let fs = 6000.0;
+        for case in ["noise", "carrier", "crash", "restricted", "strong owner"] {
+            let mut tracks = TrackManager::new(
+                64,
+                fs,
+                14_000_000.0,
+                DetectorConfig::default(),
+                DecodeConfig::default(),
+            );
+            tracks.weak_probes.push(Probe::new(10, 3750, 1e-9));
+            let mut previous = None;
+            let mut events = Vec::new();
+            let rise = [false; 64];
+            for m in 3750..=3750 + weak_cw::EXPIRY_HOPS {
+                tracks.hop_counter = m;
+                if m == 3800 && case == "restricted" {
+                    tracks.set_trusted_band_hz(-500.0, 500.0);
+                }
+                if m == 3800 && case == "strong owner" {
+                    let id = tracks.spawn(10);
+                    tracks.tracks.get_mut(&id).unwrap().decoder =
+                        Some(TrackDecoder::new(id, tracks.decode_cfg.clone()));
+                }
+                let phase = if case == "noise" {
+                    ((m * m * 199) % 1637) as f32 / 260.0
+                } else {
+                    0.0
+                };
+                let hop = weak_test_hop(m, phase, 1e-3);
+                tracks.advance_weak_probes(
+                    &hop,
+                    previous.as_ref(),
+                    &rise,
+                    m * 16,
+                    case == "crash" && m == 3800,
+                    &mut events,
+                );
+                previous = Some(hop);
+                let owner_exists = case == "strong owner" && m >= 3800;
+                assert_eq!(
+                    tracks.active_track_count(),
+                    usize::from(owner_exists),
+                    "{case}"
+                );
+                assert_eq!(
+                    tracks.decoding_track_count(),
+                    usize::from(owner_exists),
+                    "{case}"
+                );
+                if owner_exists {
+                    assert_eq!(tracks.tracks[&1].lifecycle.hang_count, 0, "{case}");
+                }
+                if m == 3800 && matches!(case, "crash" | "restricted" | "strong owner") {
+                    assert!(tracks.weak_probes.is_empty(), "{case}");
+                }
+            }
+            assert!(events.is_empty() && tracks.weak_probes.is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn weak_probe_work_is_bounded_on_a_dense_scan() {
+        let n = 512;
+        let cfg = DetectorConfig {
+            digital_window_filter: false,
+            ..DetectorConfig::default()
+        };
+        let mut manager =
+            TrackManager::new(n, 48_000.0, 14_000_000.0, cfg, DecodeConfig::default());
+        let mut previous = None;
+        let mut promotions = Vec::new();
+        let mut quiet_probes = 0;
+        let mut peak_probes = 0;
+        for m in 0..4225 {
+            manager.hop_counter = m;
+            let hot = m >= 4125;
+            let mut power = vec![1e-9_f32; n];
+            if hot {
+                // Ordinary rise remains false at 10 dB over this floor.
+                for k in (0..n).step_by(8) {
+                    power[k] *= 10.0;
+                }
+            }
+            let db = power.iter().map(|&p| power_db(p)).collect::<Vec<_>>();
+            manager.floor.update_holding_reference(&db, &power, false);
+            let (rise, _) = manager.gate.update(&db, &power, &manager.floor);
+            let hop = HopOutput {
+                m,
+                x: power
+                    .iter()
+                    .map(|p| Complex32::new(p.sqrt(), 0.0))
+                    .collect(),
+                power,
+            };
+            manager.advance_weak_probes(
+                &hop,
+                previous.as_ref(),
+                &rise,
+                m * 128,
+                false,
+                &mut promotions,
+            );
+            if hot {
+                peak_probes = peak_probes.max(manager.weak_probes.len());
+            } else {
+                quiet_probes += manager.weak_probes.len();
+            }
+            previous = Some(hop);
+        }
+        assert_eq!(quiet_probes, 0);
+        assert_eq!(peak_probes, weak_cw::MAX_PROBES);
+        assert!(promotions.is_empty());
+        assert_eq!(manager.active_track_count(), 0);
+    }
+
+    #[test]
+    fn weak_decoder_observations_keep_their_sample_clock() {
+        let mut tracks = TrackManager::new(
+            64,
+            6000.0,
+            14_000_000.0,
+            DetectorConfig::default(),
+            DecodeConfig::default(),
+        );
+        let mut probe = Probe::new(10, 3750, 1e-9);
+        for m in 0..48 {
+            probe.push(&weak_test_hop(m, 0.0, 1e-3), 1600 + m * 16, 2.0, None);
+        }
+        // A previous track has already consumed the first five observations.
+        tracks.last_fed_hop[11] = Some(4);
+        let mut promotions = Vec::new();
+        let id = tracks.lease_weak_probe(&probe, 10.0, 18, 1600 + 47 * 16, &mut promotions);
+        let t = tracks.tracks.get_mut(&id).unwrap();
+        assert_eq!(promotions.len(), 1);
+        assert_eq!(
+            t.refiner_backlog.len(),
+            manta_dsp::frontend::GROUP_DELAY_HOPS
+        );
+        // An unknown cut, followed by a sample-clock jump like a known loss.
+        let post_gap = 2500;
+        t.note_input_gap(post_gap);
+        for m in 48..61 {
+            let hop = weak_test_hop(m, 0.0, 1e-3);
+            for entry in t.decoder_input(
+                10,
+                &hop,
+                post_gap + (m - 48) * 16,
+                0.0,
+                None,
+                2.0,
+                14_000_937.5,
+                false,
+            ) {
+                t.queue_input(entry);
+            }
+        }
+        t.drain_refiner_into_pending(); // The same drain used at EOF.
+        let timestamps: Vec<_> = t.pending.iter().map(|entry| entry.3).collect();
+        let expected: Vec<_> = (5..48)
+            .map(|i| 1600 + i * 16)
+            .chain((0..13).map(|i| post_gap + i * 16))
+            .collect();
+        assert_eq!(timestamps, expected);
+    }
+
     /// MAN-613: edge peaks over a 16-channel spectrum after `past` hops.
     fn edges(past: &[Vec<f64>], now: &[f64]) -> Vec<(f64, f64)> {
         let past: VecDeque<Vec<f64>> = past.iter().cloned().collect();

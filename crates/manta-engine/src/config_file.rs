@@ -98,6 +98,8 @@ impl DetectorConfigToml {
             return Err("detector.integrator_hops must contain two lengths in 1..=375".into());
         }
         Ok(DetectorConfig {
+            weak_cw_on_db: d.weak_cw_on_db,
+            weak_cw_frontend: d.weak_cw_frontend,
             integrator_hops,
             on_snr_db,
             off_snr_db,
