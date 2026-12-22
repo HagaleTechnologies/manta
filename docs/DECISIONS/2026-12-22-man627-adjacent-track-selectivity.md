@@ -34,7 +34,8 @@ automatic: no configuration key, CLI flag or schema change.
    reads only the MAN-524 `CenterIndex` neighbourhood.
 3. **Retained peak.** Each hop, `peak = max(peer_power, 0.997 * peak)`
    over the largest eligible peer home-channel power (about 0.9 s at the
-   375 Hz hop rate). It clears when no peer qualifies and on a skipped hop.
+   375 Hz hop rate). It clears when no peer qualifies, on a skipped hop
+   and on a MAN-202 unknown-length input gap (`Track::note_input_gap`).
    A crash-held hop only decays it.
 4. **Cap.** When the peak exceeds 100 times (20 dB) the decoder channel's
    effective floor power and the target's home-channel power is below

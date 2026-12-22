@@ -1199,6 +1199,14 @@ impl AdjacentLimiter {
         *self = Self::default();
     }
 
+    /// A MAN-202 unknown-length input gap: drop the retained peak and the
+    /// hop it was last updated on, keeping the lease's guard. The hop
+    /// counter does not skip at such a gap, so `update` cannot see it.
+    fn clear_peak(&mut self) {
+        self.peak = 0.0;
+        self.last_hop = None;
+    }
+
     /// Fold one hop's eligible peer power into the retained peak. A
     /// skipped hop clears the peak first; no eligible peer clears it; a
     /// crash-held hop only decays it (it neither establishes nor raises
@@ -2347,9 +2355,10 @@ impl Track {
     /// MAN-202: an unknown-length input gap reaches this track at the hop
     /// stamped `first_ts`. The refiner's backlog is drained into `pending`
     /// first (MAN-194's order: those entries are pre-gap and complete),
-    /// then the refiner, the crash hold's clean history and the phase
-    /// history are reset, because their windows would span the splice. The
-    /// decoder applies the gap when its pending drain reaches `first_ts`.
+    /// then the refiner, the crash hold's clean history, the phase history
+    /// and the MAN-627 limiter's retained peak are reset, because their
+    /// windows would span the splice. The decoder applies the gap when its
+    /// pending drain reaches `first_ts`.
     /// A track holding no decoder and no queued entry (a DORMANT track, or a
     /// candidate that has queued nothing) has no state spanning the gap, so
     /// it takes no marker: otherwise the decoder it leases later would
@@ -2362,6 +2371,8 @@ impl Track {
         self.refiner_hops_since_reset = 0;
         self.clean_hist.clear();
         self.phase_hist.clear();
+        // MAN-627: a pre-gap neighbour peak must not cap post-gap input.
+        self.adj_limit.clear_peak();
         if self.decoder.is_some() || !self.pending.is_empty() || !self.lead_in.is_empty() {
             self.input_gaps.push_back(first_ts);
         }
@@ -6297,8 +6308,8 @@ mod tests {
     /// entry, in order, with its raw power, timestamp, SNR, frequency and
     /// crash flag. Covers a valid target mark, a weak leaked sample, a
     /// same-carrier and an absent peer, a peer outside the anchored window,
-    /// peer removal, an input gap, a crash-held hop and wraparound at the
-    /// channel array boundary.
+    /// peer removal, a skipped hop, a MAN-202 input gap, a crash-held hop
+    /// and wraparound at the channel array boundary.
     #[test]
     fn adjacent_leakage_limit_preserves_input_entries() {
         const N: usize = 64;
@@ -6369,25 +6380,36 @@ mod tests {
             "a held hop must not raise the peak"
         );
 
-        // An input gap clears the retained peak: with the peer keyed up,
-        // the leaked sample passes unchanged.
+        // A skipped hop index clears the retained peak: with the peer keyed
+        // up, the leaked sample passes unchanged.
         let got = feed(&mut t, &pair, leak, 1.0, 11, 6, vec![a]);
         assert_eq!(got, vec![a], "a skipped hop clears the peak");
 
-        // Re-establish, then remove the peer: the peak clears with it.
+        // A MAN-202 input gap does not skip a hop index: `process_hops`
+        // calls `Track::note_input_gap` on every track, then `step_hop`
+        // advances the counter by one. The gap itself must clear the peak
+        // (the guard stays), so the contiguous next hop passes the leak.
         feed(&mut t, &pair, leak, strong, 11, 7, vec![a]);
+        assert_eq!(feed(&mut t, &pair, leak, 1.0, 11, 8, vec![a])[0].0, 1.0);
+        t.note_input_gap(4096);
+        assert_eq!(t.adj_limit.guard, Some(10.0), "the gap keeps the lease");
+        let got = feed(&mut t, &pair, leak, 1.0, 11, 9, vec![a]);
+        assert_eq!(got, vec![a], "an input gap clears the peak");
+
+        // Re-establish, then remove the peer: the peak clears with it.
+        feed(&mut t, &pair, leak, strong, 11, 10, vec![a]);
         let alone = CenterIndex::new([(1, 10.0)], N);
-        assert_eq!(feed(&mut t, &alone, leak, strong, 11, 8, vec![a]), vec![a]);
+        assert_eq!(feed(&mut t, &alone, leak, strong, 11, 11, vec![a]), vec![a]);
 
         // A same-carrier observation (0.3 channel away) is no peer.
         let same = CenterIndex::new([(1, 10.0), (2, 10.3)], N);
-        assert_eq!(feed(&mut t, &same, leak, strong, 10, 9, vec![a]), vec![a]);
+        assert_eq!(feed(&mut t, &same, leak, strong, 10, 12, vec![a]), vec![a]);
 
         // A peer 1.2 channels from the drifted live centre but 1.6 from the
         // guard centre is outside the anchored window.
         t.center = 10.4;
         let far = CenterIndex::new([(1, 10.4), (2, 11.6)], N);
-        assert_eq!(feed(&mut t, &far, leak, strong, 12, 10, vec![a]), vec![a]);
+        assert_eq!(feed(&mut t, &far, leak, strong, 12, 13, vec![a]), vec![a]);
         t.center = 10.0;
 
         // Wraparound at the channel array boundary: a target on channel 0
