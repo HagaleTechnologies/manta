@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-22 | MAN-676 | [MAN-676: fixed build progress and sealed held-out check](2026-12-22-man676-progress-trend-and-heldout-check.md) |
+| 2026-12-22 | MAN-665 | [MAN-665: the standard Linux arm64 archive is supported](2026-12-22-man665-linux-arm64-supported.md) |
 | 2026-12-22 | MAN-637 | [MAN-637: keep ungated sender gap training and guard long transmissions](2026-12-22-man637-sender-gap-long-run.md) |
 | 2026-12-21 | MAN-687 | [MAN-687: live protocol-1 band sets and scheduled recording](2026-12-21-man687-band-sets-and-scheduled-recording.md) |
 | 2026-12-21 | MAN-686 | [MAN-686 SDRconnect input](2026-12-21-man686-sdrconnect-input.md) |

@@ -73,7 +73,7 @@ You need neither Rust nor a clone of this repository.
 | Platform | Download | Status |
 |---|---|---|
 | Linux x86-64 | `manta-linux-x86_64.tar.gz` | Supported |
-| Linux arm64 (64-bit Raspberry Pi OS and other ARM boards) | `manta-linux-arm64.tar.gz` | Experimental |
+| Linux arm64 (64-bit Raspberry Pi OS and other ARM boards) | `manta-linux-arm64.tar.gz` | Supported |
 | macOS, Apple Silicon | `manta-macos-arm64.tar.gz` | Supported |
 | Windows x86-64 | `manta-windows-x86_64.zip` | Supported |
 | Linux x86-64 with SoapySDR, Ubuntu 24.04 | `manta-linux-x86_64-soapy.tar.gz` | Supported |
@@ -81,7 +81,10 @@ You need neither Rust nor a clone of this repository.
 | Debian package, Linux x86-64 (Debian 12+, Ubuntu 24.04) | `manta-linux-x86_64.deb` | Supported |
 | Debian package, Linux arm64 (64-bit Raspberry Pi OS bookworm, Debian 12+) | `manta-linux-arm64.deb` | Experimental |
 
-Linux arm64 builds are experimental pending real-hardware validation. [Report your results][hardware-report].
+The standard Linux arm64 archive is validated on a Raspberry Pi 4 and a Raspberry Pi 5
+([MAN-665](docs/DECISIONS/2026-12-22-man665-linux-arm64-supported.md)).
+The Linux arm64 SoapySDR archive and Debian package stay experimental pending real-hardware validation.
+[Report your results][hardware-report].
 
 On Linux, download into an empty directory. Replace the archive and
 directory names below if you use a different build:
