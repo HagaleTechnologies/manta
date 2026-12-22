@@ -909,6 +909,9 @@ pub(crate) struct Track {
     nh_now_ts: u64,
     nh_hop_samples: u64,
     nh_last_clean: Option<(f32, f32)>,
+    /// MAN-627: the adjacent-leakage limiter for the legacy raw decoder
+    /// feed (see `AdjacentLimiter`).
+    adj_limit: AdjacentLimiter,
     /// MAN-118: how much of this track's `TrackDecoder::garble_count` has
     /// already been added to the decode-quality observer, so each drain
     /// publishes only the new garbles. See `publish_garbles`.
@@ -1143,6 +1146,130 @@ const NEIGHBOUR_HOLD_TAIL_HOPS: u64 = 0;
 /// MAN-613: hops of decoder-input delay, all maskable by a later edge (a
 /// falling edge's splatter led the neighbour's channel drop by ~5 hops).
 const NEIGHBOUR_MASK_BACK_HOPS: u64 = 6;
+
+/// MAN-627: a peer track counts as the one-channel neighbour when its
+/// centre sits this many channels or more from both the target's guard
+/// centre and its live centre. The lower bound excludes observations of
+/// the target's own carrier.
+const ADJ_LIMIT_MIN_CH: f64 = 0.55;
+/// MAN-627: the far edge of that window. The guard centre keeps a +150 Hz
+/// (1.6 channel) neighbour outside it even when the live centroid drifts
+/// toward the neighbour.
+const ADJ_LIMIT_MAX_CH: f64 = 1.35;
+/// MAN-627: per-hop decay of the retained peer peak (375 Hz hop rate: a
+/// time constant of about 0.9 s), so the peer's own key-up gaps and
+/// keying edges still have a reference level.
+const ADJ_LIMIT_PEAK_DECAY: f32 = 0.997;
+/// MAN-627: the retained peak must exceed the decoder channel's floor
+/// power by this linear factor (20 dB) before the limiter acts.
+const ADJ_LIMIT_PEAK_OVER_FLOOR: f32 = 100.0;
+/// MAN-627: the target's home-channel power must sit below this fraction
+/// of the retained peak (about -14 dB) for the hop to count as leakage.
+const ADJ_LIMIT_HOME_FRACTION: f32 = 0.04;
+
+/// MAN-627: per-track state for the adjacent-leakage limiter on the legacy
+/// raw decoder feed. A one-channel neighbour's keying leaks into the
+/// target's channel as a strong in-band signal, so a key-up target would
+/// otherwise decode its neighbour. The limiter compares the target's home
+/// power with a short-lived peak of the neighbour's home power and, when
+/// the neighbour explains the energy, caps the decoder amplitude at the
+/// channel floor. Constant size; lives for one decoder lease.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct AdjacentLimiter {
+    /// The target's centre when its decoder was leased (promotion, after
+    /// the MAN-112 reseed, or reacquisition). `None` disables the limiter.
+    guard: Option<f64>,
+    /// Retained peer home-channel power, linear; 0 when no peer qualifies.
+    peak: f32,
+    /// The hop counter of the last update, to detect input gaps.
+    last_hop: Option<u64>,
+}
+
+impl AdjacentLimiter {
+    /// Start a decoder lease at `center`.
+    fn seed(&mut self, center: f64) {
+        *self = Self {
+            guard: Some(center),
+            ..Self::default()
+        };
+    }
+
+    /// End the decoder lease (dormancy): no guard, no peak.
+    fn release(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Fold one hop's eligible peer power into the retained peak. A
+    /// skipped hop clears the peak first; no eligible peer clears it; a
+    /// crash-held hop only decays it (it neither establishes nor raises
+    /// the peak).
+    fn update(&mut self, hop: u64, peer_power: Option<f32>, held: bool) {
+        if self.last_hop.is_some_and(|h| h.wrapping_add(1) != hop) {
+            self.peak = 0.0;
+        }
+        self.last_hop = Some(hop);
+        match peer_power {
+            None => self.peak = 0.0,
+            Some(_) if held => self.peak *= ADJ_LIMIT_PEAK_DECAY,
+            Some(p) => self.peak = p.max(ADJ_LIMIT_PEAK_DECAY * self.peak),
+        }
+    }
+
+    /// The amplitude to feed: `amp` unless the retained peak dominates the
+    /// floor and the target's home channel, in which case the quieter of
+    /// `amp` and the floor amplitude. `floor_power` runs only then.
+    fn limit(&self, amp: f32, home_power: f32, floor_power: impl FnOnce() -> f32) -> f32 {
+        if self.peak <= 0.0 || home_power >= ADJ_LIMIT_HOME_FRACTION * self.peak {
+            return amp;
+        }
+        let floor = floor_power();
+        if self.peak > ADJ_LIMIT_PEAK_OVER_FLOOR * floor {
+            amp.min(floor.sqrt())
+        } else {
+            amp
+        }
+    }
+}
+
+/// MAN-627: a floor in dB as linear power (the inverse of `power_db`).
+fn floor_power(floor_db: f64) -> f32 {
+    10f64.powf(floor_db / 10.0) as f32
+}
+
+/// MAN-627: the largest home-channel power among the tracks that sit one
+/// channel from the target: `ADJ_LIMIT_MIN_CH..=ADJ_LIMIT_MAX_CH` from both
+/// its `guard` and live `center`, on a different rounded channel. Reads
+/// only the indexed neighbourhood. `None` when no track qualifies.
+fn adjacent_peer_power(
+    id: u32,
+    center: f64,
+    guard: f64,
+    centers: &CenterIndex,
+    power: &[f32],
+) -> Option<f32> {
+    let n = power.len();
+    if n == 0 {
+        return None;
+    }
+    let home = |c: f64| (c.round() as i64).rem_euclid(n as i64) as usize;
+    let own = home(center);
+    let within = |d: f64| (ADJ_LIMIT_MIN_CH..=ADJ_LIMIT_MAX_CH).contains(&d);
+    let mut best: Option<f32> = None;
+    centers.any_near(center, ADJ_LIMIT_MAX_CH, |other, c| {
+        if other != id
+            && within(channel_distance(c, center, n))
+            && within(channel_distance(c, guard, n))
+        {
+            let k = home(c);
+            if k != own {
+                let p = power[k];
+                best = Some(best.map_or(p, |b| b.max(p)));
+            }
+        }
+        false
+    });
+    best
+}
 
 /// MAN-613: per channel, `(edge peak, recent peak)`. The recent peak is
 /// the largest of its current and lookback power; the edge peak is the
@@ -1685,6 +1812,7 @@ impl Track {
             nh_now_ts: 0,
             nh_hop_samples: 0,
             nh_last_clean: None,
+            adj_limit: AdjacentLimiter::default(),
             garbles_published: 0,
             keying: None,
             qualified: false,
@@ -1930,6 +2058,41 @@ impl Track {
         self.nh_flush();
         for e in self.drain_refiner_backlog() {
             self.queue_input(e);
+        }
+    }
+
+    /// MAN-627: the adjacent-leakage limiter, applied to one hop's legacy
+    /// raw decoder burst before the MAN-613 mask or the MAN-312 crash hold
+    /// consumes it. Updates the retained peer peak from the eligible
+    /// one-channel neighbour (`adjacent_peer_power`) and caps each entry's
+    /// amplitude at the decoder channel's floor amplitude when the peer
+    /// explains the target's home-channel energy. Every entry stays, in
+    /// order, with its raw power, timestamp, SNR, frequency and crash flag;
+    /// crash-held entries keep their amplitude for the hold path. Inert
+    /// until a decoder lease seeds the guard centre.
+    #[allow(clippy::too_many_arguments)]
+    fn limit_adjacent_leakage(
+        &mut self,
+        id: u32,
+        burst: &mut [DecoderInputEntry],
+        centers: &CenterIndex,
+        power: &[f32],
+        hop_index: u64,
+        held: bool,
+        floor_power: impl Fn() -> f32,
+    ) {
+        let Some(guard) = self.adj_limit.guard else {
+            return;
+        };
+        let peer = adjacent_peer_power(id, self.center, guard, centers, power);
+        self.adj_limit.update(hop_index, peer, held);
+        if power.is_empty() {
+            return;
+        }
+        let home = (self.center.round() as i64).rem_euclid(power.len() as i64) as usize;
+        let home_power = power[home];
+        for e in burst.iter_mut().filter(|e| !e.6) {
+            e.0 = self.adj_limit.limit(e.0, home_power, &floor_power);
         }
     }
 
@@ -2213,6 +2376,7 @@ impl Track {
     fn go_dormant(&mut self, quality: Option<&DecodeQualityObserver>) -> Vec<DecoderEvent> {
         let events = self.close(CloseFlush::Forced, quality);
         self.decoder = None;
+        self.adj_limit.release();
         self.pending.clear();
         self.lead_in.clear();
         self.input_gaps.clear();
@@ -2236,6 +2400,8 @@ impl Track {
         let mut decoder = TrackDecoder::new(id, cfg.clone());
         decoder.set_freq_hz(freq_hz);
         self.decoder = Some(decoder);
+        // MAN-627: a fresh lease guards from the track's current centre.
+        self.adj_limit.seed(self.center);
     }
 
     /// Query the current lifecycle state. SPEC §2.4.
@@ -3512,6 +3678,11 @@ impl TrackManager {
         // setting) makes NoiseTracker::push discard the term, so skip the scan.
         let compute_spectral_ref_power = !matches!(self.decode_cfg.engine, Engine::Legacy)
             && self.decode_cfg.noise.spectral_beta > 0.0;
+        // MAN-627: the adjacent-leakage limiter runs on the legacy engine's
+        // raw-channel feed only; the complex frontends and other engines
+        // keep their own paths.
+        let adjacent_limit =
+            matches!(self.decode_cfg.engine, Engine::Legacy) && refine_bw_hz <= 0.0;
 
         // Drive existing tracks; collect closures to apply after the loop
         // (avoids mutating `self.tracks` while iterating it).
@@ -3733,6 +3904,9 @@ impl TrackManager {
                             track.center = c;
                         }
                     }
+                    // MAN-627: the adjacent-leakage limiter's guard centre,
+                    // kept for this decoder lease.
+                    track.adj_limit.seed(track.center);
                     // SPEC §1.1/§5 (freq_hz's doc comment covers the §1.4
                     // deviation): seed TrackMeta.freq_hz from this track's
                     // own centroid EMA (already warm from its
@@ -3793,7 +3967,7 @@ impl TrackManager {
                     // PR #183 -- see decoder_input's doc comment), not
                     // re-applied uniformly here after the fact. MAN-211:
                     // `freq_hz` likewise.
-                    let burst = track.decoder_input(
+                    let mut burst = track.decoder_input(
                         k_dec,
                         hop,
                         sample_ts,
@@ -3803,6 +3977,18 @@ impl TrackManager {
                         freq_hz,
                         hold,
                     );
+                    if adjacent_limit && track.steered.is_none() {
+                        let floor = &self.floor;
+                        track.limit_adjacent_leakage(
+                            id,
+                            &mut burst,
+                            &centers,
+                            &hop.power,
+                            self.hop_counter,
+                            hold,
+                            || floor_power(floor.effective_floor_db(k_dec)),
+                        );
+                    }
                     if neighbour_hold {
                         track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec), sample_ts);
                         for e in burst {
@@ -3865,7 +4051,7 @@ impl TrackManager {
                         // MAN-102 (see the Promoted arm above for the full
                         // rationale): current_snr_db and (MAN-211) freq_hz
                         // passed INTO decoder_input, captured per-entry.
-                        let burst = track.decoder_input(
+                        let mut burst = track.decoder_input(
                             k_dec,
                             hop,
                             sample_ts,
@@ -3875,6 +4061,18 @@ impl TrackManager {
                             freq_hz,
                             hold,
                         );
+                        if adjacent_limit && track.steered.is_none() {
+                            let floor = &self.floor;
+                            track.limit_adjacent_leakage(
+                                id,
+                                &mut burst,
+                                &centers,
+                                &hop.power,
+                                self.hop_counter,
+                                hold,
+                                || floor_power(floor.effective_floor_db(k_dec)),
+                            );
+                        }
                         if neighbour_hold {
                             track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec), sample_ts);
                             for e in burst {
@@ -6092,6 +6290,117 @@ mod tests {
             (got - want).abs() < 1e-6,
             "post-crash reported {got}, want {want}"
         );
+    }
+
+    /// MAN-627 AC7: with a retained strong peak from a one-channel peer,
+    /// the limiter clips only the contaminated amplitude and keeps every
+    /// entry, in order, with its raw power, timestamp, SNR, frequency and
+    /// crash flag. Covers a valid target mark, a weak leaked sample, a
+    /// same-carrier and an absent peer, a peer outside the anchored window,
+    /// peer removal, an input gap, a crash-held hop and wraparound at the
+    /// channel array boundary.
+    #[test]
+    fn adjacent_leakage_limit_preserves_input_entries() {
+        const N: usize = 64;
+        let entry = |amp: f32, raw: f32, ts: u64, crash: bool| -> DecoderInputEntry {
+            (amp, raw, Some(2.5), ts, 17.0, 14_012_000.25, crash)
+        };
+        let floor = || 1.0f32;
+        // One hop: target home power `home`, peer home power `peer` at
+        // channel `peer_k`; returns the limited burst.
+        let feed = |t: &mut Track,
+                    centers: &CenterIndex,
+                    home: f32,
+                    peer: f32,
+                    peer_k: usize,
+                    hop: u64,
+                    burst: Vec<DecoderInputEntry>|
+         -> Vec<DecoderInputEntry> {
+            let mut power = vec![1.0f32; N];
+            let own = (t.center.round() as i64).rem_euclid(N as i64) as usize;
+            power[own] = home;
+            power[peer_k] = peer;
+            let mut b = burst;
+            let held = b.iter().any(|e| e.6);
+            t.limit_adjacent_leakage(1, &mut b, centers, &power, hop, held, floor);
+            b
+        };
+        let leak = 50.0f32;
+        let strong = 10_000.0f32;
+
+        // No lease yet: the limiter is inert.
+        let mut t = Track::new(1, 10, &cfg());
+        let pair = CenterIndex::new([(1, 10.0), (2, 11.0)], N);
+        let e = entry(leak.sqrt(), leak, 0, false);
+        assert_eq!(feed(&mut t, &pair, leak, strong, 11, 0, vec![e]), vec![e]);
+
+        // Leased at 10.0 beside a strong peer at 11.0.
+        t.adj_limit.seed(10.0);
+        // A valid target mark: home power well above 0.04 x peak.
+        let mark = entry(5_000f32.sqrt(), 5_000.0, 512, false);
+        assert_eq!(
+            feed(&mut t, &pair, 5_000.0, strong, 11, 1, vec![mark]),
+            vec![mark]
+        );
+        // A weak leaked sample, two entries in one burst: each is capped at
+        // the floor amplitude; everything else and the order survive.
+        let a = entry(leak.sqrt(), leak, 1024, false);
+        let b = entry(0.5, 0.25, 1536, false);
+        let got = feed(&mut t, &pair, leak, strong, 11, 2, vec![a, b]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0],
+            (1.0, a.1, a.2, a.3, a.4, a.5, a.6),
+            "clipped to floor"
+        );
+        assert_eq!(got[1], b, "already below the floor amplitude");
+        // The peer keys up: the retained peak still explains the leak.
+        let got = feed(&mut t, &pair, leak, 1.0, 11, 3, vec![a]);
+        assert_eq!(got[0].0, 1.0, "the retained peak bridges the peer's key-up");
+        // A crash-held hop keeps its amplitude for the hold path and does
+        // not raise the peak.
+        let held = entry(leak.sqrt(), leak, 2048, true);
+        assert_eq!(
+            feed(&mut t, &pair, leak, 1e9, 11, 4, vec![held]),
+            vec![held]
+        );
+        assert!(
+            t.adj_limit.peak < strong,
+            "a held hop must not raise the peak"
+        );
+
+        // An input gap clears the retained peak: with the peer keyed up,
+        // the leaked sample passes unchanged.
+        let got = feed(&mut t, &pair, leak, 1.0, 11, 6, vec![a]);
+        assert_eq!(got, vec![a], "a skipped hop clears the peak");
+
+        // Re-establish, then remove the peer: the peak clears with it.
+        feed(&mut t, &pair, leak, strong, 11, 7, vec![a]);
+        let alone = CenterIndex::new([(1, 10.0)], N);
+        assert_eq!(feed(&mut t, &alone, leak, strong, 11, 8, vec![a]), vec![a]);
+
+        // A same-carrier observation (0.3 channel away) is no peer.
+        let same = CenterIndex::new([(1, 10.0), (2, 10.3)], N);
+        assert_eq!(feed(&mut t, &same, leak, strong, 10, 9, vec![a]), vec![a]);
+
+        // A peer 1.2 channels from the drifted live centre but 1.6 from the
+        // guard centre is outside the anchored window.
+        t.center = 10.4;
+        let far = CenterIndex::new([(1, 10.4), (2, 11.6)], N);
+        assert_eq!(feed(&mut t, &far, leak, strong, 12, 10, vec![a]), vec![a]);
+        t.center = 10.0;
+
+        // Wraparound at the channel array boundary: a target on channel 0
+        // and a peer on channel 63 are one channel apart.
+        let mut w = Track::new(1, 0, &cfg());
+        w.center = 0.0;
+        w.adj_limit.seed(0.0);
+        let wrap = CenterIndex::new([(1, 0.0), (2, 63.0)], N);
+        let got = feed(&mut w, &wrap, leak, strong, 63, 0, vec![a]);
+        assert_eq!(got[0], (1.0, a.1, a.2, a.3, a.4, a.5, a.6), "wraps");
+        // And a lease that ends at dormancy disables it.
+        w.adj_limit.release();
+        assert_eq!(feed(&mut w, &wrap, leak, strong, 63, 1, vec![a]), vec![a]);
     }
 
     #[test]
