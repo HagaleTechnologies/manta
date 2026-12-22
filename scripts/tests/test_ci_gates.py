@@ -1623,6 +1623,7 @@ class ShardedRequiredChecksTests(unittest.TestCase):
         ('python3 -m unittest scripts.tests.test_package_deb -v', "runner.os != 'Windows'"),
         ('python3 -m unittest scripts.tests.test_score_against_rbn_replay -v', "runner.os != 'Windows'"),
         ('python3 -m unittest scripts.tests.test_corpus -v', "runner.os != 'Windows'"),
+        ('python3 -m unittest scripts.tests.test_progress_trend -v', "runner.os != 'Windows'"),
         ('python3 -m unittest scripts.tests.test_score_transcript -v', "runner.os != 'Windows'"),
         ('python3 -m unittest scripts.tests.test_engine_overlap -v', "runner.os != 'Windows'"),
         ('python3 -m unittest scripts.tests.test_ci_gates -v', "runner.os == 'Linux'"),
