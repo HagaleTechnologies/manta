@@ -216,6 +216,28 @@ class GateTests(unittest.TestCase):
             with self.subTest(names=names), self.assertRaises(ValueError):
                 self.run_gate({"spots": [k9jb], "ensemble": {"members": members}})
 
+    def test_hours_with_different_member_names_are_refused(self):
+        # The same settings labelled differently in the second hour would
+        # sum each label over one hour against the ensemble's two.
+        tmp = tempfile.mkdtemp(prefix="ensemble-gate-test-")
+        self.addCleanup(shutil.rmtree, tmp)
+        k9jb = spot("K9JB", 14025.0, 20, "canonical")
+
+        def hour(names):
+            return {"spots": [k9jb], "ensemble": {"members": [
+                {"name": n, "decoderGroup": 0, "spots": [k9jb]} for n in names]}}
+
+        self.write(tmp, "one.json", hour(["primary", "v10dw", "v11dw"]))
+        self.write(tmp, "two.json", hour(["primary", "wide", "narrow"]))
+        self.write(tmp, "rbn.csv", CSV)
+        manifest = self.write(tmp, "manifest.json", {"hours": [
+            {"name": name, "report": name + ".json", "rbn": "rbn.csv",
+             "capture_start": "2026-10-11T12:00:00Z", "sample_rate_hz": 96000}
+            for name in ("one", "two")]})
+        with contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "hour 'two' has settings"):
+            self.ens.main(["gate", manifest])
+
     def test_a_member_name_never_becomes_a_path(self):
         k9jb = spot("K9JB", 14025.0, 20, "canonical")
         report = {"spots": [k9jb, spot("W6RIF", 14005.0, 30, "canonical")],
@@ -227,11 +249,15 @@ class GateTests(unittest.TestCase):
         self.assertIn("../../escaped", out)
 
 
-def scrape(uptime, drops, buckets, busy=None, shared=None):
+def scrape(uptime, drops, buckets, busy=None, shared=None, start=None):
     """A `/metrics` body. `drops` maps source -> (queue, lost); `buckets`
-    maps le -> cumulative count; `busy` maps (member, group) -> seconds."""
-    lines = ["# TYPE manta_uptime_seconds gauge", "manta_uptime_seconds %s" % uptime,
-             "# TYPE manta_input_queue_dropped_samples_total counter"]
+    maps le -> cumulative count; `busy` maps (member, group) -> seconds;
+    `start` is `manta_start_time_seconds`."""
+    lines = []
+    if start is not None:
+        lines += ["# TYPE manta_start_time_seconds gauge", "manta_start_time_seconds %s" % start]
+    lines += ["# TYPE manta_uptime_seconds gauge", "manta_uptime_seconds %s" % uptime,
+              "# TYPE manta_input_queue_dropped_samples_total counter"]
     lines += ['manta_input_queue_dropped_samples_total{source="%s"} %d' % (s, q)
               for s, (q, _) in drops.items()]
     lines.append("# TYPE manta_input_lost_samples_total counter")
@@ -251,16 +277,23 @@ def scrape(uptime, drops, buckets, busy=None, shared=None):
 
 
 SOURCES = ["160m", "80m", "40m", "30m", "20m", "17m", "15m", "10m"]
+STARTED = 1797900000.0
 BEFORE = scrape(120.4, {s: (5, 7) for s in SOURCES},
                 {"0.005": 10, "0.01": 10, "0.025": 10, "+Inf": 10},
-                busy={("primary", 0): 10.0, ("v10dw", 1): 5.0, ("v11dw", 1): 5.0}, shared=1.0)
+                busy={("primary", 0): 10.0, ("v10dw", 1): 5.0, ("v11dw", 1): 5.0}, shared=1.0,
+                start=STARTED)
 
 
-def after(drops=None, buckets=None):
-    return scrape(3720.4, drops or {s: (5, 7) for s in SOURCES},
+def after(drops=None, buckets=None, uptime=3720.4, start=STARTED):
+    return scrape(uptime, drops or {s: (5, 7) for s in SOURCES},
                   buckets or {"0.005": 1000, "0.01": 1100, "0.025": 1110, "+Inf": 1110},
                   busy={("primary", 0): 370.0, ("v10dw", 1): 185.0, ("v11dw", 1): 185.0},
-                  shared=37.0)
+                  shared=37.0, start=start)
+
+
+def without(text, prefix):
+    """`text` with every sample line starting `prefix` removed."""
+    return "".join(line for line in text.splitlines(True) if not line.startswith(prefix))
 
 
 class RunCheckTests(unittest.TestCase):
@@ -304,6 +337,51 @@ class RunCheckTests(unittest.TestCase):
         status, out = self.check(BEFORE, restarted)
         self.assertEqual(status, 1)
         self.assertIn("FAIL: manta restarted between the scrapes", out)
+
+    def test_a_restart_with_a_longer_uptime_fails(self):
+        # The new process has run longer than the old one had at the first
+        # scrape, so only the start time shows the restart.
+        restarted = after(uptime=3300.0, start=STARTED + 420.0)
+        status, out = self.check(BEFORE, restarted)
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: manta restarted between the scrapes", out)
+        self.assertNotIn("PASS", out)
+
+    def test_missing_lost_counters_fail(self):
+        status, out = self.check(BEFORE, without(after(), "manta_input_lost_samples_total{"))
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: source 20m lacks manta_input_lost_samples_total in the end scrape",
+                      out)
+        self.assertIn("FAIL: 0 sources report drop counters, expected 8", out)
+
+    def test_a_counter_first_seen_at_the_end_counts_from_zero(self):
+        # manta publishes no series for a source before its first report.
+        start = without(BEFORE, 'manta_input_queue_dropped_samples_total{source="40m"}')
+        drops = {s: (5, 7) for s in SOURCES}
+        drops["40m"] = (0, 7)
+        status, out = self.check(start, after(drops=drops))
+        self.assertEqual(status, 0, out)
+        self.assertIn("PASS: 8 sources", out)
+        drops["40m"] = (3, 7)
+        status, out = self.check(start, after(drops=drops))
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: source 40m dropped 3 samples", out)
+
+    def test_missing_cpu_series_fail(self):
+        status, out = self.check(BEFORE, without(after(),
+                                                 "manta_ensemble_member_busy_seconds_total{"))
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: no manta_ensemble_member_busy_seconds_total series in the end "
+                      "scrape", out)
+        self.assertIn("FAIL: member primary has manta_ensemble_member_busy_seconds_total in "
+                      "only the start scrape", out)
+
+    def test_a_member_missing_from_one_scrape_fails(self):
+        status, out = self.check(
+            BEFORE, without(after(), 'manta_ensemble_member_busy_seconds_total{member="v11dw"'))
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: member v11dw has manta_ensemble_member_busy_seconds_total in "
+                      "only the start scrape", out)
 
     def test_too_few_sources_fail(self):
         status, out = self.check(BEFORE, after(), expect=9)

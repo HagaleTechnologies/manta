@@ -26,13 +26,19 @@ Relative paths resolve against the manifest's directory.
 
 `run-check` judges a live run from two `/metrics` scrapes: one at the start
 and one at the end (`--url` fetches them `--duration` seconds apart;
-`--before FILE --after FILE` reads saved ones). It passes only when no
+`--before FILE --after FILE` reads saved ones). It passes only when
+`manta_start_time_seconds` is the same in both scrapes (no restart), no
 source's `manta_input_queue_dropped_samples_total` or
-`manta_input_lost_samples_total` grew, at least `--expect-sources` sources
-report those counters, and the p99 of `manta_decode_latency_seconds` over
-the interval (interpolated as Prometheus's `histogram_quantile` does) is at
-most `2048 / --sample-rate-hz`. It prints each setting's busy seconds and
-share of one core from `manta_ensemble_member_busy_seconds_total`.
+`manta_input_lost_samples_total` grew (a counter absent from the start
+scrape counts from zero), every source reports both counters in the end
+scrape and at least `--expect-sources` do, the p99 of
+`manta_decode_latency_seconds` over the interval (interpolated as
+Prometheus's `histogram_quantile` does) is at most `2048 / --sample-rate-hz`,
+and every member's `manta_ensemble_member_busy_seconds_total` is in both
+scrapes. It prints each setting's busy seconds and share of one core.
+
+`gate` refuses a manifest whose hours do not all carry the same member
+names, so no setting's total covers fewer hours than the ensemble's.
 """
 import argparse
 import importlib.util
@@ -133,8 +139,20 @@ def gate(manifest_path, out=None):
         manifest = json.load(f)
     base_dir = os.path.dirname(os.path.abspath(manifest_path))
     totals = {}
+    settings = None
     for hour in manifest["hours"]:
-        for name, (matched, false) in score_hour(scorer, hour, base_dir).items():
+        scores = score_hour(scorer, hour, base_dir)
+        # Summing a setting over only some hours would compare its partial
+        # total with the ensemble's full one, so every hour needs the same
+        # member names.
+        if settings is None:
+            settings = set(scores)
+        elif set(scores) != settings:
+            raise ValueError("hour %r has settings %s, but the first hour has %s; every hour "
+                             "must decode the same ensemble members"
+                             % (hour.get("name", hour["report"]), ", ".join(sorted(scores)),
+                                ", ".join(sorted(settings))))
+        for name, (matched, false) in scores.items():
             m, fa = totals.get(name, (0, 0))
             totals[name] = (m + matched, fa + false)
     reference, passed = verdict(totals)
@@ -216,8 +234,17 @@ def run_check(before_text, after_text, sample_rate_hz, expect_sources, duration=
 
     up_b = series(before, "manta_uptime_seconds").get(())
     up_a = series(after, "manta_uptime_seconds").get(())
+    start_b = series(before, "manta_start_time_seconds").get(())
+    start_a = series(after, "manta_start_time_seconds").get(())
+    # Counters restart from zero with the process, so no delta is valid. A
+    # restart shows as a changed start time even when the new process has
+    # run longer than the old one had at the first scrape.
+    if start_b != start_a:
+        print("interval: unknown (manta_start_time_seconds %s to %s)" % (start_b, start_a),
+              file=out)
+        print("FAIL: manta restarted between the scrapes", file=out)
+        return 1
     if up_b is not None and up_a is not None and up_a <= up_b:
-        # Counters restart from zero with the process, so no delta is valid.
         print("interval: unknown (manta_uptime_seconds %.1f to %.1f)" % (up_b, up_a), file=out)
         print("FAIL: manta restarted between the scrapes", file=out)
         return 1
@@ -232,22 +259,34 @@ def run_check(before_text, after_text, sample_rate_hz, expect_sources, duration=
         interval = None
         failures.append("no interval: manta_uptime_seconds did not advance")
 
-    dropped = {}
-    for family in ("manta_input_queue_dropped_samples_total", "manta_input_lost_samples_total"):
-        b = series(before, family)
-        for labels, v in series(after, family).items():
-            source = dict(labels).get("source", "")
-            dropped.setdefault(source, {})[family] = v - b.get(labels, 0.0)
+    families = ("manta_input_queue_dropped_samples_total", "manta_input_lost_samples_total")
+    counters = {}
+    for which, metrics in (("start", before), ("end", after)):
+        for family in families:
+            for labels, v in series(metrics, family).items():
+                counters[(dict(labels).get("source", ""), family, which)] = v
+    sources = sorted({source for source, _, _ in counters})
+    # A source counts only when it reports both families in the end scrape:
+    # an absent counter is not a zero one. manta publishes no series for a
+    # source before its first report, so one absent from the start scrape
+    # counts from zero, which charges the run every drop since manta started.
+    reporting = 0
     print("input samples dropped (queue + lost) by source:", file=out)
-    for source in sorted(dropped):
-        q = dropped[source].get("manta_input_queue_dropped_samples_total", 0.0)
-        lost = dropped[source].get("manta_input_lost_samples_total", 0.0)
+    for source in sources:
+        missing = [family for family in families if (source, family, "end") not in counters]
+        if missing:
+            print("  %s: missing %s in the end scrape" % (source, ", ".join(missing)), file=out)
+            failures.append("source %s lacks %s in the end scrape" % (source, ", ".join(missing)))
+            continue
+        reporting += 1
+        q, lost = (counters[(source, family, "end")] - counters.get((source, family, "start"), 0.0)
+                   for family in families)
         print("  %s: %d + %d" % (source, q, lost), file=out)
         if q > 0 or lost > 0:
             failures.append("source %s dropped %d samples" % (source, q + lost))
-    if len(dropped) < expect_sources:
+    if reporting < expect_sources:
         failures.append("%d sources report drop counters, expected %d"
-                        % (len(dropped), expect_sources))
+                        % (reporting, expect_sources))
 
     bound = CHUNK_SAMPLES / sample_rate_hz
     p99 = histogram_quantile(0.99, latency_buckets(before, after))
@@ -264,12 +303,22 @@ def run_check(before_text, after_text, sample_rate_hz, expect_sources, duration=
     busy_a = series(after, "manta_ensemble_member_busy_seconds_total")
     shared_b = series(before, "manta_ensemble_shared_busy_seconds_total").get((), 0.0)
     shared_a = series(after, "manta_ensemble_shared_busy_seconds_total").get(())
+    # The run must report CPU by setting: every member's series in both
+    # scrapes.
+    if not busy_a:
+        failures.append("no manta_ensemble_member_busy_seconds_total series in the end scrape")
+    for labels in sorted(set(busy_a) ^ set(busy_b)):
+        failures.append("member %s has manta_ensemble_member_busy_seconds_total in only the %s "
+                        "scrape" % (dict(labels).get("member", "?"),
+                                    "end" if labels in busy_a else "start"))
     if busy_a and interval:
         print("CPU by setting (busy seconds, share of one core):", file=out)
         total = 0.0
         for labels, v in busy_a.items():
+            if labels not in busy_b:
+                continue
             d = dict(labels)
-            busy = v - busy_b.get(labels, 0.0)
+            busy = v - busy_b[labels]
             total += busy
             print("  %-8s decoder group %-3s %8.1f s %6.1f%%"
                   % (d.get("member", "?"), d.get("decoder_group", "?"), busy,
@@ -288,7 +337,7 @@ def run_check(before_text, after_text, sample_rate_hz, expect_sources, duration=
             print("FAIL: %s" % reason, file=out)
         return 1
     print("PASS: %d sources, no input dropped samples, decode p99 within the bound"
-          % len(dropped), file=out)
+          % reporting, file=out)
     return 0
 
 

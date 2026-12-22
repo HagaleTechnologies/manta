@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 pub const CROSS_INPUT_MAX_HZ: f64 = crate::gate::SAME_SIGNAL_MAX_HZ;
 
 const FREQ_BUCKET_HZ: f64 = 300.0;
-const SUPPRESSION_SECONDS: f64 = 600.0;
+pub(crate) const SUPPRESSION_SECONDS: f64 = 600.0;
 const SNR_IMPROVEMENT_DB: f32 = 6.0;
 
 struct LastSpot {

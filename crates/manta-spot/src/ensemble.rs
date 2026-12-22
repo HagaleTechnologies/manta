@@ -23,6 +23,14 @@
 //!   SNR-improvement and cross-input rules: the first single-member report
 //!   publishes at `permissive`, the report that completes agreement
 //!   publishes once at `canonical`, and further reports are repeats.
+//! - The first report of a call offered to the dedupe at `canonical` pins
+//!   that frequency. The dedupe judges every later report of the call
+//!   within `2 × freq_hz` of the pin (the widest span one cluster covers)
+//!   at the pin, so a report in another 300 Hz dedupe bucket cannot
+//!   promote that bucket's earlier `permissive` spot to a second
+//!   `canonical` one. The repeat, SNR-improvement and window rules still
+//!   apply against the pinned spot. A pin no report has used for the
+//!   dedupe's 600 s window is dropped.
 //! - Clusters whose latest report is more than `window_s` older than the
 //!   newest spot seen are pruned.
 //!
@@ -31,7 +39,7 @@
 //! Callers offer spots in member order within each batch, so the output is
 //! deterministic for a deterministic input.
 
-use crate::dedupe::{Dedupe, DedupeOutcome};
+use crate::dedupe::{Dedupe, DedupeOutcome, SUPPRESSION_SECONDS};
 use crate::validator::{Spot, SpotPolicy};
 use std::collections::BTreeMap;
 
@@ -82,6 +90,14 @@ struct Cluster {
     members: u64,
 }
 
+/// Where the dedupe judges a call's reports once one was offered to it at
+/// `canonical`.
+struct Pin {
+    freq_hz: f64,
+    /// The latest sample time of a report judged at this pin.
+    latest_ts: u64,
+}
+
 /// The agreement stage: offer each member's spots and publish what it
 /// returns.
 pub struct Agreement {
@@ -92,6 +108,9 @@ pub struct Agreement {
     /// Per call, clusters in creation order. `BTreeMap`, never `HashMap`
     /// (SPEC-decode-core.md §6 rule 3).
     clusters: BTreeMap<String, Vec<Cluster>>,
+    /// Per call, the frequencies its canonical reports are judged at.
+    pins: BTreeMap<String, Vec<Pin>>,
+    pin_window_samples: u64,
     newest_ts: u64,
     dedupe: Dedupe,
     counts: AgreementCounts,
@@ -128,6 +147,9 @@ impl Agreement {
             freq_hz: cfg.freq_hz,
             window_samples: (f64::from(cfg.window_s) * fs).round() as u64,
             clusters: BTreeMap::new(),
+            pins: BTreeMap::new(),
+            // The dedupe's own window, computed as the dedupe computes it.
+            pin_window_samples: (SUPPRESSION_SECONDS * fs) as u64,
             newest_ts: 0,
             dedupe: Dedupe::new(fs),
             counts: AgreementCounts::default(),
@@ -157,9 +179,10 @@ impl Agreement {
             SpotPolicy::Permissive
         }
         .min(spot.policy_level);
+        let dedupe_freq_hz = self.pin(&spot, level);
         let outcome = self.dedupe.assess_at(
             &spot.callsign,
-            spot.freq_hz,
+            dedupe_freq_hz,
             spot.snr_db,
             spot.spot_type,
             ts,
@@ -181,6 +204,33 @@ impl Agreement {
     /// What the stage has published and withheld so far.
     pub fn counts(&self) -> AgreementCounts {
         self.counts
+    }
+
+    /// The frequency the dedupe judges `spot` at: the call's pin within
+    /// `2 × freq_hz`, refreshed, or else the spot's own, which becomes a pin
+    /// when `level` is `canonical`. A canonical report is either published
+    /// or withheld against an in-window canonical spot near its frequency
+    /// (nothing ranks above `canonical`), so pinning it is safe either way.
+    fn pin(&mut self, spot: &Spot, level: SpotPolicy) -> f64 {
+        let span_hz = 2.0 * self.freq_hz;
+        let ts = spot.sample_ts;
+        if let Some(pin) = self.pins.get_mut(&spot.callsign).and_then(|pins| {
+            pins.iter_mut()
+                .find(|p| (spot.freq_hz - p.freq_hz).abs() <= span_hz)
+        }) {
+            pin.latest_ts = pin.latest_ts.max(ts);
+            return pin.freq_hz;
+        }
+        if level == SpotPolicy::Canonical {
+            self.pins
+                .entry(spot.callsign.clone())
+                .or_default()
+                .push(Pin {
+                    freq_hz: spot.freq_hz,
+                    latest_ts: ts,
+                });
+        }
+        spot.freq_hz
     }
 
     /// Record `member`'s report of `spot` in its cluster, opening one when
@@ -209,13 +259,18 @@ impl Agreement {
     }
 
     /// Forget clusters whose latest report is more than the window older
-    /// than the newest spot seen, and the dedupe entries no spot that could
-    /// still join a cluster can need.
+    /// than the newest spot seen, pins unused for the dedupe's window, and
+    /// the dedupe entries no spot that could still join a cluster can need.
     fn prune(&mut self) {
         let cutoff = self.newest_ts.saturating_sub(self.window_samples);
         self.clusters.retain(|_, clusters| {
             clusters.retain(|c| c.latest_ts >= cutoff);
             !clusters.is_empty()
+        });
+        let pin_cutoff = self.newest_ts.saturating_sub(self.pin_window_samples);
+        self.pins.retain(|_, pins| {
+            pins.retain(|p| p.latest_ts >= pin_cutoff);
+            !pins.is_empty()
         });
         self.dedupe.sweep(cutoff);
     }
@@ -304,6 +359,56 @@ mod tests {
                 withheld: 1
             }
         );
+    }
+
+    /// One cluster publishes `canonical` once even when its reports span
+    /// two 300 Hz dedupe buckets: the third report sits in the first
+    /// report's bucket and must not promote that `permissive` spot again.
+    #[test]
+    fn a_cluster_spanning_two_dedupe_buckets_spots_canonically_once() {
+        let mut a = stage(2);
+        let published = [
+            a.offer(V10DW, spot("K9JB", 14_025_050.0, 0), 0),
+            a.offer(V11DW, spot("K9JB", 14_025_200.0, secs(10)), 0),
+            a.offer(PRIMARY, spot("K9JB", 14_024_900.0, secs(20)), 0),
+        ];
+        let levels: Vec<_> = published.iter().cloned().map(level).collect();
+        assert_eq!(levels, [P, C, None]);
+        assert_eq!(a.counts().canonical, 1);
+        // Past the 600 s dedupe window, a new cluster publishes again.
+        assert_eq!(
+            level(a.offer(PRIMARY, spot("K9JB", 14_024_900.0, secs(620)), 0)),
+            P
+        );
+        assert_eq!(
+            level(a.offer(V10DW, spot("K9JB", 14_024_950.0, secs(630)), 0)),
+            C
+        );
+        assert_eq!(a.counts().canonical, 2);
+    }
+
+    /// A later cluster, opened after the first one is pruned but inside the
+    /// 600 s dedupe window, is judged against the call's canonical spot
+    /// too: it lands in the bucket that holds only the first `permissive`
+    /// spot, and must not promote it.
+    #[test]
+    fn a_later_cluster_in_the_other_bucket_does_not_spot_canonically_again() {
+        let mut a = stage(2);
+        assert_eq!(level(a.offer(V10DW, spot("K9JB", 14_025_050.0, 0), 0)), P);
+        assert_eq!(
+            level(a.offer(V11DW, spot("K9JB", 14_025_200.0, secs(10)), 0)),
+            C
+        );
+        // More than 120 s of silence: the first cluster is pruned.
+        assert_eq!(
+            level(a.offer(PRIMARY, spot("K9JB", 14_024_900.0, secs(150)), 0)),
+            None
+        );
+        assert_eq!(
+            level(a.offer(V10DW, spot("K9JB", 14_025_000.0, secs(160)), 0)),
+            None
+        );
+        assert_eq!(a.counts().canonical, 1);
     }
 
     /// AC2: a call only `v11dw` spots is published at `permissive` and
