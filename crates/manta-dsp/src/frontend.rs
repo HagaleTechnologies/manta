@@ -42,6 +42,47 @@ impl Default for SteeredFrontend {
     }
 }
 impl SteeredFrontend {
+    /// MAN-683 research variant: the same reconstruction and 31-hop window,
+    /// with the windowed-sinc low-pass replaced by a centred coherent sum
+    /// of `hops` complex samples (a pulse-matched boxcar; an even length
+    /// gets half-weight end taps). The window stays symmetric about
+    /// `GROUP_DELAY_HOPS`, so the delayed-observation bookkeeping is the
+    /// default's. `hops` is clamped to `1..=TAPS - 1`; `0` is the default
+    /// filter.
+    pub fn pulse_matched(hops: usize) -> Self {
+        let mut f = Self::default();
+        if hops == 0 {
+            return f;
+        }
+        let hops = hops.min(TAPS - 1);
+        let half = hops as f64 / 2.0;
+        let mut sum = 0.0;
+        for (i, tap) in f.taps.iter_mut().enumerate() {
+            let x = (i as f64 - GROUP_DELAY_HOPS as f64).abs();
+            let w = if x < half - 0.25 {
+                1.0
+            } else if (x - half).abs() <= 0.25 {
+                0.5
+            } else {
+                0.0
+            };
+            *tap = w as f32;
+            sum += w;
+        }
+        for t in &mut f.taps {
+            *t /= sum as f32;
+        }
+        f
+    }
+
+    /// A fresh frontend with this one's taps: clears the sample history
+    /// and the NCO, as a new track's frontend starts.
+    pub fn reset(&mut self) {
+        self.history = [Complex32::new(0.0, 0.0); TAPS];
+        self.phase = 0.0;
+        self.last_pos = None;
+    }
+
     /// Absolute-frame reconstruction avoids a phase discontinuity when the
     /// rounded home changes. Both channels are phase-aligned at hop `m`.
     pub fn push(
@@ -111,6 +152,87 @@ mod tests {
             }
         }
         values.iter().sum::<f64>() / values.len() as f64
+    }
+    #[test]
+    fn pulse_matched_taps_are_a_centred_unit_sum_boxcar() {
+        for (hops, ones, halves) in [(15, 15, 0), (18, 17, 2), (23, 23, 0)] {
+            let f = SteeredFrontend::pulse_matched(hops);
+            let sum: f32 = f.taps.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-6, "{hops}: sum {sum}");
+            let peak = f.taps.iter().cloned().fold(0.0, f32::max);
+            assert_eq!(
+                f.taps.iter().filter(|&&t| t == peak).count(),
+                ones,
+                "{hops}"
+            );
+            assert_eq!(
+                f.taps.iter().filter(|&&t| t > 0.0 && t < peak).count(),
+                halves,
+                "{hops}"
+            );
+            // Symmetric about the group delay: the delay path is unchanged.
+            for i in 0..TAPS {
+                assert_eq!(f.taps[i], f.taps[TAPS - 1 - i], "{hops}: tap {i}");
+            }
+        }
+        assert_eq!(
+            SteeredFrontend::pulse_matched(0).taps,
+            SteeredFrontend::default().taps
+        );
+    }
+    #[test]
+    fn pulse_matched_passes_a_centred_tone_and_narrows_noise() {
+        // Same unit gain on a steered tone as the default filter.
+        let tone = |f: SteeredFrontend, offset: f64| {
+            let fs = 48000.0;
+            let samples: Vec<_> = (0..48000)
+                .map(|i| {
+                    Complex32::from_polar(
+                        1.0,
+                        (std::f64::consts::TAU * (10.0 + offset) * CHANNEL_SPACING_HZ * i as f64
+                            / fs) as f32,
+                    )
+                })
+                .collect();
+            let mut channelizer = Channelizer::new(fs, 0.0).unwrap();
+            let mut f = f;
+            let mut values = Vec::new();
+            for h in channelizer.process(&samples) {
+                let a = f.push(h.x[10], h.x[11], 10, 11, 10.0 + offset, h.m);
+                if h.m > 100 {
+                    values.push((a * a) as f64);
+                }
+            }
+            values.iter().sum::<f64>() / values.len() as f64
+        };
+        let base = tone(SteeredFrontend::default(), 0.25);
+        let pm = tone(SteeredFrontend::pulse_matched(15), 0.25);
+        let db = 10.0 * (pm / base).log10();
+        assert!(db.abs() < 1.0, "steered tone through the boxcar: {db} dB");
+        // White-noise power gain is the sum of squared taps: the boxcar's
+        // is below the default's (a narrower noise bandwidth).
+        let nb = |f: &SteeredFrontend| f.taps.iter().map(|t| (t * t) as f64).sum::<f64>();
+        let gain_db = 10.0
+            * (nb(&SteeredFrontend::default()) / nb(&SteeredFrontend::pulse_matched(15))).log10();
+        // 15 hops: 2.78 dB.
+        assert!(gain_db > 2.5, "noise-bandwidth gain {gain_db} dB");
+    }
+    #[test]
+    fn reset_keeps_the_taps_and_clears_the_state() {
+        let mut f = SteeredFrontend::pulse_matched(23);
+        let taps = f.taps;
+        f.push(
+            Complex32::new(1.0, 0.0),
+            Complex32::new(0.0, 0.0),
+            10,
+            11,
+            10.2,
+            7,
+        );
+        f.reset();
+        assert_eq!(f.taps, taps);
+        assert!(f.last_pos.is_none() && f.phase == 0.0);
+        assert!(f.history.iter().all(|x| x.norm_sqr() == 0.0));
     }
     #[test]
     fn steered_output_is_flat_across_the_channel() {

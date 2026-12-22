@@ -75,6 +75,12 @@ pub struct DecodeConfig {
     /// MAN-112 experimental Rust-only decoder frontend. Not a TOML option;
     /// promotion requires the carrier-offset and neighboring-signal gates.
     pub steered_frontend: bool,
+    /// MAN-683 research switch: with `steered_frontend` on, the steered
+    /// frontend's low-pass becomes a centred coherent sum of this many
+    /// channelizer hops (`SteeredFrontend::pulse_matched`); `0`, the
+    /// default, keeps the 30 Hz windowed sinc. Rust-only, like
+    /// `steered_frontend`; off (or with the frontend off) changes nothing.
+    pub steered_pulse_hops: u32,
     /// MAN-545 research switch: when `true`, the legacy beam engines
     /// (`legacy`, `edge-legacy`) emit their beam runner-ups as
     /// `CharDecoded::alternatives` (glyph, softmax mass times `q`), on the
@@ -199,6 +205,7 @@ impl Default for DecodeConfig {
             hsmm: HsmmConfig::default(),
             refine_bw_hz: 0.0,
             steered_frontend: false,
+            steered_pulse_hops: 0,
             legacy_alternatives: false,
             emit_key_transitions: false,
             refine: RefineConfig::default(),

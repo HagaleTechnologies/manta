@@ -2217,8 +2217,8 @@ impl Track {
         self.lead_in.clear();
         self.input_gaps.clear();
         self.refiner = None;
-        if self.steered.is_some() {
-            self.steered = Some(SteeredFrontend::default());
+        if let Some(steered) = &mut self.steered {
+            steered.reset();
         }
         self.envelope.clear();
         self.refiner_channel = None;
@@ -4421,7 +4421,9 @@ impl TrackManager {
             .unwrap_or(self.id_first);
         let mut track = Track::new(id, birth_channel, &self.cfg);
         if self.decode_cfg.steered_frontend {
-            track.steered = Some(SteeredFrontend::default());
+            track.steered = Some(SteeredFrontend::pulse_matched(
+                self.decode_cfg.steered_pulse_hops as usize,
+            ));
         }
         #[cfg(test)]
         {

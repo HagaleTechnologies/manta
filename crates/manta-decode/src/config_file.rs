@@ -349,6 +349,7 @@ impl DecodeConfigToml {
             },
             refine_bw_hz: self.refine_bw_hz,
             steered_frontend: false,
+            steered_pulse_hops: 0,
             legacy_alternatives: false,
             emit_key_transitions: false,
             refine: self.refine.into_refine_config(),
