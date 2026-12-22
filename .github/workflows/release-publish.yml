@@ -951,10 +951,10 @@ jobs:
             > M2/M3 acceptance gates. Command-line flags, configuration keys and output
             > formats can change between releases before 1.0.
 
-            **Supported:** macOS arm64 (Apple Silicon), Linux x86-64 and Windows x86-64.
+            **Supported:** macOS arm64 (Apple Silicon), Linux x86-64, Linux arm64 and Windows x86-64.
 
-            **Experimental:** Linux arm64, including the standard and SoapySDR archives
-            and the Debian package, pending real-hardware validation.
+            **Experimental:** the Linux arm64 SoapySDR archive and the Linux arm64 Debian package,
+            pending real-hardware validation.
             [Report your results](https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md).
 
             Download the archive for your platform and `SHA256SUMS`, and check both
