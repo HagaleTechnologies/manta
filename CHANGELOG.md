@@ -27,10 +27,13 @@ the git history and `docs/DECISIONS/`.
 - MAN-680 (first slice): the agreement stage for an ensemble of decoder
   settings, `manta_spot::Agreement`. It publishes a call one setting spots
   at `permissive`, and at `canonical` when a second setting spots it
-  within 150 Hz and 120 s. The dedupe then judges the call's later reports
-  within 300 Hz of that canonical spot at its frequency, so another 300 Hz
-  dedupe bucket cannot promote its earlier `permissive` spot to a second
-  `canonical` one.
+  within 150 Hz and 120 s. The dedupe judges every later report of that
+  cluster at the frequency its first `canonical` report was judged at, so
+  the cluster publishes `canonical` again only when the dedupe's own rules
+  re-spot a report (at least 6 dB louder, a changed spot type, or past
+  600 s). A report of a cluster with no `canonical` report yet is judged
+  where one of the call's canonical spots of the last 600 s was published,
+  when one lies within 300 Hz.
   `scripts/score-against-rbn.py --policy canonical` scores only canonical
   spots. `scripts/ensemble.py gate` judges ensemble reports against RBN
   (every hour must carry the same members), and `scripts/ensemble.py
