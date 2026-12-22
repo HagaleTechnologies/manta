@@ -101,7 +101,8 @@ impl Dedupe {
         self.last.retain(|_, spot| spot.sample_ts >= cutoff);
     }
 
-    fn bucket(freq_hz: f64) -> i64 {
+    /// The 300 Hz bucket `freq_hz` falls in.
+    pub(crate) fn bucket(freq_hz: f64) -> i64 {
         (freq_hz / FREQ_BUCKET_HZ).round() as i64
     }
 
