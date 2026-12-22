@@ -81,6 +81,25 @@ class ProgressTrendTests(unittest.TestCase):
         self.save()
         return self.call()
 
+    def start_next_build(self):
+        # A valid 12-16 baseline plus a 12-18 packet that would record, so a
+        # rejection can only come from the rule each case breaks.
+        self.assertEqual(self.record('2026-12-16', '111111111111').returncode, 0)
+        self.run['build_date'], self.run['commit'] = '2026-12-18', '222222222222'
+
+    def assert_rejected(self, message):
+        self.save()
+        result = self.call()
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(len(self.rows()), 1)
+
+    def assert_recorded(self):
+        self.save()
+        result = self.call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.rows()), 2)
+
     def test_nightly_totals_use_hourly_grade_counts(self):
         self.set_spots('s00', ['N4RV', 'W1AW', 'K2NEAR', 'K2PEER'])
         self.set_spots('s21', ['N4RV'])
@@ -196,37 +215,38 @@ class ProgressTrendTests(unittest.TestCase):
         self.assertEqual(trend.anchor(rows), rows[-1])
 
     def test_heldout_overlap_rejected_before_scoring(self):
+        self.start_next_build()
+        overlap = 'held-out capture hour overlaps prior use: '
         for start in ('2026-12-16T00:59:00Z', '2026-12-16T00:00:00Z'):
             self.slices[21]['capture_start'] = start
-            self.save()
-            self.assertEqual(self.call().returncode, 2)
+            self.assert_rejected(overlap + '2026-12-16T00:00:00+00:00')
         # The fixed slice crosses midnight, and a differently named receiver
         # on the same UTC hour is still a reused capture hour.
         self.slices[0]['capture_start'] = '2026-12-16T23:59:00Z'
         self.slices[21]['capture_start'] = '2026-12-17T00:00:00Z'
-        self.save()
-        self.assertEqual(self.call().returncode, 2)
+        self.assert_rejected(overlap + '2026-12-17T00:00:00+00:00')
         self.slices[0]['capture_start'] = '2026-12-16T00:00:00Z'
         self.slices[21]['capture_start'] = '2026-12-19T00:00:00Z'
         self.sets['prior_used_hours'] = ['2026-12-19T00:00:00Z']
-        self.save()
-        self.assertEqual(self.call().returncode, 2)
+        self.assert_rejected(overlap + '2026-12-19T00:00:00+00:00')
+        self.sets['prior_used_hours'] = []
+        self.assert_recorded()
 
     def test_nightly_requires_complete_frozen_sets(self):
-        self.sets['heldout'].pop()
-        self.save()
-        self.assertEqual(self.call().returncode, 2)
+        self.start_next_build()
+        last = self.sets['heldout'].pop()
+        self.run['reports'].pop(last['id'])
+        self.assert_rejected('held-out set must have 33 slices')
         self.sets['heldout'].append(dict(self.sets['heldout'][0]))
-        self.save()
-        self.assertEqual(self.call().returncode, 2)
-        self.sets['heldout'][-1] = self.slices[-1]
-        self.run['reports'].pop('s53')
-        self.save()
-        self.assertEqual(self.call().returncode, 2)
-        self.run['reports']['s53'] = 's53.json'
-        self.run['reports']['extra'] = 's53.json'
-        self.save()
-        self.assertEqual(self.call().returncode, 2)
+        self.assert_rejected('duplicate or invalid slice id: s21')
+        # Missing report, then an extra one.
+        self.sets['heldout'][-1] = last
+        self.assert_rejected('reports must match frozen slice IDs exactly')
+        self.run['reports'][last['id']] = f"{last['id']}.json"
+        self.run['reports']['extra'] = f"{last['id']}.json"
+        self.assert_rejected('reports must match frozen slice IDs exactly')
+        del self.run['reports']['extra']
+        self.assert_recorded()
 
     def test_digest_shows_last_fourteen_builds(self):
         rows = []
