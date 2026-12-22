@@ -83,7 +83,7 @@ impl ClippingAccumulator {
             self.received += 1;
             // Bad samples stay in the denominator but cannot be clipping evidence.
             if manta_dsp::sample_guard::is_usable(*sample)
-                && (sample.re.abs() >= 0.9999 || sample.im.abs() >= 0.9999)
+                && crate::gain_setup::DigitalLevel::is_full_scale(*sample)
             {
                 self.clipped += 1;
             }

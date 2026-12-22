@@ -345,6 +345,8 @@ jobs:
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_corpus -v
       - if: runner.os != 'Windows'
+        run: python3 -m unittest scripts.tests.test_progress_trend -v
+      - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_score_transcript -v
       # MAN-619: the per-track noise-run counter over `manta decode --json` reports.
       # Pure Python against hand-written event-stream fixtures.
@@ -932,6 +934,8 @@ jobs:
       # transcript scorer. Pure Python against temp files and a stub binary.
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_corpus -v
+      - if: runner.os != 'Windows'
+        run: python3 -m unittest scripts.tests.test_progress_trend -v
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_score_transcript -v
       # MAN-619: the per-track noise-run counter over `manta decode --json` reports.
@@ -1525,6 +1529,8 @@ jobs:
       # transcript scorer. Pure Python against temp files and a stub binary.
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_corpus -v
+      - if: runner.os != 'Windows'
+        run: python3 -m unittest scripts.tests.test_progress_trend -v
       - if: runner.os != 'Windows'
         run: python3 -m unittest scripts.tests.test_score_transcript -v
       # MAN-619: the per-track noise-run counter over `manta decode --json` reports.
