@@ -171,6 +171,36 @@ pub fn decoder_groups(cfg: &PipelineConfig) -> Vec<usize> {
     groups
 }
 
+/// MAN-729: one member's part of an ensemble decode's report.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberReport {
+    /// The member's label: `primary` for the main config's own settings.
+    pub name: String,
+    /// The member's decoder group ([`decoder_groups`]); members of one
+    /// group share one track manager, so their spots share track ids.
+    pub decoder_group: usize,
+    /// The member's own validator output, in the order it emitted it,
+    /// before agreement. Equal to a single-config decode of the member's
+    /// settings, except that `trackId` carries the group's id offset.
+    pub spots: Vec<manta_spot::Spot>,
+}
+
+/// MAN-729: what an ensemble decode adds to its report (`ensemble` in its
+/// JSON; docs/CLI-JSON.md lists it once `manta decode` accepts the
+/// `[ensemble]` table). The report's top-level `spots` are
+/// the agreement stage's output; this holds the rule and every member's
+/// own spots.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsembleReport {
+    pub agree: usize,
+    pub freq_hz: f64,
+    pub window_s: u32,
+    /// `primary` first, then the members in config order.
+    pub members: Vec<MemberReport>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

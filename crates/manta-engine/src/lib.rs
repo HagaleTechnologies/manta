@@ -5,7 +5,9 @@ pub mod cancel;
 pub mod check;
 pub mod config_file;
 pub mod ensemble;
-pub use ensemble::{decoder_groups, EnsembleConfig, EnsembleMember, SpotTuning};
+pub use ensemble::{
+    decoder_groups, EnsembleConfig, EnsembleMember, EnsembleReport, MemberReport, SpotTuning,
+};
 pub mod gain_setup;
 pub mod input_levels;
 pub mod listen;
@@ -347,6 +349,11 @@ pub struct DecodeReport {
     /// clean run's JSON keeps its pre-MAN-496 shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_conditioning: Option<ConditioningReport>,
+    /// MAN-729: the agreement ensemble's rule and every member's own
+    /// spots, `ensemble` in JSON; omitted without `[ensemble]`, so a
+    /// single-config report keeps its shape byte for byte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ensemble: Option<EnsembleReport>,
     /// Input sample rate, for turning `rtty` sample timestamps into
     /// seconds; not serialized.
     #[serde(skip)]
@@ -671,6 +678,18 @@ impl SourceBands {
     /// unchanged while `DetectorConfig::guard_hz` is 0 (the config loader
     /// rejects `[detector] guard_hz`, so only code can raise it).
     fn segment(&self, cfg: &PipelineConfig, base: u64, next_id: u32) -> Result<OfflineSegment> {
+        self.segment_in(cfg, base, next_id, None)
+    }
+
+    /// [`SourceBands::segment`], numbering tracks in `space` when given
+    /// (MAN-729: an ensemble's decoder group 0).
+    fn segment_in(
+        &self,
+        cfg: &PipelineConfig,
+        base: u64,
+        next_id: u32,
+        space: Option<multi::TrackIdSpace>,
+    ) -> Result<OfflineSegment> {
         let ch = manta_dsp::channelizer::Channelizer::with_conditioning(
             self.fs,
             self.center_freq_hz,
@@ -687,14 +706,43 @@ impl SourceBands {
         );
         let pad_samples = ch.filter_len();
         let pad_hops = (pad_samples as u64).div_ceil(hop);
+        let tm = self.track_manager(cfg, ch.n_channels(), pad_hops, space, next_id);
+        Ok(OfflineSegment {
+            held: Default::default(),
+            ch,
+            tm,
+            hop,
+            pad_hops,
+            pad_samples,
+            base,
+        })
+    }
+}
+
+impl SourceBands {
+    /// One segment's track manager over `n_channels` channels, configured
+    /// as [`SourceBands::segment`] configures it. MAN-729: `space` numbers
+    /// an ensemble decoder group's tracks from its own id block; `None`
+    /// keeps today's numbering. Ids then resume from `next_id`.
+    fn track_manager(
+        &self,
+        cfg: &PipelineConfig,
+        n_channels: usize,
+        pad_hops: u64,
+        space: Option<multi::TrackIdSpace>,
+        next_id: u32,
+    ) -> track::TrackManager {
         let mut tm = track::TrackManager::new(
-            ch.n_channels(),
+            n_channels,
             self.fs,
             self.center_freq_hz,
             cfg.detector,
             cfg.decode.clone(),
         );
         tm.set_cw_policy(cfg);
+        if let Some(space) = space {
+            tm.set_track_id_space(space);
+        }
         tm.resume_track_ids_from(next_id);
         tm.skip_preroll_hops(pad_hops);
         tm.set_rf_passband_hz(self.rf_passband_hz.0, self.rf_passband_hz.1);
@@ -708,15 +756,7 @@ impl SourceBands {
         // MAN-314: `DecodeReport::rtty` lists every marked signal, so the
         // streaming cap on the RTTY log does not apply to a file decode.
         tm.keep_full_rtty_history();
-        Ok(OfflineSegment {
-            held: Default::default(),
-            ch,
-            tm,
-            hop,
-            pad_hops,
-            pad_samples,
-            base,
-        })
+        tm
     }
 }
 
@@ -778,6 +818,11 @@ pub fn decode_source_observed(
     // after the channelizer/decoder work below (MAN-29).
     let calibration_factor = manta_spot::calibration_factor_from_ppm(cfg.freq_correction_ppm)
         .map_err(|e| anyhow::anyhow!(e))?;
+    // MAN-729: an `[ensemble]` decodes through its own loop; without one
+    // the code below runs exactly as before.
+    if cfg.ensemble.is_some() {
+        return decode_source_ensemble(src, cfg, policy, calibration_factor);
+    }
 
     let bands = SourceBands::of(src, cfg);
     let fs = bands.fs;
@@ -1042,6 +1087,414 @@ pub fn decode_source_observed(
         rtty,
         bad_samples,
         input_conditioning,
+        ensemble: None,
+        sample_rate_hz: fs,
+    };
+    Ok((report, observed))
+}
+
+/// MAN-729 (plan P7): whether an ensemble decode found a signal. It finds
+/// none only when no decoder group produced decoder output and the
+/// detector marked no RTTY; a group other than `primary`'s may decode what
+/// `primary`'s detector settings miss.
+fn ensemble_signal_found(groups_have_events: &[bool], rtty_empty: bool) -> bool {
+    groups_have_events.iter().any(|&g| g) || !rtty_empty
+}
+
+/// MAN-729: one ensemble member's own validator and refinement state in an
+/// offline decode.
+struct OfflineMember {
+    group: usize,
+    /// Whether this member is its group's first, which refines through
+    /// the group's track manager's own scheduler.
+    first_of_group: bool,
+    validator: manta_spot::Validator,
+    /// Every other member of a group refines through its own scheduler
+    /// on the group's retention (plan P1); rebuilt with each segment.
+    scheduler: Option<refine::RefineScheduler>,
+    decode_cfg: manta_decode::decoder::DecodeConfig,
+    spots: Vec<Spot>,
+}
+
+/// MAN-729: `decode_source_observed` for a config carrying `[ensemble]`.
+///
+/// One channelizer feeds one track manager per decoder group
+/// ([`decoder_groups`]); each group's manager is configured from its first
+/// member's settings and numbers its tracks from the group's id block
+/// (`TrackIdSpace::for_group(0, 1, g)`). Each member has its own validator
+/// fed its group's events, and refines on its group's retention (plan P1).
+/// After every batch each member's new spots are offered, in member order,
+/// to one `Agreement`, whose output is the report's `spots`. Events, text,
+/// timing and RTTY come from `primary`'s group, so they equal a
+/// single-config decode of the main config; observation records come from
+/// `primary`'s validator only.
+fn decode_source_ensemble(
+    src: &mut dyn IqSource,
+    cfg: &PipelineConfig,
+    policy: ObservationPolicy,
+    calibration_factor: f64,
+) -> Result<(DecodeReport, ObservedRun)> {
+    let ensemble = cfg
+        .ensemble
+        .as_ref()
+        .context("decode_source_ensemble needs an [ensemble]")?;
+    // The config loader refuses these first; a library caller gets an
+    // error here rather than `Agreement::new`'s panic.
+    let member_count = cfg.member_count();
+    if member_count > manta_spot::ensemble::MAX_MEMBERS {
+        bail!(
+            "[ensemble] allows at most {} members besides the main config (found {})",
+            manta_spot::ensemble::MAX_MEMBERS - 1,
+            member_count - 1
+        );
+    }
+    if ensemble.agree < 1 || ensemble.agree > member_count {
+        bail!(
+            "[ensemble] agree = {} must be between 1 and {member_count}",
+            ensemble.agree
+        );
+    }
+    if !(ensemble.freq_hz.is_finite() && ensemble.freq_hz > 0.0) {
+        bail!("[ensemble] freq_hz must be a finite number above 0");
+    }
+    let bands = SourceBands::of(src, cfg);
+    let fs = bands.fs;
+    let center_freq_hz = bands.center_freq_hz;
+    let groups = decoder_groups(cfg);
+    let n_groups = groups.iter().copied().max().unwrap_or(0) + 1;
+    let member_cfgs: Vec<PipelineConfig> =
+        (0..groups.len()).map(|k| cfg.member_config(k)).collect();
+    // Each group's track manager follows its first member's settings.
+    let group_cfg: Vec<&PipelineConfig> = (0..n_groups)
+        .map(|g| {
+            let k = groups.iter().position(|&m| m == g).unwrap_or(0);
+            &member_cfgs[k]
+        })
+        .collect();
+    let space = |g: usize| multi::TrackIdSpace::for_group(0, 1, g);
+    // Group 0 is the segment's own manager; groups 1 and up ride along on
+    // its channelizer.
+    let build = |base: u64, next: &[u32]| -> Result<(OfflineSegment, Vec<track::TrackManager>)> {
+        let seg = bands.segment_in(group_cfg[0], base, next[0], Some(space(0)))?;
+        let extra = (1..n_groups)
+            .map(|g| {
+                bands.track_manager(
+                    group_cfg[g],
+                    seg.ch.n_channels(),
+                    seg.pad_hops,
+                    Some(space(g)),
+                    next[g],
+                )
+            })
+            .collect();
+        Ok((seg, extra))
+    };
+    let firsts: Vec<u32> = (0..n_groups).map(|g| space(g).first).collect();
+    let (mut seg, mut extra) = build(0, &firsts)?;
+    let mut members = Vec::with_capacity(groups.len());
+    for (k, &g) in groups.iter().enumerate() {
+        let mut validator = member_cfgs[k].validator(fs)?;
+        if k == 0 {
+            validator = validator.with_observations(policy);
+        }
+        let first_of_group = groups.iter().position(|&m| m == g) == Some(k);
+        let decode_cfg = member_cfgs[k].decode.clone();
+        members.push(OfflineMember {
+            group: g,
+            first_of_group,
+            validator,
+            scheduler: (!first_of_group).then(|| refine::RefineScheduler::new(&decode_cfg, fs)),
+            decode_cfg,
+            spots: Vec::new(),
+        });
+    }
+    let mut agreement = manta_spot::ensemble::Agreement::new(
+        manta_spot::ensemble::AgreementConfig {
+            members: groups.len(),
+            agree: ensemble.agree,
+            freq_hz: ensemble.freq_hz,
+            window_s: ensemble.window_s,
+        },
+        fs,
+    );
+    let mut spots = Vec::new();
+    let mut records = Vec::new();
+    let mut group_output = vec![false; n_groups];
+    // One batch per group, then every member in member order: ingest its
+    // group's batch, refine, then offer its new spots to the agreement.
+    let mut validate = |batches: &[&[DecoderEvent]],
+                        seg_tm: &mut track::TrackManager,
+                        extra: &mut [track::TrackManager],
+                        members: &mut [OfflineMember]| {
+        for (g, batch) in batches.iter().enumerate() {
+            group_output[g] |= primary_track_id(batch).is_some();
+        }
+        let mut fresh: Vec<Vec<Spot>> = Vec::with_capacity(members.len());
+        for m in members.iter_mut() {
+            let mut new = Vec::new();
+            let keep = m.validator.observations().keeps_records();
+            for ev in batches[m.group] {
+                new.extend(m.validator.ingest(ev));
+                if keep {
+                    records.extend(m.validator.observations_mut().take_appended());
+                }
+            }
+            let tm: &mut track::TrackManager = if m.group == 0 {
+                &mut *seg_tm
+            } else {
+                &mut extra[m.group - 1]
+            };
+            if m.first_of_group {
+                new.extend(tm.refine_step(&mut m.validator));
+            } else if let Some(scheduler) = m.scheduler.as_mut() {
+                new.extend(tm.refine_step_with(scheduler, &mut m.validator));
+            }
+            if keep {
+                records.extend(m.validator.observations_mut().take_appended());
+            }
+            fresh.push(new);
+        }
+        for (k, new) in fresh.into_iter().enumerate() {
+            for spot in new {
+                members[k].spots.push(spot.clone());
+                if let Some(out) = agreement.offer(k, spot, 0) {
+                    spots.push(out);
+                }
+            }
+        }
+    };
+    // As `decode_source_observed`: see its comment on chunking.
+    const CHUNK_SAMPLES: usize = 4096;
+    let mut events = Vec::new();
+    let mut rtty: Vec<RttySignalReport> = Vec::new();
+    let mut bad_samples = 0u64;
+    let mut input_conditioning = (cfg.conditioning.impulse != manta_dsp::condition::StageMode::Off
+        || cfg.conditioning.dc != manta_dsp::condition::StageMode::Off)
+        .then(|| ConditioningReport::for_config(&cfg.conditioning));
+    let mut note_conditioning = |seg: &OfflineSegment| {
+        if let (Some(report), Some(log)) = (input_conditioning.as_mut(), seg.ch.conditioning()) {
+            report.add(log);
+        }
+    };
+    let mut any_hops = false;
+    let mut hops = Vec::new();
+    let mut chunk = vec![Complex32::new(0.0, 0.0); CHUNK_SAMPLES];
+    let mut carry: Vec<Complex32> = Vec::new();
+    let mut carry_at = 0usize;
+    let (mut pad_left, mut nonzero, mut eof) = (seg.pad_samples, false, false);
+    let mut consumed = 0u64;
+    loop {
+        let mut filled = pad_left.min(CHUNK_SAMPLES);
+        chunk[..filled].fill(Complex32::new(0.0, 0.0));
+        pad_left -= filled;
+        let held = (carry.len() - carry_at).min(CHUNK_SAMPLES - filled);
+        chunk[filled..filled + held].copy_from_slice(&carry[carry_at..carry_at + held]);
+        carry_at += held;
+        filled += held;
+        consumed += held as u64;
+        if carry_at == carry.len() {
+            carry.clear();
+            carry_at = 0;
+        }
+        let mut gap = None;
+        while !eof && filled < CHUNK_SAMPLES && carry.is_empty() {
+            let n = src.read(&mut chunk[filled..])?;
+            if n == 0 {
+                if src.take_stalled() {
+                    continue;
+                }
+                eof = true;
+                break;
+            }
+            nonzero |= chunk[filled..filled + n]
+                .iter()
+                .any(|s| s.re != 0.0 || s.im != 0.0);
+            let cont = ReadContinuity::take(src);
+            if cfg.cw_policy.scheduled() {
+                if let Some(k) = cont.missing_samples {
+                    seg.base = seg
+                        .base
+                        .checked_add(k)
+                        .context("input loss overflows sample clock")?;
+                    seg.held
+                        .record(consumed, k, consumed, seg.ch.filter_len() as u64);
+                }
+            }
+            if let Some(missing) = cont.discontinuity {
+                carry.extend_from_slice(&chunk[filled..filled + n]);
+                gap = Some(missing);
+                break;
+            }
+            if cont.unknown_gap {
+                let at = track::first_hop_after_gap(consumed, seg.hop);
+                seg.tm.note_input_gap(at);
+                for tm in extra.iter_mut() {
+                    tm.note_input_gap(at);
+                }
+            }
+            filled += n;
+            consumed += n as u64;
+        }
+        if filled > 0 {
+            seg.ch.process_into(&chunk[..filled], &mut hops);
+            any_hops |= !hops.is_empty();
+            let (base, pad_hops, hop) = (seg.base, seg.pad_hops, seg.hop);
+            let held = &seg.held;
+            let batch = seg
+                .tm
+                .process_hops(&hops, |m| held.hop_ts(base, pad_hops, hop, m));
+            let others: Vec<Vec<DecoderEvent>> = extra
+                .iter_mut()
+                .map(|tm| tm.process_hops(&hops, |m| held.hop_ts(base, pad_hops, hop, m)))
+                .collect();
+            let batches: Vec<&[DecoderEvent]> = std::iter::once(batch.as_slice())
+                .chain(others.iter().map(Vec::as_slice))
+                .collect();
+            validate(&batches, &mut seg.tm, &mut extra, &mut members);
+            events.extend(batch);
+        }
+        let Some(missing) = gap else {
+            if eof || filled == 0 {
+                break;
+            }
+            continue;
+        };
+        let end = seg
+            .base
+            .checked_add(consumed)
+            .context("input discontinuity overflows the sample clock")?;
+        let batch = seg.tm.finish_for_discontinuity();
+        let others: Vec<Vec<DecoderEvent>> = extra
+            .iter_mut()
+            .map(|tm| tm.finish_for_discontinuity())
+            .collect();
+        let batches: Vec<&[DecoderEvent]> = std::iter::once(batch.as_slice())
+            .chain(others.iter().map(Vec::as_slice))
+            .collect();
+        validate(&batches, &mut seg.tm, &mut extra, &mut members);
+        events.extend(batch);
+        append_rtty(&mut rtty, &seg.tm, calibration_factor, Some(end));
+        bad_samples += seg.ch.bad_samples();
+        note_conditioning(&seg);
+        let base = end
+            .checked_add(missing)
+            .context("input discontinuity overflows the sample clock")?;
+        let next: Vec<u32> = std::iter::once(seg.tm.next_track_id())
+            .chain(extra.iter().map(|tm| tm.next_track_id()))
+            .collect();
+        (seg, extra) = build(base, &next)?;
+        // A fresh segment's managers start fresh schedulers, so each
+        // member's does too, as a single-config decode's would.
+        for m in members.iter_mut() {
+            if let Some(s) = m.scheduler.as_mut() {
+                *s = refine::RefineScheduler::new(&m.decode_cfg, fs);
+            }
+        }
+        members[0].validator.observations_mut().note_discontinuity();
+        pad_left = seg.pad_samples;
+        consumed = 0;
+    }
+    let terminal_gap = src.take_discontinuity().is_some() | src.take_unknown_gap();
+    if !nonzero {
+        bail!("input is digital silence");
+    }
+    bad_samples += seg.ch.bad_samples();
+    note_conditioning(&seg);
+    if !any_hops {
+        return Err(
+            NoSignal::new("input shorter than one filter length or empty", bad_samples).into(),
+        );
+    }
+    let end = seg
+        .base
+        .checked_add(consumed)
+        .context("input sample clock overflows")?;
+    let finish = |tm: &mut track::TrackManager| {
+        if terminal_gap {
+            tm.finish_for_discontinuity()
+        } else {
+            tm.finish()
+        }
+    };
+    let batch = finish(&mut seg.tm);
+    let others: Vec<Vec<DecoderEvent>> = extra.iter_mut().map(finish).collect();
+    let batches: Vec<&[DecoderEvent]> = std::iter::once(batch.as_slice())
+        .chain(others.iter().map(Vec::as_slice))
+        .collect();
+    validate(&batches, &mut seg.tm, &mut extra, &mut members);
+    events.extend(batch);
+    append_rtty(
+        &mut rtty,
+        &seg.tm,
+        calibration_factor,
+        terminal_gap.then_some(end),
+    );
+
+    if !ensemble_signal_found(&group_output, rtty.is_empty()) {
+        return Err(NoSignal::new("no keyed CW signal in the input", bad_samples).into());
+    }
+    // P7: without a primary track the report keeps the centre frequency,
+    // no speed, no text and no timing, with every spot present.
+    let min_track_id = primary_track_id(&events);
+    let this_track: Vec<DecoderEvent> = events
+        .iter()
+        .filter(|e| min_track_id.is_some() && Some(track::event_track_id(e)) == min_track_id)
+        .cloned()
+        .collect();
+    let freq_hz = this_track
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            DecoderEvent::TrackMeta { freq_hz, .. } => Some(*freq_hz),
+            _ => None,
+        })
+        .unwrap_or(center_freq_hz)
+        * calibration_factor;
+    let wpm = this_track.iter().rev().find_map(|e| match e {
+        DecoderEvent::SpeedUpdate { wpm, .. } => Some(*wpm),
+        _ => None,
+    });
+    let text = events_to_text(&this_track);
+    let timing = last_timing(&this_track);
+    let observed = ObservedRun {
+        records,
+        counts: members[0].validator.observation_counts(),
+        losses: members[0].validator.observations().losses(),
+    };
+    for ev in events.iter_mut() {
+        match ev {
+            DecoderEvent::TrackMeta { freq_hz, .. }
+            | DecoderEvent::TrackPromoted { freq_hz, .. } => {
+                *freq_hz *= calibration_factor;
+            }
+            _ => {}
+        }
+    }
+    let report_members = members
+        .into_iter()
+        .enumerate()
+        .map(|(k, m)| MemberReport {
+            name: cfg.member_name(k).to_string(),
+            decoder_group: m.group,
+            spots: m.spots,
+        })
+        .collect();
+    let report = DecodeReport {
+        freq_hz,
+        wpm,
+        text,
+        events,
+        spots,
+        timing,
+        rtty,
+        bad_samples,
+        input_conditioning,
+        ensemble: Some(EnsembleReport {
+            agree: ensemble.agree,
+            freq_hz: ensemble.freq_hz,
+            window_s: ensemble.window_s,
+            members: report_members,
+        }),
         sample_rate_hz: fs,
     };
     Ok((report, observed))
@@ -1233,6 +1686,21 @@ mod tests {
     /// MAN-174: a merge survivor that never decoded still gets its own
     /// `TrackClosed`. That bookkeeping event must not make it the
     /// reported track over a higher-id track with real decoder output.
+    /// MAN-729 (plan P7): an ensemble decode finds a signal when any
+    /// decoder group produced decoder output or the detector marked RTTY;
+    /// only when neither holds is it "no keyed CW signal".
+    #[test]
+    fn ensemble_signal_found_looks_at_every_group() {
+        assert!(!ensemble_signal_found(&[false], true));
+        assert!(!ensemble_signal_found(&[false, false, false], true));
+        assert!(ensemble_signal_found(&[true, false], true));
+        assert!(
+            ensemble_signal_found(&[false, true], true),
+            "a group other than primary's counts"
+        );
+        assert!(ensemble_signal_found(&[false, false], false), "RTTY counts");
+    }
+
     #[test]
     fn primary_track_id_ignores_track_closed() {
         let events = vec![
@@ -1486,6 +1954,7 @@ mod tests {
             }],
             bad_samples: 1,
             input_conditioning: None,
+            ensemble: None,
             sample_rate_hz: 96_000.0,
         };
         let s = serde_json::to_string(&report).unwrap();

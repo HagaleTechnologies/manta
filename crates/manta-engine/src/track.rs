@@ -5053,7 +5053,7 @@ impl TrackManager {
     pub fn refine_step(&mut self, validator: &mut manta_spot::Validator) -> Vec<manta_spot::Spot> {
         let before = *self.refine.counters();
         let spots = self.refine.step(
-            &mut self.refine_buf,
+            &self.refine_buf,
             validator,
             &self.decode_cfg,
             self.refine_now_ts,
@@ -5064,6 +5064,25 @@ impl TrackManager {
             self.refine.counters(),
         );
         spots
+    }
+
+    /// MAN-729 (plan P1): one refinement pass for another ensemble member
+    /// of this manager's decoder group, through that member's own
+    /// `scheduler` on this manager's retention, stream position and
+    /// decode settings -- exactly what a single-config run of the member's
+    /// settings would read. Publishes no quality deltas: only the primary
+    /// member reports decode quality (plan P2).
+    pub(crate) fn refine_step_with(
+        &self,
+        scheduler: &mut crate::refine::RefineScheduler,
+        validator: &mut manta_spot::Validator,
+    ) -> Vec<manta_spot::Spot> {
+        scheduler.step(
+            &self.refine_buf,
+            validator,
+            &self.decode_cfg,
+            self.refine_now_ts,
+        )
     }
 
     /// MAN-199: replay `depth` recorded hops at each lease instead of

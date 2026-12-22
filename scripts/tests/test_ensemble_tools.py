@@ -453,5 +453,297 @@ class RunCheckTests(unittest.TestCase):
         self.assertIn("FAIL: decode p99", result.stdout)
 
 
+
+def build(sha="464c492c2eae"):
+    return ('# TYPE manta_build_info gauge\n'
+            'manta_build_info{version="0.1.0",git_sha="%s",features=""} 1\n' % sha)
+
+
+def baseline_after(drops=None, uptime=3720.4):
+    """`after()` without any ensemble series: a single-setting hour."""
+    text = after(drops=drops, uptime=uptime)
+    text = without(text, "manta_ensemble_member_busy_seconds_total{")
+    return without(text, "manta_ensemble_shared_busy_seconds_total ")
+
+
+class RunCheckBaselineTests(unittest.TestCase):
+    """MAN-729 (AC10): `run-check --baseline` judges the single-setting hour."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ens = load("ensemble_tool_baseline", ENSEMBLE)
+
+    def check(self, before, after_text, baseline, duration=None):
+        out, res = io.StringIO(), {}
+        status = self.ens.run_check(before, after_text, 96000.0, 8, duration=duration,
+                                    out=out, baseline=baseline, result=res)
+        return status, out.getvalue(), res
+
+    def test_a_pair_without_ensemble_series_passes_only_as_a_baseline(self):
+        before = without(without(BEFORE, "manta_ensemble_member_busy_seconds_total{"),
+                         "manta_ensemble_shared_busy_seconds_total ")
+        status, out, res = self.check(before, baseline_after(), baseline=True)
+        self.assertEqual(status, 0, out)
+        self.assertTrue(res["passed"])
+        self.assertTrue(res["baseline"])
+        self.assertEqual(res["members"], [])
+        status, out, _ = self.check(before, baseline_after(), baseline=False)
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: no manta_ensemble_member_busy_seconds_total series", out)
+
+    def test_a_baseline_with_a_grown_drop_counter_fails(self):
+        drops = {s: (5, 7) for s in SOURCES}
+        drops["15m"] = (9, 7)
+        status, out, res = self.check(BEFORE, baseline_after(drops=drops), baseline=True)
+        self.assertEqual(status, 1, out)
+        self.assertFalse(res["passed"])
+        self.assertIn("source 15m dropped 4 samples", res["failures"])
+
+    def test_fractions_and_the_real_time_ratio_match_hand_computed_values(self):
+        # Interval buckets: 990 at 5 ms, 1090 at 10 ms, 1100 at 25 ms, 1100 total.
+        text = after() + ("manta_decode_latency_seconds_sum 2880.0\n")
+        before = BEFORE + "manta_decode_latency_seconds_sum 0.0\n"
+        status, out, res = self.check(before, text, baseline=False)
+        self.assertEqual(status, 0, out)
+        self.assertAlmostEqual(res["fraction_le_10ms"], 1090 / 1100)
+        self.assertAlmostEqual(res["fraction_le_25ms"], 1.0)
+        self.assertIn("at or under 10 ms: %.2f%%" % (100.0 * 1090 / 1100), out)
+        # 2880 s of latency over 3600 s and 8 sources.
+        self.assertAlmostEqual(res["realtime_ratio"], 0.1)
+        self.assertIn("front-end real-time ratio: 0.10", out)
+
+    def test_the_interval_must_match_the_duration(self):
+        status, out, _ = self.check(BEFORE, after(), baseline=False, duration=3600)
+        self.assertEqual(status, 0, out)
+        status, out, res = self.check(BEFORE, after(uptime=3000.4), baseline=False,
+                                      duration=3600)
+        self.assertEqual(status, 1, out)
+        self.assertIn("interval 2880.0 s is not within 60 s of --duration 3600.0 s",
+                      res["failures"])
+        _, out, _ = self.check(BEFORE, after(), baseline=False)
+        self.assertIn("interval check: skipped (no --duration)", out)
+
+    def test_scrape_wall_times_and_build_come_from_the_scrapes(self):
+        _, _, res = self.check(BEFORE + build(), after() + build(), baseline=False)
+        self.assertAlmostEqual(res["start_wall"], STARTED + 120.4)
+        self.assertAlmostEqual(res["end_wall"], STARTED + 3720.4)
+        self.assertEqual(res["build_info"]["git_sha"], "464c492c2eae")
+        self.assertEqual(res["sources"], sorted(SOURCES))
+
+
+def stat_text(user, nice, system, idle, iowait, irq=0, softirq=0, steal=0, cores=4):
+    agg = "cpu  %d %d %d %d %d %d %d %d 0 0" % (user, nice, system, idle, iowait, irq,
+                                               softirq, steal)
+    lines = [agg] + ["cpu%d 0 0 0 0 0 0 0 0 0 0" % i for i in range(cores)]
+    return "\n".join(lines + ["intr 1", "ctxt 2"]) + "\n"
+
+
+def pid_stat_text(utime, stime):
+    fields = ["S"] + ["0"] * 10 + [str(utime), str(stime)] + ["0"] * 30
+    return "4242 (manta (main)) " + " ".join(fields) + "\n"
+
+
+class HostSampleTests(unittest.TestCase):
+    """MAN-729 (AC10): `--pid` turns /proc and cgroup texts into P9's
+    reported host figures."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ens = load("ensemble_tool_host", ENSEMBLE)
+
+    def test_proc_stat_gives_busy_total_and_cores(self):
+        busy, total, cores = self.ens.parse_proc_stat(stat_text(100, 10, 50, 800, 40,
+                                                                cores=32))
+        self.assertEqual((busy, total, cores), (160, 1000, 32))
+
+    def test_pid_stat_reads_utime_plus_stime_past_the_command_name(self):
+        self.assertEqual(self.ens.parse_pid_stat(pid_stat_text(1200, 300)), 1500)
+
+    def test_cpu_max_and_the_ceiling(self):
+        quota = self.ens.parse_cpu_max("200000 100000\n")
+        self.assertEqual(quota, 2.0)
+        self.assertEqual(self.ens.ceiling(32, [None, quota]), 2.0)
+        self.assertIsNone(self.ens.parse_cpu_max("max 100000\n"))
+        self.assertEqual(self.ens.ceiling(32, [self.ens.parse_cpu_max("max 100000")]), 32.0)
+
+    def test_pressure_some_total(self):
+        text = ("some avg10=1.00 avg60=2.00 avg300=3.00 total=123456\n"
+                "full avg10=0.00 avg60=0.00 avg300=0.00 total=99\n")
+        self.assertEqual(self.ens.parse_pressure(text), 123456)
+
+    def test_an_unreadable_proc_stat_is_a_clear_error(self):
+        tmp = tempfile.mkdtemp(prefix="ensemble-host-test-")
+        self.addCleanup(shutil.rmtree, tmp)
+        with self.assertRaisesRegex(RuntimeError, "cannot read"):
+            self.ens.host_sample(4242, root=tmp, now=0.0)
+
+    def test_a_missing_pressure_file_reports_n_a(self):
+        tmp = tempfile.mkdtemp(prefix="ensemble-host-test-")
+        self.addCleanup(shutil.rmtree, tmp)
+        os.makedirs(os.path.join(tmp, "proc", "4242"))
+        with open(os.path.join(tmp, "proc", "stat"), "w") as f:
+            f.write(stat_text(0, 0, 0, 100, 0))
+        with open(os.path.join(tmp, "proc", "4242", "stat"), "w") as f:
+            f.write(pid_stat_text(0, 0))
+        sample = self.ens.host_sample(4242, root=tmp, now=0.0)
+        self.assertIsNone(sample["pressure_us"])
+        later = dict(sample, t=60.0)
+        host = self.ens.summarize_host([sample, later])
+        self.assertIsNone(host["pressure_some_share"])
+        out = io.StringIO()
+        self.ens.print_host(host, 60, out)
+        self.assertIn("cpu pressure (some): n/a", out.getvalue())
+
+    def series(self):
+        """Three samples a minute apart on a 4-core host with no quota:
+        the host is 2 then 3.5 cores busy, manta 0.5 then 1 core."""
+        def sample(t, busy, total, ticks, pressure):
+            return {"t": t, "busy": busy, "total": total, "cores": 4, "pid_ticks": ticks,
+                    "pressure_us": pressure, "loadavg": 2.0 + t / 60.0, "affinity": 4,
+                    "quotas": [None]}
+        return [sample(0.0, 0, 0, 0, 0), sample(60.0, 12000, 24000, 3000, 6_000_000),
+                sample(120.0, 33000, 48000, 9000, 12_000_000)]
+
+    def test_mean_busiest_and_lowest_spare_over_a_short_series(self):
+        host = self.ens.summarize_host(self.series(), clk_tck=100)
+        self.assertEqual(host["online_cores"], 4)
+        self.assertEqual(host["ceiling"], 4.0)
+        self.assertAlmostEqual(host["host_busy_mean"], 2.75)
+        self.assertAlmostEqual(host["host_busy_max"], 3.5)
+        self.assertAlmostEqual(host["spare_mean"], 1.25)
+        self.assertAlmostEqual(host["spare_lowest"], 0.5)
+        self.assertAlmostEqual(host["manta_cores_mean"], 0.75)
+        self.assertAlmostEqual(host["other_busy_mean"], 2.0)
+        self.assertAlmostEqual(host["pressure_some_share"], 0.1)
+        self.assertEqual((host["loadavg_start"], host["loadavg_end"]), (2.0, 4.0))
+
+    def test_json_out_round_trips_every_field(self):
+        host = self.ens.summarize_host(self.series(), clk_tck=100)
+        res = {}
+        self.ens.run_check(BEFORE, after(), 96000.0, 8, out=io.StringIO(), result=res)
+        res["host"] = host
+        back = json.loads(json.dumps(res))
+        self.assertEqual(back, res)
+        for key in ("passed", "failures", "p99_seconds", "bound_seconds", "members",
+                    "fraction_le_10ms", "fraction_le_25ms", "sources", "interval"):
+            self.assertIn(key, back)
+
+
+def run(passed, baseline, start_wall, end_wall, host=None, sha="464c492c2eae",
+        sources=None):
+    return {"passed": passed, "baseline": baseline, "start_wall": start_wall,
+            "end_wall": end_wall, "build_info": {"git_sha": sha},
+            "sources": sources or list(SOURCES), "p99_seconds": 0.006,
+            "interval": 3600.0, "shared_busy_seconds": 36.0,
+            "members": [] if baseline else [
+                {"member": "primary", "decoder_group": "0", "busy_seconds": 360.0,
+                 "share": 0.1}],
+            "host": host or {"manta_cores_mean": 0.7, "other_busy_mean": 9.6,
+                             "spare_mean": 5.7, "spare_lowest": 2.9, "ceiling": 16.0}}
+
+
+class StationCompareTests(unittest.TestCase):
+    """MAN-729 (AC10): `station-compare` applies the station-hour rule."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ens = load("ensemble_tool_compare", ENSEMBLE)
+
+    def compare(self, a, b):
+        out = io.StringIO()
+        verdict, code = self.ens.station_compare(a, b, out=out)
+        return verdict, code, out.getvalue()
+
+    def pair(self, a_passed, b_passed, b_host=None, a_host=None):
+        return (run(a_passed, True, 0.0, 3600.0, host=a_host),
+                run(b_passed, False, 3700.0, 7300.0, host=b_host))
+
+    def test_the_four_gate_combinations(self):
+        self.assertEqual(self.compare(*self.pair(True, True))[:2], ("PASS", 0))
+        self.assertEqual(self.compare(*self.pair(True, False))[:2], ("FAIL", 1))
+        self.assertEqual(self.compare(*self.pair(False, False))[:2], ("INCONCLUSIVE", 2))
+        verdict, code, out = self.compare(*self.pair(False, True))
+        self.assertEqual((verdict, code), ("PASS", 0))
+        self.assertIn("NOTE: the single-setting hour failed its own gates, so the background "
+                      "load differed between the hours", out)
+
+    def test_different_builds_are_refused(self):
+        a, b = self.pair(True, True)
+        b["build_info"] = {"git_sha": "0000000"}
+        verdict, code, out = self.compare(a, b)
+        self.assertEqual((verdict, code), ("REFUSED", 2))
+        self.assertIn("different builds", out)
+
+    def test_a_pair_more_than_300_s_apart_is_refused(self):
+        a = run(True, True, 0.0, 3600.0)
+        verdict, code, _ = self.compare(a, run(True, False, 3900.0, 7500.0))
+        self.assertEqual((verdict, code), ("PASS", 0))
+        verdict, code, out = self.compare(a, run(True, False, 3900.5, 7500.0))
+        self.assertEqual((verdict, code), ("REFUSED", 2))
+        self.assertIn("more than 300 s", out)
+
+    def test_an_hour_that_failed_early_still_gets_a_verdict(self):
+        # A restart between A's scrapes ends its check early; its result
+        # still names its sources, so the pair is judged, not refused.
+        res = {}
+        restarted = after(uptime=3300.0, start=STARTED + 420.0)
+        status = self.ens.run_check(BEFORE, restarted, 96000.0, 8, out=io.StringIO(),
+                                    baseline=True, result=res)
+        self.assertEqual(status, 1)
+        self.assertEqual(res["sources"], sorted(SOURCES))
+        a = run(True, True, 0.0, 3600.0)
+        a.update({"passed": False, "sources": res["sources"], "p99_seconds": None})
+        verdict, code, out = self.compare(a, run(True, False, 3700.0, 7300.0))
+        self.assertEqual((verdict, code), ("PASS", 0), out)
+
+    def test_different_source_sets_are_refused(self):
+        a, b = self.pair(True, True)
+        b["sources"] = SOURCES[:7]
+        verdict, code, out = self.compare(a, b)
+        self.assertEqual((verdict, code), ("REFUSED", 2))
+        self.assertIn("different sources", out)
+
+    def test_thin_headroom_at_its_thresholds(self):
+        base = {"manta_cores_mean": 1.4, "other_busy_mean": 9.6, "spare_mean": 4.8,
+                "spare_lowest": 0.5, "ceiling": 16.0}
+        _, _, out = self.compare(*self.pair(True, True, b_host=dict(base)))
+        self.assertNotIn("thin headroom", out)
+        _, _, out = self.compare(*self.pair(True, True, b_host=dict(base, spare_lowest=0.49)))
+        self.assertIn("NOTE: thin headroom", out)
+        _, _, out = self.compare(*self.pair(True, True,
+                                            b_host=dict(base, manta_cores_mean=1.6,
+                                                        ceiling=2.0)))
+        self.assertNotIn("thin headroom", out)
+        _, _, out = self.compare(*self.pair(True, True,
+                                            b_host=dict(base, manta_cores_mean=1.61,
+                                                        ceiling=2.0)))
+        self.assertIn("NOTE: thin headroom", out)
+
+    def test_load_differed_at_its_threshold(self):
+        a_host = {"manta_cores_mean": 0.7, "other_busy_mean": 9.0, "spare_mean": 5.7,
+                  "spare_lowest": 2.9, "ceiling": 16.0}
+        _, _, out = self.compare(*self.pair(True, True, a_host=a_host,
+                                            b_host=dict(a_host, other_busy_mean=10.0)))
+        self.assertNotIn("load differed", out)
+        _, _, out = self.compare(*self.pair(True, True, a_host=a_host,
+                                            b_host=dict(a_host, other_busy_mean=10.01)))
+        self.assertIn("NOTE: load differed", out)
+
+    def test_station_compare_through_main(self):
+        tmp = tempfile.mkdtemp(prefix="ensemble-compare-test-")
+        self.addCleanup(shutil.rmtree, tmp)
+        a, b = self.pair(True, False)
+        paths = []
+        for name, data in (("A.json", a), ("B.json", b)):
+            path = os.path.join(tmp, name)
+            with open(path, "w") as f:
+                json.dump(data, f)
+            paths.append(path)
+        result = subprocess.run([sys.executable, ENSEMBLE, "station-compare"] + paths,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("VERDICT: FAIL", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

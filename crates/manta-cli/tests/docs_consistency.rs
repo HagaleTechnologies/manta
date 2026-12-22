@@ -4054,6 +4054,7 @@ fn cli_json_doc_lists_every_field_both_ways() {
         }],
         bad_samples: 1,
         input_conditioning: Some(manta_engine::ConditioningReport::default()),
+        ensemble: None,
         sample_rate_hz: 96_000.0,
     };
     let doctor = DoctorReport {
@@ -4485,6 +4486,42 @@ fn deny_list_matches_whole_words_in_any_case() {
         [2]
     );
     assert!(denied_word_lines("examplehosts, example host", &deny).is_empty());
+}
+
+/// MAN-729 (AC11): the agreement-ensemble decision record exists, opens
+/// with a `# ` title and a blank line, and under `## Outstanding` carries
+/// both procedures a person runs after merge: the replay-corpus gate and
+/// the station hour, with the commands that judge them.
+#[test]
+fn decision_record_carries_both_outstanding_procedures() {
+    let dir = repo_root().join("docs/DECISIONS");
+    let records: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-man729-agreement-ensemble.md"))
+        .collect();
+    assert_eq!(records.len(), 1, "one MAN-729 record: {records:?}");
+    let text = fs::read_to_string(dir.join(&records[0])).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().is_some_and(|l| l.starts_with("# ")));
+    assert_eq!(lines.next(), Some(""));
+    let (_, outstanding) = text
+        .split_once("\n## Outstanding\n")
+        .expect("a `## Outstanding` section");
+    for needle in [
+        "scripts/ensemble.py gate",
+        "run-check",
+        "--baseline",
+        "station-compare",
+        "### Replay-corpus gate",
+        "### Station hour",
+    ] {
+        assert!(
+            outstanding.contains(needle),
+            "`## Outstanding` never names `{needle}`"
+        );
+    }
 }
 
 #[test]

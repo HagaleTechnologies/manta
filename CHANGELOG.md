@@ -46,6 +46,18 @@ the git history and `docs/DECISIONS/`.
   fails it). Decoder output is unchanged: the `[ensemble]` table that runs
   the settings in one process is a follow-up.
 
+- MAN-729 (first slice): the engine's offline decode runs an agreement
+  ensemble in one process when `PipelineConfig.ensemble` is set: one
+  channelizer, one track manager per decoder group, one validator per
+  setting, and the agreement stage over their spots. `DecodeReport.ensemble`
+  holds each setting's own spots and decoder group. Settings in one group
+  refine on one shared retention, each through its own scheduler.
+  `scripts/ensemble.py run-check` gains `--baseline`, `--pid` and
+  `--json-out`, and `scripts/ensemble.py station-compare` judges the
+  station hour under the host's normal load
+  (`docs/DECISIONS/2026-12-22-man729-agreement-ensemble.md`). The binary
+  still refuses `[ensemble]`, so decoder output is unchanged.
+
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
 
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
