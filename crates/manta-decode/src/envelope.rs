@@ -5,7 +5,7 @@ use crate::{ms_to_hops, HOP_MS};
 use std::collections::VecDeque;
 
 /// SPEC §9 `[decode]` table defaults.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DemodConfig {
     /// Half-width of the keying decision band, as a fraction of the keying
     /// depth (E_hi - E_lo). SPEC §3.3 **\[DEVIATION\]**: replaces the

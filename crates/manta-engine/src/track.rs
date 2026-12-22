@@ -2576,6 +2576,9 @@ pub struct TrackManager {
     /// input, today's numbering.
     id_first: u32,
     id_stride: u32,
+    /// MAN-680 (D6): the exclusive upper id of this manager's block;
+    /// `None` wraps only at u32 overflow.
+    id_limit: Option<u32>,
     cfg: DetectorConfig,
     decode_cfg: DecodeConfig,
     hop_counter: u64,
@@ -2838,6 +2841,7 @@ impl TrackManager {
             next_id: 1,
             id_first: 1,
             id_stride: 1,
+            id_limit: None,
             cfg: detector_cfg,
             decode_cfg,
             hop_counter: 0,
@@ -3244,6 +3248,7 @@ impl TrackManager {
     pub(crate) fn set_track_id_space(&mut self, space: crate::multi::TrackIdSpace) {
         self.id_first = space.first.max(1);
         self.id_stride = space.stride.max(1);
+        self.id_limit = space.limit;
         self.next_id = self.id_first;
     }
 
@@ -4415,9 +4420,12 @@ impl TrackManager {
         let id = self.next_id;
         // MAN-13 (D3): step by the input's stride; on overflow the input
         // wraps to its own first id, never into another input's ids.
+        // MAN-680 (D6): an ensemble group also wraps before its block's
+        // limit, never into another group's ids.
         self.next_id = self
             .next_id
             .checked_add(self.id_stride)
+            .filter(|&next| self.id_limit.is_none_or(|limit| next < limit))
             .unwrap_or(self.id_first);
         let mut track = Track::new(id, birth_channel, &self.cfg);
         if self.decode_cfg.steered_frontend {
@@ -5634,6 +5642,7 @@ mod tests {
         tm.set_track_id_space(crate::multi::TrackIdSpace {
             first: 2,
             stride: 3,
+            limit: None,
         });
         assert_eq!(spawned_ids(&mut tm, 3), vec![2, 5, 8]);
         let mut ids: Vec<u32> = tm.tracks.keys().copied().collect();
@@ -5655,6 +5664,7 @@ mod tests {
         let space = crate::multi::TrackIdSpace {
             first: 3,
             stride: 4,
+            limit: None,
         };
         let mut tm = id_space_manager();
         tm.set_track_id_space(space);
@@ -5676,10 +5686,48 @@ mod tests {
         tm.set_track_id_space(crate::multi::TrackIdSpace {
             first: 2,
             stride: 3,
+            limit: None,
         });
         tm.resume_track_ids_from(u32::MAX - 1);
         tm.spawn(5);
         assert_eq!(tm.next_track_id(), 2);
+    }
+
+    /// MAN-680 (D6): every decoder group's ids keep the input residue,
+    /// stay inside the group's block, and wrap to the group's first id
+    /// before leaving it.
+    #[test]
+    fn group_track_ids_keep_the_input_residue_and_wrap_inside_their_block() {
+        use crate::multi::{TrackIdSpace, GROUP_ID_BLOCK, MAX_DECODER_GROUPS};
+        for inputs in [1usize, 3, 8] {
+            let n = inputs as u32;
+            let block = (GROUP_ID_BLOCK / n) * n;
+            for group in 0..MAX_DECODER_GROUPS {
+                let low = 1 + group as u32 * block;
+                for input in 0..inputs {
+                    let space = TrackIdSpace::for_group(input, inputs, group);
+                    assert_eq!(space.first, low + input as u32);
+                    assert_eq!(space.stride, n);
+                    assert_eq!(space.limit, Some(low + block));
+                    let mut tm = id_space_manager();
+                    tm.set_track_id_space(space);
+                    for id in spawned_ids(&mut tm, 3) {
+                        assert_eq!((id - 1) % n, input as u32, "id {id} left input {input}");
+                        assert!(
+                            (low..low + block).contains(&id),
+                            "id {id} left group {group}"
+                        );
+                    }
+                    // The last id of the input inside the block, then the wrap.
+                    let last = low + block - n + input as u32;
+                    tm.resume_track_ids_from(last);
+                    assert_eq!(spawned_ids(&mut tm, 2), vec![last, space.first]);
+                }
+            }
+        }
+        // Without an ensemble the space has no limit, as before.
+        assert_eq!(TrackIdSpace::for_input(1, 3).limit, None);
+        assert_eq!(TrackIdSpace::SINGLE.limit, None);
     }
 
     use super::*;

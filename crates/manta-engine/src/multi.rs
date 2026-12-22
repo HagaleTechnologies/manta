@@ -134,13 +134,30 @@ pub fn common_rate_hz(rates: &[f64]) -> Result<f64> {
 pub struct TrackIdSpace {
     pub first: u32,
     pub stride: u32,
+    /// MAN-680 (D6): the exclusive upper id of this space's block. A
+    /// manager wraps to `first` instead of reaching it. `None` (every
+    /// space without an ensemble) wraps only at u32 overflow, as before.
+    pub limit: Option<u32>,
 }
+
+/// MAN-680 (D6): the id span one decoder group owns, before rounding down
+/// to a multiple of the input count.
+pub const GROUP_ID_BLOCK: u32 = 500_000_000;
+
+/// MAN-680 (D6, D17): decoder groups one ensemble may hold, `primary`'s
+/// included: one per member at most.
+pub const MAX_DECODER_GROUPS: usize = manta_spot::ensemble::MAX_MEMBERS;
+
+// Every group's block, the last one's limit included, stays below u32
+// overflow.
+const _: () = assert!((MAX_DECODER_GROUPS as u64) * (GROUP_ID_BLOCK as u64) < u32::MAX as u64);
 
 impl TrackIdSpace {
     /// One input: ids 1, 2, 3, ... (today's numbering).
     pub const SINGLE: Self = Self {
         first: 1,
         stride: 1,
+        limit: None,
     };
 
     /// Input `index` (from 0) of `count` inputs.
@@ -148,6 +165,35 @@ impl TrackIdSpace {
         Self {
             first: 1 + index as u32,
             stride: count.max(1) as u32,
+            limit: None,
+        }
+    }
+
+    /// MAN-680 (D6): input `index` of `count` inputs, in decoder group
+    /// `group` of an ensemble. The group owns ids `1 + group * B` up to,
+    /// not including, `1 + (group + 1) * B`, where `B` is
+    /// `GROUP_ID_BLOCK` rounded down to a multiple of `count`. Because `B`
+    /// is a multiple of `count`, `(id - 1) % count` still names the input,
+    /// and the manager wraps to `first` before leaving the block.
+    ///
+    /// # Panics
+    ///
+    /// When `group` is not below `MAX_DECODER_GROUPS` or `index` is not
+    /// below `count`: the config loader refuses both first.
+    pub fn for_group(index: usize, count: usize, group: usize) -> Self {
+        assert!(
+            group < MAX_DECODER_GROUPS,
+            "decoder group {group} is past the last of {MAX_DECODER_GROUPS}"
+        );
+        let count = count.max(1);
+        assert!(index < count, "input {index} is not below {count} inputs");
+        let n = count as u32;
+        let block = (GROUP_ID_BLOCK / n) * n;
+        let base = 1 + group as u32 * block;
+        Self {
+            first: base + index as u32,
+            stride: n,
+            limit: Some(base + block),
         }
     }
 }

@@ -975,6 +975,8 @@ jobs:
       - run: python3 -m unittest scripts.tests.test_ci_failure_summary -v
       # MAN-523: the changed-socket-test selector and its ten-repeat runner.
       - run: python3 -m unittest scripts.tests.test_socket_test_repeat -v
+      # MAN-680: scoring an agreement ensemble's reports at canonical.
+      - run: python3 -m unittest scripts.tests.test_ensemble_tools -v
       - name: Record support and doctest results
         if: always()
         env:
@@ -1568,6 +1570,8 @@ jobs:
       - run: python3 -m unittest scripts.tests.test_ci_failure_summary -v
       # MAN-523: the changed-socket-test selector and its ten-repeat runner.
       - run: python3 -m unittest scripts.tests.test_socket_test_repeat -v
+      # MAN-680: scoring an agreement ensemble's reports at canonical.
+      - run: python3 -m unittest scripts.tests.test_ensemble_tools -v
       - name: Record support and doctest results
         if: always()
         env:

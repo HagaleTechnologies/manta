@@ -9,7 +9,7 @@ use segments::SegType;
 use std::collections::VecDeque;
 use token::{merge_key, speed_bucket, token_order, Phase, Token};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HsmmConfig {
     pub dur_sigma: f32,
     pub mark_insert_penalty: f32,

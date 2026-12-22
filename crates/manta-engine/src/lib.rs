@@ -4,6 +4,8 @@
 pub mod cancel;
 pub mod check;
 pub mod config_file;
+pub mod ensemble;
+pub use ensemble::{decoder_groups, EnsembleConfig, EnsembleMember, SpotTuning};
 pub mod gain_setup;
 pub mod input_levels;
 pub mod listen;
@@ -226,6 +228,10 @@ pub struct PipelineConfig {
     /// that confirm it whatever its pattern tier; 0 (the default) is off.
     /// See docs/DECISIONS/2026-12-20-man684-known-call-copies.md.
     pub known_call_copies: u32,
+    /// MAN-680: the `[ensemble]` table's members besides `primary` (this
+    /// config's own settings) and the agreement rule. `None`, the default,
+    /// is a single-config decode.
+    pub ensemble: Option<Arc<EnsembleConfig>>,
 }
 
 impl PipelineConfig {
@@ -300,6 +306,7 @@ impl Default for PipelineConfig {
             bust_suppression: false,
             signoff_self_id_copies: 0,
             known_call_copies: 0,
+            ensemble: None,
         }
     }
 }
