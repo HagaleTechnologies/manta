@@ -4,12 +4,9 @@
 pub mod cancel;
 pub mod check;
 pub mod config_file;
-<<<<<<< HEAD
 pub mod ensemble;
 pub use ensemble::{decoder_groups, EnsembleConfig, EnsembleMember, SpotTuning};
-=======
 pub mod gain_setup;
->>>>>>> 9a6f1a6c4e20f2aeb287be82c48e0e197712e7fd
 pub mod input_levels;
 pub mod listen;
 pub use listen::{
