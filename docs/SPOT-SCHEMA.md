@@ -83,7 +83,9 @@ the quality of what it publishes. Publish only canonical spots (MAN-610):
   admissible at `permissive` only (MAN-635): RBN does not spot its scheduled
   broadcasts, so the stream omits it unless `[server] json_spot_policy =
   "permissive"` is set. Telnet, the RBN uplink and PSKReporter always omit
-  it. The validator withholds a call's first copy below its tier's
+  it. With `[spot] misread_hold` on, a probable misread of a known active
+  call is `permissive` too, and omitted the same way (MAN-673).
+  The validator withholds a call's first copy below its tier's
   repetition bar (`[spot] validation_level`) unless the allowlist or beacon
   exemption applies. The call reaches the stream only when a later copy
   meets the bar, and that spot is stamped `canonical`. This stream does not
@@ -160,7 +162,8 @@ CLI `--json` additionally carries `emissionState`, either `confirmed` or
 was met. Both states publish. It also carries `policyLevel`, `canonical` or
 `permissive` (MAN-610): the admission level the spot was published at. Every
 spot is `canonical`, an exempt single-copy `tentative` spot included, except
-W1AW, which is `permissive` (MAN-635).
+W1AW, which is `permissive` (MAN-635), and, with `[spot] misread_hold` on, a
+probable misread of a known active call (MAN-673).
 Both fields are absent from the :7301 stream. Candidates with no finite
 positive character confidence never emit a spot; their live-state decision
 has reason `noEvidence` (MAN-106).

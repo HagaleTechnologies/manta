@@ -1,6 +1,7 @@
 //! Ties `grammar`/`context`/`cty`/`scp`/`confidence`/`gate`/`dedupe`
 //! together into one `Validator::ingest` entry point. ARCHITECTURE §6.
 
+use crate::activity::ActiveCalls;
 use crate::blocklist::Blocklist;
 use crate::confidence;
 use crate::context::{self, SpotType};
@@ -16,8 +17,9 @@ use crate::grammar;
 use crate::lattice::{self, EvidenceLattice, LatticeCounts};
 use crate::lookup::{CallsignLookup, Existence, LookupStatus};
 use crate::memory::{
-    BustLedger, KnownCallMemory, SignOffMemory, StationMemory, KNOWN_CALL_MIN_SNR_DB,
-    KNOWN_CALL_WINDOW_SECONDS, SIGNOFF_WINDOW_SECONDS,
+    ActivityLedger, BustLedger, KnownCallMemory, SignOffMemory, StationMemory,
+    KNOWN_CALL_MIN_SNR_DB, KNOWN_CALL_WINDOW_SECONDS, MISREAD_CLEAR_CONFIDENCE,
+    MISREAD_RELEASE_REPS, SIGNOFF_WINDOW_SECONDS,
 };
 use crate::message;
 use crate::notch::NotchList;
@@ -1019,6 +1021,12 @@ pub struct Validator {
     station_memory_unlisted_copies: u32,
     /// `[spot] bust_suppression`: recent spots, `None` when off.
     bust: Option<BustLedger>,
+    /// `[spot] misread_hold` (MAN-673): this node's canonical spots over the
+    /// last hour, `None` when off.
+    misread: Option<ActivityLedger>,
+    /// `[spot] active_calls_path` (MAN-673): calls heard active in the hour
+    /// before the run; read only while `misread_hold` is on.
+    active_calls: Option<Arc<ActiveCalls>>,
     /// `[spot] signoff_self_id_copies`: recent `TU <call>` self-IDs, `None`
     /// when off.
     signoff: Option<SignOffMemory>,
@@ -1047,6 +1055,9 @@ struct HeldSpot {
     confirmation: Confirmation,
     /// MAN-207: the occurrence the held spot was decoded from.
     id: ObservationId,
+    /// MAN-673: the active call this spot probably misreads, when it is
+    /// held at permissive.
+    misread: Option<Rival>,
 }
 
 /// MAN-200 D12: the marker a spotted decision carries -- only a confirmed
@@ -1251,6 +1262,8 @@ impl Validator {
             station_memory: None,
             station_memory_unlisted_copies: 0,
             bust: None,
+            misread: None,
+            active_calls: None,
             signoff: None,
             signoff_copies: 0,
             known_call: None,
@@ -1305,6 +1318,76 @@ impl Validator {
     pub fn with_bust_suppression(mut self, on: bool) -> Self {
         self.bust = on.then(|| BustLedger::new(self.fs));
         self
+    }
+
+    /// `[spot] misread_hold` (MAN-673, decision record
+    /// `docs/DECISIONS/2026-12-22-man673-probable-misreads.md`): cap at
+    /// permissive, and decide as withheld for `misread`, a spot of an
+    /// unknown call one edit from a call active within 100 Hz in the last
+    /// hour, copied fewer than three times with its differing character
+    /// below 0.80 confidence. A call is unknown when it is not on
+    /// MASTER.SCP, not in the active-calls snapshot and not spotted
+    /// canonically by this node in the last hour.
+    pub fn with_misread_hold(mut self, on: bool) -> Self {
+        self.misread = on.then(|| ActivityLedger::new(self.fs));
+        self
+    }
+
+    /// `[spot] active_calls_path` (MAN-673): calls RBN heard in the hour
+    /// before the run. Each entry is active within 100 Hz of its frequency
+    /// for the first hour of sample time. Read only with
+    /// [`Validator::with_misread_hold`] on.
+    pub fn with_active_calls(mut self, calls: Option<Arc<ActiveCalls>>) -> Self {
+        self.active_calls = calls;
+        self
+    }
+
+    /// MAN-673: the active call `call` probably misreads, when the spot is
+    /// to be held at permissive. `None` with `misread_hold` off, for an
+    /// allowlisted call or a beacon, at three or more separate copies, for
+    /// a known call, with no rival, or when the differing character was
+    /// copied clearly.
+    #[allow(clippy::too_many_arguments)]
+    fn misread_rival(
+        &self,
+        call: &str,
+        freq_hz: f64,
+        sample_ts: u64,
+        track_id: u32,
+        reps: u32,
+        allowlisted: bool,
+        spot_type: SpotType,
+        confidences: &[f32],
+    ) -> Option<Rival> {
+        let ledger = self.misread.as_ref()?;
+        if allowlisted || spot_type == SpotType::Beacon {
+            return None;
+        }
+        if reps as usize >= MISREAD_RELEASE_REPS {
+            return None;
+        }
+        if self.scp.as_ref().is_some_and(|s| s.contains(call)) {
+            return None;
+        }
+        let active = self
+            .active_calls
+            .as_deref()
+            .filter(|_| ActiveCalls::in_effect(sample_ts, self.fs));
+        if active.is_some_and(|a| a.contains(call)) || ledger.spotted(call, sample_ts) {
+            return None;
+        }
+        let rival = ledger
+            .rival(call, freq_hz, sample_ts)
+            .or_else(|| active.and_then(|a| a.rival(call, freq_hz)))?
+            .to_string();
+        if differing_confidence(call, &rival, confidences) >= MISREAD_CLEAR_CONFIDENCE {
+            return None;
+        }
+        let support = self.ledger.support(track_id, &rival, sample_ts);
+        Some(Rival {
+            call: rival,
+            support,
+        })
     }
 
     /// `[spot] signoff_self_id_copies`: a call seen after a sign-off
@@ -1430,10 +1513,16 @@ impl Validator {
             .map(str::to_string)
     }
 
-    /// Notes an emitted spot for bust suppression.
+    /// Notes an emitted spot for bust suppression, and a canonical one for
+    /// `misread_hold`'s activity (MAN-673). Held misreads never reach here.
     fn note_emitted(&mut self, spot: &Spot) {
         if let Some(bust) = self.bust.as_mut() {
             bust.record(&spot.callsign, spot.freq_hz, spot.sample_ts);
+        }
+        if spot.policy_level == SpotPolicy::Canonical {
+            if let Some(activity) = self.misread.as_mut() {
+                activity.record(&spot.callsign, spot.freq_hz, spot.sample_ts);
+            }
         }
     }
 
@@ -1470,12 +1559,31 @@ impl Validator {
     /// capped at permissive and decided as withheld by the W1AW rule, once,
     /// so canonical outputs omit it and the counters say why; the spot is
     /// still returned for permissive (local) outputs with its text,
-    /// timestamp, evidence and emission state unchanged.
-    fn accept(&mut self, mut spot: Spot, reps: u32, confirmation: Confirmation, at: At) -> Spot {
+    /// timestamp, evidence and emission state unchanged. MAN-673: a
+    /// probable misread (`misread` set) is capped and decided the same way
+    /// as `misread`, with its rival, and is not noted for bust suppression
+    /// or activity, so it cannot shadow another call.
+    fn accept(
+        &mut self,
+        mut spot: Spot,
+        reps: u32,
+        confirmation: Confirmation,
+        at: At,
+        misread: Option<Rival>,
+    ) -> Spot {
         if is_w1aw(&spot.callsign) {
             spot.policy_level = spot.policy_level.min(SpotPolicy::Permissive);
             let reason = Reason::W1aw;
             self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
+        } else if let Some(rival) = misread {
+            spot.policy_level = spot.policy_level.min(SpotPolicy::Permissive);
+            let reason = Reason::Misread;
+            self.decide(at, Some(reason), || {
+                let mut d = lookup_decision(&spot, reason, reps);
+                d.rival = Some(rival);
+                d
+            });
+            return spot;
         } else {
             self.decide(at, None, || {
                 Decision::spotted(&spot, reps, confirmation_of(&spot, confirmation))
@@ -1496,11 +1604,12 @@ impl Validator {
         allowlisted: bool,
         confirmation: Confirmation,
         at: At,
+        misread: Option<Rival>,
     ) -> Option<Spot> {
         let at = at.with_call_confidence(spot.confidence);
         let lookup = match &self.lookup {
             Some(l) if !allowlisted => l.clone(),
-            _ => return Some(self.accept(spot, reps, confirmation, at)),
+            _ => return Some(self.accept(spot, reps, confirmation, at, misread)),
         };
         let key = lookup_key(&spot.callsign).to_string();
         match lookup.check(&key) {
@@ -1510,7 +1619,7 @@ impl Validator {
                 None
             }
             LookupStatus::Known(Existence::Exists | Existence::Unknown) => {
-                Some(self.accept(spot, reps, confirmation, at))
+                Some(self.accept(spot, reps, confirmation, at, misread))
             }
             LookupStatus::Pending => {
                 let id = at.id;
@@ -1521,6 +1630,7 @@ impl Validator {
                     reps,
                     confirmation,
                     id,
+                    misread,
                 });
                 None
             }
@@ -1571,6 +1681,7 @@ impl Validator {
                 reps,
                 confirmation,
                 id,
+                misread,
             } in held
             {
                 let at = At::new(id.track_id, id.word_seq, Cause::Settled)
@@ -1597,7 +1708,7 @@ impl Validator {
                     let reason = Reason::Bust;
                     self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
                 } else {
-                    spots.push(self.accept(spot, reps, confirmation, at));
+                    spots.push(self.accept(spot, reps, confirmation, at, misread));
                 }
             }
         }
@@ -2184,6 +2295,17 @@ impl Validator {
             self.decide(at, Some(Reason::Bust), || withheld(Reason::Bust));
             return Vec::new();
         }
+        // MAN-673: a refined reading that is a probable misread is capped.
+        let misread = self.misread_rival(
+            &candidate,
+            freq_hz,
+            sample_ts,
+            track_id,
+            reps,
+            is_allowlisted,
+            spot_type,
+            &refined.confidences,
+        );
         let input = self.input_of(track_id);
         if self
             .dedupe
@@ -2193,7 +2315,7 @@ impl Validator {
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
             return Vec::new();
         }
-        let policy_level = cw_policy_ceiling(&candidate);
+        let policy_level = misread_ceiling(&candidate, misread.is_some());
         let outcome = self.dedupe.assess_at(
             &candidate,
             freq_hz,
@@ -2232,7 +2354,7 @@ impl Validator {
         } else {
             Confirmation::KnownCall
         };
-        match self.admit(spot, reps, is_allowlisted, how, at) {
+        match self.admit(spot, reps, is_allowlisted, how, at, misread) {
             Some(spot) => vec![spot],
             None => Vec::new(),
         }
@@ -2399,6 +2521,15 @@ impl Validator {
             }
             if let Some(bust) = self.bust.as_mut() {
                 bust.sweep(self.now_ts);
+            }
+            if self.misread.is_some() {
+                // MAN-673: measured from the oldest candidate still to be
+                // decided, as dedupe is, so a settled occurrence older than
+                // `now_ts` keeps every rival inside its own hour.
+                let floor = self.dedupe_floor();
+                if let Some(activity) = self.misread.as_mut() {
+                    activity.sweep(floor);
+                }
             }
             if let Some(signoff) = self.signoff.as_mut() {
                 signoff.sweep(self.now_ts);
@@ -4080,6 +4211,18 @@ impl Validator {
             self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
             return None;
         }
+        // MAN-673: a probable misread of a known active call is admitted at
+        // permissive, never withheld outright.
+        let misread = self.misread_rival(
+            &candidate,
+            freq_hz,
+            sample_ts,
+            track_id,
+            reps,
+            is_allowlisted,
+            spot_type,
+            &char_confidences,
+        );
         let input = self.input_of(track_id);
         // MAN-201 D5: a settled occurrence is decided at its own, possibly
         // older, timestamp. One older than this station's last spot here
@@ -4094,7 +4237,7 @@ impl Validator {
             self.decide(at, Some(reason), || withheld(reason).with_reps(reps));
             return None;
         }
-        let policy_level = cw_policy_ceiling(&candidate);
+        let policy_level = misread_ceiling(&candidate, misread.is_some());
         let outcome = self.dedupe.assess_at(
             &candidate,
             freq_hz,
@@ -4137,7 +4280,7 @@ impl Validator {
         } else {
             Confirmation::KnownCall
         };
-        self.admit(spot, reps, is_allowlisted, how, at)
+        self.admit(spot, reps, is_allowlisted, how, at, misread)
     }
 
     /// MAN-200 D8/D9: the episode's confirmed winner, if every position is
@@ -4261,6 +4404,17 @@ impl Validator {
             self.decide(at, Some(Reason::Bust), || withheld(Reason::Bust));
             return None;
         }
+        // MAN-673: a fused winner that is a probable misread is capped.
+        let misread = self.misread_rival(
+            &call,
+            freq_hz,
+            sample_ts,
+            track_id,
+            reps,
+            is_allowlisted,
+            spot_type,
+            &fused.char_confidences,
+        );
         let input = self.input_of(track_id);
         if self
             .dedupe
@@ -4270,7 +4424,7 @@ impl Validator {
             self.decide(at, Some(Reason::Dedupe), || withheld(Reason::Dedupe));
             return None;
         }
-        let policy_level = cw_policy_ceiling(&call);
+        let policy_level = misread_ceiling(&call, misread.is_some());
         let outcome = self.dedupe.assess_at(
             &call,
             freq_hz,
@@ -4302,7 +4456,7 @@ impl Validator {
             mode: SpotMode::Cw,
             baud: None,
         };
-        self.admit(spot, reps, is_allowlisted, Confirmation::Fused, at)
+        self.admit(spot, reps, is_allowlisted, Confirmation::Fused, at, misread)
     }
 
     /// Captures a non-allowlisted Beacon candidate once every permanent,
@@ -4725,7 +4879,7 @@ impl Validator {
                     mode: SpotMode::Cw,
                     baud: None,
                 };
-                self.admit(spot, reps, false, Confirmation::ExactRepeat, at)
+                self.admit(spot, reps, false, Confirmation::ExactRepeat, at, None)
             })
             .collect()
     }
@@ -4792,8 +4946,45 @@ fn cw_policy_ceiling(call: &str) -> SpotPolicy {
     }
 }
 
+/// MAN-673: the level a spot is admitted at before dedupe: the CW policy
+/// ceiling, capped at permissive for a probable misread, so dedupe stores
+/// it at permissive and a later canonical copy promotes once.
+fn misread_ceiling(call: &str, held: bool) -> SpotPolicy {
+    let level = cw_policy_ceiling(call);
+    if held {
+        level.min(SpotPolicy::Permissive)
+    } else {
+        level
+    }
+}
+
+/// MAN-673 D4: the confidence of the character where `candidate` differs
+/// from `rival` (one edit apart). Equal lengths: the first differing
+/// index. `candidate` one longer: the first index where it differs from
+/// `rival` or `rival` ends. `candidate` one shorter (a dropped character):
+/// no character to measure, so 0. When `confidences` is not one per
+/// character of `candidate`, the word's geometric mean stands in.
+fn differing_confidence(candidate: &str, rival: &str, confidences: &[f32]) -> f32 {
+    let c: Vec<char> = candidate.chars().collect();
+    let r: Vec<char> = rival.chars().collect();
+    if c.len() < r.len() {
+        return 0.0;
+    }
+    if confidences.len() != c.len() {
+        return confidence::geo_mean(confidences);
+    }
+    let edited = c
+        .iter()
+        .enumerate()
+        .position(|(i, ch)| r.get(i) != Some(ch));
+    match edited {
+        Some(i) => confidences[i],
+        None => confidence::geo_mean(confidences),
+    }
+}
+
 /// MAN-318: a lookup decision (`LookupPending`/`LookupNotFound`) about `spot`;
-/// MAN-635 reuses it for the `w1aw` decision.
+/// MAN-635 reuses it for the `w1aw` decision, MAN-673 for `misread`.
 fn lookup_decision(spot: &Spot, reason: Reason, reps: u32) -> Decision {
     Decision::withheld(
         spot.track_id,
@@ -5874,6 +6065,207 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         let counts = v.observation_counts();
         assert!(counts.decided(Verdict::Withheld, Some(Reason::Notch)) > 0);
         assert_eq!(counts.decided(Verdict::Withheld, Some(Reason::W1aw)), 0);
+    }
+
+    // ---- MAN-673: probable misreads of known active calls ----
+
+    /// `DE <call> K` on `track_id` from `start`, the call's characters at
+    /// `confs` (one per character) and every other character at 0.95.
+    fn man673_transmission(
+        track_id: u32,
+        call: &str,
+        confs: &[f32],
+        start: u64,
+    ) -> Vec<DecoderEvent> {
+        let mut events = Vec::new();
+        let mut ts = start;
+        for word in ["DE", call, "K"] {
+            for (i, c) in word.chars().enumerate() {
+                let confidence = if word == call { confs[i] } else { 0.95 };
+                events.push(DecoderEvent::char_decoded(
+                    track_id,
+                    ts,
+                    Glyph::Char(c),
+                    confidence,
+                ));
+                ts += 100;
+            }
+            events.push(DecoderEvent::word_boundary(track_id, ts));
+            ts += 100;
+        }
+        events
+    }
+
+    /// Two transmissions of `call` 100 000 samples apart: an exact repeat.
+    fn man673_repeat(
+        v: &mut Validator,
+        track_id: u32,
+        call: &str,
+        confs: &[f32],
+        start: u64,
+    ) -> Vec<Spot> {
+        let mut spots = run(&man673_transmission(track_id, call, confs, start), v);
+        spots.extend(run(
+            &man673_transmission(track_id, call, confs, start + 100_000),
+            v,
+        ));
+        spots
+    }
+
+    /// `K9JB` active at track 1's 14 000 000 Hz through the active-calls
+    /// snapshot.
+    fn man673_validator() -> Validator {
+        recording(CTY_FIXTURE)
+            .with_misread_hold(true)
+            .with_active_calls(Some(Arc::new(ActiveCalls::parse("K9JB 14000.0\n"))))
+    }
+
+    fn man673_misread_decision<'a>(log: &'a [Decision], call: &str) -> Option<&'a Decision> {
+        decisions_for(log, call)
+            .into_iter()
+            .find(|d| d.reason == Some(Reason::Misread))
+    }
+
+    const MAN673_LOW: [f32; 5] = [0.40; 5];
+
+    #[test]
+    fn differing_confidence_picks_the_edited_character() {
+        // An extra character: the first index where the rival ends.
+        assert_eq!(
+            differing_confidence("K9JBX", "K9JB", &[0.4, 0.4, 0.4, 0.4, 0.85]),
+            0.85
+        );
+        // A substituted character: the first differing index.
+        assert_eq!(
+            differing_confidence("K9JD", "K9JB", &[0.95, 0.95, 0.95, 0.40]),
+            0.40
+        );
+        assert_eq!(
+            differing_confidence("XK9JB", "K9JB", &[0.30, 0.9, 0.9, 0.9, 0.9]),
+            0.30
+        );
+        // A dropped character has nothing to measure.
+        assert_eq!(differing_confidence("K9J", "K9JB", &[0.95; 3]), 0.0);
+        // Confidences that do not line up: the word's geometric mean.
+        let mean = differing_confidence("K9JBX", "K9JB", &[0.5, 0.5]);
+        assert!((mean - 0.5).abs() < 1e-6, "{mean}");
+    }
+
+    #[test]
+    fn misread_hold_reads_the_swapped_in_scp() {
+        let mut v = man673_validator();
+        let spots = man673_repeat(&mut v, 1, "K9JBX", &MAN673_LOW, 0);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].policy_level, SpotPolicy::Permissive);
+        let log = v.take_decisions();
+        let d = man673_misread_decision(&log, "K9JBX").expect("misread decision");
+        assert_eq!(d.verdict, Verdict::Withheld);
+        assert_eq!(d.rival.as_ref().map(|r| r.call.as_str()), Some("K9JB"));
+
+        // A MASTER.SCP swapped in that lists K9JBX stops the hold.
+        let mut v = man673_validator();
+        v.replace_reference_tables(
+            Arc::new(cty::Table::parse(CTY_FIXTURE)),
+            Some(Arc::new(scp::Set::parse("K9JBX\n"))),
+        );
+        let spots = man673_repeat(&mut v, 1, "K9JBX", &MAN673_LOW, 0);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].policy_level, SpotPolicy::Canonical);
+        assert!(man673_misread_decision(&v.take_decisions(), "K9JBX").is_none());
+    }
+
+    #[test]
+    fn misread_hold_applies_to_refined_readings() {
+        let mut v = recording(CTY_FIXTURE)
+            .with_misread_hold(true)
+            .with_active_calls(Some(Arc::new(ActiveCalls::parse("K3ABE 14000.0\n"))));
+        ambiguous_then_clean_repeat(&mut v);
+        let (seq, span) = word_named(&v, 1, "K3ABC");
+        let mut reading = refined("K3ABD", span, "wpm:25");
+        reading.confidences = vec![0.95, 0.95, 0.95, 0.95, 0.40];
+        let spots = v.apply_refinement(1, seq, reading, 1_800_000);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "K3ABD");
+        assert_eq!(spots[0].policy_level, SpotPolicy::Permissive);
+        let log = v.take_decisions();
+        let d = man673_misread_decision(&log, "K3ABD").expect("misread decision");
+        assert_eq!(d.rival.as_ref().map(|r| r.call.as_str()), Some("K3ABE"));
+    }
+
+    #[test]
+    fn misread_hold_applies_to_fused_winners() {
+        let fused = |hold: bool| {
+            let mut v = recording(CTY_FIXTURE)
+                .with_repetition_fusion(true)
+                .with_misread_hold(hold)
+                .with_active_calls(Some(Arc::new(ActiveCalls::parse("K1AX 14000.0\n"))));
+            let spots = run(&complementary_copies_with('K'), &mut v);
+            (spots, v.take_decisions())
+        };
+        let (spots, log) = fused(false);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "K1AW");
+        assert_eq!(spots[0].policy_level, SpotPolicy::Canonical);
+        assert!(man673_misread_decision(&log, "K1AW").is_none());
+
+        let (spots, log) = fused(true);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "K1AW");
+        assert_eq!(spots[0].policy_level, SpotPolicy::Permissive);
+        let d = man673_misread_decision(&log, "K1AW").expect("misread decision");
+        assert_eq!(d.rival.as_ref().map(|r| r.call.as_str()), Some("K1AX"));
+    }
+
+    #[test]
+    fn misread_mark_survives_a_callsign_lookup() {
+        let lookup = Arc::new(ScriptedLookup::default());
+        let mut v = man673_validator();
+        v.set_callsign_lookup(lookup.clone());
+        assert!(man673_repeat(&mut v, 1, "K9JBX", &MAN673_LOW, 0).is_empty());
+        let held = v.take_decisions();
+        assert_eq!(
+            decisions_for(&held, "K9JBX").last().map(|d| d.reason),
+            Some(Some(Reason::LookupPending))
+        );
+        lookup.settle("K9JBX", Existence::Exists);
+        let released = v.poll_lookups();
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0].policy_level, SpotPolicy::Permissive);
+        let log = v.take_decisions();
+        let d = man673_misread_decision(&log, "K9JBX").expect("misread decision");
+        assert_eq!(d.verdict, Verdict::Withheld);
+        assert_eq!(d.rival.as_ref().map(|r| r.call.as_str()), Some("K9JB"));
+    }
+
+    #[test]
+    fn a_held_misread_never_busts_a_later_call() {
+        // K9IBX is one edit from K9JBX and two from the active K9JB.
+        let later = |hold: bool| {
+            let mut v = recording(CTY_FIXTURE)
+                .with_bust_suppression(true)
+                .with_misread_hold(hold)
+                .with_active_calls(Some(Arc::new(ActiveCalls::parse("K9JB 14000.0\n"))));
+            man635_meta(&mut v, 2, 14_000_000.0);
+            let first = man673_repeat(&mut v, 1, "K9JBX", &MAN673_LOW, 0);
+            let second = man673_repeat(&mut v, 2, "K9IBX", &[0.95; 5], 300_000);
+            (first, second, v.take_decisions())
+        };
+        // Without the hold, K9JBX spots and busts K9IBX.
+        let (first, second, log) = later(false);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(second.is_empty(), "{second:?}");
+        assert!(decisions_for(&log, "K9IBX")
+            .iter()
+            .any(|d| d.reason == Some(Reason::Bust)));
+        // Held, K9JBX is never noted, so K9IBX spots.
+        let (first, second, log) = later(true);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].policy_level, SpotPolicy::Permissive);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].policy_level, SpotPolicy::Canonical);
+        assert!(!decisions_for(&log, "K9IBX")
+            .iter()
+            .any(|d| d.reason == Some(Reason::Bust)));
     }
 
     #[test]
