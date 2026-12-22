@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-22 | MAN-676 | [MAN-676: fixed build progress and sealed held-out check](2026-12-22-man676-progress-trend-and-heldout-check.md) |
+| 2026-12-22 | MAN-673 | [MAN-673: a probable misread of a known active call is held back from canonical output (`[spot] misread_hold`)](2026-12-22-man673-probable-misreads.md) |
 | 2026-12-21 | MAN-687 | [MAN-687: live protocol-1 band sets and scheduled recording](2026-12-21-man687-band-sets-and-scheduled-recording.md) |
 | 2026-12-21 | MAN-686 | [MAN-686 SDRconnect input](2026-12-21-man686-sdrconnect-input.md) |
 | 2026-12-20 | MAN-688 | [MAN-688: Diagnose receiver input levels in daemon status](2026-12-20-man688-input-level-diagnostics.md) |

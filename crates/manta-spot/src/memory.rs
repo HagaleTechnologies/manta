@@ -22,6 +22,12 @@
 //!   copied exactly within [`MEMORY_MAX_HZ`] and the last
 //!   [`KNOWN_CALL_WINDOW_SECONDS`], on any track. Transmissions are counted
 //!   with the repetition gate's own message rule.
+//! * [`ActivityLedger`] (`misread_hold`, MAN-673, decision record
+//!   `docs/DECISIONS/2026-12-22-man673-probable-misreads.md`): this node's
+//!   canonical spots over the last [`MISREAD_WINDOW_SECONDS`]. An unknown
+//!   call one edit from one of them within [`MISREAD_MAX_HZ`], copied
+//!   fewer than [`MISREAD_RELEASE_REPS`] times with its differing character
+//!   below [`MISREAD_CLEAR_CONFIDENCE`], is capped at permissive.
 //!
 //! All are keyed and swept by `sample_ts` only, and iterate `BTreeMap`s
 //! and `Vec`s in insertion order (SPEC-decode-core.md §6 rules 2 and 3).
@@ -45,6 +51,18 @@ pub const KNOWN_CALL_WINDOW_SECONDS: u32 = 3600;
 /// The weakest track SNR (dB, 2500 Hz reference) at which a known call's
 /// self-ID counts toward `[spot] known_call_copies` (MAN-684).
 pub const KNOWN_CALL_MIN_SNR_DB: f32 = 6.0;
+/// How long a canonical spot keeps its call active for `[spot]
+/// misread_hold`, and how long an active-calls entry stays in effect
+/// (MAN-673).
+pub const MISREAD_WINDOW_SECONDS: f64 = 3600.0;
+/// How far a probable misread may be from the active call it misreads.
+pub const MISREAD_MAX_HZ: f64 = 100.0;
+/// Separate copies (the repetition gate's message-distinct reps) at which a
+/// call is never held as a misread.
+pub const MISREAD_RELEASE_REPS: usize = 3;
+/// Confidence of the differing character at or above which a copy counts
+/// as heard clearly and is never held as a misread.
+pub const MISREAD_CLEAR_CONFIDENCE: f32 = 0.80;
 
 /// One self-ID occurrence: its RF span `(start, end)` in samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -466,6 +484,77 @@ impl BustLedger {
     }
 }
 
+/// This node's canonical spots over the last hour, for `[spot]
+/// misread_hold` (MAN-673). Keyed and swept by `sample_ts`; a `Vec` in
+/// insertion order.
+#[derive(Debug, Clone)]
+pub struct ActivityLedger {
+    window_samples: u64,
+    spots: Vec<Emitted>,
+}
+
+impl ActivityLedger {
+    /// A ledger spanning [`MISREAD_WINDOW_SECONDS`] at sample rate `fs`.
+    pub fn new(fs: f64) -> Self {
+        Self {
+            window_samples: (MISREAD_WINDOW_SECONDS * fs) as u64,
+            spots: Vec::new(),
+        }
+    }
+
+    /// Note a canonical spot.
+    pub fn record(&mut self, call: &str, freq_hz: f64, sample_ts: u64) {
+        self.spots.push(Emitted {
+            call: call.to_string(),
+            freq_hz,
+            sample_ts,
+        });
+    }
+
+    fn in_window(&self, e: &Emitted, sample_ts: u64) -> bool {
+        e.sample_ts <= sample_ts && sample_ts - e.sample_ts <= self.window_samples
+    }
+
+    /// The earliest-recorded active call `call` may misread: a different
+    /// call one edit away, within [`MISREAD_MAX_HZ`] (inclusive), spotted at
+    /// or before `sample_ts` and no more than the window before it.
+    pub fn rival(&self, call: &str, freq_hz: f64, sample_ts: u64) -> Option<&str> {
+        self.spots
+            .iter()
+            .find(|e| {
+                e.call != call
+                    && (e.freq_hz - freq_hz).abs() <= MISREAD_MAX_HZ
+                    && self.in_window(e, sample_ts)
+                    && levenshtein(&e.call, call) == 1
+            })
+            .map(|e| e.call.as_str())
+    }
+
+    /// Whether `call` itself was spotted at any frequency within the window
+    /// before `sample_ts`.
+    pub fn spotted(&self, call: &str, sample_ts: u64) -> bool {
+        self.spots
+            .iter()
+            .any(|e| e.call == call && self.in_window(e, sample_ts))
+    }
+
+    /// Forget spots older than the window before `now_ts`.
+    pub fn sweep(&mut self, now_ts: u64) {
+        let floor = now_ts.saturating_sub(self.window_samples);
+        self.spots.retain(|e| e.sample_ts >= floor);
+    }
+
+    /// Spots currently held.
+    pub fn len(&self) -> usize {
+        self.spots.len()
+    }
+
+    /// No spots held.
+    pub fn is_empty(&self) -> bool {
+        self.spots.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +856,49 @@ mod tests {
         assert_eq!(m.len(), 1);
         m.sweep(kat(3000 + 3601).1);
         assert!(m.is_empty());
+    }
+
+    /// Sample time `s` seconds in.
+    fn ts(s: u64) -> u64 {
+        s * FS as u64
+    }
+
+    #[test]
+    fn activity_rival_is_one_edit_within_100_hz_and_the_hour() {
+        let mut a = ActivityLedger::new(FS);
+        a.record("K9JB", 14_025_000.0, ts(10));
+        assert_eq!(a.rival("K9JBX", 14_025_012.0, ts(70)), Some("K9JB"));
+        // Inclusive boundaries: exactly 100 Hz and exactly 3600 s.
+        assert_eq!(a.rival("K9JBX", 14_025_100.0, ts(10)), Some("K9JB"));
+        assert_eq!(a.rival("K9JD", 14_024_900.0, ts(3610)), Some("K9JB"));
+        assert!(a.spotted("K9JB", ts(3610)));
+        assert!(!a.spotted("K9JBX", ts(70)));
+    }
+
+    #[test]
+    fn activity_ignores_far_late_old_and_two_edit_calls() {
+        let mut a = ActivityLedger::new(FS);
+        a.record("K9JB", 14_025_000.0, ts(100));
+        // More than 100 Hz away.
+        assert_eq!(a.rival("K9JBX", 14_025_100.5, ts(200)), None);
+        // Spotted after the candidate.
+        assert_eq!(a.rival("K9JBX", 14_025_000.0, ts(50)), None);
+        // More than 3600 s before.
+        assert_eq!(a.rival("K9JBX", 14_025_000.0, ts(3701)), None);
+        assert!(!a.spotted("K9JB", ts(3701)));
+        // Two edits away; the same call is never its own rival.
+        assert_eq!(a.rival("K9JBXY", 14_025_000.0, ts(200)), None);
+        assert_eq!(a.rival("K9JB", 14_025_000.0, ts(200)), None);
+    }
+
+    #[test]
+    fn activity_sweep_frees_old_spots() {
+        let mut a = ActivityLedger::new(FS);
+        a.record("K9JB", 14_025_000.0, ts(10));
+        a.record("W5ZZ", 7_026_400.0, ts(3000));
+        a.sweep(ts(10 + 3601));
+        assert_eq!(a.len(), 1);
+        a.sweep(ts(3000 + 3601));
+        assert!(a.is_empty());
     }
 }

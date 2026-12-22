@@ -615,6 +615,15 @@ transmission may never produce again).
    separate transmissions of it, counted by the gate's own message rule,
    were copied exactly within 100 Hz and the last hour, whatever its tier
    (MAN-684, `docs/DECISIONS/2026-12-20-man684-known-call-copies.md`).
+   With `[spot] misread_hold` on (default off), a call on no known-call list
+   (MASTER.SCP, the `[spot] active_calls_path` snapshot, this node's
+   canonical spots in the last hour) that is one edit from a call active
+   within 100 Hz in the last hour of sample time, copied in fewer than three
+   separate transmissions with the differing character below 0.80
+   confidence, is admitted at `permissive` only and decided
+   `withheld`/`misread` with the active call as `rival`; canonical outputs
+   omit it, permissive outputs keep it (MAN-673,
+   `docs/DECISIONS/2026-12-22-man673-probable-misreads.md`).
 4b. **Cross-candidate variant arbitration** (MAN-100): before a candidate
    spots, it's checked against every other decoded, spottable-shaped word
    (one that itself passes steps 1's grammar/cty check) observed on the same

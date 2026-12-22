@@ -6,7 +6,9 @@ false counts, so an ensemble report scores as canonical output reads it.
 The default, `--policy all`, scores every spot exactly as before.
 `scripts/ensemble.py gate` sums each setting's score and applies the
 precision-floor verdict; `scripts/ensemble.py run-check` judges a live run
-from two `/metrics` scrapes.
+from two `/metrics` scrapes; `scripts/ensemble.py paired` (MAN-673) passes a
+candidate setting only when its false spots fall and its matched count stays
+within the tolerance of the base's.
 
 Stdlib only: `python3 -m unittest scripts.tests.test_ensemble_tools -v`.
 """
@@ -247,6 +249,132 @@ class GateTests(unittest.TestCase):
         status, out = self.run_gate(report)
         self.assertEqual(status, 0, out)
         self.assertIn("../../escaped", out)
+
+
+class PairedGateTest(unittest.TestCase):
+    """MAN-673: `ensemble.py paired` passes only when the candidate's false
+    spots fall and its matched count stays within the tolerance of the base's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ens = load("ensemble_tool", ENSEMBLE)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ensemble-paired-test-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.k9jb = spot("K9JB", 14025.0, 20, "canonical")
+        self.w6rif = spot("W6RIF", 14005.0, 30, "canonical")
+        # Not in the RBN CSV and nowhere near a listed call: a false spot.
+        self.k7xyz = spot("K7XYZ", 14010.0, 40, "canonical")
+
+    def write(self, directory, name, body):
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        with open(path, "w") as f:
+            if isinstance(body, str):
+                f.write(body)
+            else:
+                json.dump(body, f)
+        return path
+
+    def manifest(self, hours, directory=None):
+        """`hours` is [(base spots, cand spots)]; writes every file and returns
+        the manifest's path, its report paths relative to it."""
+        directory = directory or self.tmp
+        self.write(directory, "rbn.csv", CSV)
+        entries = []
+        for k, (base, cand) in enumerate(hours):
+            self.write(directory, "base-%d.json" % k, {"spots": base})
+            self.write(directory, "cand-%d.json" % k, {"spots": cand})
+            entries.append({"name": "hour-%d" % k, "base": "base-%d.json" % k,
+                            "cand": "cand-%d.json" % k, "rbn": "rbn.csv",
+                            "capture_start": "2026-10-11T12:00:00Z", "sample_rate_hz": 96000})
+        return self.write(directory, "manifest.json", {"hours": entries})
+
+    def run_paired(self, manifest, *flags):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = self.ens.main(["paired", manifest, *flags])
+        return status, out.getvalue()
+
+    def test_pass_when_false_falls_and_matched_within_tolerance(self):
+        # Two hours. The candidate keeps both matched spots each hour and
+        # holds the false K7XYZ at permissive, which scores in neither count.
+        base = [self.k9jb, self.w6rif, self.k7xyz]
+        cand = [self.k9jb, self.w6rif, dict(self.k7xyz, policyLevel="permissive")]
+        status, out = self.run_paired(self.manifest([(base, cand), (base, cand)]))
+        self.assertEqual(status, 0, out)
+        self.assertIn("hours: 2", out)
+        self.assertRegex(out, r"setting\s+matched\s+false\s+precision")
+        self.assertRegex(out, r"base\s+4\s+2\s+0\.6667")
+        self.assertRegex(out, r"cand\s+4\s+0\s+1\.0000")
+        self.assertIn("matched change: +0 (+0.00%), limit 2.00%", out)
+        self.assertIn("PASS: false 0 < 2 with matched within 2.00% of 4", out)
+
+    def test_fail_when_matched_moves_more_than_tolerance(self):
+        # The candidate drops the false spot but also loses W6RIF: matched
+        # falls from 2 to 1, 50% of the base, over the default 2%.
+        status, out = self.run_paired(self.manifest([
+            ([self.k9jb, self.w6rif, self.k7xyz], [self.k9jb])]))
+        self.assertEqual(status, 1, out)
+        self.assertIn("matched change: -1 (-50.00%), limit 2.00%", out)
+        self.assertIn("FAIL: matched 1 is 50.00% from 2, over 2.00%", out)
+        self.assertNotIn("PASS", out)
+        # Gaining matched spots beyond the tolerance fails too: either way.
+        status, out = self.run_paired(self.manifest([
+            ([self.k9jb, self.k7xyz], [self.k9jb, self.w6rif])]))
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: matched 2 is 100.00% from 1, over 2.00%", out)
+
+    def test_fail_when_false_does_not_fall(self):
+        same = [self.k9jb, self.w6rif, self.k7xyz]
+        status, out = self.run_paired(self.manifest([(same, list(same))]))
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: false 1 is not below 1", out)
+        self.assertNotIn("FAIL: matched", out)
+        # A base with no matched spots passes the matched check only with none.
+        status, out = self.run_paired(self.manifest([([self.k7xyz], [self.k9jb])]))
+        self.assertEqual(status, 1, out)
+        self.assertIn("matched change: +1 (the base has none)", out)
+        self.assertIn("FAIL: matched 1 is not 0, the base's", out)
+        status, out = self.run_paired(self.manifest([([self.k7xyz], [])]))
+        self.assertEqual(status, 0, out)
+        self.assertIn("PASS: false 0 < 1 with matched within 2.00% of 0", out)
+
+    def test_tolerance_flag_changes_the_bound(self):
+        manifest = self.manifest([([self.k9jb, self.w6rif, self.k7xyz], [self.k9jb])])
+        # 1 of 2 is 50%: inside a 50% bound (inclusive), outside 49%.
+        status, out = self.run_paired(manifest, "--matched-tolerance-pct", "50")
+        self.assertEqual(status, 0, out)
+        self.assertIn("matched change: -1 (-50.00%), limit 50.00%", out)
+        self.assertIn("PASS: false 0 < 1 with matched within 50.00% of 2", out)
+        status, out = self.run_paired(manifest, "--matched-tolerance-pct", "49")
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL: matched 1 is 50.00% from 2, over 49.00%", out)
+        for bad in ("-1", "nan", "inf"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.ens.main(["paired", manifest, "--matched-tolerance-pct", bad])
+
+    def test_paths_resolve_against_the_manifest(self):
+        # The manifest and its reports sit in a subdirectory; the script runs
+        # from elsewhere, so relative paths must resolve against the manifest.
+        nested = os.path.join(self.tmp, "graded", "hours")
+        manifest = self.manifest([([self.k9jb, self.k7xyz], [self.k9jb])], directory=nested)
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        proc = subprocess.run([sys.executable, ENSEMBLE, "paired", manifest],
+                              cwd=elsewhere, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("PASS: false 0 < 1 with matched within 2.00% of 1", proc.stdout)
+        # An absolute path in the manifest is used as it is.
+        with open(manifest) as f:
+            body = json.load(f)
+        body["hours"][0]["base"] = os.path.join(nested, "base-0.json")
+        with open(manifest, "w") as f:
+            json.dump(body, f)
+        status, out = self.run_paired(manifest)
+        self.assertEqual(status, 0, out)
 
 
 def scrape(uptime, drops, buckets, busy=None, shared=None, start=None):

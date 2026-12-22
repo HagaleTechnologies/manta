@@ -24,6 +24,21 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
+  probable misread of a known active call: a call on no known-call list
+  (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
+  heard in the hour before the run, this node's own canonical spots in the
+  last hour), one character from a call active within 100 Hz in the last
+  hour, copied in fewer than three separate transmissions with the
+  differing character unclear, spots only at `permissive`. Canonical
+  outputs omit it; permissive outputs keep it, and its `candidateDecision`
+  is `withheld`/`misread` with the active call as `rival`. With the key on,
+  `run` and `decode` log a `known calls:` line naming the MASTER.SCP copy
+  in use and the active-calls file, with their ages. `scripts/ensemble.py
+  paired` grades a base and a candidate setting on the same hours. Off by
+  default, so decoder output is unchanged unless set. See
+  [the decision record](docs/DECISIONS/2026-12-22-man673-probable-misreads.md).
+
 - MAN-680 (first slice): the agreement stage for an ensemble of decoder
   settings, `manta_spot::Agreement`. It publishes a call one setting spots
   at `permissive`, and at `canonical` when a second setting spots it

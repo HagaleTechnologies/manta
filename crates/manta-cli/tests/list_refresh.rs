@@ -1299,3 +1299,210 @@ fn pattern_scenario_2_no_url_means_no_download() {
     assert_eq!(std::fs::read(&state_path).unwrap(), seeded_state);
     daemon.assert_still_running("with no pattern_url");
 }
+
+/// `YYYY-MM-DD` in UTC for Unix seconds (Howard Hinnant's
+/// `civil_from_days`), as the `known calls:` line prints a date.
+fn utc_date(secs: u64) -> String {
+    let days = (secs / DAY) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `N day(s) old` for a snapshot taken at `at` (Unix seconds), as of now.
+fn days_old(at: u64) -> String {
+    let days = now_secs().saturating_sub(at) / DAY;
+    if days == 1 {
+        "1 day old".to_string()
+    } else {
+        format!("{days} days old")
+    }
+}
+
+/// MAN-673 scenario 3: with no network, `refresh_lists` on and a MASTER.SCP
+/// cached two days ago, `misread_hold` scores with the cached copy and the
+/// `known calls:` line names it and its age; the run keeps going after the
+/// refresh fails. With the key off the line is absent.
+#[test]
+fn man673_offline_start_scores_with_the_cached_scp_and_logs_its_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let scp_sha = sha256_hex(bundled_scp());
+    let (_cty_socket, cty_port) = refused_source();
+    let (_scp_socket, scp_port) = refused_source();
+    let cty_url = format!("http://127.0.0.1:{cty_port}/cty.dat");
+    let scp_url = format!("http://127.0.0.1:{scp_port}/MASTER.SCP");
+    // Two days and six hours ago, so the whole-day age cannot tick over
+    // while the test runs.
+    let state_path = seed_cache(
+        &cache,
+        "scp",
+        "scp",
+        bundled_scp(),
+        &scp_url,
+        2 * DAY + 6 * 3600,
+        2 * DAY,
+    );
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    let downloaded_at = state["downloaded_at"].as_u64().unwrap();
+    let expected = format!(
+        "known calls: MASTER.SCP from the cache, downloaded {}, {}; active calls: none",
+        utc_date(downloaded_at),
+        days_old(downloaded_at)
+    );
+
+    let spot = format!(
+        "{}misread_hold = true\n",
+        refresh_spot_toml(&cache, &cty_url, &scp_url)
+    );
+    let mut daemon = Live::start(dir.path(), &spot);
+    daemon.log.wait_for(&[&expected], WAIT);
+    daemon.log.wait_for(&["ready: decoding"], WAIT);
+    daemon.log.wait_for(
+        &[
+            &format!("warning: list refresh: scp failed: connecting to 127.0.0.1:{scp_port}"),
+            &format!("; still using sha256 {scp_sha} (from the cache)"),
+        ],
+        WAIT,
+    );
+    let scp_info = list_info("scp", &scp_sha, "cache");
+    daemon.wait_for_metrics("the cached scp in use", |b| {
+        metric_value(b, &scp_info) == Some(1.0)
+    });
+    daemon.assert_still_running("after the offline refresh failure");
+    drop(daemon);
+
+    // With the key off, no `known calls:` line.
+    let mut off = Live::start(dir.path(), &refresh_spot_toml(&cache, &cty_url, &scp_url));
+    off.log.wait_for(&["lists: cty"], WAIT);
+    off.log.wait_for(&["ready: decoding"], WAIT);
+    off.log.drain();
+    assert!(
+        !off.log.dump().contains("known calls:"),
+        "known calls: printed with misread_hold off:\n{}",
+        off.log.dump()
+    );
+}
+
+/// MAN-673 scenario 3, fresh install: no network and no cache, so the
+/// line names the built-in MASTER.SCP and its retrieval date's age.
+#[test]
+fn man673_offline_fresh_install_logs_the_built_in_scp_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let (_cty_socket, cty_port) = refused_source();
+    let (_scp_socket, scp_port) = refused_source();
+    let cty_url = format!("http://127.0.0.1:{cty_port}/cty.dat");
+    let scp_url = format!("http://127.0.0.1:{scp_port}/MASTER.SCP");
+    let retrieved = manta_spot::vintage::master_scp_retrieved_at()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expected = format!(
+        "known calls: MASTER.SCP built in, retrieved {}, {}; active calls: none",
+        manta_spot::vintage::MASTER_SCP_RETRIEVED,
+        days_old(retrieved)
+    );
+    let spot = format!(
+        "{}misread_hold = true\n",
+        refresh_spot_toml(&cache, &cty_url, &scp_url)
+    );
+    let mut daemon = Live::start(dir.path(), &spot);
+    daemon.log.wait_for(&[&expected], WAIT);
+    daemon.log.wait_for(&["ready: decoding"], WAIT);
+    daemon.assert_still_running("without a network");
+    drop(daemon);
+
+    let mut off = Live::start(dir.path(), &refresh_spot_toml(&cache, &cty_url, &scp_url));
+    off.log.wait_for(&["lists: cty"], WAIT);
+    off.log.wait_for(&["ready: decoding"], WAIT);
+    off.log.drain();
+    assert!(
+        !off.log.dump().contains("known calls:"),
+        "known calls: printed with misread_hold off:\n{}",
+        off.log.dump()
+    );
+}
+
+/// MAN-673: `manta decode` with `scp_path` and `active_calls_path` names
+/// both files, the entry count and their ages; with the key off it prints
+/// no `known calls:` line and reads no active-calls file.
+#[test]
+fn man673_decode_logs_the_known_call_files_and_their_ages() {
+    let dir = tempfile::tempdir().unwrap();
+    let scp = dir.path().join("MASTER.SCP");
+    std::fs::write(&scp, bundled_scp()).unwrap();
+    let active = dir.path().join("active-calls.txt");
+    std::fs::write(
+        &active,
+        "# calls RBN reported in the hour before the run\nK9JB 14025.0\nW5ZZ 7026.4\nnot a line\n",
+    )
+    .unwrap();
+    let now = SystemTime::now();
+    let scp_modified = now - Duration::from_secs(DAY + 6 * 3600);
+    let active_modified = now - Duration::from_secs(30 * 60 + 20);
+    for (path, at) in [(&scp, scp_modified), (&active, active_modified)] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+    let scp_secs = scp_modified.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let decode = |extra: &str| {
+        let config = dir.path().join("manta.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[spot]\nscp_path = \"MASTER.SCP\"\nactive_calls_path = \"active-calls.txt\"\n{extra}"
+            ),
+        )
+        .unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_manta"));
+        cmd.args(["decode", "--json"])
+            .arg(fixture_wav())
+            .arg("--config")
+            .arg(&config);
+        let out = run_to_end(&mut cmd);
+        assert_success(&out, "manta decode");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    let stderr = decode("misread_hold = true\n");
+    let prefix = format!(
+        "known calls: MASTER.SCP from {}, modified {}, {}; active calls: {}, 2 entries, \
+         1 line skipped, modified ",
+        scp.display(),
+        utc_date(scp_secs),
+        days_old(scp_secs),
+        active.display()
+    );
+    let line = stderr
+        .lines()
+        .find(|l| l.contains("known calls:"))
+        .unwrap_or_else(|| panic!("no known calls: line in stderr:\n{stderr}"));
+    assert!(line.starts_with(&prefix), "{line:?} lacks {prefix:?}");
+    // Thirty minutes and twenty seconds ago: 30, or 31 if a minute passed
+    // while the test ran.
+    assert!(
+        line.ends_with(", 30 minutes old") || line.ends_with(", 31 minutes old"),
+        "{line}"
+    );
+
+    let off = decode("");
+    assert!(
+        !off.contains("known calls:"),
+        "known calls: printed with misread_hold off:\n{off}"
+    );
+}
