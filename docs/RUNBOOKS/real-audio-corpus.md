@@ -356,3 +356,67 @@ that rival's node count.
 The rule is a heuristic, not ground truth. The decisions and the fixture
 result are in
 [the decision record](../DECISIONS/2026-12-20-man643-hourly-grade-bust-rate.md).
+
+## Bench-host nightly build progress (MAN-676)
+
+The private bench nightly job runs the existing pass gate first. For a passed
+build, export the same 21 `corpus/v1` slices, the sealed 33 `corpus/v2` slices,
+and the fixed MAN-671 set-s1 injection cohort. Keep v2 out of `pr_gate.sh`.
+The repository supplies the scorer and digest contract; the bench operator
+connects it to the host job. This is separate from the public three-recording
+`corpus.yml` workflow above.
+
+Write `bench/nightly-sets.json` with `fixed` and `heldout` arrays of exactly
+21 and 33 entries. Each entry has a unique `id`, UTC `capture_start`, positive
+`duration_s` and `sample_rate_hz`, and `rbn_csv`. Relative paths resolve from
+the manifest. Optional `peers` entries have `report`, UTC `capture_start` and
+`sample_rate_hz`; optional `primary_receiver` excludes that spotter's RBN
+uploads. The scorer uses a window from 15 minutes before each capture through
+15 minutes after its end, strict 500 Hz/90 s matches, and independent peer
+reports for false-spot exclusions. `prior_used_hours` is an array of UTC hour
+starts known to have been used for development or grading. `inj_total` is the
+audited positive size of the eligible set-s1 cohort. Freeze the manifest, RBN
+references and injection cohort for a trend series. A change starts a new TSV
+and a new two-build baseline.
+
+Write a build packet for one identified binary:
+
+```json
+{"build_date":"2026-12-22","commit":"333333333333","reports":{"slice-id":"reports/slice-id.json"},"injected":{"spotted":13,"total":40}}
+```
+
+The report map must contain every frozen ID once. `spotted` counts unique
+eligible injected stations seen at least once; `total` equals `inj_total`.
+The commit is the verified 12-digit lowercase build ID from `manta --version`
+or a retained build record. Use the record's UTC build date. The packet's
+relative paths resolve from the packet. The manifest's peer paths resolve
+from the manifest. Do not substitute a new recording when an old one fails.
+
+```sh
+python3 scripts/progress-trend.py nightly --gate-result passed \
+  --sets bench/nightly-sets.json --run bench/run-333333333333.json
+python3 scripts/progress-trend.py trend
+```
+
+Both commands accept `--trend PATH` (default `bench/trend.tsv`). A failed
+gate calls `nightly --gate-result failed` and adds no row. A same-commit,
+same-date retry prints `Already recorded` and leaves the TSV untouched.
+The TSV is replaced atomically under a sibling lock, so the daily digest
+can read it while a nightly job writes. Append `trend` stdout to the daily
+digest even when its status is 2; log stderr and the nonzero status. Its
+unavailable section points the reader to that log. It displays 14 builds,
+including matched change from the prior recorded build, post-exclusion false
+spots, injection counts and recall, and held-out matched and advisory status.
+
+Before enabling the check, audit every v2 capture hour against v1 and the
+host's development, peer and PR-grading inventory, including MAN-684 and
+MAN-712/MAN-717 replay hours. The script rejects overlap with the supplied
+inventory. If the history cannot establish the seal, leave the host check
+disabled and record the affected hours. Never silently omit v2 slices.
+Resolve the actual December 16 reference and December 18 gated build from
+retained bench records; do not infer their IDs from source dates. Pin their
+decode profile and reference inputs, stage a fresh TSV away from production,
+score those two builds in order, and repeat both to verify exactly two rows.
+Then connect subsequent passed nightly builds and the digest. Check that one
+real build adds one row, a retry adds none, and PR scoring uses v1 only. Keep
+per-slice v2 reports private; publish aggregate results in the digest.

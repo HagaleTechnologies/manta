@@ -96,6 +96,7 @@ else
   suite package_deb
   suite score_against_rbn_replay
   suite corpus
+  suite progress_trend
   suite score_transcript
   suite noise_run_stats
   suite engine_overlap
