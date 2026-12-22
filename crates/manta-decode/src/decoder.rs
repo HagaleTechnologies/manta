@@ -1760,26 +1760,20 @@ impl TrackDecoder {
 
     /// Fold one gap of `class`, `dur_ms` long, into the sender's timing and
     /// refresh the sender word boundary the classifier uses (MAN-315 D2,
-    /// D4). A word gap of pause length is not the sender's spacing and is
-    /// not learned.
+    /// D4). The training rule lives in `SenderTiming::learn_gap`: every
+    /// labelled gap trains its class, and a word gap of pause length is not
+    /// the sender's spacing and is not learned, so the boundary is left as
+    /// it is (the classifier may have been rebuilt on its own, MAN-637 D3).
+    /// A gate added here would bypass the MAN-637 long-run guard
+    /// (`tests/man637_sender_long_run.rs`); change `learn_gap` instead.
     fn observe_gap(&mut self, class: GapClass, dur_ms: f32) {
         if !self.learn_gaps {
             return;
         }
-        let unit = self.gap_unit_ms();
-        let class = match class {
-            GapClass::InterElement => TimingClass::ElementGap,
-            GapClass::InterChar => TimingClass::CharGap,
-            GapClass::InterWord => {
-                if self.sender.is_pause(dur_ms / unit) {
-                    return;
-                }
-                TimingClass::WordGap
-            }
-        };
-        self.sender.observe(class, dur_ms, unit);
-        self.gaps
-            .set_sender_word_dits(self.sender.sender_word_dits());
+        if self.sender.learn_gap(class, dur_ms, self.gap_unit_ms()) {
+            self.gaps
+                .set_sender_word_dits(self.sender.sender_word_dits());
+        }
     }
 
     /// Drop the sender's timing when the tracker has rebuilt its mark
