@@ -15,6 +15,7 @@
 use anyhow::{anyhow, bail, Result};
 use manta_dsp::carrier::{CarrierEstimator, MIN_HALF_WIDTH_HZ};
 use manta_input::IqSource;
+use manta_spot::ncdxf;
 use num_complex::Complex32;
 use std::time::{Duration, Instant};
 
@@ -101,11 +102,11 @@ pub const REFERENCES: &[Reference] = &[
     time_standard(4_996_000.0, RWM),
     time_standard(9_996_000.0, RWM),
     time_standard(14_996_000.0, RWM),
-    beacon(14_100_000.0),
-    beacon(18_110_000.0),
-    beacon(21_150_000.0),
-    beacon(24_930_000.0),
-    beacon(28_200_000.0),
+    beacon(ncdxf::BANDS[0].freq_hz),
+    beacon(ncdxf::BANDS[1].freq_hz),
+    beacon(ncdxf::BANDS[2].freq_hz),
+    beacon(ncdxf::BANDS[3].freq_hz),
+    beacon(ncdxf::BANDS[4].freq_hz),
 ];
 
 /// Measurement options.
@@ -186,14 +187,14 @@ fn require_absolute_centre(center_hz: f64) -> Result<()> {
 /// interpolation past the edge) needs a correction beyond the +/-1000 ppm
 /// `freq_correction_ppm` accepts: a carrier `d` Hz low needs
 /// `(r / (r - d) - 1) * 1e6` ppm, which reaches 1000 at `d = r * (1 - 1/1.001)`.
-fn ppm_half_width(search_ppm: f64, ref_hz: f64) -> f64 {
+pub(crate) fn ppm_half_width(search_ppm: f64, ref_hz: f64) -> f64 {
     let max_low_hz = ref_hz * (1.0 - 1.0 / (1.0 + MAX_SEARCH_PPM * 1e-6)) - 1.0;
     (search_ppm * ref_hz * 1e-6).min(max_low_hz)
 }
 
 /// The half-width the receiver's passband geometry allows for `ref_hz`:
 /// inside the inner passband and, for an IQ receiver, away from its centre.
-fn geometric_half_width(center_hz: f64, passband: (f64, f64), ref_hz: f64) -> f64 {
+pub(crate) fn geometric_half_width(center_hz: f64, passband: (f64, f64), ref_hz: f64) -> f64 {
     let (lo, hi) = passband;
     let edge = PASSBAND_EDGE_FRACTION * (hi - lo);
     let (lo_in, hi_in) = (lo + edge, hi - edge);

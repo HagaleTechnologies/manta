@@ -748,6 +748,20 @@ evidence for it, then asks before it saves `freq_correction_ppm` to
 asking. A measurement takes 60 seconds; NCDXF beacons share each frequency
 in turns, so give them `--duration 180`.
 
+### Check the NCDXF beacons in a recording
+
+`manta beacons PATH` reads an IQ recording made with `manta run --record-iq`
+and reports which of the 18 NCDXF/IARU beacons it heard on each beacon band,
+with the 100 W dash's SNR and the lowest of the 100, 10, 1 and 0.1 W dashes
+that was heard. Bands outside the recording read `not covered`, and a
+recording whose clock does not match the beacon schedule gets a warning and
+no power steps. `--json` prints the same report as one object. See
+[docs/GUIDES/iq-recording.md](docs/GUIDES/iq-recording.md#check-the-ncdxf-beacons-in-a-recording).
+
+```sh
+manta beacons session.cf32
+```
+
 ## Running unattended
 
 To run a node as a service that starts at boot and restarts after a

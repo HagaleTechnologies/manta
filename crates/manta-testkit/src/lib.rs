@@ -5,6 +5,7 @@
 //! fixtures are bit-stable across dependency upgrades and platforms.
 
 pub mod baseband;
+pub mod beacon;
 mod callsigns;
 pub mod cer;
 pub mod crash;
