@@ -403,6 +403,17 @@ fn split_word(
 /// MAN-638: split a `K` or `E` trailer fused onto a US 1x1 call
 /// (`resegment::split_trailer`) into its own word, the way `split_word`
 /// splits a fused frame. Runs whatever the `resegment` profile.
+fn split_contest_name_word(
+    word: Word,
+    ok_call: &impl Fn(&str) -> bool,
+    keep_whole: &impl Fn(&str) -> bool,
+) -> Vec<Word> {
+    match crate::resegment::split_contest_name(&word.text, ok_call, keep_whole) {
+        Some(ranges) => split_at(word, ranges),
+        None => vec![word],
+    }
+}
+
 fn split_trailer_word(
     word: Word,
     ok_call: &impl Fn(&str) -> bool,
@@ -1009,6 +1020,8 @@ pub struct Validator {
     /// (`[spot] resegment`, `with_resegment`). A join must spell a call the
     /// reference list knows. Off by default.
     resegment: bool,
+    /// MAN-712: read prefix-shaped contest names after CQ. Off by default.
+    contest_names: bool,
     /// MAN-609: how separate copies are counted (`[spot]
     /// repetition_count`, `with_repetition_count`).
     repetition_count: RepetitionCount,
@@ -1247,6 +1260,7 @@ impl Validator {
             held: BTreeMap::new(),
             lattice: None,
             resegment: false,
+            contest_names: false,
             repetition_count: RepetitionCount::Strict,
             station_memory: None,
             station_memory_unlisted_copies: 0,
@@ -1276,6 +1290,12 @@ impl Validator {
     /// resegment`).
     pub fn with_resegment(mut self, on: bool) -> Self {
         self.resegment = on;
+        self
+    }
+
+    /// Enable MAN-712 prefix-shaped contest names after CQ.
+    pub fn with_contest_names(mut self, on: bool) -> Self {
+        self.contest_names = on;
         self
     }
 
@@ -2601,16 +2621,22 @@ impl Validator {
             };
             let known = |c: &str| self.scp.as_ref().is_some_and(|s| s.contains(c));
             let keep_whole = |c: &str| known(c) || self.allowlist.contains(c);
+            let initial = if self.contest_names {
+                split_contest_name_word(word, &ok_call, &keep_whole)
+            } else {
+                vec![word]
+            };
             let pieces = if self.resegment {
                 // MAN-644: a fused sign-off run (`ES73DE`) or a `CQ` fused
                 // onto a call (`K5XXCQ`) splits after `split_word`.
-                split_word(word, &ok_call, &known)
+                initial
                     .into_iter()
+                    .flat_map(|p| split_word(p, &ok_call, &known))
                     .flat_map(|p| split_signoff_word(p, &keep_whole))
                     .flat_map(|p| split_cq_trailer_word(p, &ok_call, &keep_whole))
                     .collect()
             } else {
-                vec![word]
+                initial
             };
             pieces
                 .into_iter()
@@ -3150,7 +3176,14 @@ impl Validator {
                 .collect();
             // MAN-490: each word's retained embedded-glyph position.
             let damage: Vec<Option<usize>> = track.words.iter().map(|w| w.damage_at).collect();
-            exchange::interpret_with_damage(&words, &damage, complete)
+            exchange::interpret_with_options(
+                &words,
+                &damage,
+                complete,
+                exchange::Options {
+                    contest_names: self.contest_names,
+                },
+            )
         };
         let seqs: Vec<u64> = track.words.iter().map(|w| w.seq).collect();
         // (role, frame, involved_max_seq) per word index, settled only.

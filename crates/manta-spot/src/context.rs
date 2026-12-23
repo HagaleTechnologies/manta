@@ -68,6 +68,11 @@ pub(crate) const CQ_FILLER: &str =
 pub(crate) const FUSED_FILLER: [&str; 8] =
     ["TEST", "CWT", "SST", "MST", "POTA", "SOTA", "WWFF", "SKCC"];
 
+/// MAN-712: prefix-shaped contest names. Exchange interpretation reads these
+/// as CQ fillers only when enabled; keeping them out of CQ_FILLER preserves
+/// prefixed calls such as 9A/DL1ABC.
+pub(crate) const CONTEST_NAMES: [&str; 9] = ["9A", "OK", "OM", "SP", "UA", "YO", "HA", "LZ", "PA"];
+
 /// Sign-off words that make a following bare `TEST` the run station's
 /// trailing "TU TEST" form, so the call after it is the next caller's, not
 /// the CQer's (MAN-104; `exchange`).
@@ -699,5 +704,22 @@ mod tests {
             parse_types("TU TEST CQ DE K1ABC"),
             vec![("K1ABC".to_string(), SpotType::Cq)]
         );
+    }
+    #[test]
+    fn contest_names_are_never_calls_or_fillers() {
+        let scp = crate::scp::Set::bundled();
+        for name in CONTEST_NAMES {
+            assert_eq!(name.len(), 2);
+            assert!(!crate::grammar::is_plausible(name));
+            assert!(!CQ_FILLER.split('|').any(|f| f == name));
+            assert!(!name.as_bytes()[1].is_ascii_digit());
+            for suffix in [
+                format!("{name}TEST"),
+                format!("{name}CQ"),
+                format!("CQ{name}TEST"),
+            ] {
+                assert!(!scp.contains(&suffix), "{suffix}");
+            }
+        }
     }
 }
