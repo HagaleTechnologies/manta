@@ -418,6 +418,8 @@ pub(crate) struct SpotFile {
     /// self-ID within the hour that confirm it; 0 (default) is off,
     /// otherwise 2 to 5. Restart-only.
     pub known_call_copies: u32,
+    /// MAN-712: prefix-shaped contest names after CQ; restart-only, default off.
+    pub contest_names: bool,
 }
 
 impl SpotFile {
@@ -460,6 +462,7 @@ struct SpotToml {
     bust_suppression: Option<bool>,
     signoff_self_id_copies: Option<u32>,
     known_call_copies: Option<u32>,
+    contest_names: Option<bool>,
 }
 
 fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(
@@ -1559,6 +1562,7 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         station_memory_unlisted_copies: spot_toml.station_memory_unlisted_copies.unwrap_or(0),
         bust_suppression: spot_toml.bust_suppression.unwrap_or(false),
         signoff_self_id_copies: spot_toml.signoff_self_id_copies.unwrap_or(0),
+        contest_names: spot_toml.contest_names.unwrap_or(false),
         known_call_copies: check_known_call_copies(spot_toml.known_call_copies.unwrap_or(0))
             .map_err(&spot_err)?,
     };
@@ -3167,6 +3171,33 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn contest_names_loads() {
+        assert!(!load_file("[spot]\n").unwrap().spot.contest_names);
+        assert!(
+            load_file("[spot]\ncontest_names = true\n")
+                .unwrap()
+                .spot
+                .contest_names
+        );
+        assert!(
+            !load_file("[spot]\ncontest_names = false\n")
+                .unwrap()
+                .spot
+                .contest_names
+        );
+    }
+
+    #[test]
+    fn env_contest_names_overrides_the_file() {
+        let loaded = load_env(
+            Some("[spot]\ncontest_names = false\n"),
+            &[("MANTA_SPOT_CONTEST_NAMES", "true")],
+        )
+        .unwrap();
+        assert!(loaded.spot.contest_names);
     }
 
     #[test]

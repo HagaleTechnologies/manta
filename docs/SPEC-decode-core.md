@@ -2524,6 +2524,8 @@ bust_suppression = false
 signoff_self_id_copies = 0
 # Strong (6 dB) CQ/DE transmissions of a MASTER.SCP call (1 h, 100 Hz) that confirm it; 0 = off, else 2-5.
 known_call_copies = 0
+# MAN-712: prefix-shaped contest names (CQ 9A TEST) as CQ fillers; split CQ off a fused call (opt-in).
+contest_names = false
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.

@@ -720,6 +720,9 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.known_call_copies > 0 {
             line.push_str(&format!(" known_call_copies={}", spot.known_call_copies));
         }
+        if spot.contest_names {
+            line.push_str(" contest_names=on");
+        }
     }
 
     if let Some(path) = &spot.calls_heard_path {
@@ -1685,6 +1688,25 @@ mod tests {
 
     /// MAN-684: `known_call_copies` is printed only when set, after
     /// `signoff_self_id_copies`, so every existing summary is unchanged.
+    #[test]
+    fn spot_line_shows_contest_names_only_when_set() {
+        let base = "[spot]\nresegment = true\n";
+        let off = line(&lines_of(base), "spot:");
+        assert!(!off.contains("contest_names"));
+        let on = line(&lines_of(&format!("{base}contest_names = true\n")), "spot:");
+        assert_eq!(on, format!("{off} contest_names=on"));
+        let both = line(
+            &lines_of(&format!(
+                "{base}known_call_copies = 2\ncontest_names = true\n"
+            )),
+            "spot:",
+        );
+        assert!(
+            both.ends_with(" known_call_copies=2 contest_names=on"),
+            "{both}"
+        );
+    }
+
     #[test]
     fn spot_line_shows_known_call_copies_only_when_set() {
         let base = "[spot]\nstation_memory_s = 600\n";
