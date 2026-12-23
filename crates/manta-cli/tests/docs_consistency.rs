@@ -522,6 +522,7 @@ fn readme_supported_receivers_mark_each_input_proven_or_untested() {
         ("SDRconnect", "Untested on hardware"),
         ("Sound card", "Untested on hardware"),
         ("SoapySDR", "Untested on hardware"),
+        ("TCI", "Untested on hardware"),
     ];
     let rows: Vec<_> = receivers
         .lines()
@@ -4669,6 +4670,23 @@ fn sdrconnect_decision_record_names_its_sources_and_open_facts() {
         .contains("https://sdrplay.com/wp-content/uploads/2026/04/SDRconnect_WebSocket_API.pdf"));
     assert!(record.contains("e6ca8a926f8495cd964a7795500fe5f10caa155b5d0c279b71c01167800e98fe"));
     for want in ["A1", "A2", "Untested on hardware", "## Consequences"] {
+        assert!(record.contains(want), "{want}");
+    }
+}
+
+/// MAN-733: the TCI record names the specification it was built from, with
+/// its checksum, and the facts a hardware run still has to confirm.
+#[test]
+fn tci_decision_record_names_its_sources_and_open_facts() {
+    let record = doc("docs/DECISIONS/2026-12-23-man733-tci-input.md");
+    for want in [
+        "https://github.com/maksimus1210/TCI",
+        "14f16adc05df13db06926bc68b718f9796d0a05080c3b3f5075e0132e9fd5548",
+        "A1",
+        "A2",
+        "Untested on hardware",
+        "## Consequences",
+    ] {
         assert!(record.contains(want), "{want}");
     }
 }

@@ -850,6 +850,14 @@ fn input_summary(file: &crate::config::InputFile) -> String {
             "input: type=sdrconnect host={host} port={port} freq_hz={freq_hz} lna_state={}",
             lna_state.map_or("unchanged".to_string(), |n| n.to_string())
         ),
+        Some(SourceFromFile::Tci {
+            host,
+            port,
+            rate_hz,
+        }) => format!(
+            "input: type=tci host={host} port={port} rate_hz={}",
+            rate_hz.map_or("unchanged".to_string(), |n| n.to_string())
+        ),
         Some(SourceFromFile::Ka9q {
             group,
             port,
@@ -2875,10 +2883,11 @@ mod tests {
             InputKind::Hpsdr,
             InputKind::Ka9q,
             InputKind::Sdrconnect,
+            InputKind::Tci,
         ] {
             // MAN-310: `bands` replaces `freq_hz`, so each is tried alone.
             // MAN-309: the headerless-IQ keys need `iq = true`; checked below.
-            for &skip in if kind == InputKind::Sdrconnect {
+            for &skip in if matches!(kind, InputKind::Sdrconnect | InputKind::Tci) {
                 &["bands"][..]
             } else {
                 &["bands", "freq_hz"][..]

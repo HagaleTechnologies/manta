@@ -504,6 +504,14 @@ fn calibrate_with_clock(
         // for the whole run, so one NaN would poison every result.
         bad_samples += manta_dsp::sample_guard::replace_unusable(&mut buf[..n]);
         if src.take_discontinuity().is_some() {
+            // MAN-733 D14: a source whose centre moved (a TCI radio program
+            // following its dial) would give a ppm against the wrong centre.
+            let now = src.center_freq_hz();
+            if now != center {
+                bail!(
+                    "the receiver's centre moved from {center:.0} Hz to {now:.0} Hz during calibration; keep the dial still and run calibrate again"
+                );
+            }
             for e in &mut estimators {
                 e.discontinuity();
             }
@@ -1137,6 +1145,60 @@ mod tests {
             report.duration_s
         );
         assert!(t0.elapsed() < Duration::from_secs(60));
+    }
+
+    /// MAN-733 D14: a source whose centre moves when it reports a gap, as
+    /// a TCI radio program following its dial does.
+    struct Retuning {
+        inner: VecSource,
+        moved_to: f64,
+        moved: bool,
+    }
+
+    impl IqSource for Retuning {
+        fn sample_rate(&self) -> f64 {
+            self.inner.fs
+        }
+        fn center_freq_hz(&self) -> f64 {
+            if self.moved {
+                self.moved_to
+            } else {
+                self.inner.centre
+            }
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+            self.inner.read(buf)
+        }
+        fn take_discontinuity(&mut self) -> Option<u64> {
+            let gap = self.inner.take_discontinuity();
+            self.moved |= gap.is_some();
+            gap
+        }
+    }
+
+    #[test]
+    fn a_centre_change_during_calibration_is_an_error() {
+        let s = with_noise(carrier(PPM_2_5_HZ, CENTRE, 12.0, |_| 1.0), 11);
+        let planned = only(10e6, ReferenceKind::TimeStandard);
+        let src = Retuning {
+            inner: VecSource {
+                samples: s,
+                cursor: 0,
+                fs: FS,
+                centre: CENTRE,
+                passband: (-FS / 2.0, FS / 2.0),
+                gap_at: Some(48_000),
+                pending_gap: false,
+            },
+            moved_to: 7_030_000.0,
+            moved: false,
+        };
+        let err = calibrate_with_clock(Box::new(src), &planned, &opts(12), || Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the receiver's centre moved from 9998500 Hz to 7030000 Hz during calibration; keep the dial still and run calibrate again"
+        );
     }
 
     #[test]

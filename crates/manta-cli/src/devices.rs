@@ -216,6 +216,9 @@ impl DeviceReport {
         output.push_str("KiwiSDR: use --kiwi-host HOST.\n");
         output.push_str("ka9q-radio: use --ka9q-group GROUP, the data group of a radiod IQ channel (avahi-browse -rt _rtp._udp lists them).\n");
         output.push_str("SDRconnect: set [input] type = \"sdrconnect\" with host and freq_hz in a config file (docs/GUIDES/sdrconnect.md).\n");
+        output.push_str(
+            "TCI: set [input] type = \"tci\" with host in a config file (docs/GUIDES/tci.md).\n",
+        );
         output
     }
 }
@@ -321,6 +324,16 @@ mod tests {
     }
 
     #[test]
+    fn devices_hint_names_the_tci_config() {
+        let report = DeviceReport::from(DeviceInventory {
+            audio: Enumeration::Ok(vec![]),
+            soapy: Enumeration::Disabled,
+        });
+        assert!(report.text().contains(
+            "TCI: set [input] type = \"tci\" with host in a config file (docs/GUIDES/tci.md).\n"
+        ));
+    }
+    #[test]
     fn devices_hint_names_the_sdrconnect_config() {
         let report = DeviceReport::from(DeviceInventory {
             audio: Enumeration::Ok(vec![]),
@@ -340,7 +353,7 @@ mod tests {
         assert_eq!(report.exit_code(), 0);
         assert_eq!(
             report.text(),
-            "Audio inputs: none found.\nSoapySDR: unavailable in this build; download manta-linux-x86_64-soapy.tar.gz (Ubuntu 24.04 x86_64) or manta-linux-arm64-soapy.tar.gz (64-bit Raspberry Pi OS bookworm), or build from source with --features soapy.\nNo openHPSDR radio answered discovery.\nKiwiSDR: use --kiwi-host HOST.\nka9q-radio: use --ka9q-group GROUP, the data group of a radiod IQ channel (avahi-browse -rt _rtp._udp lists them).\nSDRconnect: set [input] type = \"sdrconnect\" with host and freq_hz in a config file (docs/GUIDES/sdrconnect.md).\n"
+            "Audio inputs: none found.\nSoapySDR: unavailable in this build; download manta-linux-x86_64-soapy.tar.gz (Ubuntu 24.04 x86_64) or manta-linux-arm64-soapy.tar.gz (64-bit Raspberry Pi OS bookworm), or build from source with --features soapy.\nNo openHPSDR radio answered discovery.\nKiwiSDR: use --kiwi-host HOST.\nka9q-radio: use --ka9q-group GROUP, the data group of a radiod IQ channel (avahi-browse -rt _rtp._udp lists them).\nSDRconnect: set [input] type = \"sdrconnect\" with host and freq_hz in a config file (docs/GUIDES/sdrconnect.md).\nTCI: set [input] type = \"tci\" with host in a config file (docs/GUIDES/tci.md).\n"
         );
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["audio"]["status"], "ok");

@@ -1858,3 +1858,131 @@ fn lna_state_must_be_a_non_negative_integer() {
     std::fs::write(&path,"[input]\ntype = \"sdrconnect\"\nhost = \"localhost\"\nfreq_hz = 7030000\nlna_state = 2.5\n").unwrap();
     assert!(!check_file(&path).status.success());
 }
+
+// MAN-733: the TCI input.
+const TCI: &str = "[input]\ntype = \"tci\"\nhost = \"127.0.0.1\"\n";
+
+#[test]
+fn config_check_summarises_a_tci_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "tci.toml", TCI);
+    assert!(succeeds(&check_file(&path))
+        .contains("input: type=tci host=127.0.0.1 port=40001 rate_hz=unchanged\n"));
+    let path = write_cfg(dir.path(), "rate.toml", &format!("{TCI}rate_hz = 96000\n"));
+    assert!(succeeds(&check_file(&path))
+        .contains("input: type=tci host=127.0.0.1 port=40001 rate_hz=96000\n"));
+    let path = write_cfg(
+        dir.path(),
+        "array.toml",
+        "[[input]]\nname = \"rx1\"\ntype = \"tci\"\nhost = \"127.0.0.1\"\nport = 50001\n",
+    );
+    succeeds(&check_file(&path));
+}
+
+#[test]
+fn tci_requires_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "tci.toml", "[input]\ntype = \"tci\"\n");
+    assert!(fails(&check_file(&path)).contains("input.host is required when input.type = \"tci\""));
+}
+
+#[test]
+fn freq_hz_and_bands_do_not_apply_to_tci() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [("freq_hz", "7030000"), ("bands", "\"40m\"")] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}{key} = {value}\n"));
+        let err = fails(&check_file(&path));
+        assert!(
+            err.contains(&format!(
+                "input.{key} does not apply to input.type = \"tci\" (tci takes host, port, rate_hz)"
+            )),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn tci_rate_hz_must_be_a_tci_iq_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["125000", "96000.5"] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}rate_hz = {bad}\n"));
+        let err = fails(&check_file(&path));
+        assert!(
+            err.contains(
+                "input.rate_hz must be 24000, 48000, 96000, 192000 or 384000 when input.type = \"tci\""
+            ),
+            "{err}"
+        );
+    }
+    for good in ["24000", "48000", "96000.0", "192000", "384000"] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}rate_hz = {good}\n"));
+        succeeds(&check_file(&path));
+    }
+}
+
+#[test]
+fn tci_refuses_keys_that_hold_one_centre() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("center_freq_hz", "14050000"),
+        ("iq_calibrated_center_hz", "14050000"),
+        ("digital_modes", "[\"FT8\"]"),
+        ("spectrum_udp", "\"127.0.0.1:13064\""),
+        ("record_iq", "\"capture.cf32\""),
+        ("record_required", "true"),
+    ] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}{key} = {value}\n"));
+        let err = fails(&check_file(&path));
+        assert!(
+            err.contains(&format!(
+                "input.{key} does not apply to input.type = \"tci\": the radio program owns the centre frequency and can move it while manta runs, and {key} holds one centre for the whole run"
+            )),
+            "{err}"
+        );
+    }
+    let path = write_cfg(dir.path(), "env.toml", TCI);
+    let out = manta()
+        .current_dir(dir.path())
+        .env("MANTA_INPUT_CENTER_FREQ_HZ", "14050000")
+        .args(["config", "check", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(fails(&out).contains("input.center_freq_hz does not apply to input.type = \"tci\""));
+}
+
+#[test]
+fn record_iq_flag_is_refused_for_a_tci_input() {
+    let dir = tempfile::tempdir().unwrap();
+    // Port 9 (discard) is never connected: the refusal comes first.
+    let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}port = 9\n"));
+    let out = manta()
+        .current_dir(dir.path())
+        .args(["run", "--record-iq", "capture.cf32", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let err = fails(&out);
+    assert!(
+        err.contains("--record-iq does not apply to input.type = \"tci\": a recording holds one centre frequency"),
+        "{err}"
+    );
+    assert!(!dir.path().join("capture.cf32").exists());
+}
+
+#[test]
+fn a_band_set_naming_a_tci_input_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "tci.toml",
+        "[[input]]\nname = \"rx1\"\ntype = \"tci\"\nhost = \"127.0.0.1\"\n\
+         [[input]]\nname = \"rx2\"\ntype = \"tci\"\nhost = \"127.0.0.2\"\n\
+         [[band_set]]\nname = \"night\"\nat_utc = \"21:00\"\nreceivers = { rx1 = 3525000 }\n",
+    );
+    let err = fails(&check_file(&path));
+    assert!(
+        err.contains("input \"rx1\" cannot be retuned while running"),
+        "{err}"
+    );
+}

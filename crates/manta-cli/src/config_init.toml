@@ -252,7 +252,7 @@
 
 [input]
 
-# Receiver type: "audio", "file", "kiwi", "soapy", "hpsdr", "ka9q" or "sdrconnect". No default.
+# Receiver type: "audio", "file", "kiwi", "soapy", "hpsdr", "ka9q", "sdrconnect" or "tci". No default.
 # Each type reads only its own settings below; "required" ones must be set.
 #type = "kiwi"
 
@@ -274,9 +274,9 @@
 
 # type = "kiwi", a KiwiSDR web receiver, and type = "hpsdr", an
 # HPSDR/Hermes radio (both inputs are included in every build):
-#host = "<your-receiver-host>"       # required for kiwi and sdrconnect; optional for hpsdr (omit to discover)
+#host = "<your-receiver-host>"       # required for kiwi, sdrconnect and tci; optional for hpsdr (omit to discover)
 #mac = "02:11:22:33:44:55"           # hpsdr only: pin a discovered radio; cannot be combined with host
-#port = 8073                         # default 8073 for kiwi, 1024 for hpsdr, 5004 for ka9q, 5454 for sdrconnect
+#port = 8073                         # default 8073 for kiwi, 1024 for hpsdr, 5004 for ka9q, 5454 for sdrconnect, 40001 for tci
 #protocol = "auto"                   # hpsdr: "auto" asks the radio; "1" (Hermes-Lite 2) or "2" (ANAN) skips asking
 #auto_attenuation = false            # hpsdr protocol 2: raise the radio's attenuator on ADC overload, lower it after 10 min quiet
 #lna_state = 4                     # sdrconnect only; no default: leave the radio's LNA state as found
@@ -294,9 +294,10 @@
 # Optional HPSDR capacity declaration, only on the first input for a radio.
 # Shared HL2 receivers are probed at startup; other gateware needs this fallback.
 #receivers = 4
-#rate_hz = 192000.0                  # required for soapy and hpsdr: sample rate, Hz
+#rate_hz = 192000.0                  # required for soapy and hpsdr: sample rate, Hz; optional for tci (24000 to 384000; omit to keep the radio program's rate)
 
 # type = "sdrconnect", SDRconnect headless: host and freq_hz required.
+# type = "tci", a TCI radio program (ExpertSDR, AetherSDR): host required; the program owns the centre frequency.
 # type = "ka9q", a ka9q-radio (radiod) IQ channel over multicast. It reads
 # the channel's rate and frequency from radiod; port above is its RTP data port:
 #group = "239.101.6.1"               # required: the channel's data group, an IPv4 multicast address or the name in radiod's `data =` line
