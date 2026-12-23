@@ -1745,6 +1745,13 @@ mod tests {
     /// when set, so every existing summary is unchanged.
     #[test]
     fn summary_prints_misread_keys_only_when_set() {
+        // `active_calls_path` resolves against the config directory unless it
+        // is absolute, and `/etc/...` is not absolute on Windows.
+        let (active, active_tmp) = if cfg!(windows) {
+            ("C:/etc/manta/active-calls.txt", "C:/tmp/active.txt")
+        } else {
+            ("/etc/manta/active-calls.txt", "/tmp/active.txt")
+        };
         let base = "[spot]\nknown_call_copies = 2\n";
         let without = line(&lines_of(base), "spot:");
         assert!(!without.contains("misread_hold"), "{without}");
@@ -1752,25 +1759,27 @@ mod tests {
         assert!(without.ends_with(" known_call_copies=2"), "{without}");
         let with = line(
             &lines_of(&format!(
-                "{base}misread_hold = true\nactive_calls_path = \"/etc/manta/active-calls.txt\"\n"
+                "{base}misread_hold = true\nactive_calls_path = \"{active}\"\n"
             )),
             "spot:",
         );
         assert_eq!(
             with,
-            format!("{without} misread_hold=on active_calls_path=/etc/manta/active-calls.txt")
+            format!("{without} misread_hold=on active_calls_path={active}")
         );
         let off = line(&lines_of(&format!("{base}misread_hold = false\n")), "spot:");
         assert_eq!(off, without);
         // After `calls_heard_path` when both are set.
         let both = line(
             &lines_of(&format!(
-                "{base}calls_heard_path = \"/tmp/heard.txt\"\nactive_calls_path = \"/tmp/active.txt\"\n"
+                "{base}calls_heard_path = \"/tmp/heard.txt\"\nactive_calls_path = \"{active_tmp}\"\n"
             )),
             "spot:",
         );
         assert!(
-            both.ends_with(" calls_heard_path=/tmp/heard.txt active_calls_path=/tmp/active.txt"),
+            both.ends_with(&format!(
+                " calls_heard_path=/tmp/heard.txt active_calls_path={active_tmp}"
+            )),
             "{both}"
         );
     }
