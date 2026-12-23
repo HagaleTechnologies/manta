@@ -228,6 +228,12 @@ pub struct PipelineConfig {
     /// that confirm it whatever its pattern tier; 0 (the default) is off.
     /// See docs/DECISIONS/2026-12-20-man684-known-call-copies.md.
     pub known_call_copies: u32,
+    /// `[spot] misread_hold` (MAN-673): cap a probable misread of a known
+    /// active call at permissive. Off by default.
+    pub misread_hold: bool,
+    /// `[spot] active_calls_path` (MAN-673): the loaded active-calls
+    /// snapshot, read only with `misread_hold` on.
+    pub active_calls: Option<Arc<manta_spot::ActiveCalls>>,
     /// MAN-680: the `[ensemble]` table's members besides `primary` (this
     /// config's own settings) and the agreement rule. `None`, the default,
     /// is a single-config decode.
@@ -272,7 +278,9 @@ impl PipelineConfig {
                 .with_station_memory_unlisted_copies(self.station_memory_unlisted_copies)
                 .with_bust_suppression(self.bust_suppression)
                 .with_signoff_self_id_copies(self.signoff_self_id_copies)
-                .with_known_call_copies(self.known_call_copies);
+                .with_known_call_copies(self.known_call_copies)
+                .with_misread_hold(self.misread_hold)
+                .with_active_calls(self.active_calls.clone());
         for call in &self.allowlist {
             validator.allowlist(call);
         }
@@ -306,6 +314,8 @@ impl Default for PipelineConfig {
             bust_suppression: false,
             signoff_self_id_copies: 0,
             known_call_copies: 0,
+            misread_hold: false,
+            active_calls: None,
             ensemble: None,
         }
     }

@@ -309,9 +309,12 @@ fn reason_effect(r: Reason) -> ReasonEffect {
         Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
         // MAN-635: W1AW passed self-ID and evidence; only canonical output
         // withholds it.
-        Reason::LookupPending | Reason::LookupNotFound | Reason::Bust | Reason::W1aw => {
-            ReasonEffect::Withholds
-        }
+        // MAN-673: a held misread passed self-ID and evidence too.
+        Reason::LookupPending
+        | Reason::LookupNotFound
+        | Reason::Bust
+        | Reason::W1aw
+        | Reason::Misread => ReasonEffect::Withholds,
         Reason::Dedupe => ReasonEffect::Duplicate,
     }
 }
@@ -1280,9 +1283,11 @@ mod tests {
                 | Reason::BeaconDiscarded
                 | Reason::NoiseTrack => ReasonEffect::LacksEvidence,
                 Reason::Blocklist | Reason::Notch => ReasonEffect::PolicyGate,
-                Reason::LookupPending | Reason::LookupNotFound | Reason::Bust | Reason::W1aw => {
-                    ReasonEffect::Withholds
-                }
+                Reason::LookupPending
+                | Reason::LookupNotFound
+                | Reason::Bust
+                | Reason::W1aw
+                | Reason::Misread => ReasonEffect::Withholds,
                 Reason::Dedupe => ReasonEffect::Duplicate,
             };
             assert_eq!(reason_effect(r), expected, "{r:?}");

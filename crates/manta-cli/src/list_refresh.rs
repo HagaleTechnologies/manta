@@ -7,7 +7,7 @@
 //! the shared [`ReferenceLists`]. A failed attempt changes nothing but a
 //! log line and a counter.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -137,6 +137,134 @@ pub(crate) fn lists_line(in_use: &[InUse; 3]) -> String {
         scp.describe(),
         patterns.describe()
     )
+}
+
+/// MAN-673: what the `known calls:` line says about the active-calls file
+/// (`[spot] active_calls_path`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ActiveCallsInfo {
+    /// No `active_calls_path`.
+    None,
+    /// The path is set but the file does not exist.
+    Missing(PathBuf),
+    /// The file was read.
+    Loaded {
+        path: PathBuf,
+        entries: usize,
+        skipped: usize,
+        /// Its modification time; `None` when it cannot be read.
+        modified: Option<SystemTime>,
+    },
+}
+
+impl ActiveCallsInfo {
+    /// The info for the configured `path` and what was loaded from it.
+    pub(crate) fn of(path: Option<&Path>, loaded: Option<&manta_spot::ActiveCalls>) -> Self {
+        match (path, loaded) {
+            (None, _) => ActiveCallsInfo::None,
+            (Some(path), None) => ActiveCallsInfo::Missing(path.to_path_buf()),
+            (Some(path), Some(calls)) => ActiveCallsInfo::Loaded {
+                path: path.to_path_buf(),
+                entries: calls.len(),
+                skipped: calls.skipped_lines(),
+                modified: modified_at(path),
+            },
+        }
+    }
+}
+
+/// A file's modification time, `None` when it cannot be read.
+fn modified_at(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// `1 day`, `2 days`.
+fn count(n: u64, unit: &str) -> String {
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
+}
+
+/// `, <verb> <date>, <N> days old`, or `, age unknown` without a time.
+/// Never negative: a time after `now` is 0 days old.
+fn day_age(verb: &str, at: Option<SystemTime>, now: SystemTime) -> String {
+    match at {
+        Some(t) => {
+            let days = now.duration_since(t).map_or(0, |d| d.as_secs() / 86_400);
+            format!(", {verb} {}, {} old", utc_date(t), count(days, "day"))
+        }
+        None => ", age unknown".to_string(),
+    }
+}
+
+/// MAN-673 D9: `known calls: MASTER.SCP <origin and age>; active calls:
+/// <file, entries and age>`, printed by `run` and `decode` with `[spot]
+/// misread_hold` on, after the lists are chosen. MASTER.SCP's snapshot
+/// time is its origin's: the built-in retrieval date, the cache's download
+/// time, or a file's modification time. Ages are whole days for MASTER.SCP
+/// and whole minutes for the active-calls file.
+pub(crate) fn known_calls_line(scp: &InUse, active: &ActiveCallsInfo, now: SystemTime) -> String {
+    let built_in = || {
+        day_age(
+            "retrieved",
+            manta_spot::vintage::master_scp_retrieved_at(),
+            now,
+        )
+    };
+    let scp_desc = match &scp.origin {
+        Origin::Bundled => format!("built in{}", built_in()),
+        Origin::File(path) => format!(
+            "from {}{}",
+            path.display(),
+            day_age("modified", modified_at(path), now)
+        ),
+        Origin::Cache { downloaded_at } => format!(
+            "from the cache{}",
+            day_age("downloaded", Some(*downloaded_at), now)
+        ),
+        Origin::Download => format!("downloaded{}", day_age("downloaded", Some(now), now)),
+        Origin::Pinned(PinSource::Bundled) => format!("pinned, built in{}", built_in()),
+        Origin::Pinned(PinSource::File(path) | PinSource::Cache(path)) => format!(
+            "pinned, {}{}",
+            path.display(),
+            day_age("modified", modified_at(path), now)
+        ),
+    };
+    let active_desc = match active {
+        ActiveCallsInfo::None => "none".to_string(),
+        ActiveCallsInfo::Missing(path) => format!("{} missing, none loaded", path.display()),
+        ActiveCallsInfo::Loaded {
+            path,
+            entries,
+            skipped,
+            modified,
+        } => {
+            let entries = if *entries == 1 {
+                "1 entry".to_string()
+            } else {
+                format!("{entries} entries")
+            };
+            let mut desc = format!("{}, {entries}", path.display());
+            if *skipped > 0 {
+                desc.push_str(&format!(", {} skipped", count(*skipped as u64, "line")));
+            }
+            match modified {
+                Some(t) => {
+                    let minutes = now.duration_since(*t).map_or(0, |d| d.as_secs() / 60);
+                    desc.push_str(&format!(
+                        ", modified {}, {} old",
+                        utc_minute(*t),
+                        count(minutes, "minute")
+                    ));
+                }
+                None => desc.push_str(", age unknown"),
+            }
+            desc
+        }
+    };
+    format!("known calls: MASTER.SCP {scp_desc}; active calls: {active_desc}")
 }
 
 /// Design §4: what `run`/`soak` print for a file source with refresh on.
@@ -1562,5 +1690,148 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("the loop exits within 2 s of stop");
+    }
+
+    /// MAN-673: the `known calls:` line for each MASTER.SCP origin, with
+    /// singular, zero and unknown ages.
+    #[test]
+    fn known_calls_line_names_each_origin_and_its_age() {
+        let retrieved = manta_spot::vintage::master_scp_retrieved_at().unwrap();
+        let now = retrieved + 150 * DAY + Duration::from_secs(3600);
+        let bundled = InUse::bundled(ListKind::Scp);
+        assert_eq!(
+            known_calls_line(&bundled, &ActiveCallsInfo::None, now),
+            "known calls: MASTER.SCP built in, retrieved 2026-07-25, 150 days old; active calls: none"
+        );
+        let pinned = InUse::new(
+            ListKind::Scp,
+            "ab".into(),
+            Origin::Pinned(PinSource::Bundled),
+        );
+        assert_eq!(
+            known_calls_line(
+                &pinned,
+                &ActiveCallsInfo::Missing("/etc/manta/active-calls.txt".into()),
+                now
+            ),
+            "known calls: MASTER.SCP pinned, built in, retrieved 2026-07-25, 150 days old; \
+             active calls: /etc/manta/active-calls.txt missing, none loaded"
+        );
+        let downloaded_at = now - 2 * DAY - Duration::from_secs(6 * 3600);
+        let cache = InUse::new(ListKind::Scp, "ab".into(), Origin::Cache { downloaded_at });
+        let active = ActiveCallsInfo::Loaded {
+            path: "active-calls.txt".into(),
+            entries: 410,
+            skipped: 2,
+            modified: Some(now - Duration::from_secs(14 * 60 + 20)),
+        };
+        let line = known_calls_line(&cache, &active, now);
+        assert!(
+            line.starts_with(&format!(
+                "known calls: MASTER.SCP from the cache, downloaded {}, 2 days old; \
+                 active calls: active-calls.txt, 410 entries, 2 lines skipped, modified ",
+                utc_date(downloaded_at)
+            )),
+            "{line}"
+        );
+        assert!(line.ends_with(", 14 minutes old"), "{line}");
+        // Singular units, a zero age, a time after now and an unknown time.
+        let one = ActiveCallsInfo::Loaded {
+            path: "a.txt".into(),
+            entries: 1,
+            skipped: 1,
+            modified: Some(now - Duration::from_secs(90)),
+        };
+        let cache_1 = InUse::new(
+            ListKind::Scp,
+            "ab".into(),
+            Origin::Cache {
+                downloaded_at: now - DAY,
+            },
+        );
+        let line = known_calls_line(&cache_1, &one, now);
+        assert!(line.contains(", 1 day old;"), "{line}");
+        assert!(
+            line.contains("a.txt, 1 entry, 1 line skipped, modified "),
+            "{line}"
+        );
+        assert!(line.ends_with(", 1 minute old"), "{line}");
+        let future = ActiveCallsInfo::Loaded {
+            path: "a.txt".into(),
+            entries: 0,
+            skipped: 0,
+            modified: Some(now + DAY),
+        };
+        let fresh = InUse::new(
+            ListKind::Scp,
+            "ab".into(),
+            Origin::Cache {
+                downloaded_at: now + DAY,
+            },
+        );
+        let line = known_calls_line(&fresh, &future, now);
+        assert!(line.contains(", 0 days old;"), "{line}");
+        assert!(line.contains("a.txt, 0 entries, modified "), "{line}");
+        assert!(line.ends_with(", 0 minutes old"), "{line}");
+        let unknown = ActiveCallsInfo::Loaded {
+            path: "a.txt".into(),
+            entries: 3,
+            skipped: 0,
+            modified: None,
+        };
+        let missing_file = InUse::new(
+            ListKind::Scp,
+            "ab".into(),
+            Origin::File("/no/such/MASTER.SCP".into()),
+        );
+        assert_eq!(
+            known_calls_line(&missing_file, &unknown, now),
+            "known calls: MASTER.SCP from /no/such/MASTER.SCP, age unknown; \
+             active calls: a.txt, 3 entries, age unknown"
+        );
+    }
+
+    /// MAN-673: a MASTER.SCP file's age is its modification time's.
+    #[test]
+    fn known_calls_line_reads_a_files_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MASTER.SCP");
+        std::fs::write(&path, "K9JB\n").unwrap();
+        let now = SystemTime::now();
+        let modified = now - DAY - Duration::from_secs(6 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let in_use = InUse::new(ListKind::Scp, "ab".into(), Origin::File(path.clone()));
+        let line = known_calls_line(&in_use, &ActiveCallsInfo::None, now);
+        assert_eq!(
+            line,
+            format!(
+                "known calls: MASTER.SCP from {}, modified {}, 1 day old; active calls: none",
+                path.display(),
+                utc_date(modified)
+            )
+        );
+        let info = ActiveCallsInfo::of(
+            Some(&path),
+            Some(&manta_spot::ActiveCalls::parse("K9JB 14025.0\n")),
+        );
+        assert!(matches!(
+            info,
+            ActiveCallsInfo::Loaded {
+                entries: 1,
+                skipped: 0,
+                modified: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(ActiveCallsInfo::of(None, None), ActiveCallsInfo::None);
+        assert_eq!(
+            ActiveCallsInfo::of(Some(&path), None),
+            ActiveCallsInfo::Missing(path.clone())
+        );
     }
 }
