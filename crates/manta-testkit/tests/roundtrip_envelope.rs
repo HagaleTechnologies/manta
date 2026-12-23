@@ -196,8 +196,56 @@ fn high_wpm_element_gap_does_not_force_a_word_break() {
     }
 }
 
+/// MAN-738 regression, pinned deterministically. MAN-653 raises the word
+/// threshold by 1.5 after an incomplete callsign prefix (letters then a
+/// digit) so a long gap inside `NZ0T` stays inside the call; capped only by
+/// the 7-dit flush, the raised threshold reached 6.96 to 7.0 dits, and a
+/// clean 7-dit word gap measures 6.8 to 7.0, so the space after `R0`
+/// vanished. These are the shrunk cases from the seven CI failures on
+/// 2026-12-22, and a sweep of the worst one across the whole speed range
+/// (main failed it at 115 of 301 speeds).
+#[test]
+fn word_space_after_a_callsign_prefix_survives() {
+    for &(text, wpm) in &[("R0 AA", 34.628452f32), ("W0 AA", 36.255512)] {
+        let (keyed, decoded) = roundtrip(text, wpm);
+        assert_eq!(decoded, keyed, "at {wpm} WPM");
+    }
+    for text in [
+        "AJ0 AA",
+        "YG4 AA",
+        "LB1 AA",
+        "AA0W2 AA",
+        "WEMKA0 AA",
+        "R0 AA",
+    ] {
+        let mut bad = Vec::new();
+        for step in 0..=300 {
+            let wpm = 10.0 + step as f32 * 0.1;
+            let (keyed, decoded) = roundtrip(text, wpm);
+            if decoded != keyed {
+                bad.push(format!("{wpm:.1}: {decoded:?}"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{text:?} failed at {} speeds: {bad:?}",
+            bad.len()
+        );
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    // MAN-738: the default `SourceParallel` persistence looks for a
+    // `lib.rs` above this integration test, warns that it found none, and
+    // falls back to a file beside the test. Name that file directly. Commit
+    // `roundtrip_envelope.proptest-regressions` when it gains a case, so CI
+    // replays every recorded failure before it draws new inputs.
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(
+            proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"),
+        )),
+        ..ProptestConfig::with_cases(64)
+    })]
     #[test]
     fn clean_envelope_roundtrip(text in text_strategy(), wpm in 10.0f32..=40.0) {
         let (keyed, decoded) = roundtrip(&text, wpm);
