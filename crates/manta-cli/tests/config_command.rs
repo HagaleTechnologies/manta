@@ -1859,6 +1859,7 @@ fn lna_state_must_be_a_non_negative_integer() {
     assert!(!check_file(&path).status.success());
 }
 
+<<<<<<< HEAD
 // MAN-733: the TCI input.
 const TCI: &str = "[input]\ntype = \"tci\"\nhost = \"127.0.0.1\"\n";
 
@@ -1986,3 +1987,82 @@ fn a_band_set_naming_a_tci_input_is_refused() {
         "{err}"
     );
 }
+=======
+// ---- MAN-729: [ensemble]
+
+const ENSEMBLE_TWO_HPSDR: &str = "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n";
+
+const ENSEMBLE_TABLE: &str =
+    "[ensemble]\nmember = [{ name = \"v10dw\", profile = \"v10dw.toml\" }, \
+                              { name = \"v11dw\", profile = \"v11dw.toml\" }]\n";
+
+const ENSEMBLE_PROFILE: &str =
+    "[spot]\nresegment = true\nrepetition_fusion = true\n[detector]\nneighbour_mask = true\n";
+
+/// AC7: the `ensemble:` line follows the existing summary only when the
+/// table is present; every other line is unchanged.
+#[test]
+fn config_check_prints_the_ensemble_line_only_with_the_table() {
+    let plain = tempfile::tempdir().unwrap();
+    write_cfg(plain.path(), "manta.toml", ENSEMBLE_TWO_HPSDR);
+    let without = succeeds(&check_in(plain.path(), &["--config", "manta.toml"]));
+    assert!(!without.contains("ensemble:"), "{without}");
+
+    let dir = tempfile::tempdir().unwrap();
+    write_cfg(
+        dir.path(),
+        "manta.toml",
+        &format!("{ENSEMBLE_TWO_HPSDR}{ENSEMBLE_TABLE}"),
+    );
+    write_cfg(dir.path(), "v10dw.toml", ENSEMBLE_PROFILE);
+    write_cfg(
+        dir.path(),
+        "v11dw.toml",
+        "[spot]\nresegment = true\nrepetition_fusion = true\nknown_call_copies = 2\n\
+         [detector]\nneighbour_mask = true\n",
+    );
+    let checked = check_in(dir.path(), &["--config", "manta.toml"]);
+    // `run` refuses the table until the live path builds the ensemble.
+    assert!(
+        stderr(&checked).contains(
+            "note: manta run refuses [ensemble] until the live path builds the ensemble; \
+             manta decode --config applies it"
+        ),
+        "{}",
+        stderr(&checked)
+    );
+    assert!(!stderr(&check_in(plain.path(), &["--config", "manta.toml"])).contains("[ensemble]"));
+    let with = succeeds(&checked);
+    assert_eq!(
+        with,
+        format!(
+            "{without}ensemble: agree=2 freq_hz=150 window_s=120 \
+             members=primary,v10dw(./v10dw.toml),v11dw(./v11dw.toml) decoder_groups=2\n"
+        )
+    );
+}
+
+/// AC7 (P5): `config check` resolves exactly what `run` resolves, so a
+/// single input refuses the table, as does a missing profile.
+#[test]
+fn config_check_refuses_ensemble_with_a_single_input() {
+    let dir = tempfile::tempdir().unwrap();
+    write_cfg(
+        dir.path(),
+        "one.toml",
+        &format!("[input]\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n{ENSEMBLE_TABLE}"),
+    );
+    assert!(
+        fails(&check_in(dir.path(), &["--config", "one.toml"])).contains(
+            "error: [ensemble] runs only with two or more inputs; a single input runs without it"
+        )
+    );
+    write_cfg(
+        dir.path(),
+        "two.toml",
+        &format!("{ENSEMBLE_TWO_HPSDR}{ENSEMBLE_TABLE}"),
+    );
+    assert!(fails(&check_in(dir.path(), &["--config", "two.toml"]))
+        .contains("error: [[ensemble.member]] \"v10dw\": reading config file ./v10dw.toml"));
+}
+>>>>>>> b5f9d037d1c362417b5cc625b6349137e6f5ca58

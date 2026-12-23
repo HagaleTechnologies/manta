@@ -4058,6 +4058,17 @@ fn cli_json_doc_lists_every_field_both_ways() {
         }],
         bad_samples: 1,
         input_conditioning: Some(manta_engine::ConditioningReport::default()),
+        // MAN-729: `manta decode --config` with `[ensemble]` prints it.
+        ensemble: Some(manta_engine::ensemble::EnsembleReport {
+            agree: 2,
+            freq_hz: 150.0,
+            window_s: 120,
+            members: vec![manta_engine::ensemble::MemberReport {
+                name: "primary".into(),
+                decoder_group: 0,
+                spots: Vec::new(),
+            }],
+        }),
         sample_rate_hz: 96_000.0,
     };
     let doctor = DoctorReport {
@@ -4115,6 +4126,11 @@ fn cli_json_doc_lists_every_field_both_ways() {
         ("`timing`", object_keys(&report["timing"])),
         ("Timing classes", object_keys(&report["timing"]["dot"])),
         ("`rtty` entries", object_keys(&report["rtty"][0])),
+        ("`ensemble`", object_keys(&report["ensemble"])),
+        (
+            "`ensemble` members",
+            object_keys(&report["ensemble"]["members"][0]),
+        ),
         ("`doctor --json`", doctor_keys),
         ("`checks` entries", checks_keys),
     ] {
@@ -4489,6 +4505,42 @@ fn deny_list_matches_whole_words_in_any_case() {
         [2]
     );
     assert!(denied_word_lines("examplehosts, example host", &deny).is_empty());
+}
+
+/// MAN-729 (AC11): the agreement-ensemble decision record exists, opens
+/// with a `# ` title and a blank line, and under `## Outstanding` carries
+/// both procedures a person runs after merge: the replay-corpus gate and
+/// the station hour, with the commands that judge them.
+#[test]
+fn decision_record_carries_both_outstanding_procedures() {
+    let dir = repo_root().join("docs/DECISIONS");
+    let records: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-man729-agreement-ensemble.md"))
+        .collect();
+    assert_eq!(records.len(), 1, "one MAN-729 record: {records:?}");
+    let text = fs::read_to_string(dir.join(&records[0])).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().is_some_and(|l| l.starts_with("# ")));
+    assert_eq!(lines.next(), Some(""));
+    let (_, outstanding) = text
+        .split_once("\n## Outstanding\n")
+        .expect("a `## Outstanding` section");
+    for needle in [
+        "scripts/ensemble.py gate",
+        "run-check",
+        "--baseline",
+        "station-compare",
+        "### Replay-corpus gate",
+        "### Station hour",
+    ] {
+        assert!(
+            outstanding.contains(needle),
+            "`## Outstanding` never names `{needle}`"
+        );
+    }
 }
 
 #[test]

@@ -546,6 +546,16 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         }
     }
     refuse_rbn_compare_replay(&resolved, source_flag)?;
+    // MAN-729 (P5): before any source or listener opens. The multi-input
+    // runner does not build the ensemble yet, so it refuses the table
+    // rather than run without it.
+    crate::ensemble::refuse_single_input(&loaded, &resolved)?;
+    if loaded.ensemble.is_some() {
+        anyhow::bail!(
+            "[ensemble] applies to manta decode and manta config check in this build; \
+             manta run does not build the ensemble yet, so remove [ensemble] to run"
+        );
+    }
     // MAN-268: an unedited manta.example.toml must not start a
     // daemon that spots, or logs in to a collector, as N0CALL.
     // Checked first, on the identities after the MANTA_* overlay:

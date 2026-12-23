@@ -162,8 +162,10 @@ CLI `--json` additionally carries `emissionState`, either `confirmed` or
 was met. Both states publish. It also carries `policyLevel`, `canonical` or
 `permissive` (MAN-610): the admission level the spot was published at. Every
 spot is `canonical`, an exempt single-copy `tentative` spot included, except
-W1AW, which is `permissive` (MAN-635), and, with `[spot] misread_hold` on, a
-probable misread of a known active call (MAN-673).
+W1AW, which is `permissive` (MAN-635); with `[spot] misread_hold` on, a
+probable misread of a known active call (MAN-673); and, with an `[ensemble]`
+table, a call fewer than `agree` decoder settings spotted, which is
+`permissive` (MAN-729).
 Both fields are absent from the :7301 stream. Candidates with no finite
 positive character confidence never emit a spot; their live-state decision
 has reason `noEvidence` (MAN-106).

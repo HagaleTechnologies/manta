@@ -29,6 +29,8 @@ pub struct SpotTuning {
     pub bust_suppression: bool,
     pub signoff_self_id_copies: u32,
     pub known_call_copies: u32,
+    pub misread_hold: bool,
+    pub contest_names: bool,
 }
 
 /// One ensemble member besides `primary`.
@@ -72,6 +74,8 @@ impl PipelineConfig {
             bust_suppression: self.bust_suppression,
             signoff_self_id_copies: self.signoff_self_id_copies,
             known_call_copies: self.known_call_copies,
+            misread_hold: self.misread_hold,
+            contest_names: self.contest_names,
         }
     }
 
@@ -87,6 +91,8 @@ impl PipelineConfig {
             bust_suppression,
             signoff_self_id_copies,
             known_call_copies,
+            misread_hold,
+            contest_names,
         } = tuning;
         self.validation_level = validation_level;
         self.repetition_fusion = repetition_fusion;
@@ -97,6 +103,8 @@ impl PipelineConfig {
         self.bust_suppression = bust_suppression;
         self.signoff_self_id_copies = signoff_self_id_copies;
         self.known_call_copies = known_call_copies;
+        self.misread_hold = misread_hold;
+        self.contest_names = contest_names;
         self
     }
 
@@ -169,6 +177,35 @@ pub fn decoder_groups(cfg: &PipelineConfig) -> Vec<usize> {
         }));
     }
     groups
+}
+
+/// MAN-729: one member's part of an ensemble decode's report.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberReport {
+    /// The member's label: `primary` for the main config's own settings.
+    pub name: String,
+    /// The member's decoder group ([`decoder_groups`]); members of one
+    /// group share one track manager, so their spots share track ids.
+    pub decoder_group: usize,
+    /// The member's own validator output, in the order it emitted it,
+    /// before agreement. Equal to a single-config decode of the member's
+    /// settings, except that `trackId` carries the group's id offset.
+    pub spots: Vec<manta_spot::Spot>,
+}
+
+/// MAN-729: what an ensemble decode adds to its report (`ensemble` in its
+/// JSON, listed in docs/CLI-JSON.md). The report's top-level `spots` are
+/// the agreement stage's output; this holds the rule and every member's
+/// own spots.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsembleReport {
+    pub agree: usize,
+    pub freq_hz: f64,
+    pub window_s: u32,
+    /// `primary` first, then the members in config order.
+    pub members: Vec<MemberReport>,
 }
 
 #[cfg(test)]
@@ -276,6 +313,8 @@ mod tests {
             bust_suppression: true,
             signoff_self_id_copies: 2,
             known_call_copies: 2,
+            misread_hold: true,
+            contest_names: true,
         };
         let cfg = PipelineConfig::default().with_spot_tuning(tuning);
         assert_eq!(cfg.spot_tuning(), tuning);
