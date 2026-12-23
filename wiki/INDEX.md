@@ -1,5 +1,6 @@
 # manta wiki index
 
+- [How does `manta beacons` decide a beacon was heard and at what power?](../docs/DECISIONS/2026-12-23-man734-ncdxf-beacon-report.md) — MAN-734: the shared `manta_spot::ncdxf` table, the published in-slot layout, a narrowband dash meter against neighbouring noise (15 dB heard, 5 to 15 dB per step, never a lower step past a missed one), call-or-schedule evidence and the 2 s clock check.
 - [How do band sets retune protocol-1 receivers live, and how does [recording] choose bands?](../docs/DECISIONS/2026-12-21-man687-band-sets-and-scheduled-recording.md) — MAN-687: UTC band sets, per-receiver retune without a radio restart, and contest, activity and history based chunk selection.
 - [How are contest sign-offs, TU-then-CQ, pile-up callers and prefixed or portable calls spotted?](../docs/DECISIONS/2026-12-20-man644-contest-and-portable-calls.md) — MAN-644: a DXCC-prefix grammar, three contest-turn role rules, canonical sign-off and `CQ` splits, and a slash join; the decision records the baseline busts and what stays out of scope.
 - [How are exact repeated calls recovered across misplaced word boundaries?](../docs/DECISIONS/2026-12-20-man640-exact-repeated-calls.md) — MAN-640: a bounded post-DE pair restores two clean copies before spot admission; the decision records its tests and audio replay limit.

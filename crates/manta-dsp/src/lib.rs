@@ -30,3 +30,4 @@ pub mod refine;
 pub mod rtty;
 pub mod sample_guard;
 pub mod single;
+pub mod tone;

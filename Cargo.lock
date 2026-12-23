@@ -1179,6 +1179,7 @@ dependencies = [
  "manta-decode",
  "manta-dsp",
  "manta-input",
+ "manta-spot",
  "num-complex",
  "proptest",
  "rand_chacha",
