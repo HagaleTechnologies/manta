@@ -96,6 +96,7 @@ else
   suite package_deb
   suite score_against_rbn_replay
   suite corpus
+  suite progress_trend
   suite score_transcript
   suite noise_run_stats
   suite engine_overlap
@@ -108,6 +109,7 @@ else
   suite ci_shards_windows
   suite ci_failure_summary
   suite socket_test_repeat
+  suite ensemble_tools
   step "cargo test --workspace --locked"
 fi
 

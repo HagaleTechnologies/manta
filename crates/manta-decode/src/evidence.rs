@@ -5,7 +5,7 @@
 use crate::HOP_MS;
 use std::collections::VecDeque;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EvidenceConfig {
     pub sigma_u: f32,
     pub llr_clip: f32,

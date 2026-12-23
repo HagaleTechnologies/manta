@@ -257,6 +257,19 @@ fn lna_state_outside_the_reported_range_is_refused() {
     handle.join().unwrap();
 }
 #[test]
+fn an_out_of_range_lna_state_names_the_tune_value_and_range() {
+    let (port, rx, handle) = fake(96_000, 2, true);
+    let err = SdrconnectIqSource::connect(config(port, Some(12)))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("lna_state 12"), "{err}");
+    assert!(err.contains("at 7030000 Hz"), "{err}");
+    assert!(err.contains(" to "), "{err}");
+    drop(rx);
+    handle.join().unwrap();
+}
+#[test]
 fn an_unround_rate_with_no_small_ratio_is_refused() {
     assert!(output_rate(1_999_999)
         .unwrap_err()
@@ -686,4 +699,151 @@ fn an_lna_report_the_full_queue_refused_is_sent_on_a_later_read() {
     assert_eq!(rx.try_recv().unwrap().1.lna_state, Some(9));
     drop(source);
     handle.join().unwrap();
+}
+
+#[test]
+fn connect_reads_destination_lna_range_after_tune() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let mut tuned = false;
+        let mut commands = Vec::new();
+        while let Ok(Message::Text(text)) = ws.read() {
+            let env = wire::parse_text(&text).unwrap();
+            commands.push((env.event_type.clone(), env.property.clone()));
+            let (kind, value) = match (env.event_type.as_str(), env.property.as_str()) {
+                ("get_property", "can_control") => ("get_property_response", "true".to_string()),
+                ("get_property", "started") => ("get_property_response", "true".to_string()),
+                ("get_property", "device_sample_rate") => {
+                    ("get_property_response", "96000".to_string())
+                }
+                ("get_property", "lna_state_min") => ("get_property_response", "0".to_string()),
+                ("get_property", "lna_state_max") => (
+                    "get_property_response",
+                    if tuned { "6" } else { "9" }.to_string(),
+                ),
+                ("set_property", "device_center_frequency") => {
+                    tuned = true;
+                    ("property_changed", env.value.clone())
+                }
+                ("set_property", "lna_state") => ("property_changed", env.value.clone()),
+                ("iq_stream_enable", _) => break,
+                _ => continue,
+            };
+            let reply =
+                serde_json::json!({"event_type":kind,"property":env.property,"value":value});
+            ws.send(Message::Text(reply.to_string().into())).unwrap();
+        }
+        commands
+    });
+    let error = SdrconnectIqSource::connect(config(port, Some(7)))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("0 to 6"), "{error:?}");
+    let commands = server.join().unwrap();
+    let tune = commands
+        .iter()
+        .position(|c| c.0 == "set_property" && c.1 == "device_center_frequency")
+        .unwrap();
+    let range = commands
+        .iter()
+        .position(|c| c.0 == "get_property" && c.1 == "lna_state_max")
+        .unwrap();
+    assert!(tune < range);
+}
+
+#[test]
+fn connect_ignores_a_queued_lna_range_push_before_the_fresh_reply() {
+    // The server pushes the previous band's minimum (1) before answering the
+    // fresh post-tune request with the destination band's range (0 to 6).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let send =
+            |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, kind: &str, p: &str, v: &str| {
+                let reply = serde_json::json!({"event_type":kind,"property":p,"value":v});
+                ws.send(Message::Text(reply.to_string().into())).unwrap();
+            };
+        while let Ok(Message::Text(text)) = ws.read() {
+            let env = wire::parse_text(&text).unwrap();
+            match (env.event_type.as_str(), env.property.as_str()) {
+                ("get_property", "can_control" | "started") => {
+                    send(&mut ws, "get_property_response", &env.property, "true")
+                }
+                ("get_property", "device_sample_rate") => {
+                    send(&mut ws, "get_property_response", &env.property, "96000")
+                }
+                ("get_property", "lna_state_min") => {
+                    send(&mut ws, "property_changed", "lna_state_min", "1");
+                    send(&mut ws, "get_property_response", "lna_state_min", "0");
+                }
+                ("get_property", "lna_state_max") => {
+                    send(&mut ws, "property_changed", "lna_state_max", "9");
+                    send(&mut ws, "get_property_response", "lna_state_max", "6");
+                }
+                ("set_property", _) => send(&mut ws, "property_changed", &env.property, &env.value),
+                ("iq_stream_enable", _) => return true,
+                _ => {}
+            }
+        }
+        false
+    });
+    let source = SdrconnectIqSource::connect(config(port, Some(0)));
+    let source = source.expect("state 0 lies inside the fresh 0 to 6 range");
+    assert_eq!(source.lna_range, Some((0, 6)));
+    drop(source);
+    assert!(server.join().unwrap());
+}
+
+#[test]
+fn connect_reports_the_as_found_lna_state_from_the_fresh_reply() {
+    // With no configured state, the server pushes the previous band's state
+    // (4) before answering the post-tune request with the current one (2).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let send =
+            |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, kind: &str, p: &str, v: &str| {
+                let reply = serde_json::json!({"event_type":kind,"property":p,"value":v});
+                ws.send(Message::Text(reply.to_string().into())).unwrap();
+            };
+        while let Ok(Message::Text(text)) = ws.read() {
+            let env = wire::parse_text(&text).unwrap();
+            match (env.event_type.as_str(), env.property.as_str()) {
+                ("get_property", "can_control" | "started") => {
+                    send(&mut ws, "get_property_response", &env.property, "true")
+                }
+                ("get_property", "device_sample_rate") => {
+                    send(&mut ws, "get_property_response", &env.property, "96000")
+                }
+                ("get_property", "lna_state_min") => {
+                    send(&mut ws, "get_property_response", "lna_state_min", "0")
+                }
+                ("get_property", "lna_state_max") => {
+                    send(&mut ws, "get_property_response", "lna_state_max", "6")
+                }
+                ("get_property", "lna_state") => {
+                    send(&mut ws, "property_changed", "lna_state", "4");
+                    send(&mut ws, "get_property_response", "lna_state", "2");
+                }
+                ("set_property", _) => send(&mut ws, "property_changed", &env.property, &env.value),
+                ("iq_stream_enable", _) => return true,
+                _ => {}
+            }
+        }
+        false
+    });
+    let source = SdrconnectIqSource::connect(config(port, None)).unwrap();
+    assert_eq!(source.lna_state(), Some(2));
+    drop(source);
+    assert!(server.join().unwrap());
 }

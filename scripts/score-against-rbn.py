@@ -569,9 +569,13 @@ def grade_busts(manta_spots, rbn_day):
     }
 
 
+# MAN-680: the spot sets `score_report(..., policy=)` and `--policy` accept.
+SCORE_POLICIES = ("all", "canonical")
+
+
 def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
                  spotters=None, min_spotters=1, freq_tol_hz=500.0, time_tol_s=90.0,
-                 *, receiver_reports=(), rbn_day=None):
+                 *, receiver_reports=(), rbn_day=None, policy="all"):
     """Scores one `manta decode --json` report against an RBN truth CSV.
 
     Returns a dict: `n_manta` (manta spots), `n_truth` (unique call+kHz truth
@@ -595,7 +599,15 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
     then it is grade_busts' {day, counted, busts, rate}, the report's canonical
     CW `cq` spots graded by MAN-642's RBN-consensus bust rule. RbnDayError for
     a day file that cannot be used.
+
+    MAN-680: `policy` picks the spots scored. "all" (the default) scores
+    every spot, as before; "canonical" leaves out spots whose `policyLevel`
+    is "permissive" (W1AW, and an agreement ensemble's single-member calls),
+    so they count in neither matched nor false. A report without
+    `policyLevel` is canonical throughout. ValueError for another value.
     """
+    if policy not in SCORE_POLICIES:
+        raise ValueError("policy must be one of %s, got %r" % (", ".join(SCORE_POLICIES), policy))
     day = load_rbn_day(rbn_day) if rbn_day is not None else None
     receiver_reports = tuple(receiver_reports)
     check_independent(decode_report, receiver_reports)
@@ -604,6 +616,8 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
         peer_spots.extend(load_receiver_report(path, peer_start, peer_rate))
 
     manta_spots = load_manta_spots(decode_report, capture_start, sample_rate_hz)
+    if policy == "canonical":
+        manta_spots = [s for s in manta_spots if s["policy_level"] != "permissive"]
     truth, excluded = load_rbn_truth(rbn_truth_csv, capture_start,
                                       spotters=spotters, min_spotters=min_spotters)
     truth_by_key = dedup_truth(truth)
@@ -697,7 +711,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # --node-log refuses these: they describe a decode report, not a node log.
 DECODE_REPORT_ONLY = ("--capture-start", "--sample-rate-hz", "--time-tol-s",
-                      "--min-spotters", "--show-samples", "--also-heard-by", "--rbn-day")
+                      "--min-spotters", "--show-samples", "--also-heard-by", "--rbn-day",
+                      "--policy")
 
 
 def resolve_manta(explicit, environ=None, repo_root=None):
@@ -804,6 +819,9 @@ def main(argv=None):
     ap.add_argument("--time-tol-s", type=_finite("--time-tol-s", min_inclusive=0), default=None,
                      help="Max seconds between a manta spot and some real RBN observation of that call+freq (default: 90s, matching RepetitionGate's own window)")
     ap.add_argument("--show-samples", type=int, default=None)
+    ap.add_argument("--policy", choices=SCORE_POLICIES, default=None,
+                    help="Spots to score: all (default) or canonical, which leaves out "
+                         "permissive spots such as an ensemble's single-member calls (MAN-680)")
     ap.add_argument("--spotter", action="append", default=None,
                      help="Only use truth rows from this spotter callsign (repeatable), e.g. --spotter K5TR for the co-located reference")
     ap.add_argument("--min-spotters", type=int, default=None,
@@ -853,6 +871,8 @@ def main(argv=None):
         args.time_tol_s = 90.0
     if args.show_samples is None:
         args.show_samples = 10
+    if args.policy is None:
+        args.policy = "all"
     if args.min_spotters is None:
         args.min_spotters = 1
 
@@ -875,7 +895,8 @@ def main(argv=None):
         r = score_report(args.decode_report, args.rbn_truth_csv, args.capture_start,
                          args.sample_rate_hz, spotters=spotters, min_spotters=args.min_spotters,
                          freq_tol_hz=args.freq_tol_hz, time_tol_s=args.time_tol_s,
-                         receiver_reports=receiver_reports, rbn_day=args.rbn_day)
+                         receiver_reports=receiver_reports, rbn_day=args.rbn_day,
+                         policy=args.policy)
     except ReceiverReportError as e:
         if e.reason.startswith("--also-heard-by"):
             ap.error("%s: %s" % (e.reason, e.path))
@@ -897,6 +918,8 @@ def main(argv=None):
     spotters_desc = ", ".join(sorted(spotters)) if spotters else "all"
     print(f"spotters: {spotters_desc}")
     print(f"min_spotters: {args.min_spotters}")
+    if args.policy != "all":
+        print(f"policy: {args.policy}")
     bust = r["bust"]
     if bust is not None:
         day = bust["day"]

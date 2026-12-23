@@ -80,6 +80,35 @@ fn succeeds(o: &Output) -> String {
 const SERVER_TOML: &str = "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\n\
                            telnet_port = 0\njson_port = 0\nmetrics_port = 0\n";
 
+#[test]
+fn config_check_summarizes_band_sets_and_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n[[band_set]]\nname='night'\nat_utc='21:00'\nreceivers={{rx1=3525000,rx2=1825000}}\n[recording]\ndir='{}'\nmax_bands=1\ncontest_bands=['40m']\n", dir.path().display());
+    let path = write_cfg(dir.path(), "manta.toml", &body);
+    let out = succeeds(&check_file(&path));
+    assert!(
+        out.contains("band_set night: at_utc=21:00 rx1=3525000 rx2=1825000"),
+        "{out}"
+    );
+    assert!(
+        out.contains("max_bands=1 chunk_minutes=60 history_days=7 contest_bands=40m"),
+        "{out}"
+    );
+}
+
+#[test]
+fn config_check_output_is_unchanged_without_band_sets_or_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "manta.toml", "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n");
+    let out = succeeds(&check_file(&path));
+    assert!(out.contains("input rx1: type=hpsdr"), "{out}");
+    assert!(out.contains("input rx2: type=hpsdr"), "{out}");
+    assert!(
+        !out.contains("band_set ") && !out.contains("recording:"),
+        "{out}"
+    );
+}
+
 // ---- Scenario 1: a valid config passes
 
 #[test]

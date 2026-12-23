@@ -181,6 +181,60 @@ impl RefineConfig {
     }
 }
 
+impl DecodeConfig {
+    /// MAN-680 (D3): true when `self` and `other` decode identically, so
+    /// ensemble members holding them can share one track manager. Every
+    /// field is compared by value except the language prior, which is a
+    /// trait object and counts as equal only when both hold the same `Arc`
+    /// (or both hold none). The destructuring below names every field, so
+    /// a new field fails to compile until it is compared here.
+    pub fn same_settings(&self, other: &DecodeConfig) -> bool {
+        let DecodeConfig {
+            prior_enabled,
+            prior,
+            prior_weight,
+            reading_margin,
+            held_readings,
+            demod,
+            beam,
+            flush_gap_dits,
+            engine,
+            evidence,
+            noise,
+            hsmm,
+            refine_bw_hz,
+            steered_frontend,
+            legacy_alternatives,
+            emit_key_transitions,
+            refine,
+            speed_bank,
+        } = self;
+        let same_prior = match (prior, &other.prior) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_prior
+            && *prior_enabled == other.prior_enabled
+            && *prior_weight == other.prior_weight
+            && *reading_margin == other.reading_margin
+            && *held_readings == other.held_readings
+            && *demod == other.demod
+            && *beam == other.beam
+            && *flush_gap_dits == other.flush_gap_dits
+            && *engine == other.engine
+            && *evidence == other.evidence
+            && *noise == other.noise
+            && *hsmm == other.hsmm
+            && *refine_bw_hz == other.refine_bw_hz
+            && *steered_frontend == other.steered_frontend
+            && *legacy_alternatives == other.legacy_alternatives
+            && *emit_key_transitions == other.emit_key_transitions
+            && *refine == other.refine
+            && *speed_bank == other.speed_bank
+    }
+}
+
 // Manual impl: a derived Default would zero flush_gap_dits.
 impl Default for DecodeConfig {
     fn default() -> Self {
@@ -249,7 +303,8 @@ const TURN_CORROBORATE_RATIO: (f32, f32) = (0.8, 1.25);
 /// MAN-653: the factor on the selected word threshold for a gap after an
 /// incomplete callsign prefix (`TrackDecoder::word_tail_is_incomplete_call`).
 /// The replay prototype gave the same fixture result for 1.3 to 2.0; 1.5
-/// keeps a Farnsworth-scaled sender proportional. The flush still caps it.
+/// keeps a Farnsworth-scaled sender proportional. The flush still caps it,
+/// and so does `SenderTiming::prefix_raise_cap_dits` (MAN-738).
 const CALLSIGN_PREFIX_WORD_SCALE: f32 = 1.5;
 /// MAN-653: the one-letter callsign prefixes the scale accepts (B, F, G, I,
 /// K, M, N, R, W). `S9`, `Q5` and other report shapes stay outside it.
@@ -1471,7 +1526,10 @@ impl TrackDecoder {
                 if self.word_tail_is_incomplete_call() {
                     (
                         CALLSIGN_PREFIX_WORD_SCALE,
-                        self.gaps.flush_threshold_dits(self.cfg.flush_gap_dits),
+                        // MAN-738: and never up to the sender's own word gap.
+                        self.gaps
+                            .flush_threshold_dits(self.cfg.flush_gap_dits)
+                            .min(self.sender.prefix_raise_cap_dits()),
                     )
                 } else {
                     (1.0, f32::INFINITY)
@@ -1706,26 +1764,20 @@ impl TrackDecoder {
 
     /// Fold one gap of `class`, `dur_ms` long, into the sender's timing and
     /// refresh the sender word boundary the classifier uses (MAN-315 D2,
-    /// D4). A word gap of pause length is not the sender's spacing and is
-    /// not learned.
+    /// D4). The training rule lives in `SenderTiming::learn_gap`: every
+    /// labelled gap trains its class, and a word gap of pause length is not
+    /// the sender's spacing and is not learned, so the boundary is left as
+    /// it is (the classifier may have been rebuilt on its own, MAN-637 D3).
+    /// A gate added here would bypass the MAN-637 long-run guard
+    /// (`tests/man637_sender_long_run.rs`); change `learn_gap` instead.
     fn observe_gap(&mut self, class: GapClass, dur_ms: f32) {
         if !self.learn_gaps {
             return;
         }
-        let unit = self.gap_unit_ms();
-        let class = match class {
-            GapClass::InterElement => TimingClass::ElementGap,
-            GapClass::InterChar => TimingClass::CharGap,
-            GapClass::InterWord => {
-                if self.sender.is_pause(dur_ms / unit) {
-                    return;
-                }
-                TimingClass::WordGap
-            }
-        };
-        self.sender.observe(class, dur_ms, unit);
-        self.gaps
-            .set_sender_word_dits(self.sender.sender_word_dits());
+        if self.sender.learn_gap(class, dur_ms, self.gap_unit_ms()) {
+            self.gaps
+                .set_sender_word_dits(self.sender.sender_word_dits());
+        }
     }
 
     /// Drop the sender's timing when the tracker has rebuilt its mark
@@ -2520,6 +2572,76 @@ mod tests {
     use super::*;
     use crate::tree::pattern_for;
 
+    #[derive(Debug)]
+    struct NoBonus;
+
+    impl WordPrior for NoBonus {
+        fn reading_bonus(&self, _reading: &str) -> f32 {
+            0.0
+        }
+    }
+
+    /// MAN-680 (AC5, D3): `same_settings` compares every field by value and
+    /// the language prior by pointer.
+    #[test]
+    fn same_settings_compares_every_field_and_the_prior_by_pointer() {
+        let base = DecodeConfig::default();
+        assert!(base.same_settings(&DecodeConfig::default()));
+
+        type Edit = fn(&mut DecodeConfig);
+        let edits: [(&str, Edit); 17] = [
+            ("prior_enabled", |c| c.prior_enabled = true),
+            ("prior_weight", |c| c.prior_weight += 1.0),
+            ("reading_margin", |c| c.reading_margin += 1.0),
+            ("held_readings", |c| c.held_readings += 1),
+            ("demod", |c| c.demod.hyst_frac += 0.01),
+            ("beam", |c| c.beam.width += 1),
+            ("flush_gap_dits", |c| c.flush_gap_dits += 1.0),
+            ("engine", |c| c.engine = Engine::Hsmm),
+            ("evidence", |c| c.evidence.sigma_u += 0.1),
+            ("noise", |c| c.noise.tau_ms += 1.0),
+            ("hsmm", |c| c.hsmm.beam += 1),
+            ("refine_bw_hz", |c| c.refine_bw_hz = 100.0),
+            ("steered_frontend", |c| c.steered_frontend = true),
+            ("legacy_alternatives", |c| c.legacy_alternatives = true),
+            ("emit_key_transitions", |c| c.emit_key_transitions = true),
+            ("refine", |c| {
+                c.refine = RefineConfig {
+                    enabled: !c.refine.enabled,
+                    ..c.refine.clone()
+                }
+            }),
+            ("speed_bank", |c| c.speed_bank.width += 1),
+        ];
+        for (field, edit) in edits {
+            let mut other = DecodeConfig::default();
+            edit(&mut other);
+            assert!(!base.same_settings(&other), "{field} change went unseen");
+            assert!(!other.same_settings(&base), "{field} change went unseen");
+        }
+
+        let shared: Arc<dyn WordPrior> = Arc::new(NoBonus);
+        let a = DecodeConfig {
+            prior: Some(Arc::clone(&shared)),
+            ..DecodeConfig::default()
+        };
+        let b = DecodeConfig {
+            prior: Some(Arc::clone(&shared)),
+            ..DecodeConfig::default()
+        };
+        assert!(a.same_settings(&b), "one Arc is the same prior");
+        let c = DecodeConfig {
+            prior: Some(Arc::new(NoBonus)),
+            ..DecodeConfig::default()
+        };
+        assert!(
+            !a.same_settings(&c),
+            "an equal prior in another Arc is not shared"
+        );
+        assert!(!a.same_settings(&base), "a prior against none differs");
+        assert!(!base.same_settings(&a), "none against a prior differs");
+    }
+
     /// MAN-493: `seed_speed_wpm` is refused (no state change) by the hsmm
     /// engine, whose speed never passes through `SpeedTracker`, and
     /// accepted by the two legacy engines.
@@ -3075,6 +3197,18 @@ mod tests {
     /// under the flush stays inside the word only after an incomplete
     /// callsign prefix. Other words, element gaps and flushes keep their
     /// classes, and every event keeps its gap-start sample counter.
+    #[test]
+    fn callsign_prefix_keeps_a_nominal_word_gap() {
+        // MAN-738: the prefix raise stops below the sender's word gap, so a
+        // 7-dit word gap after `R0` or `NZ0` is still a word break.
+        let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {
+            parts.iter().flat_map(|&(w, g)| word(w, g)).collect()
+        };
+        assert_eq!(keyed_text(&keyed(&[("R0", 7.0), ("AA", 10.0)])), "R0 AA");
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 7.0), ("T", 10.0)])), "NZ0 T");
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 6.0), ("T", 10.0)])), "NZ0T");
+    }
+
     #[test]
     fn callsign_prefix_extends_closed_gap_only() {
         let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {

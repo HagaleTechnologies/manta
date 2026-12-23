@@ -89,6 +89,9 @@ fn native_pair(dir: &Path, name: &str, start_secs: i64, gap: u64) -> PathBuf {
         trusted_band_hz: None,
         analytic_guard_hz: 0.0,
         iq_swapped: false,
+        input: None,
+        band: None,
+        chunk: None,
     };
     let meta = MetadataRecord::Header(header).to_line()
         + &MetadataRecord::Gap {

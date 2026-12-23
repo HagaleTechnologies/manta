@@ -590,10 +590,51 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         });
         #[cfg(not(unix))]
         let reload = None;
+        let mut scheduled_inputs = resolved.inputs.clone();
+        let mut allocations = config::hpsdr_allocations(&loaded.inputs);
+        let band_sets = loaded
+            .band_sets
+            .clone()
+            .map(crate::band_sets::BandSets::new);
+        let mut selected_band_set = None;
+        if let Some(sets) = &band_sets {
+            let now = std::time::SystemTime::now();
+            if let Some(active) = sets.active_at(now) {
+                selected_band_set = Some(active.name.clone());
+                for input in &mut scheduled_inputs {
+                    if let Some(&hz) = active.receivers.get(&input.name) {
+                        if let LiveSourceSpec::Hpsdr(opts) = &mut input.spec {
+                            opts.freq = Some(hz);
+                        }
+                    }
+                }
+                for allocation in &mut allocations {
+                    for (slot, &index) in allocation.members.iter().enumerate() {
+                        if let Some(&hz) = active.receivers.get(&scheduled_inputs[index].name) {
+                            allocation.frequencies[slot] = hz;
+                        }
+                    }
+                }
+            }
+        }
         return multi_run::run(multi_run::MultiRun {
-            inputs: &resolved.inputs,
+            inputs: &scheduled_inputs,
+            band_sets,
+            selected_band_set,
+            retune_base_frequencies: resolved
+                .inputs
+                .iter()
+                .zip(config::live_retunable(&loaded.inputs))
+                .map(
+                    |(input, live_retunable)| match (&input.spec, live_retunable) {
+                        (LiveSourceSpec::Hpsdr(opts), true) => opts.freq,
+                        _ => None,
+                    },
+                )
+                .collect(),
+            recording: loaded.recording.clone(),
             replay_epoch: resolved.replay_epoch,
-            hpsdr_allocations: config::hpsdr_allocations(&loaded.inputs),
+            hpsdr_allocations: allocations,
             replay: resolved.replay,
             cfg: &cfg,
             json,
@@ -1067,6 +1108,8 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
                     startup_raw: loaded.raw.clone(),
                     lists: operator_lists.clone(),
                     uplinks: server.uplink_dry_run.clone(),
+                    retuner: None,
+                    chunks: None,
                     drain_gate: drain_gate.clone(),
                     stop: stop.clone(),
                 },

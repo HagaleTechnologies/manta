@@ -1,7 +1,11 @@
 # manta wiki index
 
+<<<<<<< HEAD
 - [How are prefix-shaped contest names after CQ handled?](../docs/DECISIONS/2026-12-21-man712-prefix-contest-names.md) — MAN-712 records the opt-in rule and grading gate.
 
+=======
+- [How do band sets retune protocol-1 receivers live, and how does [recording] choose bands?](../docs/DECISIONS/2026-12-21-man687-band-sets-and-scheduled-recording.md) — MAN-687: UTC band sets, per-receiver retune without a radio restart, and contest, activity and history based chunk selection.
+>>>>>>> 096b083e0a457f2c65e957c5e967b50bd5836296
 - [How are contest sign-offs, TU-then-CQ, pile-up callers and prefixed or portable calls spotted?](../docs/DECISIONS/2026-12-20-man644-contest-and-portable-calls.md) — MAN-644: a DXCC-prefix grammar, three contest-turn role rules, canonical sign-off and `CQ` splits, and a slash join; the decision records the baseline busts and what stays out of scope.
 - [How are exact repeated calls recovered across misplaced word boundaries?](../docs/DECISIONS/2026-12-20-man640-exact-repeated-calls.md) — MAN-640: a bounded post-DE pair restores two clean copies before spot admission; the decision records its tests and audio replay limit.
 
@@ -14,7 +18,9 @@ not used; disabling it remains an owner step ([decision](../docs/DECISIONS/2026-
 - [Why does a track that starts mid-element decode garbage, and how does it recover?](../docs/DECISIONS/2026-10-18-man398-gap-corroborated-badlock-recovery.md) — MAN-398: a fragment first run can seed the dit cluster; SpeedTracker re-seeds when the gap scale says the "dahs" are dits.
 - [Why did fast all-dah text (`MO`, `0000`) decode as dits or nothing?](../docs/DECISIONS/2026-10-25-man402-dah-heavy-bootstrap.md) — MAN-402: five equal dahs under 150 ms look like dits; SpeedTracker flips the bootstrap when the gaps between them are a third of a mark.
 - [Why does a long gap inside `NZ0T` no longer split the call, and how are short word breaks recovered?](../docs/DECISIONS/2026-12-18-man653-word-boundaries.md) — MAN-653: the callsign-prefix word threshold and the corroborated short-break stage.
+- [Why does the sender gap model train every labelled gap, with no confidence gate?](../docs/DECISIONS/2026-12-22-man637-sender-gap-long-run.md) — MAN-637: the closed MAN-608 gate made the word class settle about 0.6 dits high and merges rise over long sends; `man637_sender_long_run` guards 600-word NZ0T-like streams and a mid-send tightening.
 - [When does the decoder adopt new timing for a reply on the same frequency?](../docs/DECISIONS/2026-12-16-man612-turn-boundary-timing-recheck.md) — MAN-612 records the pause and speed thresholds and how buffered runs replay.
+- [Why does a key-up track no longer decode its one-channel neighbour's keying?](../docs/DECISIONS/2026-12-22-man627-adjacent-track-selectivity.md) — MAN-627: the legacy raw feed caps decoder input at the floor when a one-channel neighbour's retained peak explains the track's energy; guard centre keeps +150 Hz out of scope. Off-bin keyed lead-in contamination stays open.
 - [Why does a key-up strong track emit runs of E and T, and which fix was built?](../docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md) — MAN-619: the flood is adjacent-keying leakage re-anchoring the rails; the fast-attack/slow-decay `tau_hi_decay_ms` lands opt-in (unset default), the blanker adds nothing, and the one-channel leak is MAN-627. `scripts/noise-runs.py` counts the runs.
 - [How would the decoder follow a speed step or recover a mis-locked opening?](../docs/DECISIONS/2026-11-08-man544-speed-hypothesis-bank.md) — MAN-544: an optional, default-off bank scores up to three speed hypotheses on marks and gaps; a challenger replaces the tracker only on a sustained lead the gaps do not contradict. Its spike gate is not met yet.
 - [How does the detector and track manager decide what to decode?](pages/detector-tracks.md) — The detector estimates a per-channel noise floor by order statistics (a quantile over a sliding w...
@@ -171,3 +177,4 @@ not used; disabling it remains an owner step ([decision](../docs/DECISIONS/2026-
 - [Why do the golden roots include `common/decode.rs` and `common/pileup.rs` by `#[path]` instead of `mod common;`?](../docs/DECISIONS/2026-11-23-man588-no-shared-free-ports.md) MAN-588: those roots bind no socket, but through `mod common;` any `tests/common/` edit repeated each golden scene ten times in CI. The shared `free_ports()` is gone; `shared_test_helpers.rs` fails on a new definition and on a `decode` or `pileup` module in `common/mod.rs`.
 
 - How does SDRconnect headless feed manta? See [the SDRconnect guide](../docs/GUIDES/sdrconnect.md) and [MAN-686 decision](../docs/DECISIONS/2026-12-21-man686-sdrconnect-input.md).
+- [How is nightly progress compared across builds and checked against held-out recordings?](../docs/DECISIONS/2026-12-22-man676-progress-trend-and-heldout-check.md) — MAN-676: fixed 21-slice matched count, set-s1 injection recall, sealed 33-slice advisory comparison and 14-build digest. The bench-host procedure is in [the real-audio runbook](../docs/RUNBOOKS/real-audio-corpus.md).

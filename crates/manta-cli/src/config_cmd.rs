@@ -627,6 +627,34 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
     } else {
         lines.push(input_summary(&loaded.input));
     }
+    if let Some(sets) = &loaded.band_sets {
+        for set in sets {
+            let mut line = format!(
+                "band_set {}: at_utc={:02}:{:02}",
+                set.name,
+                set.at_minute / 60,
+                set.at_minute % 60
+            );
+            for (name, hz) in &set.receivers {
+                line.push_str(&format!(" {name}={hz}"));
+            }
+            lines.push(line);
+        }
+    }
+    if let Some(recording) = &loaded.recording {
+        lines.push(format!(
+            "recording: dir={} max_bands={} chunk_minutes={} history_days={} contest_bands={}",
+            recording.dir.display(),
+            recording.max_bands,
+            recording.chunk_minutes,
+            recording.history_days,
+            if recording.contest_bands.is_empty() {
+                "none".to_string()
+            } else {
+                recording.contest_bands.join(",")
+            }
+        ));
+    }
 
     let path_or_none = |p: &Option<PathBuf>| {
         p.as_ref()
@@ -2379,6 +2407,11 @@ mod tests {
     /// Keys with no built-in default: the scaffold shows an example (D10).
     const NO_DEFAULT: &[(&str, &str)] = &[
         ("input", "iq_gain_ratio"),
+        ("band_set", "name"),
+        ("band_set", "at_utc"),
+        ("band_set", "receivers"),
+        ("recording", "dir"),
+        ("recording", "max_bands"),
         ("input", "iq_phase_deg"),
         ("input", "iq_calibrated_center_hz"),
         ("server", "live_port"),
@@ -2480,15 +2513,20 @@ mod tests {
     fn loader_keys(table: &str) -> BTreeSet<String> {
         let header = if matches!(
             table,
-            "rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output"
+            "rbn_uplink" | "skimmer_relay" | "wsjtx_relay" | "wsjtx_output" | "band_set"
         ) {
             format!("[[{table}]]")
         } else {
             format!("[{table}]")
         };
+        let probe = if table == "band_set" {
+            "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n[[band_set]]\n__probe__ = 1\n".to_string()
+        } else {
+            format!("{header}\n__probe__ = 1\n")
+        };
         let err = format!(
             "{:#}",
-            load_text(&format!("{header}\n__probe__ = 1\n"))
+            load_text(&probe)
                 .err()
                 .unwrap_or_else(|| panic!("[{table}] accepted an unknown key"))
         );
@@ -2555,6 +2593,7 @@ mod tests {
             ("wsjtx_output", _) => {
                 format!("{SERVER}[[wsjtx_output]]\ndestination = \"127.0.0.1:2237\"\n")
             }
+            ("recording", _) => format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n[recording]\ndir='{}'\nmax_bands=1\n", std::env::temp_dir().display()),
             ("input", "port" | "password") => {
                 "[input]\ntype = \"kiwi\"\nhost = \"h\"\nfreq_hz = 7030000.0\n".to_string()
             }
@@ -2588,6 +2627,8 @@ mod tests {
             "wsjtx_output" => a.wsjtx_output == b.wsjtx_output,
             "callsign_lookup" => a.callsign_lookup == b.callsign_lookup,
             "input" => a.input == b.input,
+            "band_set" => a.band_sets == b.band_sets,
+            "recording" => a.recording == b.recording,
             "spot" => a.spot == b.spot,
             "detector" => a.detector == b.detector,
             "decode" => format!("{:?}", a.decode) == format!("{:?}", b.decode),

@@ -195,6 +195,39 @@ as it ended. Only on a filesystem where publishing blocks longer than
 that (a hung disk, which every recording of the run shares) can a
 recording still appear after the warning.
 
+## Scheduled recording with `[recording]`
+
+For a multi-input daemon, `[recording]` selects up to `max_bands` live inputs
+at each UTC chunk boundary. `contest_bands` rank first, followed by spots
+heard during the previous chunk, least recorded time over `history_days`, and
+config order. Contest bands count against the cap. `chunk_minutes` defaults
+to 60 and must divide an hour. `[recording]` cannot be combined with an
+input's `record_iq` or `record_required`.
+
+```toml
+[recording]
+dir = "/data/manta-rec"
+max_bands = 4
+contest_bands = ["40m"]
+chunk_minutes = 60
+history_days = 7
+```
+
+The directory must already exist. manta creates a `YYYYMMDD` folder and
+writes `<input>_<HHMM>.cf32` with its `.meta.jsonl` sidecar. A name that
+exists gets a `-2` suffix, then `-3`, without overwriting. Each planned
+chunk also writes `selection_HHMM.json` atomically. That file lists every
+candidate, chosen or not, with activity, recorded time, rank and the reason
+for the choice. Chunk headers add `input`, `band` and `chunk` fields to the
+existing metadata. A retuned input rolls to a new file at the first read
+from the new centre; its new header says `started_by = "retune"` and keeps
+the current selection. A write failure ends that chunk with a warning while
+decoding continues; the next chunk may record again. manta does not delete
+old recordings or enforce retention.
+
+The statements above that `record_iq` has no command to start or stop it
+mid-session and does not rotate files still apply to `record_iq`.
+
 ## Replay a recording
 
 ```sh

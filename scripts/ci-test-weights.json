@@ -11,6 +11,7 @@
     "soak_ci": 120,
     "multi_input": 118,
     "golden_v8": 114,
-    "rtty_detector": 102
+    "rtty_detector": 102,
+    "band_sets_hpsdr": 150
   }
 }

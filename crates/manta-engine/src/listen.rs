@@ -463,6 +463,7 @@ impl Drop for ActiveTracksGuard {
 /// `Validator` spans every segment of a `listen()` call; only the segment
 /// itself (and its sample clock) restarts.
 struct Segment {
+    center_freq_hz: f64,
     ch: manta_dsp::channelizer::Channelizer,
     tm: crate::track::TrackManager,
     hop: u64,
@@ -632,6 +633,7 @@ fn new_segment(
     // MAN-141: a new, empty spectrum frame per segment.
     let spectrum = spectrum.and_then(|feed| feed.accumulator(fs, center_freq_hz, rf_passband_hz));
     Ok(Segment {
+        center_freq_hz,
         ch,
         tm,
         hop,
@@ -1063,6 +1065,24 @@ pub fn listen_with_observers(
             seg.held = HeldLosses::default();
             seg_base += filled as u64 + gap;
             filled = n;
+            if seg.center_freq_hz != src.center_freq_hz() {
+                let next_id = seg.tm.next_track_id();
+                seg = new_segment(
+                    fs,
+                    src.center_freq_hz(),
+                    rf_passband_hz,
+                    trusted_band_hz,
+                    guard_hz,
+                    analytic,
+                    cfg,
+                    crate::multi::TrackIdSpace::SINGLE,
+                    next_id,
+                    observers.decode_quality.clone(),
+                    occupancy,
+                    spectrum.as_ref(),
+                )?;
+                seg.tm.set_funnel_trace(observers.funnel_trace.clone());
+            }
             continue;
         }
         // MAN-202: an unknown-length gap before this read's samples, at
@@ -1877,6 +1897,24 @@ pub(crate) fn run_input_front(
             seg.held = HeldLosses::default();
             seg_base += filled as u64 + gap;
             filled = n;
+            if seg.center_freq_hz != src.center_freq_hz() {
+                let next_id = seg.tm.next_track_id();
+                seg = new_segment(
+                    fs,
+                    src.center_freq_hz(),
+                    rf_passband_hz,
+                    trusted_band_hz,
+                    guard_hz,
+                    analytic,
+                    cfg,
+                    ids,
+                    next_id,
+                    observers.decode_quality.clone(),
+                    observers.live_ids,
+                    spectrum.as_ref(),
+                )?;
+                seg.tm.export_refine_feed();
+            }
             continue;
         }
         // MAN-202, as `listen_with_observers`.
@@ -3694,6 +3732,7 @@ mod tests {
         cursor: usize,
         fs: f64,
         center_freq_hz: f64,
+        retuned_center: Option<f64>,
         gap: u64,
         arm_at: usize,
         chunk_cap: usize,
@@ -3718,6 +3757,7 @@ mod tests {
                 cursor: 0,
                 fs,
                 center_freq_hz,
+                retuned_center: None,
                 gap: gap_samples,
                 arm_at,
                 served: 0,
@@ -3734,6 +3774,10 @@ mod tests {
         fn arm_after_samples(mut self, k: usize) -> Self {
             self.arm_at = k;
             self.chunk_cap = (k / 4).max(64);
+            self
+        }
+        fn retune_to(mut self, center: f64) -> Self {
+            self.retuned_center = Some(center);
             self
         }
 
@@ -3759,6 +3803,9 @@ mod tests {
                 self.cursor = 0;
                 self.armed = true;
                 self.pending_gap = Some(self.gap);
+                if let Some(center) = self.retuned_center {
+                    self.center_freq_hz = center;
+                }
             }
             let avail = self.samples.len() - self.cursor;
             let n = buf.len().min(avail).min(self.chunk_cap);
@@ -4611,6 +4658,121 @@ mod tests {
             closed_before_first_post_gap_char,
             "the pre-gap track's TrackClosed must arrive before any post-gap CharDecoded"
         );
+    }
+
+    #[test]
+    fn a_retune_discontinuity_moves_tracks_to_the_new_centre() {
+        let mut spec = manta_testkit::vectors::v1();
+        spec.duration_s = 20.0;
+        let rendered = manta_testkit::vectors::render(&spec).unwrap();
+        let gap = spec.fs as u64;
+        let src = GapSource::new(rendered.samples, spec.fs, spec.center_freq_hz, gap)
+            .retune_to(spec.center_freq_hz + 40_000.0);
+        let gap_taken = src.gap_taken.clone();
+        let mut promotions = Vec::new();
+        listen(
+            Box::new(src),
+            &PipelineConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+            |event| {
+                if let DecoderEvent::TrackPromoted { freq_hz, .. } = event {
+                    promotions.push((gap_taken.load(Ordering::Relaxed), *freq_hz));
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let before = promotions
+            .iter()
+            .find(|(after_gap, _)| !after_gap)
+            .expect("pre-retune promotion");
+        let after = promotions
+            .iter()
+            .find(|(after_gap, _)| *after_gap)
+            .expect("post-retune promotion");
+        assert!((after.1 - before.1 - 40_000.0).abs() <= spec.fs / 64.0);
+    }
+
+    #[test]
+    fn a_retune_during_calibration_builds_the_first_segment_at_the_new_centre() {
+        let mut spec = manta_testkit::vectors::v1();
+        spec.duration_s = 20.0;
+        let rendered = manta_testkit::vectors::render(&spec).unwrap();
+        let gap = spec.fs as u64;
+        let arm_after = (spec.fs * 0.5) as usize;
+        let src: Box<dyn manta_input::IqSource> = Box::new(
+            GapSource::new(rendered.samples.clone(), spec.fs, spec.center_freq_hz, gap)
+                .arm_after_samples(arm_after)
+                .retune_to(spec.center_freq_hz + 40_000.0),
+        );
+        let mut promotions = Vec::new();
+        listen(
+            src,
+            &PipelineConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+            |event| {
+                if let DecoderEvent::TrackPromoted { freq_hz, .. } = event {
+                    promotions.push(*freq_hz);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(!promotions.is_empty());
+        let original = spec.center_freq_hz + spec.signals[0].offset_hz;
+        assert!(promotions
+            .iter()
+            .all(|hz| (hz - original - 40_000.0).abs() <= spec.fs / 64.0));
+    }
+
+    #[test]
+    fn multi_input_retune_during_calibration_builds_the_first_segment_at_the_new_centre() {
+        let mut spec = manta_testkit::vectors::v1();
+        spec.duration_s = 20.0;
+        let rendered = manta_testkit::vectors::render(&spec).unwrap();
+        let source = GapSource::new(
+            rendered.samples,
+            spec.fs,
+            spec.center_freq_hz,
+            spec.fs as u64,
+        )
+        .arm_after_samples((spec.fs * 0.5) as usize)
+        .retune_to(spec.center_freq_hz + 40_000.0);
+        let mut source = Some(source);
+        let opened = crate::multi::open_inputs(
+            vec![crate::multi::InputSpec {
+                cw_policy: Default::default(),
+                name: "a".into(),
+                open: Box::new(move || Ok(Box::new(source.take().unwrap()) as Box<dyn IqSource>)),
+                freq_correction_ppm: 0.0,
+                conditioning: Default::default(),
+                observers: Default::default(),
+                spawn_band_hz: None,
+            }],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut promotions = Vec::new();
+        crate::multi::listen_inputs(
+            opened,
+            &PipelineConfig::default(),
+            crate::multi::SessionClock::Replay,
+            crate::multi::SharedObservers::default(),
+            |ev| {
+                if let DecoderEvent::TrackPromoted { freq_hz, .. } = ev {
+                    promotions.push(*freq_hz);
+                }
+            },
+            |_| {},
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap();
+        let expected = spec.center_freq_hz + spec.signals[0].offset_hz + 40_000.0;
+        assert!(!promotions.is_empty());
+        assert!(promotions
+            .iter()
+            .any(|&hz| (hz - expected).abs() <= spec.fs / 64.0));
     }
 
     /// MAN-73 (PR #207 review): a transport outage is not an end of

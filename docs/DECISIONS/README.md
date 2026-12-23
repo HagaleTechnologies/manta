@@ -21,7 +21,16 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+<<<<<<< HEAD
 | 2026-12-21 | MAN-712 | [MAN-712: a country-prefix contest name after CQ is part of the CQ, and CQ is never fused into the call (`[spot] contest_names`)](2026-12-21-man712-prefix-contest-names.md) |
+=======
+| 2026-12-22 | MAN-676 | [MAN-676: fixed build progress and sealed held-out check](2026-12-22-man676-progress-trend-and-heldout-check.md) |
+| 2026-12-22 | MAN-665 | [MAN-665: the standard Linux arm64 archive is supported](2026-12-22-man665-linux-arm64-supported.md) |
+| 2026-12-22 | MAN-637 | [MAN-637: keep ungated sender gap training and guard long transmissions](2026-12-22-man637-sender-gap-long-run.md) |
+| 2026-12-22 | MAN-627 | [MAN-627: a key-up track caps its decoder input when a one-channel neighbour explains the energy](2026-12-22-man627-adjacent-track-selectivity.md) |
+| 2026-12-21 | MAN-687 | [MAN-687: live protocol-1 band sets and scheduled recording](2026-12-21-man687-band-sets-and-scheduled-recording.md) |
+| 2026-12-21 | MAN-686 | [MAN-686 SDRconnect input](2026-12-21-man686-sdrconnect-input.md) |
+>>>>>>> 096b083e0a457f2c65e957c5e967b50bd5836296
 | 2026-12-20 | MAN-688 | [MAN-688: Diagnose receiver input levels in daemon status](2026-12-20-man688-input-level-diagnostics.md) |
 | 2026-12-20 | MAN-684 | [MAN-684: a strong known call heard in a few separate CQs spread across the hour is confirmed (`[spot] known_call_copies`)](2026-12-20-man684-known-call-copies.md) |
 | 2026-12-20 | MAN-644 | [MAN-644: Spot contest sign-offs, TU-then-CQ, pile-up callers and portable calls as the call actually sent](2026-12-20-man644-contest-and-portable-calls.md) |

@@ -24,7 +24,32 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+<<<<<<< HEAD
 - MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
+=======
+- MAN-680 (first slice): the agreement stage for an ensemble of decoder
+  settings, `manta_spot::Agreement`. It publishes a call one setting spots
+  at `permissive`, and at `canonical` when a second setting spots it
+  within 150 Hz and 120 s. The dedupe judges every later report of that
+  cluster at the frequency its first `canonical` report was judged at,
+  while a canonical spot judged there is inside the 600 s window, so the
+  cluster publishes `canonical` again only when the dedupe's own rules
+  re-spot a report (at least 6 dB louder, a changed spot type, or past
+  600 s). Any other report is judged where one of the call's canonical
+  spots of the 600 s before it, within 300 Hz of it, was judged, when there
+  is one: a spot judged in the report's own 300 Hz dedupe bucket first,
+  else the most recent. A spot counts at its own frequency and at the one
+  it was judged at, and from the time the dedupe stored for it, so a
+  report up to 120 s late still meets every spot live at its own time.
+  `scripts/score-against-rbn.py --policy canonical` scores only canonical
+  spots. `scripts/ensemble.py gate` judges ensemble reports against RBN
+  (every hour must carry the same members), and `scripts/ensemble.py
+  run-check` judges a live run from two `/metrics` scrapes (a changed
+  start time, a missing drop counter or a missing per-setting CPU series
+  fails it). Decoder output is unchanged: the `[ensemble]` table that runs
+  the settings in one process is a follow-up.
+
+>>>>>>> 096b083e0a457f2c65e957c5e967b50bd5836296
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
   confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
@@ -111,6 +136,18 @@ the git history and `docs/DECISIONS/`.
   decode path changes.
 
 ### Decoder output
+
+- MAN-627: a key-up track no longer decodes the keying of a strong
+  neighbour one channel (93.75 Hz) away. On the legacy engine's default
+  raw-channel feed, when another track 0.55 to 1.35 channels from both the
+  track's promotion centre and its live centre holds a recent peak 20 dB
+  above the floor, and the track's own channel sits below 0.04 of that
+  peak, the decoder input is capped at the channel floor. In the MAN-619
+  scene the target's unkeyed window drops from 90 characters to 0 (163 to 0
+  with `tau_hi_decay_ms = 10000`), its lead-in copies cleanly, and the
+  neighbour keeps copying on its own track. The +150 Hz scene and the
+  close-pair goldens are unchanged. See
+  docs/DECISIONS/2026-12-22-man627-adjacent-track-selectivity.md.
 
 - MAN-638: a `K` or `E` the decoder fused onto a US 1x1 special-event call
   (`W2TK`, `W2TE`) is split off, so the call spots as sent (`W2T`) and the

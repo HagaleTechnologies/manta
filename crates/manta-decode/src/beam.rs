@@ -4,7 +4,7 @@ use crate::timing::ClassEstimate;
 use crate::tree::{Element, Glyph, MorseTree, NodeId, Prosign};
 
 /// Tunables for the character-local beam search. SPEC §9, §4.4.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BeamConfig {
     /// SPEC §9 decode.beam_width
     pub width: usize,

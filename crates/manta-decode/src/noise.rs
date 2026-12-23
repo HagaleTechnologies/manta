@@ -4,7 +4,7 @@
 use crate::{ms_to_hops, HOP_MS};
 use std::collections::VecDeque;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NoiseConfig {
     pub noise_window_ms: f64,
     /// Bias correction (dB) for the minimum-of-N temporal statistic: the

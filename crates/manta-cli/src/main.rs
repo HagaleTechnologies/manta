@@ -63,12 +63,14 @@ use source_spec::LiveSourceSpec;
 use spot_server::SpotServer;
 use std::path::{Path, PathBuf};
 
+mod band_sets;
 mod band_streams;
 mod bench;
 mod bench_rbn;
 mod build_info;
 mod calibrate_cmd;
 mod callsign_lookup;
+mod chunk_recording;
 mod cli_docs;
 mod cli_parse;
 mod clock_check;
