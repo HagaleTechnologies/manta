@@ -68,6 +68,59 @@ fn known_call_copies_reaches_the_pipeline_config() {
     assert_eq!(off.known_call_copies, 0);
 }
 
+/// MAN-673: `misread_hold` reaches the pipeline config, and with it on the
+/// active-calls file is loaded; a missing file loads none and the key off
+/// reads no file at all.
+#[test]
+fn misread_hold_and_active_calls_reach_the_pipeline_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active-calls.txt");
+    std::fs::write(&active, "# hour before\nK9JB 14025.0\nW5ZZ 7026.4\nbad\n").unwrap();
+    let spot = config::SpotFile {
+        misread_hold: true,
+        active_calls_path: Some(active.clone()),
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &spot);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert!(cfg.misread_hold);
+    let calls = cfg.active_calls.expect("loaded");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.skipped_lines(), 1);
+
+    let missing = config::SpotFile {
+        misread_hold: true,
+        active_calls_path: Some(dir.path().join("absent.txt")),
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &missing);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert!(cfg.misread_hold);
+    assert!(cfg.active_calls.is_none());
+
+    let off = config::SpotFile {
+        active_calls_path: Some(active),
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &off);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert!(!cfg.misread_hold);
+    assert!(cfg.active_calls.is_none());
+
+    // Any other read error names the file.
+    let unreadable = config::SpotFile {
+        misread_hold: true,
+        active_calls_path: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &unreadable);
+    let Err(err) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy) else {
+        panic!("a directory is not a readable file");
+    };
+    let err = format!("{err:#}");
+    assert!(err.contains("reading active calls file"), "{err}");
+}
+
 #[test]
 fn repetition_fusion_reaches_the_pipeline_config() {
     for on in [false, true] {

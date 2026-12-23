@@ -535,6 +535,18 @@ station_callsign = "N0CALL"
 # to 5. Changes need a restart.
 #known_call_copies = 0
 
+# Keep a probable misread of a known active call off canonical output
+# (telnet, RBN uplink): an unknown call one character from a call active
+# within 100 Hz in the last hour, copied in fewer than 3 transmissions with
+# the differing character unclear, spots only at permissive. Off by default.
+# Changes need a restart.
+#misread_hold = false
+
+# Calls heard active in the hour before the run, one "CALL FREQ_KHZ" per
+# line, for misread_hold; a missing file supplies none. Relative to this
+# file's directory. Changes need a restart.
+#active_calls_path = "active-calls.txt"
+
 # Read country-prefix contest names after CQ (9A, OK, OM, SP, UA,
 # YO, HA, LZ, PA), split CQ fused onto a call, and guard unframed CQ9A TEST.
 # Off by default; changes need a restart.
