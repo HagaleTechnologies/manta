@@ -166,7 +166,19 @@ pub fn split_contest_name(
         at += 2;
     }
     let rest = &word[at..];
-    if !pieces.is_empty() && ok_call(rest) {
+    // A `DE` before a non-digit, or a `FUSED_FILLER` before a letter, is a
+    // fused prefix (`CQDENZ0T`), not the start of a call: `split_fused`
+    // strips it, so leave the word for it rather than read `DENZ0T`.
+    let fused_de =
+        rest.starts_with("DE") && rest.as_bytes().get(2).is_none_or(|b| !b.is_ascii_digit());
+    let fused_filler = FUSED_FILLER.iter().any(|f| {
+        rest.starts_with(*f)
+            && rest
+                .as_bytes()
+                .get(f.len())
+                .is_none_or(u8::is_ascii_uppercase)
+    });
+    if !pieces.is_empty() && !fused_de && !fused_filler && ok_call(rest) {
         let bytes = rest.as_bytes();
         if bytes[0].is_ascii_uppercase()
             || (bytes[0].is_ascii_digit() && bytes[1..].iter().any(u8::is_ascii_digit))
@@ -790,5 +802,25 @@ mod tests {
             assert_eq!(split(word), None, "{word}");
         }
         assert_eq!(split_contest_name("CQ9A3J", |_| true, |_| true), None);
+    }
+    #[test]
+    fn split_contest_name_leaves_a_fused_de_or_filler_to_split_fused() {
+        let cty = crate::cty::Table::bundled();
+        let scp = crate::scp::Set::bundled();
+        let split = |word: &str| {
+            split_contest_name(
+                word,
+                |c| crate::grammar::is_plausible(c) && cty.is_allocated(c),
+                |c| scp.contains(c),
+            )
+        };
+        for word in ["CQDENZ0T", "CQCQDENZ0T", "CQDEK1ABC"] {
+            assert_eq!(split(word), None, "{word}");
+        }
+        assert_eq!(split_contest_name("CQPOTAW1AW", |_| true, |_| false), None);
+        assert_eq!(
+            split_contest_name("CQDE1ABC", |_| true, |_| false),
+            Some(vec![0..2, 2..8])
+        );
     }
 }

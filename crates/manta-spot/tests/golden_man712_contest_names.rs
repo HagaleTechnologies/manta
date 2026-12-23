@@ -212,6 +212,21 @@ fn man712_bare_contest_name_keeps_the_cq_frame() {
     check("CQ 9A DE 9A3SMS 9A3SMS K", "9A3SMS", &["9A"]);
 }
 #[test]
+fn man712_cq_de_fusion_is_not_read_as_a_call() {
+    // `CQDENZ0T` is `CQ DE NZ0T` fused, not `CQ` before a `DENZ0T` call.
+    for scene in ["CQDENZ0T NZ0T K", "CQ CQDENZ0T NZ0T K"] {
+        for (profile, build) in profiles() {
+            let on = replay(build().with_contest_names(true), scene, 2.0);
+            assert_absent(&on, &format!("{profile}: {scene}"), &["DENZ0T"]);
+            assert_eq!(
+                calls(&on),
+                calls(&replay(build(), scene, 2.0)),
+                "{profile}: {scene}"
+            );
+        }
+    }
+}
+#[test]
 fn man712_real_and_prefixed_calls_still_spot() {
     for (scene, call) in [
         ("CQ TEST CQ9A CQ9A", "CQ9A"),

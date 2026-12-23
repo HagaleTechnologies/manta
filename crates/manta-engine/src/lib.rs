@@ -229,15 +229,12 @@ pub struct PipelineConfig {
     /// that confirm it whatever its pattern tier; 0 (the default) is off.
     /// See docs/DECISIONS/2026-12-20-man684-known-call-copies.md.
     pub known_call_copies: u32,
-<<<<<<< HEAD
     /// MAN-712: prefix-shaped contest names after CQ; default off.
     pub contest_names: bool,
-=======
     /// MAN-680: the `[ensemble]` table's members besides `primary` (this
     /// config's own settings) and the agreement rule. `None`, the default,
     /// is a single-config decode.
     pub ensemble: Option<Arc<EnsembleConfig>>,
->>>>>>> 096b083e0a457f2c65e957c5e967b50bd5836296
 }
 
 impl PipelineConfig {
@@ -313,11 +310,8 @@ impl Default for PipelineConfig {
             bust_suppression: false,
             signoff_self_id_copies: 0,
             known_call_copies: 0,
-<<<<<<< HEAD
             contest_names: false,
-=======
             ensemble: None,
->>>>>>> 096b083e0a457f2c65e957c5e967b50bd5836296
         }
     }
 }
