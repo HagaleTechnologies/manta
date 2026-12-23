@@ -313,8 +313,9 @@ struct Word {
     /// MAN-755: with `Validator::with_split_copies(false)`, a piece split
     /// from a fused word records the fused word's own end (its
     /// `WordBoundary` sample) here, and the support ledger observes the
-    /// piece with that end, as before MAN-614. `None` for an unsplit word
-    /// and whenever split copies are on.
+    /// piece with that end, as before MAN-614; a word merged from such
+    /// pieces keeps its last part's value. `None` whenever split copies
+    /// are on, and for a word no such split touched.
     ledger_end: Option<u64>,
     /// MAN-207: the lowest and highest raw track frequency read while
     /// this word was decoded (`None` before the track's first `TrackMeta`).
@@ -504,6 +505,16 @@ fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>, disjoint: bool) -> 
         .collect()
 }
 
+/// The span the support ledger observes `w` with: its own sample span,
+/// except that with `Validator::with_split_copies(false)` a piece split
+/// from a fused word ends at the fused word's end (`Word::ledger_end`,
+/// MAN-755). Every ledger call that names a word's span uses this, so the
+/// observation and its later revisions agree.
+fn ledger_span(w: &Word) -> (u64, u64) {
+    let end = w.ledger_end.unwrap_or(w.end_ts);
+    (w.start_ts.min(end), end)
+}
+
 /// Combine slices of original decoder words without inventing character
 /// evidence. Each half keeps its own closed sample span.
 fn merge_exact_parts(parts: Vec<Word>) -> Word {
@@ -511,6 +522,8 @@ fn merge_exact_parts(parts: Vec<Word>) -> Word {
         start_ts: parts[0].start_ts,
         end_ts: parts.last().expect("nonempty parts").end_ts,
         ends_turn: parts.last().expect("nonempty parts").ends_turn,
+        // MAN-755: a merged word ends where its last part does.
+        ledger_end: parts.last().expect("nonempty parts").ledger_end,
         ..Word::default()
     };
     for part in parts {
@@ -587,6 +600,8 @@ fn join_tail(
     let mut merged = Word {
         start_ts: parts[0].start_ts,
         end_ts: parts[k - 1].end_ts,
+        // MAN-755: a merged word ends where its last part does.
+        ledger_end: parts[k - 1].ledger_end,
         ends_turn: parts[k - 1].ends_turn,
         episode: parts[0].episode,
         decoded_wpm: parts[k - 1].decoded_wpm,
@@ -644,25 +659,19 @@ fn join_slash(
     }
     if blocked(&joined) {
         let first = &track.words[n - 2];
-        let withheld = (
-            first.seq,
-            first.text.clone(),
-            (first.start_ts.min(first.end_ts), first.end_ts),
-        );
+        let withheld = (first.seq, first.text.clone(), ledger_span(first));
         for word in track.words.range_mut(n - 2..) {
             word.slash_blocked = true;
         }
         return Some(withheld);
     }
     let parts: Vec<Word> = track.words.drain(n - 2..).collect();
-    let absorbed = (
-        parts[0].seq,
-        parts[0].text.clone(),
-        (parts[0].start_ts.min(parts[0].end_ts), parts[0].end_ts),
-    );
+    let absorbed = (parts[0].seq, parts[0].text.clone(), ledger_span(&parts[0]));
     let mut merged = Word {
         start_ts: parts[0].start_ts,
         end_ts: parts[1].end_ts,
+        // MAN-755: a merged word ends where its last part does.
+        ledger_end: parts[1].ledger_end,
         ends_turn: parts[1].ends_turn,
         episode: parts[0].episode,
         decoded_wpm: parts[1].decoded_wpm,
@@ -2151,7 +2160,7 @@ impl Validator {
             t.words.iter().find(|w| w.seq == word_seq).map(|w| {
                 (
                     w.text.clone(),
-                    (w.start_ts.min(w.end_ts), w.end_ts),
+                    ledger_span(w),
                     w.end_ts,
                     w.last_spot_type.unwrap_or(SpotType::Unknown),
                 )
@@ -2813,12 +2822,11 @@ impl Validator {
             && !self.blocklist.contains(&back.text)
             && !back.slash_blocked
         {
-            let end = back.ledger_end.unwrap_or(back.end_ts);
             self.ledger.observe_span(
                 track_id,
                 &back.text,
                 back.seq,
-                (back.start_ts.min(end), end),
+                ledger_span(back),
                 confidence::geo_mean(&back.confidences),
             );
         }

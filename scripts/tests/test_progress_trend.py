@@ -384,6 +384,13 @@ class ProgressTrendTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, (extra, result.stdout))
             self.assertIn(message, result.stderr)
             self.assertEqual(result.stdout, '')
+        # A slice id is a file name in each arm's directory, never a path.
+        outside = self.root / 'outside.json'
+        outside.write_text(json.dumps({'slices': [dict(self.slices[21], id='../s21')]}))
+        result = self.compare(*arms[:2], sets=outside)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn('slice id is not a file name: ../s21', result.stderr)
+        self.assertEqual(result.stdout, '')
 
 
 if __name__ == '__main__':

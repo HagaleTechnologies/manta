@@ -241,6 +241,10 @@ def compare(args):
         require(len(set(wanted)) == len(wanted), 'slice listed twice in --slices')
     else:
         wanted = [entry['id'] for entry in entries]
+    # An id names a file in each arm's directory, so it must not reach
+    # outside it.
+    for sid in wanted:
+        require(sid == Path(sid).name and sid not in ('.', '..'), f'slice id is not a file name: {sid}')
     # results[arm][sid] = (matched, false, Counter-like dict of matched calls)
     results, withouts = {}, {}
     for name, folder in arms:
