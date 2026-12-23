@@ -76,10 +76,11 @@ const ENV_TABLES: &[(&str, &str)] = &[
     ("DETECTOR_", "detector"),
     ("DECODE_", "decode"),
 ];
-/// Build-time only (crates/manta-cli/build.rs), never runtime config.
-/// `cargo run`/`cargo test` export build.rs's `rustc-env` values into the
-/// processes they start, so these must not trip the unknown-name check.
-const ENV_IGNORED: &[&str] = &["MANTA_GIT_SHA", "MANTA_FEATURES"];
+/// Not config keys, so they must not trip the unknown-name check:
+/// - build-time only (crates/manta-cli/build.rs): `cargo run`/`cargo test`
+///   export build.rs's `rustc-env` values into the processes they start;
+/// - `MANTA_INPUT_PRIORITY`, read by `manta_engine::thread_priority` (MAN-736).
+const ENV_IGNORED: &[&str] = &["MANTA_GIT_SHA", "MANTA_FEATURES", "MANTA_INPUT_PRIORITY"];
 /// String-typed keys: an env value is taken verbatim, never TOML-probed, so
 /// `MANTA_INPUT_PASSWORD=12345678` stays a string.
 const STRING_TYPED_ENV_KEYS: &[(&str, &str)] = &[
@@ -121,6 +122,8 @@ const STRING_TYPED_ENV_KEYS: &[(&str, &str)] = &[
     ("spot", "cty_path"),
     ("spot", "scp_path"),
     ("spot", "calls_heard_path"),
+    // MAN-673.
+    ("spot", "active_calls_path"),
     // MAN-316: paths and URLs verbatim, and an all-digit SHA-256 must stay
     // a string rather than TOML-probe as a number.
     ("spot", "list_cache_dir"),
@@ -425,6 +428,15 @@ pub(crate) struct SpotFile {
     /// self-ID within the hour that confirm it; 0 (default) is off,
     /// otherwise 2 to 5. Restart-only.
     pub known_call_copies: u32,
+    /// MAN-673: cap a probable misread of a known active call at
+    /// permissive. Restart-only, default off.
+    pub misread_hold: bool,
+    /// MAN-673: calls heard active in the hour before the run, one
+    /// `CALL FREQ_KHZ` per line; resolved like `calls_heard_path`. Read
+    /// only with `misread_hold` on. Restart-only.
+    pub active_calls_path: Option<PathBuf>,
+    /// MAN-712: prefix-shaped contest names after CQ; restart-only, default off.
+    pub contest_names: bool,
 }
 
 impl SpotFile {
@@ -467,6 +479,9 @@ struct SpotToml {
     bust_suppression: Option<bool>,
     signoff_self_id_copies: Option<u32>,
     known_call_copies: Option<u32>,
+    misread_hold: Option<bool>,
+    active_calls_path: Option<PathBuf>,
+    contest_names: Option<bool>,
 }
 
 fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(
@@ -1702,8 +1717,13 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         station_memory_unlisted_copies: spot_toml.station_memory_unlisted_copies.unwrap_or(0),
         bust_suppression: spot_toml.bust_suppression.unwrap_or(false),
         signoff_self_id_copies: spot_toml.signoff_self_id_copies.unwrap_or(0),
+        contest_names: spot_toml.contest_names.unwrap_or(false),
         known_call_copies: check_known_call_copies(spot_toml.known_call_copies.unwrap_or(0))
             .map_err(&spot_err)?,
+        misread_hold: spot_toml.misread_hold.unwrap_or(false),
+        active_calls_path: spot_toml
+            .active_calls_path
+            .map(|p| resolve_path("spot", "active_calls_path", p)),
     };
     let inputs = match doc.get("input") {
         Some(toml::Value::Array(entries)) if !entries.is_empty() => take_input_array(
@@ -3318,6 +3338,33 @@ mod tests {
     }
 
     #[test]
+    fn contest_names_loads() {
+        assert!(!load_file("[spot]\n").unwrap().spot.contest_names);
+        assert!(
+            load_file("[spot]\ncontest_names = true\n")
+                .unwrap()
+                .spot
+                .contest_names
+        );
+        assert!(
+            !load_file("[spot]\ncontest_names = false\n")
+                .unwrap()
+                .spot
+                .contest_names
+        );
+    }
+
+    #[test]
+    fn env_contest_names_overrides_the_file() {
+        let loaded = load_env(
+            Some("[spot]\ncontest_names = false\n"),
+            &[("MANTA_SPOT_CONTEST_NAMES", "true")],
+        )
+        .unwrap();
+        assert!(loaded.spot.contest_names);
+    }
+
+    #[test]
     fn env_known_call_copies_overrides_the_file() {
         let loaded = load_env(
             Some("[spot]\nknown_call_copies = 0\n"),
@@ -3406,6 +3453,44 @@ mod tests {
             Some(file.path().parent().unwrap().join("heard.txt"))
         );
         assert!(loaded.decode.prior_enabled);
+    }
+
+    /// MAN-673: `misread_hold` defaults off, reads a bool, and the
+    /// environment overrides the file.
+    #[test]
+    fn misread_hold_defaults_off_and_loads() {
+        let d = load_file("[spot]\n").unwrap().spot;
+        assert!(!d.misread_hold);
+        assert_eq!(d.active_calls_path, None);
+        assert!(
+            load_file("[spot]\nmisread_hold = true\n")
+                .unwrap()
+                .spot
+                .misread_hold
+        );
+        let loaded = load_env(
+            Some("[spot]\nmisread_hold = false\n"),
+            &[("MANTA_SPOT_MISREAD_HOLD", "true")],
+        )
+        .unwrap();
+        assert!(loaded.spot.misread_hold);
+        let err = err_of("[spot]\nmisread_hold = 'yes'\n");
+        assert!(err.contains("misread_hold"), "{err}");
+    }
+
+    /// MAN-673: `active_calls_path` resolves against the config file's
+    /// directory, and the environment's value is string-typed and
+    /// relative to the working directory.
+    #[test]
+    fn active_calls_path_resolves_against_config_directory() {
+        let file = write_cfg("[spot]\nmisread_hold = true\nactive_calls_path = 'active.txt'\n");
+        let loaded = load(Some(file.path()), Env::Ignore).unwrap();
+        assert_eq!(
+            loaded.spot.active_calls_path,
+            Some(file.path().parent().unwrap().join("active.txt"))
+        );
+        let loaded = load_env(None, &[("MANTA_SPOT_ACTIVE_CALLS_PATH", "2026")]).unwrap();
+        assert_eq!(loaded.spot.active_calls_path, Some(PathBuf::from("2026")));
     }
 
     #[test]
@@ -6661,6 +6746,13 @@ mod tests {
         )
         .unwrap();
         assert!(loaded.env_vars.is_empty(), "{:?}", loaded.env_vars);
+        // MAN-736: the input-thread priority switch is not an `input` key.
+        let loaded = load_env(None, &[("MANTA_INPUT_PRIORITY", "normal")]).unwrap();
+        assert!(loaded.env_vars.is_empty(), "{:?}", loaded.env_vars);
+        assert_eq!(
+            manta_engine::thread_priority::PRIORITY_ENV,
+            "MANTA_INPUT_PRIORITY"
+        );
     }
 
     /// Both the names build.rs reads (`rerun-if-env-changed=`) and the ones

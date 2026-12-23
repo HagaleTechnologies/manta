@@ -346,6 +346,52 @@ copies the repetition gate counted. A call heard only as the station being
 called is a `notCandidate` line with its `role` (`addressee`). Add
 `--observation-text` for the decoded characters.
 
+## Check the NCDXF beacons in a recording
+
+The 18 NCDXF/IARU beacons share 14.100, 18.110, 21.150, 24.930 and
+28.200 MHz on a fixed 3-minute schedule. Each sends its call at 100 W and
+then four one-second dashes at 100, 10, 1 and 0.1 W
+([schedule](https://www.ncdxf.org/beacon/beaconschedule.html)). A
+recording that holds a beacon frequency is a free check of the receiver
+and the antenna against known power levels:
+
+```sh
+manta beacons session.cf32
+manta beacons session.cf32 --json >beacons.json
+```
+
+The command reads the recording's start time and centre frequency from
+`session.cf32.meta.jsonl`, places each beacon's 10-second slot on the
+recording's clock, and prints one row per beacon and one column per band.
+A cell reads, for example, `heard (call), 8 dB, 1 W`: the beacon was heard,
+its 100 W dash was 8 dB over the noise in 2500 Hz, and the 1 W dash was the
+lowest heard with every higher dash heard. `call` means the beacon's call
+was decoded in its slot; `schedule` means its call and dashes were measured
+in its slot but the call was not decoded. `power unclear` means a higher
+dash was missed while a lower one was heard, so no step is claimed.
+
+One band per recording is the usual case: a receiver centred near 14.1 MHz
+covers the 20 m beacon and nothing else, so the other four columns read
+`not covered`. `not covered` is never `not heard`: the recording did not
+hold that frequency, or held no whole, gap-free slot of that beacon on it.
+`not heard` means a covered slot held nothing; a beacon can be off the
+air, so it does not prove the band was closed.
+
+The beacon calls the decoder reads check the recording's clock. When they
+fall within 2 s of their slots, the clock line reads `matches` and the
+slots are placed by the measured offset. When they are further off, the
+command warns that the clock does not match the schedule and reports no
+power steps; check the clock of the host that made the recording. With no
+beacon call decoded at all, the clock is `not verified`, and slots are
+placed by the recording's start time.
+
+`--search-ppm` (default 50) sets how far from each beacon frequency the
+measurement looks; widen it for a receiver without a
+temperature-compensated oscillator. `--json` prints one object, described
+in [CLI-JSON.md](../CLI-JSON.md). The command needs a recording made with
+`manta run --record-iq`: a WAV or headerless file has no start time, and is
+refused.
+
 ## Headerless cf32 and ci16
 
 ```sh

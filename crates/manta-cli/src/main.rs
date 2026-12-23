@@ -65,6 +65,7 @@ use std::path::{Path, PathBuf};
 
 mod band_sets;
 mod band_streams;
+mod beacons_cmd;
 mod bench;
 mod bench_rbn;
 mod build_info;
@@ -161,6 +162,11 @@ enum Command {
         long_about = "Read a short source sample and report its level without decoding. SOURCE is an audio WAV path, equivalent to --source PATH; use --source-iq for complex IQ. Without a selector, use the configured input or default audio input. The sampling deadline is duration + 5 seconds after opening, checked between reads. Native open/read calls can exceed it."
     )]
     Check(source_check::Args),
+    /// Report which NCDXF/IARU beacons a recording heard, and at what power.
+    #[command(
+        long_about = "Report which NCDXF/IARU beacons a recording heard, and at what power. PATH is a manta IQ recording made with run --record-iq; its start time and centre frequency place each beacon's 10-second slot, and each covered slot's four power dashes are measured against the noise beside them."
+    )]
+    Beacons(beacons_cmd::Args),
     /// Decode CW from a recorded IQ file.
     ///
     /// Reads a stereo WAV file (channel 0 = I, channel 1 = Q), a manta IQ
@@ -1217,6 +1223,8 @@ fn build_pipeline_config(
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
         known_call_copies: spot.known_call_copies,
+        misread_hold: spot.misread_hold,
+        contest_names: spot.contest_names,
         detector,
         ..Default::default()
     };
@@ -1230,6 +1238,15 @@ fn build_pipeline_config(
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading notch file {}", path.display()))?;
         cfg.notch = manta_engine::NotchList::parse(strip_bom(&text));
+    }
+    // MAN-673: the active-calls snapshot is read only with `misread_hold`
+    // on; a missing file supplies no activity.
+    if spot.misread_hold {
+        if let Some(path) = &spot.active_calls_path {
+            cfg.active_calls = manta_spot::ActiveCalls::load(path)
+                .with_context(|| format!("reading active calls file {}", path.display()))?
+                .map(std::sync::Arc::new);
+        }
     }
     let cache = spot.list_cache_dir.clone().map(list_cache::Cache::new);
     let cty_in_use = match resolve_list_bytes(
@@ -1414,6 +1431,24 @@ fn note_pinned_lists(spot: &SpotResolved, in_use: &[list_refresh::InUse; 3]) {
     if spot.cty_sha256.is_some() || spot.scp_sha256.is_some() {
         logging::note(&list_refresh::lists_line(in_use));
     }
+}
+
+/// MAN-673 D9: with `[spot] misread_hold` on, names the known-call data the
+/// validator scores with (MASTER.SCP's copy and the active-calls file) and
+/// their ages. Nothing with the key off.
+fn note_known_calls(spot: &SpotResolved, scp: &list_refresh::InUse, cfg: &PipelineConfig) {
+    if !spot.misread_hold {
+        return;
+    }
+    let active = list_refresh::ActiveCallsInfo::of(
+        spot.active_calls_path.as_deref(),
+        cfg.active_calls.as_deref(),
+    );
+    logging::note(&list_refresh::known_calls_line(
+        scp,
+        &active,
+        std::time::SystemTime::now(),
+    ));
 }
 
 /// Range-checks a `[decode]` table (SPEC v2 §7) loaded by `config::load`
@@ -2671,6 +2706,7 @@ fn prepare_run_lists(
     cfg: &PipelineConfig,
 ) -> Result<RunLists> {
     if !(live && spot.refresh_lists) {
+        note_known_calls(spot, &in_use[1], cfg);
         return Ok(RunLists {
             lists: std::sync::Arc::new(manta_engine::ReferenceLists::new(
                 cfg.cty_table(),
@@ -2696,6 +2732,7 @@ fn prepare_run_lists(
         &candidates,
         cache.as_ref(),
     );
+    note_known_calls(spot, &in_use[1], cfg);
     if let Some(warning) = stale_cty_warning(&in_use[0], std::time::SystemTime::now()) {
         logging::warning(&warning);
     }
@@ -3215,6 +3252,7 @@ fn run_command() -> Result<std::process::ExitCode> {
     warn_deprecations();
     match Cli::parse().command {
         Command::Devices { json } => std::process::exit(devices::run(json)?),
+        Command::Beacons(args) => return beacons_cmd::run(args),
         Command::Check(args) => {
             let code = match source_check::run(args) {
                 Ok(code) => code,
@@ -3385,6 +3423,7 @@ fn run_command() -> Result<std::process::ExitCode> {
                 decode_cfg.engine,
             )?;
             note_pinned_lists(&spot, &lists_in_use);
+            note_known_calls(&spot, &lists_in_use[1], &cfg);
             cfg.conditioning = conditioning;
             cfg.cw_policy = loaded.input.shared.cw_policy.clone();
             (cfg.cw_epoch, cfg.cw_epoch_nanoseconds) = cw_replay_epoch(

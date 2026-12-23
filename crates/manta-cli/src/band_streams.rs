@@ -31,18 +31,31 @@ mod tests {
     use super::*;
     use manta_server::band_plan;
 
+    /// MAN-734: the band plan's and calibrate's beacon frequencies are the
+    /// shared NCDXF table's, band for band.
     #[test]
-    fn band_plan_beacons_are_the_calibrate_beacons() {
-        let plan: Vec<f64> = band_plan::CW_SEGMENTS
-            .iter()
-            .filter_map(|s| s.beacon_hz)
-            .collect();
+    fn band_plan_and_calibrate_beacons_are_the_ncdxf_bands() {
+        use manta_spot::ncdxf::BANDS;
+        for seg in band_plan::CW_SEGMENTS {
+            match BANDS.iter().find(|b| b.band == seg.band) {
+                Some(b) => assert_eq!(seg.beacon_hz, Some(b.freq_hz), "{}", seg.band),
+                None => assert_eq!(seg.beacon_hz, None, "{}", seg.band),
+            }
+        }
+        for b in BANDS {
+            assert!(
+                band_plan::CW_SEGMENTS.iter().any(|s| s.band == b.band),
+                "{}",
+                b.band
+            );
+        }
         let calibrate: Vec<f64> = manta_engine::calibrate::REFERENCES
             .iter()
             .filter(|r| r.kind == manta_engine::calibrate::ReferenceKind::Beacon)
             .map(|r| r.hz)
             .collect();
-        assert_eq!(plan, calibrate);
+        let bands: Vec<f64> = BANDS.iter().map(|b| b.freq_hz).collect();
+        assert_eq!(calibrate, bands);
     }
 
     #[test]

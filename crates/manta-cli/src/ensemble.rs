@@ -27,6 +27,9 @@ const LIST_KEYS: &[&str] = &[
     "cty_sha256",
     "scp_sha256",
     "pattern_path",
+    // MAN-673: the active-calls snapshot is a reference list, read from
+    // the main config (and loaded for every member that sets misread_hold).
+    "active_calls_path",
 ];
 
 /// The tables a profile contributes; any other table it holds is noted.
@@ -54,6 +57,8 @@ fn spot_tuning(loaded: &Loaded) -> SpotTuning {
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
         known_call_copies: spot.known_call_copies,
+        misread_hold: spot.misread_hold,
+        contest_names: spot.contest_names,
     }
 }
 
@@ -167,6 +172,16 @@ pub(crate) fn attach(
             spot: profile.spot,
         });
     }
+    // MAN-673: the main config reads the active-calls snapshot only with its
+    // own `misread_hold` on; a member that turns `misread_hold` on needs it
+    // too, from the main config's `active_calls_path`.
+    if cfg.active_calls.is_none() && members.iter().any(|m| m.spot.misread_hold) {
+        if let Some(path) = &spot.active_calls_path {
+            cfg.active_calls = manta_spot::ActiveCalls::load(path)
+                .with_context(|| format!("reading active calls file {}", path.display()))?
+                .map(std::sync::Arc::new);
+        }
+    }
     cfg.ensemble = Some(std::sync::Arc::new(EnsembleConfig {
         agree: file.agree,
         freq_hz: file.freq_hz,
@@ -266,7 +281,7 @@ mod tests {
     }
 
     /// Every `[spot]` key the loader accepts is either a list key or one
-    /// of the nine tuning keys, so no profile key is silently dropped.
+    /// of the eleven tuning keys, so no profile key is silently dropped.
     #[test]
     fn a_profile_setting_any_list_key_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -296,6 +311,8 @@ mod tests {
             "bust_suppression",
             "signoff_self_id_copies",
             "known_call_copies",
+            "misread_hold",
+            "contest_names",
         ];
         let covered: std::collections::BTreeSet<String> = LIST_KEYS
             .iter()

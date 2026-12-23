@@ -5,6 +5,7 @@
 //! (bad-call blocklist, notched frequencies -- MAN-31) orthogonal to
 //! that pipeline.
 
+pub mod activity;
 pub mod blocklist;
 pub mod confidence;
 pub mod context;
@@ -19,6 +20,7 @@ pub mod lattice;
 pub mod lookup;
 pub mod memory;
 pub mod message;
+pub mod ncdxf;
 pub mod notch;
 pub mod observation;
 pub mod pattern;
@@ -30,6 +32,7 @@ pub mod support;
 pub mod validator;
 pub mod variant;
 
+pub use activity::ActiveCalls;
 pub use blocklist::Blocklist;
 pub use context::SpotType;
 pub use decision::{CandidateSupport, Confirmation, Decision, Reason, Rival, Verdict};

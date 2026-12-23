@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MAN-680: judge an agreement ensemble of decoder settings.
 
-Two subcommands, stdlib only:
+Three subcommands, stdlib only:
 
 `gate MANIFEST.json` scores ensemble decode reports against RBN. Each hour
 in the manifest is one `manta decode --json` report from a config with an
@@ -63,6 +63,23 @@ than 300 s after A ended, and a pair with different source sets. Notes:
 manta process cores exceeds 0.8 of manta's ceiling; `load differed` when
 the mean other busy cores differ by more than 1.0 core. Exit 0 for PASS,
 1 for FAIL, 2 for INCONCLUSIVE or a refused pair.
+
+`paired MANIFEST.json [--matched-tolerance-pct 2]` (MAN-673) compares two
+settings decoded from the same hours: a `base` and a candidate `cand`, for
+example the base config plus `[spot] misread_hold = true`. Each hour names
+both `manta decode --json` reports:
+
+    {"hours": [{"name": "...", "base": "base-hour.json", "cand": "cand-hour.json",
+                "rbn": "rbn.csv", "capture_start": "2026-12-17T01:00:00Z",
+                "sample_rate_hz": 96000, "also_heard_by": [...]}]}
+
+Each report is scored at `canonical` with `score-against-rbn.py`, as `gate`
+scores, and matched and false (after MAN-636's exclusions) are summed per
+setting over the hours. PASS is the ticket's rule: the candidate's false
+spots strictly fall, and its matched count moves no more than the tolerance
+(percent of the base's matched, either way). A base with no matched spots
+passes the matched check only when the candidate has none either. Exit 1 on
+FAIL. Relative paths resolve against the manifest's directory.
 """
 import argparse
 import importlib.util
@@ -196,6 +213,85 @@ def gate(manifest_path, out=None):
           "matched at no lower precision" % (ens[0], ref[0], precision(*ens), precision(*ref)),
           file=out)
     return 1
+
+
+# --- paired -----------------------------------------------------------------
+
+BASE = "base"
+CAND = "cand"
+
+
+def paired_verdict(base, cand, tolerance_pct):
+    """`base` and `cand` are (matched, false) summed over the hours.
+
+    Returns the list of failure lines; empty means PASS. False spots must
+    strictly fall, and matched may move at most `tolerance_pct` percent of
+    the base's matched, either way (MAN-673).
+    """
+    base_matched, base_false = base
+    cand_matched, cand_false = cand
+    failures = []
+    if not cand_false < base_false:
+        failures.append("false %d is not below %d" % (cand_false, base_false))
+    if base_matched == 0:
+        if cand_matched != 0:
+            failures.append("matched %d is not 0, the base's" % cand_matched)
+    elif abs(cand_matched - base_matched) * 100 > tolerance_pct * base_matched:
+        failures.append("matched %d is %.2f%% from %d, over %.2f%%"
+                        % (cand_matched, 100.0 * abs(cand_matched - base_matched) / base_matched,
+                           base_matched, tolerance_pct))
+    return failures
+
+
+def score_paired_hour(scorer, hour, base_dir):
+    """One manifest hour -> {"base": (matched, false), "cand": (matched, false)}."""
+    def path(p):
+        return p if os.path.isabs(p) else os.path.join(base_dir, p)
+
+    rbn = path(hour["rbn"])
+    start = scorer.parse_iso(hour["capture_start"])
+    rate = float(hour["sample_rate_hz"])
+    peers = [(path(p), scorer.parse_iso(s), float(r)) for p, s, r in hour.get("also_heard_by", [])]
+    out = {}
+    for setting in (BASE, CAND):
+        r = scorer.score_report(path(hour[setting]), rbn, start, rate, receiver_reports=peers,
+                                policy="canonical")
+        out[setting] = (len(r["tp"]), len(r["false_spots"]))
+    return out
+
+
+def paired(manifest_path, tolerance_pct=2.0, out=None):
+    out = out or sys.stdout
+    scorer = load_scorer()
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    base_dir = os.path.dirname(os.path.abspath(manifest_path))
+    totals = {BASE: (0, 0), CAND: (0, 0)}
+    for hour in manifest["hours"]:
+        for setting, (matched, false) in score_paired_hour(scorer, hour, base_dir).items():
+            m, fa = totals[setting]
+            totals[setting] = (m + matched, fa + false)
+    print("hours: %d" % len(manifest["hours"]), file=out)
+    print("%-12s %8s %8s %10s" % ("setting", "matched", "false", "precision"), file=out)
+    for name, (matched, false) in totals.items():
+        print("%-12s %8d %8d %10.4f" % (name, matched, false, precision(matched, false)),
+              file=out)
+    (base_matched, base_false), (cand_matched, cand_false) = totals[BASE], totals[CAND]
+    change = cand_matched - base_matched
+    if base_matched:
+        print("matched change: %+d (%+.2f%%), limit %.2f%%"
+              % (change, 100.0 * change / base_matched, tolerance_pct), file=out)
+    else:
+        print("matched change: %+d (the base has none), limit %.2f%%" % (change, tolerance_pct),
+              file=out)
+    failures = paired_verdict(totals[BASE], totals[CAND], tolerance_pct)
+    if failures:
+        for reason in failures:
+            print("FAIL: %s" % reason, file=out)
+        return 1
+    print("PASS: false %d < %d with matched within %.2f%% of %d"
+          % (cand_false, base_false, tolerance_pct, base_matched), file=out)
+    return 0
 
 
 # --- run-check --------------------------------------------------------------
@@ -730,11 +826,23 @@ def positive(value):
     return v
 
 
+def non_negative(value):
+    v = float(value)
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError("must be a finite number of at least 0, got %r" % value)
+    return v
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
     g = sub.add_parser("gate", help="Score ensemble decode reports against RBN")
     g.add_argument("manifest")
+    p = sub.add_parser("paired", help="Compare a base and a candidate setting on the same hours")
+    p.add_argument("manifest")
+    p.add_argument("--matched-tolerance-pct", type=non_negative, default=2.0,
+                   help="How far the candidate's matched may move, in percent of the "
+                        "base's (default 2)")
     rc = sub.add_parser("run-check", help="Judge a live run from two /metrics scrapes")
     rc.add_argument("--url", help="The /metrics URL to scrape at the start and the end")
     rc.add_argument("--duration", type=float, default=None,
@@ -764,6 +872,8 @@ def main(argv=None):
             with open(path) as f:
                 runs.append(json.load(f))
         return station_compare(runs[0], runs[1])[1]
+    if args.command == "paired":
+        return paired(args.manifest, args.matched_tolerance_pct)
     if args.pid is not None:
         if not sys.platform.startswith("linux"):
             print("run-check: --pid reads /proc and runs only on Linux", file=sys.stderr)

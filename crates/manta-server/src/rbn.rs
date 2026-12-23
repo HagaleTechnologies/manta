@@ -19,18 +19,12 @@ use manta_spot::{Spot, SpotMode, SpotType};
 /// Also used by `manta bench sensitivity` to quote its SNR axis in 500 Hz (MAN-116).
 pub const RBN_REF_BW_CORRECTION_DB: f32 = 6.989_7;
 
-/// MAN-94: the 18 stations of the NCDXF/IARU International Beacon Project,
-/// per https://www.ncdxf.org/beacon/beaconlocations.html. RBN's own feed
-/// labels a spot of one of these `NCDXF B` rather than `BEACON`. A member
-/// stays listed while it is off the air; the list changes only when the
-/// network does.
-const NCDXF_BEACONS: [&str; 18] = [
-    "4U1UN", "VE8AT", "W6WX", "KH6RS", "ZL6B", "VK6RBP", "JA2IGY", "RR9O", "VR2B", "4S7B", "ZS6DN",
-    "5Z4B", "4X6TU", "OH2B", "CS3B", "LU4AA", "OA4B", "YV5B",
-];
-
 /// The wire label for a spot's type. A Beacon spot whose callsign is
-/// exactly one of `NCDXF_BEACONS` reads `NCDXF B` (MAN-94); any other
+/// exactly one of the 18 stations of the NCDXF/IARU International Beacon
+/// Project (`manta_spot::ncdxf::ROSTER`, per
+/// https://www.ncdxf.org/beacon/beaconlocations.html) reads `NCDXF B`, as
+/// RBN's own feed labels them (MAN-94); a member stays listed while it is
+/// off the air. Any other
 /// Beacon, including a portable or suffixed form of a member's call, reads
 /// `BEACON`. A roster call the validator did not classify Beacon keeps its
 /// own type's label: the decoder's classification, not the callsign alone,
@@ -39,7 +33,7 @@ fn spot_type_label(spot_type: SpotType, callsign: &str) -> &'static str {
     match spot_type {
         SpotType::Cq => "CQ",
         SpotType::De => "DE",
-        SpotType::Beacon if NCDXF_BEACONS.contains(&callsign) => "NCDXF B",
+        SpotType::Beacon if manta_spot::ncdxf::is_member(callsign) => "NCDXF B",
         SpotType::Beacon => "BEACON",
         SpotType::Unknown => "",
     }
@@ -509,6 +503,12 @@ mod tests {
         "4U1UN", "VE8AT", "W6WX", "KH6RS", "ZL6B", "VK6RBP", "JA2IGY", "RR9O", "VR2B", "4S7B",
         "ZS6DN", "5Z4B", "4X6TU", "OH2B", "CS3B", "LU4AA", "OA4B", "YV5B",
     ];
+
+    /// MAN-734: the shared roster is the literal one this module pins.
+    #[test]
+    fn shared_roster_is_the_literal_roster() {
+        assert_eq!(manta_spot::ncdxf::ROSTER, NCDXF_ROSTER);
+    }
 
     /// A Beacon spot for `call` on the NCDXF 20 m frequency, otherwise the
     /// capture spot (14 dB(2500) -> 21 dB(500), 25 WPM).

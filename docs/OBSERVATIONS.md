@@ -72,7 +72,7 @@ is one observation record, in `seq` order. Each line has a `kind`
 | `patternTier` | string or null | `common`, `listed` or `unlisted`; `null` for beacons, allowlisted calls and `notCandidate`. |
 | `wordConfidence` | number or null | The decoder's geometric-mean character confidence for the word. |
 | `callConfidence` | number or null | The calibrated call confidence, once validation computed one. |
-| `rival` | string or null | For `variant`, the better-supported confusable call. |
+| `rival` | string or null | For `variant`, the better-supported confusable call; for `misread`, the known active call one character away (MAN-673). |
 | `evidence` | array | The occurrences of this call the repetition gate held near this frequency when it decided, each `observation`, `sampleTs` and `messageDistinct` (whether the gate counted it as a separate message; `reps` counts the `true` ones). Empty where the gate was not called. |
 | `trace` | object | Only with `--observation-text`, while the word is in the window (below). |
 

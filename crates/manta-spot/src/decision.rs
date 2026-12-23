@@ -74,6 +74,9 @@ pub enum Reason {
     /// broadcasts, so canonical outputs omit it while permissive (local)
     /// outputs still carry the spot (MAN-635).
     W1aw,
+    /// A probable misread of a known active call one edit away within
+    /// 100 Hz, capped at permissive (`[spot] misread_hold`, MAN-673).
+    Misread,
 }
 
 impl Reason {
@@ -102,11 +105,12 @@ impl Reason {
             Reason::Bust => "bust",
             Reason::NoiseTrack => "noiseTrack",
             Reason::W1aw => "w1aw",
+            Reason::Misread => "misread",
         }
     }
 
     /// Every reason, in declaration order (MAN-207's counters index by it).
-    pub const ALL: [Reason; 19] = [
+    pub const ALL: [Reason; 20] = [
         Reason::Blocklist,
         Reason::Notch,
         Reason::Grammar,
@@ -126,6 +130,7 @@ impl Reason {
         Reason::Bust,
         Reason::NoiseTrack,
         Reason::W1aw,
+        Reason::Misread,
     ];
 
     /// The verdict a decision with this reason carries: `Deferred` while a
@@ -162,6 +167,7 @@ impl Reason {
             Reason::Bust => 16,
             Reason::NoiseTrack => 17,
             Reason::W1aw => 18,
+            Reason::Misread => 19,
         }
     }
 }
@@ -337,6 +343,7 @@ mod tests {
             (Reason::Bust, "bust"),
             (Reason::NoiseTrack, "noiseTrack"),
             (Reason::W1aw, "w1aw"),
+            (Reason::Misread, "misread"),
         ];
         assert_eq!(all.len(), Reason::ALL.len());
         for (r, label) in all {

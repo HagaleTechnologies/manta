@@ -1,8 +1,8 @@
 # manta command-line JSON
 
 This page lists every field of the JSON that `manta decode --json`,
-`manta run --json` (alias `listen`) and `manta doctor --json` print on
-stdout. It is a debugging and scripting format:
+`manta run --json` (alias `listen`), `manta doctor --json` and
+`manta beacons --json` print on stdout. It is a debugging and scripting format:
 
 - It is not the `:7301` spot stream ([SPOT-SCHEMA.md](SPOT-SCHEMA.md)) and
   not a dispensa contract. A spot here has no `id`, `timestamp`, station
@@ -229,7 +229,7 @@ object of a `run --json` spot line.
 | `spotType` | string | never | `cq`, `de`, `beacon` or `unknown`: the context the call was decoded in, with the same labels as LIVE-STATE's `candidateDecision`. |
 | `decodeConfidence` | number | never | Callsign confidence from 0 to 1 (SPEC §4.6), as the stream's `decodeConfidence`. |
 | `emissionState` | string | never | `confirmed` or `tentative` (MAN-106): whether the pattern tier's repetition requirement was met. A spot that would be `abstained` (no acoustic evidence) is never emitted. CLI JSON only; the `:7301` stream does not send it. |
-| `policyLevel` | string | never | `canonical` or `permissive` (MAN-610): the admission level the spot was published at. A spot is `canonical`, including an exempt single-copy spot that is `tentative`, except W1AW, which is always `permissive` (MAN-635), and a call fewer than `agree` members of an `[ensemble]` spotted, which is `permissive` (MAN-729): CLI output, local WSJT-X and a `json_spot_policy = "permissive"` stream carry it; telnet, the RBN uplink and the default stream omit it. First-copy spots below the repetition bar are not published yet (MAN-624). CLI JSON only; the `:7301` stream does not send the field. |
+| `policyLevel` | string | never | `canonical` or `permissive` (MAN-610): the admission level the spot was published at. A spot is `canonical`, including an exempt single-copy spot that is `tentative`, except W1AW, which is always `permissive` (MAN-635); with `[spot] misread_hold` on, a probable misread of a known active call (MAN-673); and a call fewer than `agree` members of an `[ensemble]` spotted, which is `permissive` (MAN-729): CLI output, local WSJT-X and a `json_spot_policy = "permissive"` stream carry it; telnet, the RBN uplink and the default stream omit it. First-copy spots below the repetition bar are not published yet (MAN-624). CLI JSON only; the `:7301` stream does not send the field. |
 | `trackId` | integer | never | The track that decoded the call. |
 | `sampleTs` | integer | never | Input sample counter at the decode that produced the spot. |
 | `rst` | string or null | when none decoded | The track's latest RST report as three digits (`5NN` reads as `"599"`). `null` when the track decoded none. |
@@ -316,6 +316,82 @@ When the receiver does not open, the object holds only `checks` and
 | `fix` | string or null | for `PASS` and `SKIP` | What to do about a `WARN` or `FAIL`. |
 
 [RUNBOOKS/setup-checks.md](RUNBOOKS/setup-checks.md) describes every check.
+
+## `beacons --json`
+
+One JSON object on one line, printed when `manta beacons` has read the
+whole recording (MAN-734). It reports, for each of the 18 NCDXF/IARU
+beacons on each of the five beacon bands, whether the recording heard it
+and the lowest of its 100, 10, 1 and 0.1 W dashes that was heard. Every
+key is always present, with `null` where it does not apply. Values are
+rounded: dB to 0.1, seconds to 0.01, Hz to 0.1.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `schema` | string | never | Always `manta-beacons.v1`. |
+| `path` | string | never | The recording's path, as given on the command line. |
+| `startUnixSeconds` | integer | never | The recording's start time from its metadata header, whole seconds since the Unix epoch, UTC. |
+| `startNanoseconds` | integer | never | The fraction of a second of the start time, in nanoseconds. |
+| `durationSeconds` | number | never | Seconds the recording covers, gaps included. |
+| `sampleRateHz` | number | never | The recording's sample rate in Hz. |
+| `centerFreqHz` | number | never | The recording's centre frequency in Hz. |
+| `coveredHz` | array of two numbers | never | The lowest and highest RF frequency the recording delivers, in Hz: the trusted band when the header has one, else the passband. |
+| `searchPpm` | number | never | How far from each beacon frequency the measurement looked, in parts per million (`--search-ppm`). |
+| `clock` | object | never | Whether the recording's start time matches the beacon schedule. See [`clock`](#clock). |
+| `warnings` | array of strings | never | The warnings printed on stderr, such as a clock that does not match the schedule. Empty when there are none. |
+| `bands` | array | never | The five beacon bands in schedule order (20m, 17m, 15m, 12m, 10m). See [`bands` entries](#bands-entries). |
+| `cells` | array | never | One object per beacon and band: roster order, then band order, so always 90 entries. See [`cells` entries](#cells-entries). |
+
+## `clock`
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `state` | string | never | `matches`: decoded beacon calls fall within 2 s of their slots, and slots are placed by that offset. `mismatch`: they are more than 2 s off, so no power is measured. `unverified`: no beacon call was decoded, and slots are placed by the recording's start time. |
+| `offsetSeconds` | number | never | The median time by which decoded beacon calls were late (positive) or early (negative) against the schedule. 0 when `unverified`. |
+| `decodedCalls` | integer | never | How many decoded beacon calls the offset was taken from. |
+
+## `bands` entries
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `band` | string | never | `20m`, `17m`, `15m`, `12m` or `10m`. |
+| `freqHz` | number | never | The beacon frequency in Hz. |
+| `covered` | boolean | never | Whether the recording's usable passband holds the beacon frequency with room for the search and the noise measurement beside it. |
+
+## `cells` entries
+
+A beacon that is `notHeard` was not heard in this recording. A beacon can
+be off the air, so `notHeard` is not proof that the band was closed.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `call` | string | never | The beacon's call. |
+| `band` | string | never | The band, as in [`bands` entries](#bands-entries). |
+| `freqHz` | number | never | The beacon frequency in Hz. |
+| `state` | string | never | `heard`, `notHeard`, `notCovered` (the recording holds no whole, gap-free slot for this beacon on this band, or the band is outside it) or `notChecked` (the clock does not match the schedule and no call was decoded for this cell). |
+| `evidence` | string or null | unless `heard` | `call`: the beacon's call was decoded in its slot. `schedule`: the call and the 100 W dash were measured in the slot, but the call was not decoded. |
+| `snrDb` | number or null | when the 100 W dash was not heard, or under a clock mismatch | The 100 W dash's SNR in dB. |
+| `snrRefHz` | integer | never | Always 2500: `snrDb` is in a 2500 Hz reference bandwidth, like every `snr` on this page. |
+| `lowestStepWatts` | number or null | unless `steps` is `clear` | The lowest dash heard with every higher dash heard: 100, 10, 1 or 0.1. |
+| `steps` | string or null | unless `heard` | `clear`: `lowestStepWatts` holds the step. `unclear`: a higher dash was missed while a lower one was heard, or a step was not 5 to 15 dB below the one above. `withheld`: the clock does not match the schedule, so nothing was measured. |
+| `slotsCovered` | integer | never | How many of this beacon's slots on this band the recording covers. |
+| `slotsHeard` | integer | never | How many of them were heard. The cell's `snrDb`, `lowestStepWatts` and `steps` are those of the heard slot with the highest SNR. |
+| `slots` | array | never | One object per covered slot, in time order. See [`slots` entries](#slots-entries). |
+
+## `slots` entries
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `startUnixSeconds` | integer | never | The slot's scheduled start, seconds since the Unix epoch, UTC. |
+| `state` | string | never | `heard`, `notHeard` or `notChecked`, as for the cell. |
+| `evidence` | string or null | unless `heard` | `call` or `schedule`, as for the cell. |
+| `callClockOffsetSeconds` | number or null | unless the call was decoded | How late (positive) the decoded call was against the slot. |
+| `freqHz` | number or null | unless `heard` and measured | The measured frequency of the 100 W dash in Hz. |
+| `dashOverNoiseDb` | array of four numbers or nulls | never | Each dash's peak over the mean noise beside it, in dB, in sending order (100, 10, 1, 0.1 W). An entry is `null` when its window falls outside the recording; all four are `null` when nothing was measured. |
+| `dashHeard` | array of four booleans | never | Whether each dash reached 15 dB over the noise. |
+| `snrDb` | number or null | when the 100 W dash was not heard, or under a clock mismatch | The 100 W dash's SNR in dB, 2500 Hz reference. |
+| `lowestStepWatts` | number or null | unless `steps` is `clear` | As for the cell. |
+| `steps` | string or null | unless `heard` | `clear`, `unclear` or `withheld`, as for the cell. |
 
 ## Names before MAN-139
 

@@ -47,14 +47,24 @@ decisions D1 to D4 and D6 to D17 and replaces D5.
   builds the members after the final prior and `emit_key_transitions`
   (P3). `manta decode --config` applies the table and prints the
   `ensemble` JSON key and per-level counts; `manta config check` prints
-  one `ensemble:` line with the decoder-group count. Both refuse the
-  table on a single input (P5).
+  one `ensemble:` line with the decoder-group count. `manta run` and
+  `manta config check` refuse the table on a single input (P5); `manta
+  decode` applies it to its one recording.
 
 The ensemble on `listen_inputs`, the per-setting CPU families on
 `/metrics`, and the `busy seconds` line are not in this change. Until the
 live path builds the ensemble, `manta run` refuses `[ensemble]` with any
 number of inputs, before any source or listener opens, rather than run
 without it. The default stays off.
+
+### Scope cut (MAN-757, 2026-12-23)
+
+Tony decided (ask MAN-757) to land this change as opt-in: the ensemble is
+off unless a config adds `[ensemble]`, and no default changes. The rest of
+the MAN-680 plan moves to MAN-759, held until the station is back on the
+air (about 2027-01-02): the ensemble on `manta run` / `listen_inputs`
+(plan Phase 3), the per-setting CPU families on `/metrics` (plan Phase 4),
+the replay-corpus gate and the station hour (both under "Outstanding").
 
 ## Decisions
 
