@@ -20,6 +20,7 @@ pub mod lattice;
 pub mod lookup;
 pub mod memory;
 pub mod message;
+pub mod ncdxf;
 pub mod notch;
 pub mod observation;
 pub mod pattern;

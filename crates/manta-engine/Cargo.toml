@@ -17,6 +17,8 @@ libc = { workspace = true }
 num-complex = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
+# MAN-734: `beacons` reads a recording's gap records from its metadata.
+serde_json = { workspace = true }
 smallvec = { workspace = true }
 tracing = { workspace = true }
 manta-decode = { workspace = true }
@@ -48,7 +50,6 @@ coppa-channel = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 manta-testkit = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 

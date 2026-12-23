@@ -65,6 +65,7 @@ use std::path::{Path, PathBuf};
 
 mod band_sets;
 mod band_streams;
+mod beacons_cmd;
 mod bench;
 mod bench_rbn;
 mod build_info;
@@ -160,6 +161,11 @@ enum Command {
         long_about = "Read a short source sample and report its level without decoding. SOURCE is an audio WAV path, equivalent to --source PATH; use --source-iq for complex IQ. Without a selector, use the configured input or default audio input. The sampling deadline is duration + 5 seconds after opening, checked between reads. Native open/read calls can exceed it."
     )]
     Check(source_check::Args),
+    /// Report which NCDXF/IARU beacons a recording heard, and at what power.
+    #[command(
+        long_about = "Report which NCDXF/IARU beacons a recording heard, and at what power. PATH is a manta IQ recording made with run --record-iq; its start time and centre frequency place each beacon's 10-second slot, and each covered slot's four power dashes are measured against the noise beside them."
+    )]
+    Beacons(beacons_cmd::Args),
     /// Decode CW from a recorded IQ file.
     ///
     /// Reads a stereo WAV file (channel 0 = I, channel 1 = Q), a manta IQ
@@ -3245,6 +3251,7 @@ fn run_command() -> Result<std::process::ExitCode> {
     warn_deprecations();
     match Cli::parse().command {
         Command::Devices { json } => std::process::exit(devices::run(json)?),
+        Command::Beacons(args) => return beacons_cmd::run(args),
         Command::Check(args) => {
             let code = match source_check::run(args) {
                 Ok(code) => code,
