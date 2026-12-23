@@ -229,17 +229,14 @@ pub struct PipelineConfig {
     /// that confirm it whatever its pattern tier; 0 (the default) is off.
     /// See docs/DECISIONS/2026-12-20-man684-known-call-copies.md.
     pub known_call_copies: u32,
-<<<<<<< HEAD
     /// `[spot] misread_hold` (MAN-673): cap a probable misread of a known
     /// active call at permissive. Off by default.
     pub misread_hold: bool,
     /// `[spot] active_calls_path` (MAN-673): the loaded active-calls
     /// snapshot, read only with `misread_hold` on.
     pub active_calls: Option<Arc<manta_spot::ActiveCalls>>,
-=======
     /// MAN-712: prefix-shaped contest names after CQ; default off.
     pub contest_names: bool,
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
     /// MAN-680: the `[ensemble]` table's members besides `primary` (this
     /// config's own settings) and the agreement rule. `None`, the default,
     /// is a single-config decode.
@@ -285,12 +282,9 @@ impl PipelineConfig {
                 .with_bust_suppression(self.bust_suppression)
                 .with_signoff_self_id_copies(self.signoff_self_id_copies)
                 .with_known_call_copies(self.known_call_copies)
-<<<<<<< HEAD
                 .with_misread_hold(self.misread_hold)
-                .with_active_calls(self.active_calls.clone());
-=======
+                .with_active_calls(self.active_calls.clone())
                 .with_contest_names(self.contest_names);
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
         for call in &self.allowlist {
             validator.allowlist(call);
         }
@@ -324,12 +318,9 @@ impl Default for PipelineConfig {
             bust_suppression: false,
             signoff_self_id_copies: 0,
             known_call_copies: 0,
-<<<<<<< HEAD
             misread_hold: false,
             active_calls: None,
-=======
             contest_names: false,
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
             ensemble: None,
         }
     }

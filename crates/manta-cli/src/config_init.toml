@@ -530,7 +530,6 @@
 # to 5. Changes need a restart.
 #known_call_copies = 0
 
-<<<<<<< HEAD
 # Keep a probable misread of a known active call off canonical output
 # (telnet, RBN uplink): an unknown call one character from a call active
 # within 100 Hz in the last hour, copied in fewer than 3 transmissions with
@@ -542,12 +541,11 @@
 # line, for misread_hold; a missing file supplies none. Relative to this
 # file's directory. Changes need a restart.
 #active_calls_path = "active-calls.txt"
-=======
+
 # Read country-prefix contest names after CQ (9A, OK, OM, SP, UA,
 # YO, HA, LZ, PA), split CQ fused onto a call, and guard unframed CQ9A TEST.
 # Off by default; changes need a restart.
 #contest_names = false
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 
 # Callsign-pattern list used in place of the copy built into manta (derived
 # from MASTER.SCP). One pattern per line, a leading + marks a common one, `#`

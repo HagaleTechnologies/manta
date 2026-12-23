@@ -24,7 +24,6 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
-<<<<<<< HEAD
 - MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
   probable misread of a known active call: a call on no known-call list
   (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
@@ -40,9 +39,7 @@ the git history and `docs/DECISIONS/`.
   default, so decoder output is unchanged unless set. See
   [the decision record](docs/DECISIONS/2026-12-22-man673-probable-misreads.md).
 
-=======
 - MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 - MAN-680 (first slice): the agreement stage for an ensemble of decoder
   settings, `manta_spot::Agreement`. It publishes a call one setting spots
   at `permissive`, and at `canonical` when a second setting spots it

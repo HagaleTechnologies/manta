@@ -720,15 +720,13 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.known_call_copies > 0 {
             line.push_str(&format!(" known_call_copies={}", spot.known_call_copies));
         }
-<<<<<<< HEAD
         // MAN-673: shown only when set, so every existing summary is
         // unchanged.
         if spot.misread_hold {
             line.push_str(" misread_hold=on");
-=======
+        }
         if spot.contest_names {
             line.push_str(" contest_names=on");
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
         }
     }
 

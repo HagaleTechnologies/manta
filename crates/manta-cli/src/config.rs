@@ -420,7 +420,6 @@ pub(crate) struct SpotFile {
     /// self-ID within the hour that confirm it; 0 (default) is off,
     /// otherwise 2 to 5. Restart-only.
     pub known_call_copies: u32,
-<<<<<<< HEAD
     /// MAN-673: cap a probable misread of a known active call at
     /// permissive. Restart-only, default off.
     pub misread_hold: bool,
@@ -428,10 +427,8 @@ pub(crate) struct SpotFile {
     /// `CALL FREQ_KHZ` per line; resolved like `calls_heard_path`. Read
     /// only with `misread_hold` on. Restart-only.
     pub active_calls_path: Option<PathBuf>,
-=======
     /// MAN-712: prefix-shaped contest names after CQ; restart-only, default off.
     pub contest_names: bool,
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 }
 
 impl SpotFile {
@@ -474,12 +471,9 @@ struct SpotToml {
     bust_suppression: Option<bool>,
     signoff_self_id_copies: Option<u32>,
     known_call_copies: Option<u32>,
-<<<<<<< HEAD
     misread_hold: Option<bool>,
     active_calls_path: Option<PathBuf>,
-=======
     contest_names: Option<bool>,
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 }
 
 fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(

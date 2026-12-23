@@ -1216,11 +1216,8 @@ fn build_pipeline_config(
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
         known_call_copies: spot.known_call_copies,
-<<<<<<< HEAD
         misread_hold: spot.misread_hold,
-=======
         contest_names: spot.contest_names,
->>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
         detector,
         ..Default::default()
     };
