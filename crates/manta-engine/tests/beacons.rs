@@ -192,6 +192,37 @@ fn a_clock_5_s_off_withholds_power_steps() {
     }
 }
 
+/// A header clock a minute off places the slots a minute away from the
+/// nominal schedule. With the clock 60 s early the 4U1UN and VE8AT slots
+/// belong to the 3-minute mark that falls after the header's end, and they
+/// must still be enumerated, covered and credited with their decoded calls.
+#[test]
+fn a_clock_a_minute_off_still_places_its_slots() {
+    let samples = render(&both_slots(8.0));
+    for shift in [-60, 60] {
+        let f = write(&samples, &spec(shift), &[]);
+        let r = run(&f);
+        assert_eq!(
+            r.clock.state,
+            ClockState::Mismatch,
+            "shift {shift}: {:?}",
+            r.clock
+        );
+        assert!(
+            (r.clock.offset_seconds - shift as f64).abs() <= 0.3,
+            "shift {shift}: {:?}",
+            r.clock
+        );
+        for call in ["4U1UN", "VE8AT"] {
+            let c = cell(&r, call, "20m");
+            assert_eq!(c.state, CellState::Heard, "shift {shift}: {c:?}");
+            assert_eq!(c.evidence, Some(Evidence::Call), "shift {shift}: {c:?}");
+            assert_eq!(c.steps, Some(Steps::Withheld), "shift {shift}: {c:?}");
+            assert_eq!(c.lowest_step_watts, None, "shift {shift}: {c:?}");
+        }
+    }
+}
+
 #[test]
 fn a_missing_10_w_dash_makes_the_power_unclear() {
     let mut tx = both_slots(8.0);

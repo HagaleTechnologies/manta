@@ -570,13 +570,15 @@ pub fn analyze(path: &Path, opts: &BeaconOptions) -> Result<BeaconReport> {
     let placed = clock.offset_seconds;
     // Slot coverage: every scheduled slot that lies whole inside a stretch,
     // placed by the clock offset the decoded calls measured (0 when none
-    // decoded), so a slot is covered where its beacon actually is.
+    // decoded), so a slot is covered where its beacon actually is. Marks run
+    // one cycle early and up to `end_wall - placed`, so a slot the offset
+    // moves into the recording from either side is enumerated.
     let mut slots: Vec<SlotKey> = Vec::new();
     let first_mark = (start_wall.floor() as i64).div_euclid(cycle) * cycle - cycle;
     let end_wall = start_wall + total_time as f64 / fs;
     for (k, _) in BANDS.iter().enumerate().filter(|(k, _)| covered[*k]) {
         let mut mark = first_mark;
-        while (mark as f64) < end_wall {
+        while (mark as f64) < end_wall - placed {
             for beacon in 0..ROSTER.len() {
                 let start_unix = mark + i64::from(ncdxf::slot_start_s(beacon, k));
                 let t0 = start_unix as f64 - start_wall + placed;
