@@ -1521,8 +1521,12 @@ the word so far then ends in an incomplete callsign (a digit after two
 letters, or after one letter from `B F G I K M N R W` with no letter before
 it; suffix-matched, so a fused `CQDENZ0` counts), the selected word
 threshold above (Farnsworth pair, sender boundary or `5.0`) is multiplied
-by `1.5`, capped at the flush limit below. A sender's long gap before the
-suffix (`NZ0 | T`) then stays inside the call. The context is the current
+by `1.5`, capped at the flush limit below and at `0.9` times the sender's
+expected word gap (the learned word-gap mean, else the char-gap mean times
+`7/3`, else `7.0`; MAN-738), and never lowered below the unscaled
+threshold. A sender's long gap before the suffix (`NZ0 | T`) then stays
+inside the call, while a clean 7-dit word gap (`R0 | AA`, measured 6.8 to
+7.0 dits) still ends the word. The context is the current
 word's last three glyphs; a garble, prosign, word boundary, flush or input
 loss clears it. Learning still sees one observation per closed gap with its
 final class. Decision record:

@@ -87,6 +87,16 @@ const RATIO_HINT_MIN_COUNT: u32 = 3;
 /// the sender word boundary sits at `char_gap * sqrt(7/3)`, the geometric
 /// mean of the learned char gap and its nominal word gap (MAN-315 D4).
 const NOMINAL_WORD_CHAR_RATIO: f32 = 7.0 / 3.0;
+/// The nominal word gap, in dits (PARIS timing).
+const NOMINAL_WORD_GAP_DITS: f32 = 7.0;
+/// MAN-738: the callsign-prefix word threshold raise (MAN-653) stops at
+/// this fraction of the sender's expected word gap. A clean 7-dit word gap
+/// measures 6.8 to 7.0 dits through the demod, and the uncapped raise
+/// (`WORD_GAP_DITS * 1.5`, held only by the 7-dit flush) swallowed it:
+/// `R0 AA` decoded as `R0AA` at 115 of 301 speeds from 10 to 40 WPM. At 0.9
+/// a nominal sender's cap is 6.3 dits, still above the 6-dit call-internal
+/// gaps MAN-653 keeps whole.
+const PREFIX_RAISE_WORD_GAP_FRACTION: f32 = 0.9;
 /// A closed word gap at or above `max(this, 4 * char-gap mean)` dits is a
 /// pause, not the sender's word spacing, and is not learned (MAN-315 D2).
 pub const PAUSE_MIN_DITS: f32 = 15.0;
@@ -1186,6 +1196,27 @@ impl SenderTiming {
             .then(|| b.clamp(SENDER_WORD_DITS_CLAMP.0, SENDER_WORD_DITS_CLAMP.1))
     }
 
+    /// The highest word threshold, in dits, a raise after an incomplete
+    /// callsign prefix may reach (MAN-738): `PREFIX_RAISE_WORD_GAP_FRACTION`
+    /// of the sender's expected word gap, so the raise stays below the
+    /// sender's own word spacing. The expected word gap is the learned
+    /// word-gap mean or, before one is learned, the char gap times 7/3; with
+    /// no char gap yet, the nominal 7 dits.
+    pub fn prefix_raise_cap_dits(&self) -> f32 {
+        let wg = match self.mean_dits(TimingClass::CharGap) {
+            None => NOMINAL_WORD_GAP_DITS,
+            Some(cg) => self
+                .mean_dits(TimingClass::WordGap)
+                .unwrap_or(cg * NOMINAL_WORD_CHAR_RATIO),
+        };
+        let cap = wg * PREFIX_RAISE_WORD_GAP_FRACTION;
+        if cap.is_finite() {
+            cap
+        } else {
+            WORD_GAP_DITS
+        }
+    }
+
     /// Whether a closed word gap of `dits` is a pause rather than the
     /// sender's word spacing: at least `max(PAUSE_MIN_DITS, 4 * char-gap
     /// mean)` (MAN-315 D2).
@@ -1437,6 +1468,19 @@ mod tests {
     }
 
     /// MAN-315 D4: the sender word boundary and its clamp.
+    #[test]
+    fn prefix_raise_cap_stays_below_the_word_gap() {
+        let mut t = SenderTiming::new();
+        assert!((t.prefix_raise_cap_dits() - 6.3).abs() < 1e-4);
+        t.observe(TimingClass::CharGap, 30.0, 10.0);
+        // 3-dit char gap, no word gap yet: 0.9 * 7.
+        assert!((t.prefix_raise_cap_dits() - 6.3).abs() < 1e-4);
+        t.observe(TimingClass::WordGap, 50.0, 10.0);
+        // A tight 5-dit word gap: 4.5, under the 5-dit nominal boundary, so
+        // `classify_scaled` keeps the unscaled threshold.
+        assert!((t.prefix_raise_cap_dits() - 4.5).abs() < 1e-4);
+    }
+
     #[test]
     fn sender_word_dits_rules() {
         let mut st = SenderTiming::new();
