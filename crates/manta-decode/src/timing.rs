@@ -1194,6 +1194,29 @@ impl SenderTiming {
         dits >= PAUSE_MIN_DITS.max(4.0 * cg)
     }
 
+    /// Fold one closed gap into the class its label names (MAN-315 D2): an
+    /// element gap trains `ElementGap`, a character gap `CharGap`, a word gap
+    /// `WordGap` unless it is a pause (`is_pause`). Every labelled gap trains;
+    /// there is no confidence gate (MAN-637,
+    /// docs/DECISIONS/2026-12-22-man637-sender-gap-long-run.md, guarded by
+    /// crates/manta-decode/tests/man637_sender_long_run.rs). Returns `false`
+    /// only for a pause, which teaches nothing; the caller then leaves the
+    /// classifier's sender boundary as it is.
+    pub fn learn_gap(&mut self, class: GapClass, dur_ms: f32, dit_ms: f32) -> bool {
+        let class = match class {
+            GapClass::InterElement => TimingClass::ElementGap,
+            GapClass::InterChar => TimingClass::CharGap,
+            GapClass::InterWord => {
+                if self.is_pause(dur_ms / dit_ms) {
+                    return false;
+                }
+                TimingClass::WordGap
+            }
+        };
+        self.observe(class, dur_ms, dit_ms);
+        true
+    }
+
     /// Forget every class (a new speed regime, MAN-315 D7).
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -1445,6 +1468,45 @@ mod tests {
         st.observe(TimingClass::CharGap, 5.0, 1.0);
         assert!(!st.is_pause(19.9));
         assert!(st.is_pause(20.0));
+    }
+
+    /// MAN-637: `learn_gap` is the one training rule. Each label trains its
+    /// own class; a pause-length word gap teaches nothing and reports
+    /// `false`, so the decoder leaves the sender boundary alone.
+    #[test]
+    fn learn_gap_trains_the_labelled_class_and_skips_pauses() {
+        let dit = 60.0;
+        let mut st = SenderTiming::new();
+        let mut trained = 0u64;
+
+        assert!(st.learn_gap(GapClass::InterElement, 60.0, dit));
+        trained += 1;
+        assert_eq!(st.count(TimingClass::ElementGap), 1);
+        assert_eq!(st.mean_dits(TimingClass::ElementGap), Some(1.0));
+
+        assert!(st.learn_gap(GapClass::InterChar, 240.0, dit));
+        trained += 1;
+        assert_eq!(st.count(TimingClass::CharGap), 1);
+        assert_eq!(st.mean_dits(TimingClass::CharGap), Some(4.0));
+
+        assert!(st.learn_gap(GapClass::InterWord, 480.0, dit));
+        trained += 1;
+        assert_eq!(st.count(TimingClass::WordGap), 1);
+        assert_eq!(st.mean_dits(TimingClass::WordGap), Some(8.0));
+
+        // Char class at 4.0 dits: the pause floor is max(15, 4 * 4) = 16.
+        let before = st.total_count();
+        assert!(!st.learn_gap(GapClass::InterWord, 16.0 * dit, dit));
+        assert_eq!(st.total_count(), before, "a pause changes no count");
+        assert_eq!(st.count(TimingClass::WordGap), 1);
+
+        assert!(st.learn_gap(GapClass::InterWord, 15.9 * dit, dit));
+        trained += 1;
+        assert_eq!(st.count(TimingClass::WordGap), 2);
+
+        assert_eq!(st.total_count(), trained);
+        assert_eq!(st.count(TimingClass::Dot), 0);
+        assert_eq!(st.count(TimingClass::Dash), 0);
     }
 
     /// MAN-315 D5: a weight-5 sender's dashes are not re-anchored to 3:1.

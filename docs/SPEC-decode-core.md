@@ -1454,6 +1454,12 @@ and resets this model when it switches the primary. A §4.1 drift re-init
 resets every class. Legacy and EdgeLegacy only; the HSMM engine (SPEC v2)
 keeps its own per-token speed and learns none of this.
 
+Every class trains from each gap its label names, through
+`SenderTiming::learn_gap`; there is no confidence gate. MAN-637 measured a
+gate's long-run drift and a dead band's costs and kept this rule
+(`docs/DECISIONS/2026-12-22-man637-sender-gap-long-run.md`);
+`crates/manta-decode/tests/man637_sender_long_run.rs` guards it.
+
 ### 4.2 Gap classification (spaces)
 
 Nominal thresholds in dits (`u = gap_ms / dit_estimate`, §4.1a; was
