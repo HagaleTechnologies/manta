@@ -12,11 +12,19 @@ use super::attribute::VetoFact;
 use super::trace::{FunnelTrace, SpawnVeto, TraceLog, TrackCloseReason, TrackTraceRecord};
 use crate::{ListenObservers, PipelineConfig};
 use anyhow::Result;
-use manta_decode::events::DecoderEvent;
+use manta_decode::events::{ClosureKind, DecoderEvent};
 use manta_input::IqSource;
+use num_complex::Complex32;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+/// The startup calibration fill `listen_with_observers` reads before it
+/// decodes anything: `listen`'s private `CALIBRATION_SECONDS`. The
+/// report's pass pads a shorter file with silence up to this length, so
+/// it processes what the file holds instead of failing the live-source
+/// startup check the way `manta decode`'s own offline pass never does.
+const STARTUP_CALIBRATION_S: f64 = 2.0;
 
 /// One injected station from an answer key. Times are seconds from the
 /// first sample of the file; `freq_hz` is the absolute RF carrier.
@@ -409,40 +417,100 @@ fn sort_rows(rows: &mut [WeakRow]) {
 struct EventTrack {
     promoted_freq_hz: Option<f64>,
     text: Vec<(u64, char)>,
+    /// Termination time of a track closed with no trace record: a
+    /// discontinuity's `close_all` clears the tracker's tracks without a
+    /// `TrackTraceRecord::Closed`, so the report learns of that close
+    /// from the `TrackClosed` event instead.
+    closed_ts: Option<u64>,
 }
 
-fn observe(tracks: &mut BTreeMap<u32, EventTrack>, e: &DecoderEvent) {
+/// The event stream's sample time, when the variant carries one.
+fn sample_ts_of(e: &DecoderEvent) -> Option<u64> {
     match e {
-        DecoderEvent::TrackPromoted {
-            track_id, freq_hz, ..
-        } => {
-            tracks.entry(*track_id).or_default().promoted_freq_hz = Some(*freq_hz);
+        DecoderEvent::ReadingsHeld { sample_ts, .. }
+        | DecoderEvent::CharDecoded { sample_ts, .. }
+        | DecoderEvent::WordBoundary { sample_ts, .. }
+        | DecoderEvent::TrackMeta { sample_ts, .. }
+        | DecoderEvent::TimingUpdate { sample_ts, .. }
+        | DecoderEvent::KeyTransition { sample_ts, .. }
+        | DecoderEvent::TrackPromoted { sample_ts, .. } => Some(*sample_ts),
+        _ => None,
+    }
+}
+
+/// Collects per-track facts from the run's events, plus the newest
+/// sample time seen: a `TrackClosed` carries no time of its own, so a
+/// termination is stamped with the stream clock at the moment it
+/// arrives. Events arrive in `(sample_ts, track_id)` order with
+/// `TrackClosed` last in its batch (its synthetic timestamp is
+/// `u64::MAX`), so that clock is the newest time before the close.
+#[derive(Default)]
+struct EventCollector {
+    tracks: BTreeMap<u32, EventTrack>,
+    clock: u64,
+}
+
+impl EventCollector {
+    fn observe(&mut self, e: &DecoderEvent) {
+        if let Some(ts) = sample_ts_of(e) {
+            self.clock = self.clock.max(ts);
         }
-        DecoderEvent::CharDecoded {
-            track_id,
-            sample_ts,
-            glyph,
-            ..
-        } => {
-            if let Some(c) = glyph.text_char() {
-                tracks
-                    .entry(*track_id)
-                    .or_default()
-                    .text
-                    .push((*sample_ts, c));
+        let Self { tracks, clock } = self;
+        match e {
+            DecoderEvent::TrackPromoted {
+                track_id, freq_hz, ..
+            } => {
+                tracks.entry(*track_id).or_default().promoted_freq_hz = Some(*freq_hz);
             }
-        }
-        DecoderEvent::WordBoundary {
-            track_id,
-            sample_ts,
-            ..
-        } => {
-            let t = tracks.entry(*track_id).or_default();
-            if t.text.last().is_some_and(|&(_, c)| c != ' ') {
-                t.text.push((*sample_ts, ' '));
+            DecoderEvent::CharDecoded {
+                track_id,
+                sample_ts,
+                glyph,
+                ..
+            } => {
+                if let Some(c) = glyph.text_char() {
+                    tracks
+                        .entry(*track_id)
+                        .or_default()
+                        .text
+                        .push((*sample_ts, c));
+                }
             }
+            DecoderEvent::WordBoundary {
+                track_id,
+                sample_ts,
+                ..
+            } => {
+                let t = tracks.entry(*track_id).or_default();
+                if t.text.last().is_some_and(|&(_, c)| c != ' ') {
+                    t.text.push((*sample_ts, ' '));
+                }
+            }
+            DecoderEvent::TrackClosed {
+                track_id, closure, ..
+            } => {
+                // A bookkeeping close with no successor terminated the
+                // track: on the untraced `close_all` path that is a
+                // source discontinuity, whose tracks must stop matching
+                // stations beyond their segment (an end-of-stream
+                // `SignalEnded` leaves the track open at the end, and a
+                // merge loser's close is traced, with its identity on
+                // the survivor).
+                if matches!(
+                    closure,
+                    ClosureKind::Bookkeeping {
+                        survivor_track_id: None
+                    }
+                ) {
+                    tracks
+                        .entry(*track_id)
+                        .or_default()
+                        .closed_ts
+                        .get_or_insert(*clock);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -503,6 +571,13 @@ fn weak_evidence(
         };
         t.leased_freq_hz = e.promoted_freq_hz;
         t.text = e.text.into_iter().map(|(ts, c)| (secs(ts), c)).collect();
+        // A close the trace never recorded (a discontinuity's
+        // `close_all`): terminate the track at the event stream's clock,
+        // so it stops matching stations beyond its segment. The trace's
+        // own `Closed` records, processed above, keep precedence.
+        if t.closed_s.is_none() {
+            t.closed_s = e.closed_ts.map(secs);
+        }
     }
     WeakEvidence {
         tracks: tracks.into_values().collect(),
@@ -519,11 +594,87 @@ fn weak_evidence(
     }
 }
 
+/// Serves `inner` until it ends, then enough silence to reach the startup
+/// calibration length, so a recording shorter than that still decodes
+/// under `listen_with_observers` (offline sources only: a live source's
+/// reconnect-under-EOF would be padded over). A source at least the
+/// calibration length long is served unchanged, and the gap hooks are
+/// forwarded, so a recording's reported discontinuities still reach the
+/// engine.
+struct CalibrationPadSource {
+    inner: Box<dyn IqSource>,
+    /// `sample_rate * STARTUP_CALIBRATION_S`, the calibration fill's
+    /// length in samples.
+    threshold: u64,
+    served: u64,
+    pad: u64,
+    inner_ended: bool,
+}
+
+impl CalibrationPadSource {
+    fn new(inner: Box<dyn IqSource>, fs: f64) -> Self {
+        Self {
+            threshold: (fs * STARTUP_CALIBRATION_S).round() as u64,
+            inner,
+            served: 0,
+            pad: 0,
+            inner_ended: false,
+        }
+    }
+}
+
+impl IqSource for CalibrationPadSource {
+    fn sample_rate(&self) -> f64 {
+        self.inner.sample_rate()
+    }
+    fn center_freq_hz(&self) -> f64 {
+        self.inner.center_freq_hz()
+    }
+    fn rf_passband_hz(&self) -> (f64, f64) {
+        self.inner.rf_passband_hz()
+    }
+    fn trusted_band_hz(&self) -> Option<(f64, f64)> {
+        self.inner.trusted_band_hz()
+    }
+    fn analytic_guard_hz(&self) -> f64 {
+        self.inner.analytic_guard_hz()
+    }
+    fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+        if !self.inner_ended {
+            let n = self.inner.read(buf)?;
+            self.served += n as u64;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.inner_ended = true;
+            self.pad = self.threshold.saturating_sub(self.served);
+        }
+        let n = buf.len().min(self.pad as usize);
+        buf[..n].fill(Complex32::new(0.0, 0.0));
+        self.pad -= n as u64;
+        Ok(n)
+    }
+    fn take_discontinuity(&mut self) -> Option<u64> {
+        self.inner.take_discontinuity()
+    }
+    fn take_missing_samples(&mut self) -> Option<u64> {
+        self.inner.take_missing_samples()
+    }
+    fn take_unknown_gap(&mut self) -> bool {
+        self.inner.take_unknown_gap()
+    }
+    fn take_stalled(&mut self) -> bool {
+        self.inner.take_stalled()
+    }
+}
+
 /// Runs `src` once through the production pipeline (`listen_with_observers`)
 /// with only the write-only [`FunnelTrace`] attached, then charges each
 /// station to the first step that lost it. The spots are those
 /// `decode_source` would emit for the same source and config; nothing here
-/// changes them.
+/// changes them. A source shorter than the runner's startup calibration is
+/// padded with silence to that length, so a short file reports instead of
+/// failing the live-source startup check.
 pub fn run_weak_report(
     src: Box<dyn IqSource>,
     cfg: &PipelineConfig,
@@ -540,23 +691,24 @@ pub fn run_weak_report(
         (center + passband.0) * factor,
         (center + passband.1) * factor,
     );
+    let src = Box::new(CalibrationPadSource::new(src, fs));
     let trace = FunnelTrace::new();
     let observers = ListenObservers {
         funnel_trace: Some(trace.clone()),
         ..Default::default()
     };
-    let mut events: BTreeMap<u32, EventTrack> = BTreeMap::new();
+    let mut collector = EventCollector::default();
     let mut spots: Vec<crate::Spot> = Vec::new();
     crate::listen_with_observers(
         src,
         cfg,
         Arc::new(AtomicBool::new(false)),
         observers,
-        |e| observe(&mut events, e),
+        |e| collector.observe(e),
         |s| spots.push(s.clone()),
         |_| {},
     )?;
-    let ev = weak_evidence(trace.take(), events, fs, factor, passband_hz);
+    let ev = weak_evidence(trace.take(), collector.tracks, fs, factor, passband_hz);
     let mut rows: Vec<WeakRow> = stations
         .iter()
         .map(|st| attribute_station(st, &ev, tol))
@@ -1002,7 +1154,7 @@ mod tests {
 
     #[test]
     fn the_event_collector_keeps_promotions_characters_and_word_spaces() {
-        let mut tracks = BTreeMap::new();
+        let mut collector = EventCollector::default();
         for e in [
             DecoderEvent::word_boundary(3, 5),
             DecoderEvent::TrackPromoted {
@@ -1016,11 +1168,151 @@ mod tests {
             DecoderEvent::word_boundary(3, 45),
             DecoderEvent::char_decoded(3, 50, Glyph::Char('K'), 1.0),
         ] {
-            observe(&mut tracks, &e);
+            collector.observe(&e);
         }
-        let t = &tracks[&3];
+        let t = &collector.tracks[&3];
         assert_eq!(t.promoted_freq_hz, Some(F));
         let text: String = t.text.iter().map(|&(_, c)| c).collect();
         assert_eq!(text, "DE K");
+    }
+
+    #[test]
+    fn a_track_terminated_at_a_discontinuity_is_not_pre_existing() {
+        let fs = 96_000.0;
+        let mut trace = TraceLog::default();
+        trace.records.push(TrackTraceRecord::Spawned {
+            track_id: 1,
+            freq_hz: F,
+            sample_ts: (5.0 * fs) as u64,
+        });
+        let mut collector = EventCollector::default();
+        // The track decodes; the newest event before the gap, from any
+        // track, is what times the close.
+        collector.observe(&DecoderEvent::TrackPromoted {
+            track_id: 1,
+            sample_ts: (5.5 * fs) as u64,
+            freq_hz: F,
+        });
+        collector.observe(&DecoderEvent::char_decoded(
+            1,
+            (6.0 * fs) as u64,
+            Glyph::Char('W'),
+            1.0,
+        ));
+        collector.observe(&DecoderEvent::TrackPromoted {
+            track_id: 2,
+            sample_ts: (20.0 * fs) as u64,
+            freq_hz: F + 1000.0,
+        });
+        // The gap's `close_all`: a bookkeeping close, no trace record.
+        collector.observe(&DecoderEvent::TrackClosed {
+            track_id: 1,
+            closure: ClosureKind::Bookkeeping {
+                survivor_track_id: None,
+            },
+        });
+        let ev = weak_evidence(trace, collector.tracks, fs, 1.0, (0.0, 1e9));
+        assert_eq!(ev.tracks.len(), 1);
+        assert_eq!(ev.tracks[0].closed_s, Some(20.0));
+
+        // A station keyed after the gap: its track-start step is lost.
+        let after = station("W1AW", F, 25.0, 30.0, 10.0);
+        let r = attribute_station(&after, &ev, &WeakTolerances::default());
+        assert_eq!(r.track, TrackFound::None);
+        assert_eq!(r.decoder, None);
+        assert_eq!(r.lost_at, Some(WeakStep::TrackStart));
+        // A station the track was alive through: still credited.
+        let during = station("W1AW", F, 10.0, 15.0, 10.0);
+        let r = attribute_station(&during, &ev, &WeakTolerances::default());
+        assert_eq!(r.track, TrackFound::PreExisting);
+        assert_eq!(r.decoder, Some(true));
+        assert_eq!(r.lost_at, Some(WeakStep::Copy));
+    }
+
+    #[test]
+    fn an_end_of_stream_close_leaves_a_track_open_at_the_end() {
+        let fs = 96_000.0;
+        let mut trace = TraceLog::default();
+        trace.records.push(TrackTraceRecord::Spawned {
+            track_id: 1,
+            freq_hz: F,
+            sample_ts: 0,
+        });
+        let mut collector = EventCollector::default();
+        collector.observe(&DecoderEvent::TrackPromoted {
+            track_id: 1,
+            sample_ts: (5.0 * fs) as u64,
+            freq_hz: F,
+        });
+        // The stream's `finish()`: not a termination mid-file.
+        collector.observe(&DecoderEvent::TrackClosed {
+            track_id: 1,
+            closure: ClosureKind::SignalEnded,
+        });
+        let ev = weak_evidence(trace, collector.tracks, fs, 1.0, (0.0, 1e9));
+        assert_eq!(ev.tracks[0].closed_s, None);
+        let st = station("W1AW", F, 10.0, 15.0, 10.0);
+        let r = attribute_station(&st, &ev, &WeakTolerances::default());
+        assert_eq!(r.track, TrackFound::PreExisting);
+        assert_eq!(r.open_at_end, 1);
+    }
+
+    #[test]
+    fn a_padded_short_source_reaches_the_startup_calibration_length() {
+        // 1.5 s of samples: the pad brings the stream to 2.0 s, then EOF.
+        let fs = 96_000.0;
+        let mut buf = vec![Complex32::new(1.0, 1.0); 4096];
+        let drain = |mut src: CalibrationPadSource, buf: &mut [Complex32]| -> usize {
+            let mut total = 0usize;
+            loop {
+                let n = src.read(buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                assert!(
+                    buf[..n].iter().all(|&s| s == Complex32::new(0.0, 0.0)),
+                    "the stream is silence"
+                );
+            }
+            total
+        };
+        let short = ZeroSource {
+            samples: vec![Complex32::new(0.0, 0.0); (1.5 * fs) as usize],
+            cursor: 0,
+            fs,
+        };
+        let total = drain(CalibrationPadSource::new(Box::new(short), fs), &mut buf);
+        assert_eq!(total, (2.0 * fs) as usize);
+        // A source at least the calibration length long is served
+        // unchanged.
+        let long = ZeroSource {
+            samples: vec![Complex32::new(0.0, 0.0); (2.5 * fs) as usize],
+            cursor: 0,
+            fs,
+        };
+        let total = drain(CalibrationPadSource::new(Box::new(long), fs), &mut buf);
+        assert_eq!(total, (2.5 * fs) as usize);
+    }
+
+    struct ZeroSource {
+        samples: Vec<Complex32>,
+        cursor: usize,
+        fs: f64,
+    }
+
+    impl IqSource for ZeroSource {
+        fn sample_rate(&self) -> f64 {
+            self.fs
+        }
+        fn center_freq_hz(&self) -> f64 {
+            0.0
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+            let n = buf.len().min(self.samples.len() - self.cursor);
+            buf[..n].copy_from_slice(&self.samples[self.cursor..self.cursor + n]);
+            self.cursor += n;
+            Ok(n)
+        }
     }
 }

@@ -24,7 +24,6 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
-<<<<<<< HEAD
 - MAN-742: `manta decode --weak-report KEY` prints a per-station
   weak-signal report to stderr. For each station in a JSON Lines answer
   key (`call`, `freq_hz`, `start_s`, `wpm`, `snr_db`, optional `end_s` or
@@ -35,7 +34,6 @@ the git history and `docs/DECISIONS/`.
   and the spots are unchanged, so this is not a decoder-output change.
   See
   [docs/DECISIONS/2026-12-23-man742-weak-signal-report.md](docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
-=======
 - MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
   probable misread of a known active call: a call on no known-call list
   (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
@@ -62,7 +60,6 @@ the git history and `docs/DECISIONS/`.
   `manta-beacons.v1` object (docs/CLI-JSON.md). Spots, labels and wire
   formats are unchanged; the beacon roster and frequencies now live in one
   table, `manta_spot::ncdxf`.
->>>>>>> e5687121bf52b7c37875703eb63d4b975a865e58
 - MAN-680 (first slice): the agreement stage for an ensemble of decoder
   settings, `manta_spot::Agreement`. It publishes a call one setting spots
   at `permissive`, and at `canonical` when a second setting spots it

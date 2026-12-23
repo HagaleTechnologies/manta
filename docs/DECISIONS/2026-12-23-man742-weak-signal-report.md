@@ -58,6 +58,17 @@ census frequencies are multiplied by the config's `freq_correction_ppm`
 calibration factor; event frequencies arrive calibrated. Times are
 `sample_ts / sample_rate`, seconds from the first sample.
 
+A gap the recording reports (a manta IQ recording's recorded break) closes
+every open track without a trace `Closed` record; the report learns of that
+close from the event stream's `TrackClosed` (bookkeeping, no successor) and
+terminates the track at the newest sample time it had seen, so a track
+cannot satisfy a station whose window lies beyond its segment. An
+end-of-stream close leaves the track open at the end, as before. The report's
+pass runs the same `listen_with_observers` runner as the funnel's, whose
+2 s startup calibration a live source must fill; a file shorter than that is
+padded with silence to 2 s for the report's pass only (the decode itself
+always processed short files), so a short recording still reports.
+
 A station's window is `[start_s - 0.5 s, end_s]`. A track matches the
 station when its birth channel centre, or its decoder frequency from
 `TrackPromoted`, is within 50 Hz of `freq_hz` (both edges inclusive).
@@ -65,7 +76,8 @@ station when its birth channel centre, or its decoder frequency from
 - `births`: matching tracks born in the window.
 - `track`: `born` when a matching track was born in the window; otherwise
   `pre-existing` when a matching track was born before the window and had
-  not closed when it opened (a dormant track has not closed); otherwise
+  not closed when it opened (a dormant track has not closed; a track
+  terminated at a recording gap has); otherwise
   `no`. The tracks behind `track` are every matching track born in the
   window plus every matching track alive when it opened, so a noise
   candidate born beside a live track that copied the call does not hide

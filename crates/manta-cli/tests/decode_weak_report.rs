@@ -134,6 +134,33 @@ fn write_key(path: &Path, lines: &[serde_json::Value]) {
     std::fs::write(path, text).unwrap();
 }
 
+/// A 1.5 s recording of W1AW at +20 dB from 0 s: shorter than the live
+/// runner's 2 s startup calibration, which `manta decode` itself has no
+/// trouble with.
+fn short_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+    use serde_json::json;
+    let duration_s = 1.5;
+    let mut acc = vec![Complex32::new(0.0, 0.0); sample(duration_s)];
+    let (part, _) = render_signal(
+        &station(payload("W1AW"), true, 14_012_340.0, 20.0),
+        FS,
+        duration_s,
+    )
+    .unwrap();
+    accumulate(&mut acc, &part);
+    manta_testkit::noise::add_unit_awgn(&mut acc, SEED);
+    for s in acc.iter_mut() {
+        *s *= MASTER_SCALE;
+    }
+    let wav = manta_testkit::wav::write_fixture(dir, "short", &acc, FS, CENTER_HZ).unwrap();
+    let key = dir.join("short.key.jsonl");
+    write_key(
+        &key,
+        &[json!({"call":"W1AW","freq_hz":14012340,"start_s":0,"end_s":1.5,"wpm":20,"snr_db":20})],
+    );
+    (wav, key)
+}
+
 fn decode(wav: &Path, extra: &[&std::ffi::OsStr]) -> Output {
     manta().arg("decode").arg(wav).args(extra).output().unwrap()
 }
@@ -317,6 +344,31 @@ fn the_report_leaves_stdout_and_the_spots_unchanged() {
     );
     assert!(!stderr(&text).contains("weak-signal report"));
     assert!(stderr(&text_report).contains("weak-signal report"));
+}
+
+#[test]
+fn the_report_runs_on_a_recording_shorter_than_the_startup_calibration() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wav, key) = short_fixture(dir.path());
+
+    // The decode itself succeeds on a short file.
+    let plain = decode(&wav, &[]);
+    assert!(
+        plain.status.success(),
+        "the decode failed on a short file:\n{}",
+        stderr(&plain)
+    );
+
+    // So the report's pass must too, not turn a successful decode into
+    // exit 1 after the output is already printed.
+    let out = decode(&wav, &["--weak-report".as_ref(), key.as_os_str()]);
+    let err = stderr(&out);
+    assert!(out.status.success(), "the report failed:\n{err}");
+    assert!(err.contains("weak-signal report: 1 station"), "{err}");
+    let (_, rows) = table(&err, "call");
+    assert_eq!(rows.len(), 1, "one row per key line:\n{err}");
+    assert_eq!(rows[0][0], "W1AW", "row:\n{err}");
+    assert_eq!(rows[0][7], "born", "row:\n{err}");
 }
 
 #[test]
