@@ -1859,7 +1859,6 @@ fn lna_state_must_be_a_non_negative_integer() {
     assert!(!check_file(&path).status.success());
 }
 
-<<<<<<< HEAD
 // MAN-733: the TCI input.
 const TCI: &str = "[input]\ntype = \"tci\"\nhost = \"127.0.0.1\"\n";
 
@@ -1987,7 +1986,7 @@ fn a_band_set_naming_a_tci_input_is_refused() {
         "{err}"
     );
 }
-=======
+
 // ---- MAN-729: [ensemble]
 
 const ENSEMBLE_TWO_HPSDR: &str = "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n";
@@ -2065,4 +2064,3 @@ fn config_check_refuses_ensemble_with_a_single_input() {
     assert!(fails(&check_in(dir.path(), &["--config", "two.toml"]))
         .contains("error: [[ensemble.member]] \"v10dw\": reading config file ./v10dw.toml"));
 }
->>>>>>> b5f9d037d1c362417b5cc625b6349137e6f5ca58

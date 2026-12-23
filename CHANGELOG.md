@@ -72,9 +72,7 @@ the git history and `docs/DECISIONS/`.
   fails it). Decoder output is unchanged: the `[ensemble]` table that runs
   the settings in one process is a follow-up.
 
-<<<<<<< HEAD
 - MAN-733: `[input] type = "tci"` reads IQ from a radio program's TCI server (ExpertSDR, AetherSDR and others). manta only listens: it sends `iq_samplerate` when `rate_hz` is set, `iq_start` and `iq_stop`, and its spots follow the program's dial.
-=======
 - MAN-729 (first slice): the engine's offline decode runs an agreement
   ensemble in one process when `PipelineConfig.ensemble` is set: one
   channelizer, one track manager per decoder group, one validator per
@@ -93,7 +91,6 @@ the git history and `docs/DECISIONS/`.
   line. `manta run` refuses the table until the live path builds the
   ensemble. Without the table every output is unchanged.
 
->>>>>>> b5f9d037d1c362417b5cc625b6349137e6f5ca58
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
   confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
