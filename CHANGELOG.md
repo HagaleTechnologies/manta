@@ -24,6 +24,11 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-755: `manta decode --without turn-recheck|split-copies` decodes as if
+  MAN-612's speed re-estimate after a pause, or MAN-614's disjoint spans for
+  split pieces, were absent, to measure them on a recording; the JSON report
+  lists the values under `without`. Default decodes are unchanged. See
+  [the decision record](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
 - MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
   probable misread of a known active call: a call on no known-call list
   (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls

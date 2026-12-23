@@ -310,6 +310,12 @@ struct Word {
     /// and spot -- at this time, not at the event that settled it (D5).
     /// MAN-207 also records it as the observation's sample-span end.
     end_ts: u64,
+    /// MAN-755: with `Validator::with_split_copies(false)`, a piece split
+    /// from a fused word records the fused word's own end (its
+    /// `WordBoundary` sample) here, and the support ledger observes the
+    /// piece with that end, as before MAN-614. `None` for an unsplit word
+    /// and whenever split copies are on.
+    ledger_end: Option<u64>,
     /// MAN-207: the lowest and highest raw track frequency read while
     /// this word was decoded (`None` before the track's first `TrackMeta`).
     freq_lo_hz: Option<f64>,
@@ -393,13 +399,14 @@ fn split_word(
     word: Word,
     ok_call: &impl Fn(&str) -> bool,
     known: &impl Fn(&str) -> bool,
+    disjoint: bool,
 ) -> Vec<Word> {
     let Some(ranges) = crate::resegment::split_fused(&word.text, ok_call)
         .or_else(|| crate::resegment::decompose(&word.text, ok_call, known))
     else {
         return vec![word];
     };
-    split_at(word, ranges)
+    split_at(word, ranges, disjoint)
 }
 
 /// MAN-638: split a `K` or `E` trailer fused onto a US 1x1 call
@@ -409,9 +416,10 @@ fn split_contest_name_word(
     word: Word,
     ok_call: &impl Fn(&str) -> bool,
     keep_whole: &impl Fn(&str) -> bool,
+    disjoint: bool,
 ) -> Vec<Word> {
     match crate::resegment::split_contest_name(&word.text, ok_call, keep_whole) {
-        Some(ranges) => split_at(word, ranges),
+        Some(ranges) => split_at(word, ranges, disjoint),
         None => vec![word],
     }
 }
@@ -420,18 +428,19 @@ fn split_trailer_word(
     word: Word,
     ok_call: &impl Fn(&str) -> bool,
     known: &impl Fn(&str) -> bool,
+    disjoint: bool,
 ) -> Vec<Word> {
     match crate::resegment::split_trailer(&word.text, ok_call, known) {
-        Some(ranges) => split_at(word, ranges),
+        Some(ranges) => split_at(word, ranges, disjoint),
         None => vec![word],
     }
 }
 
 /// MAN-644: split a fused sign-off run ending in `DE` (`ES73DE`,
 /// `resegment::split_signoff`) into its pieces. `resegment` only.
-fn split_signoff_word(word: Word, keep_whole: &impl Fn(&str) -> bool) -> Vec<Word> {
+fn split_signoff_word(word: Word, keep_whole: &impl Fn(&str) -> bool, disjoint: bool) -> Vec<Word> {
     match crate::resegment::split_signoff(&word.text, keep_whole) {
-        Some(ranges) => split_at(word, ranges),
+        Some(ranges) => split_at(word, ranges, disjoint),
         None => vec![word],
     }
 }
@@ -442,20 +451,25 @@ fn split_cq_trailer_word(
     word: Word,
     ok_call: &impl Fn(&str) -> bool,
     keep_whole: &impl Fn(&str) -> bool,
+    disjoint: bool,
 ) -> Vec<Word> {
     match crate::resegment::split_cq_trailer(&word.text, ok_call, keep_whole) {
-        Some(ranges) => split_at(word, ranges),
+        Some(ranges) => split_at(word, ranges, disjoint),
         None => vec![word],
     }
 }
 
 /// Cut `word` at `ranges` (byte ranges of its text, in order), as
-/// `split_word` documents.
-fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>) -> Vec<Word> {
+/// `split_word` documents. MAN-755: with `disjoint` false
+/// (`Validator::with_split_copies(false)`), a non-last piece ends at the
+/// next piece's start and every piece keeps the fused word's end for the
+/// support ledger (`Word::ledger_end`), as before MAN-614.
+fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>, disjoint: bool) -> Vec<Word> {
     let n = word.text.len().max(1) as u64;
     let (s0, e0) = (word.start_ts, word.end_ts.max(word.start_ts));
     let at = |c: usize| s0 + (e0 - s0) * c as u64 / n;
     let last = ranges.len() - 1;
+    let ledger_end = (!disjoint).then(|| word.ledger_end.unwrap_or(e0));
     ranges
         .into_iter()
         .enumerate()
@@ -476,9 +490,12 @@ fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>) -> Vec<Word> {
             start_ts: at(r.start),
             end_ts: if i == last {
                 e0
-            } else {
+            } else if disjoint {
                 at(r.end).saturating_sub(1).max(at(r.start))
+            } else {
+                at(r.end)
             },
+            ledger_end,
             freq_lo_hz: word.freq_lo_hz,
             freq_hi_hz: word.freq_hi_hz,
             ends_turn: i == last && word.ends_turn,
@@ -508,7 +525,7 @@ fn merge_exact_parts(parts: Vec<Word>) -> Word {
     joined
 }
 
-fn split_exact_pair(words: Vec<Word>, midpoint: usize) -> (Word, Word) {
+fn split_exact_pair(words: Vec<Word>, midpoint: usize, disjoint: bool) -> (Word, Word) {
     let mut left = Vec::new();
     let mut right = Vec::new();
     let mut offset = 0;
@@ -520,7 +537,7 @@ fn split_exact_pair(words: Vec<Word>, midpoint: usize) -> (Word, Word) {
             right.push(word);
         } else {
             let cut = midpoint - offset;
-            let mut pieces = split_at(word, vec![0..cut, cut..end - offset]);
+            let mut pieces = split_at(word, vec![0..cut, cut..end - offset], disjoint);
             left.push(pieces.remove(0));
             right.push(pieces.remove(0));
         }
@@ -1022,6 +1039,9 @@ pub struct Validator {
     /// (`[spot] resegment`, `with_resegment`). A join must spell a call the
     /// reference list knows. Off by default.
     resegment: bool,
+    /// MAN-755: pieces split from one fused word get disjoint sample spans
+    /// (MAN-614). On by default; `with_split_copies`.
+    split_copies: bool,
     /// MAN-712: read prefix-shaped contest names after CQ. Off by default.
     contest_names: bool,
     /// MAN-609: how separate copies are counted (`[spot]
@@ -1271,6 +1291,7 @@ impl Validator {
             held: BTreeMap::new(),
             lattice: None,
             resegment: false,
+            split_copies: true,
             contest_names: false,
             repetition_count: RepetitionCount::Strict,
             station_memory: None,
@@ -1303,6 +1324,20 @@ impl Validator {
     /// resegment`).
     pub fn with_resegment(mut self, on: bool) -> Self {
         self.resegment = on;
+        self
+    }
+
+    /// MAN-755 diagnostic switch for MAN-614, Rust-only (no `[spot]` key;
+    /// `manta decode --without split-copies` clears it). On (the default),
+    /// pieces split from one fused word get disjoint sample spans, so the
+    /// repetition gate, the support ledger and the fusion lattice count
+    /// each copy. Off, a non-last piece ends at the next piece's start and
+    /// the ledger observes every piece with the fused word's end, so
+    /// neighbouring pieces share a sample and count once, as before
+    /// MAN-614. Affects only words that `resegment`, a contest-name split
+    /// or a trailer split cuts.
+    pub fn with_split_copies(mut self, on: bool) -> Self {
+        self.split_copies = on;
         self
     }
 
@@ -2778,11 +2813,12 @@ impl Validator {
             && !self.blocklist.contains(&back.text)
             && !back.slash_blocked
         {
+            let end = back.ledger_end.unwrap_or(back.end_ts);
             self.ledger.observe_span(
                 track_id,
                 &back.text,
                 back.seq,
-                (back.start_ts.min(back.end_ts), back.end_ts),
+                (back.start_ts.min(end), end),
                 confidence::geo_mean(&back.confidences),
             );
         }
@@ -2808,8 +2844,9 @@ impl Validator {
             };
             let known = |c: &str| self.scp.as_ref().is_some_and(|s| s.contains(c));
             let keep_whole = |c: &str| known(c) || self.allowlist.contains(c);
+            let disjoint = self.split_copies;
             let initial = if self.contest_names {
-                split_contest_name_word(word, &ok_call, &keep_whole)
+                split_contest_name_word(word, &ok_call, &keep_whole, disjoint)
             } else {
                 vec![word]
             };
@@ -2818,16 +2855,16 @@ impl Validator {
                 // onto a call (`K5XXCQ`) splits after `split_word`.
                 initial
                     .into_iter()
-                    .flat_map(|p| split_word(p, &ok_call, &known))
-                    .flat_map(|p| split_signoff_word(p, &keep_whole))
-                    .flat_map(|p| split_cq_trailer_word(p, &ok_call, &keep_whole))
+                    .flat_map(|p| split_word(p, &ok_call, &known, disjoint))
+                    .flat_map(|p| split_signoff_word(p, &keep_whole, disjoint))
+                    .flat_map(|p| split_cq_trailer_word(p, &ok_call, &keep_whole, disjoint))
                     .collect()
             } else {
                 initial
             };
             pieces
                 .into_iter()
-                .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole))
+                .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole, disjoint))
                 .collect()
         };
         let split_frame = pieces.len() > 1;
@@ -2902,8 +2939,11 @@ impl Validator {
                             .pending_exact_pair
                             .take()
                             .expect("pending");
-                        let (first, second) =
-                            split_exact_pair(words, midpoint.expect("allowed midpoint"));
+                        let (first, second) = split_exact_pair(
+                            words,
+                            midpoint.expect("allowed midpoint"),
+                            self.split_copies,
+                        );
                         spots.extend(self.push_prepared_word(track_id, first));
                         spots.extend(self.push_prepared_word(track_id, second));
                     } else if !clean || chars >= 12 || pending.len() >= 12 {
@@ -5274,6 +5314,60 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         assert_eq!(v.ledger.support(1, "IO0A", 2200).reps, 1);
     }
 
+    // ---- MAN-755: the split-copies diagnostic switch ----
+
+    /// Track 1's word spans.
+    fn word_spans(v: &Validator) -> Vec<(u64, u64)> {
+        v.tracks[&1]
+            .words
+            .iter()
+            .map(|w| (w.start_ts, w.end_ts))
+            .collect()
+    }
+
+    #[test]
+    fn split_copies_are_on_by_default() {
+        let v = Validator::new(FS, CTY_ITALY, None);
+        assert!(v.split_copies, "MAN-614's disjoint spans are the default");
+        let mut v = v.with_resegment(true);
+        split_fused_copies(&mut v);
+        let spans = word_spans(&v);
+        assert_eq!(spans.len(), 3, "{spans:?}");
+        for pair in spans.windows(2) {
+            assert!(pair[0].1 < pair[1].0, "{spans:?}");
+        }
+        assert!(v.tracks[&1].words.iter().all(|w| w.ledger_end.is_none()));
+    }
+
+    #[test]
+    fn split_copies_off_share_a_sample_and_count_once() {
+        // MAN-755: `--without split-copies` gives MAN-614's "before" rows
+        // even under `every_copy`.
+        let mut v = Validator::new(FS, CTY_ITALY, None)
+            .with_resegment(true)
+            .with_repetition_count(RepetitionCount::EveryCopy)
+            .with_split_copies(false);
+        let (spots, log) = split_fused_copies(&mut v);
+
+        let texts: Vec<&str> = v.tracks[&1].words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["IO0A", "IO0A", "TEST"]);
+        assert_eq!(
+            word_spans(&v),
+            [(1000, 1400), (1400, 1800), (1800, 2200)],
+            "neighbouring pieces share their boundary sample"
+        );
+
+        let decisions = decisions_for(&log, "IO0A");
+        assert_eq!(decisions.len(), 2, "one decision per copy: {log:?}");
+        for d in decisions {
+            assert_eq!(d.reps, Some(1), "the shared sample folds the copies");
+            assert_eq!(d.verdict, Verdict::Withheld);
+            assert_eq!(d.reason, Some(Reason::Repetition));
+        }
+        assert!(spots.is_empty(), "{spots:?}");
+        assert_eq!(v.ledger.support(1, "IO0A", 2200).reps, 1);
+    }
+
     // ---- MAN-644: prefixed calls and the slash join ----
 
     const CTY_MALTA: &str = "\
@@ -5558,6 +5652,23 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
             split_fused_copies(&mut v);
             let counts = v.lattice_counts().expect("fusion is on");
             assert_eq!((counts.added, counts.duplicates), (2, 0), "{count:?}");
+        }
+    }
+
+    #[test]
+    fn split_copies_off_are_one_fusion_lattice_copy() {
+        // MAN-755: with split copies off, the second copy overlaps the
+        // first at their shared sample and the lattice files it as a
+        // duplicate, as before MAN-614, under either counting rule.
+        for count in [RepetitionCount::Strict, RepetitionCount::EveryCopy] {
+            let mut v = Validator::new(FS, CTY_ITALY, None)
+                .with_resegment(true)
+                .with_repetition_fusion(true)
+                .with_repetition_count(count)
+                .with_split_copies(false);
+            split_fused_copies(&mut v);
+            let counts = v.lattice_counts().expect("fusion is on");
+            assert_eq!((counts.added, counts.duplicates), (1, 1), "{count:?}");
         }
     }
 

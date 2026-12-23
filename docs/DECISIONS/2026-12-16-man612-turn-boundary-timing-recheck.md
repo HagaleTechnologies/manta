@@ -158,3 +158,5 @@ Other checks on this branch:
   the repository.
 - MAN-608 (per-sender spacing) and the HSMM engine's own timing.
 - The thresholds are internal constants, not TOML keys.
+
+MAN-755: `manta decode --without turn-recheck` turns this change off on one decode, for measurement; see [the MAN-755 record](2026-12-23-man755-busy-band-recall-ladder.md).

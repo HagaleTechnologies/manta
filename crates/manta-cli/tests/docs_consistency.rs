@@ -4068,6 +4068,8 @@ fn cli_json_doc_lists_every_field_both_ways() {
                 spots: Vec::new(),
             }],
         }),
+        // MAN-755: `manta decode --without` fills it.
+        without: vec!["turn-recheck", "split-copies"],
         sample_rate_hz: 96_000.0,
     };
     let doctor = DoctorReport {

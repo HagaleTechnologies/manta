@@ -420,3 +420,64 @@ score those two builds in order, and repeat both to verify exactly two rows.
 Then connect subsequent passed nightly builds and the digest. Check that one
 real build adds one row, a retry adds none, and PR scoring uses v1 only. Keep
 per-slice v2 reports private; publish aggregate results in the digest.
+
+## Busy-band recall ladder (MAN-755)
+
+Narrow a recall loss between builds on a few held-out slices before a full
+`ab_gate.sh` run, which takes days. The verdict rule, its thresholds and the
+follow-up for each outcome are in
+[the MAN-755 record](../DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md);
+paste the results into its `Outstanding` section.
+
+Stage 1 decodes the two busy 20 m slices with one main build in three arms:
+`main`, `main-tr` (`--without turn-recheck`, MAN-612's speed re-estimate
+after a pause off) and `main-sc` (`--without split-copies`, MAN-614's
+disjoint spans for split pieces off). Use the real `v10dw.toml` and the
+held-out v2 recordings of the two slices:
+
+```sh
+manta --version   # record the build ID in the MAN-755 record
+for slice in h21_rp20m_d17 h23_rp20m_d20; do
+  wav="corpus/v2/$slice.wav"   # that slice's held-out v2 recording
+  for arm in main main-tr main-sc; do
+    case "$arm" in
+      main) without=() ;;
+      main-tr) without=(--without turn-recheck) ;;
+      main-sc) without=(--without split-copies) ;;
+    esac
+    mkdir -p "ladder/v10dw/$arm"
+    manta decode "$wav" --config v10dw.toml --json "${without[@]}" \
+      > "ladder/v10dw/$arm/$slice.json"
+  done
+done
+python3 scripts/progress-trend.py compare --sets bench/nightly-sets.json \
+  --slices h21_rp20m_d17,h23_rp20m_d20 \
+  --arm main=ladder/v10dw/main --arm main-tr=ladder/v10dw/main-tr \
+  --arm main-sc=ladder/v10dw/main-sc
+```
+
+`compare` scores each arm with the same per-slice rule as `nightly`. It
+prints each arm's `without` values, matched, false and distinct matched
+calls with the change against the first arm, then the counts per slice, and
+then each call whose matched-spot count differs from the first arm's
+(`N4RV 2 -> 1`). It reports and does not judge, and it exits 2 when an arm's
+reports disagree on `without`. Later rungs (the `base` and `live` reports,
+`--without turn-recheck,split-copies`, v11dw, the confirmation slice
+`h22_rp20m_d19`) add `--arm NAME=DIR` pairs to the same call.
+
+`ab_gate.sh` runs a binary, not a flag. To gate a `--without` candidate, point
+it at a wrapper that appends the value to `decode` only:
+
+```sh
+#!/bin/sh
+# manta-without-sc: manta with MAN-614's disjoint split spans off.
+if [ "$1" = decode ]; then
+  exec /opt/manta/bin/manta "$@" --without split-copies
+fi
+exec /opt/manta/bin/manta "$@"
+```
+
+Replace `/opt/manta/bin/manta` with the main build's path, and
+`split-copies` with `turn-recheck` (or `turn-recheck,split-copies`) for the
+other candidates. The reports then carry `without`, so a mixed ladder is
+caught by `compare`.

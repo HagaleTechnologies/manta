@@ -124,8 +124,9 @@ fn load_profile(name: &str, path: &std::path::Path) -> Result<(MemberProfile, Op
 }
 
 /// Builds `cfg.ensemble` from the table and its profiles (plan P3). Run it
-/// after the main config's prior and `emit_key_transitions` are final: a
-/// member copies `emit_key_transitions`, and holds the main config's prior
+/// after the main config's prior, `emit_key_transitions` and
+/// `turn_recheck` are final: a member copies `emit_key_transitions` and
+/// `turn_recheck` (MAN-755), and holds the main config's prior
 /// `Arc` when both have the prior on with the same weight, so equal
 /// settings share a decoder group. Any other enabled prior is built from
 /// the same reference lists and calls-heard file, once per distinct
@@ -145,6 +146,8 @@ pub(crate) fn attach(
     for profile in profiles {
         let mut decode = profile.decode;
         decode.emit_key_transitions = cfg.decode.emit_key_transitions;
+        // MAN-755: `--without turn-recheck` reaches every member too.
+        decode.turn_recheck = cfg.decode.turn_recheck;
         decode.prior = None;
         if decode.prior_enabled {
             if cfg.decode.prior_enabled && cfg.decode.prior_weight == decode.prior_weight {

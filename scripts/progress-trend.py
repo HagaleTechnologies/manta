@@ -1,5 +1,21 @@
 #!/usr/bin/env python3
-"""Nightly fixed-corpus trend and advisory held-out comparison (MAN-676)."""
+"""Nightly fixed-corpus trend and advisory held-out comparison (MAN-676).
+
+`compare` (MAN-755) scores two or more arms on chosen slices with the same
+per-slice rule as `nightly` (the 15-minute RBN window, the primary-receiver
+and peer exclusions). An arm is NAME=DIR, where DIR holds one `decode --json`
+report per slice, named `<slice id>.json`. `--sets` is the nightly sets file
+(`fixed` plus `heldout`) or a `{"slices": [...]}` file with the same entry
+schema; compare checks neither the 21/33 counts nor the held-out seal. It
+reports and does not judge. Per arm it prints `Without` (the reports'
+`without` values, `none` when absent; every report of an arm must agree),
+`Matched` (strict RBN matches, len(tp), summed over the slices), `False`
+(false spots, len(false_spots), summed), `Calls` (distinct matched callsigns
+across the slices) and `Matched change` and `False change` (this arm minus
+the first arm). Then `Matched`, `False` and `Calls` per slice and arm. Then,
+per slice and arm, each call whose matched-spot count differs from the first
+arm's, as `CALL first -> this`, sorted by call.
+"""
 import argparse
 import csv
 from datetime import date, datetime, timedelta, timezone
@@ -67,6 +83,27 @@ def hours(start, duration):
     return result
 
 
+def check_entry(path, entry, ids, cohort):
+    """Checks one slice entry of the sets file at `path` and adds its id to
+    `ids`; returns the UTC hours the capture touches."""
+    require(isinstance(entry, dict), f'invalid {cohort} slice')
+    sid = entry.get('id')
+    require(isinstance(sid, str) and sid and sid not in ids, f'duplicate or invalid slice id: {sid}')
+    ids.add(sid)
+    start = utc(entry.get('capture_start'))
+    duration = positive(entry.get('duration_s'), f'{sid} duration_s')
+    positive(entry.get('sample_rate_hz'), f'{sid} sample_rate_hz')
+    path_from(path, entry.get('rbn_csv'))
+    require(isinstance(entry.get('primary_receiver', ''), str), f'invalid primary_receiver for {sid}')
+    require(isinstance(entry.get('peers', []), list), f'invalid peers for {sid}')
+    for peer in entry.get('peers', []):
+        require(isinstance(peer, dict), f'invalid peer for {sid}')
+        path_from(path, peer.get('report'))
+        utc(peer.get('capture_start'))
+        positive(peer.get('sample_rate_hz'), f'{sid} peer rate')
+    return hours(start, duration)
+
+
 def load_sets(path):
     obj = read_json(path)
     require(isinstance(obj, dict), f'invalid sets: {path}')
@@ -76,22 +113,7 @@ def load_sets(path):
     ids, fixed_hours, held_hours = set(), set(), set()
     for cohort, entries in [('fixed', fixed), ('heldout', held)]:
         for entry in entries:
-            require(isinstance(entry, dict), f'invalid {cohort} slice')
-            sid = entry.get('id')
-            require(isinstance(sid, str) and sid and sid not in ids, f'duplicate or invalid slice id: {sid}')
-            ids.add(sid)
-            start = utc(entry.get('capture_start'))
-            duration = positive(entry.get('duration_s'), f'{sid} duration_s')
-            positive(entry.get('sample_rate_hz'), f'{sid} sample_rate_hz')
-            path_from(path, entry.get('rbn_csv'))
-            require(isinstance(entry.get('primary_receiver', ''), str), f'invalid primary_receiver for {sid}')
-            require(isinstance(entry.get('peers', []), list), f'invalid peers for {sid}')
-            for peer in entry.get('peers', []):
-                require(isinstance(peer, dict), f'invalid peer for {sid}')
-                path_from(path, peer.get('report'))
-                utc(peer.get('capture_start'))
-                positive(peer.get('sample_rate_hz'), f'{sid} peer rate')
-            (fixed_hours if cohort == 'fixed' else held_hours).update(hours(start, duration))
+            (fixed_hours if cohort == 'fixed' else held_hours).update(check_entry(path, entry, ids, cohort))
     prior = obj.get('prior_used_hours')
     require(isinstance(prior, list), 'prior_used_hours must be a list')
     used = set()
@@ -126,35 +148,151 @@ def load_run(path, ids, total):
     return day, commit, resolved, spotted, denominator
 
 
+def score_entry(entry, report, manifest):
+    """Scores one slice's `report` against its RBN reference; returns the
+    score_report dict."""
+    sid = entry['id']
+    peers = [(str(path_from(manifest, p['report'])), utc(p['capture_start']), p['sample_rate_hz']) for p in entry.get('peers', [])]
+    start = utc(entry['capture_start'])
+    source = path_from(manifest, entry['rbn_csv'])
+    # Use the same reference window for every build. A co-located receiver
+    # cannot serve as independent evidence for its own decode.
+    with source.open(newline='', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        require(reader.fieldnames is not None and {'date', 'callsign'} <= set(reader.fieldnames), f'invalid RBN CSV: {source}')
+        reference = [r for r in reader if start - timedelta(minutes=15) <=
+                     datetime.strptime(r['date'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc) <
+                     start + timedelta(seconds=entry['duration_s'], minutes=15)
+                     and r['callsign'].upper() != entry.get('primary_receiver', '').upper()]
+        fields = reader.fieldnames
+    try:
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='', suffix='.csv') as prepared:
+            writer = csv.DictWriter(prepared, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(reference)
+            prepared.flush()
+            return scorer.score_report(str(report), prepared.name, start, entry['sample_rate_hz'], receiver_reports=peers)
+    except Exception as exc:
+        raise DataError(f'cannot score {sid}: {exc}') from exc
+
+
 def score(entries, reports, manifest):
     matched = false = 0
     for entry in entries:
-        sid = entry['id']
-        peers = [(str(path_from(manifest, p['report'])), utc(p['capture_start']), p['sample_rate_hz']) for p in entry.get('peers', [])]
-        start = utc(entry['capture_start'])
-        source = path_from(manifest, entry['rbn_csv'])
-        # Use the same reference window for every build. A co-located receiver
-        # cannot serve as independent evidence for its own decode.
-        with source.open(newline='', encoding='utf-8') as f:
-            reader = csv.DictReader(f)
-            require(reader.fieldnames is not None and {'date', 'callsign'} <= set(reader.fieldnames), f'invalid RBN CSV: {source}')
-            reference = [r for r in reader if start - timedelta(minutes=15) <=
-                         datetime.strptime(r['date'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc) <
-                         start + timedelta(seconds=entry['duration_s'], minutes=15)
-                         and r['callsign'].upper() != entry.get('primary_receiver', '').upper()]
-            fields = reader.fieldnames
-        try:
-            with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='', suffix='.csv') as prepared:
-                writer = csv.DictWriter(prepared, fieldnames=fields)
-                writer.writeheader()
-                writer.writerows(reference)
-                prepared.flush()
-                result = scorer.score_report(str(reports[sid]), prepared.name, start, entry['sample_rate_hz'], receiver_reports=peers)
-        except Exception as exc:
-            raise DataError(f'cannot score {sid}: {exc}') from exc
+        result = score_entry(entry, reports[entry['id']], manifest)
         matched += len(result['tp'])
         false += len(result['false_spots'])
     return matched, false
+
+
+def load_slices(path):
+    """Slice entries for `compare`: the nightly sets file's `fixed` plus
+    `heldout`, or a `{"slices": [...]}` file, each entry checked as `nightly`
+    checks it. No cohort counts and no seal."""
+    obj = read_json(path)
+    require(isinstance(obj, dict), f'invalid sets: {path}')
+    if 'slices' in obj:
+        entries = obj['slices']
+        require(isinstance(entries, list) and entries, f'slices must be a non-empty list: {path}')
+    else:
+        fixed, held = obj.get('fixed'), obj.get('heldout')
+        require(isinstance(fixed, list) and isinstance(held, list), f'sets need "slices", or "fixed" and "heldout": {path}')
+        entries = fixed + held
+    ids = set()
+    for entry in entries:
+        check_entry(path, entry, ids, 'slices')
+    return entries
+
+
+def parse_arms(values):
+    require(len(values) >= 2, 'compare needs at least two --arm NAME=DIR')
+    arms = []
+    for value in values:
+        name, sep, folder = value.partition('=')
+        require(sep and name and folder, f'invalid --arm {value!r}: expected NAME=DIR')
+        require(name not in [a for a, _ in arms], f'duplicate arm name: {name}')
+        arms.append((name, Path(folder)))
+    return arms
+
+
+def report_without(path):
+    report = read_json(path)
+    require(isinstance(report, dict), f'invalid report: {path}')
+    without = report.get('without', [])
+    require(isinstance(without, list) and all(isinstance(w, str) for w in without), f'invalid without in {path}')
+    return tuple(without)
+
+
+def table(rows, align):
+    widths = [max(len(row[i]) for row in rows) for i in range(len(align))]
+    return [('  '.join(c.ljust(w) if a == 'l' else c.rjust(w) for c, w, a in zip(row, widths, align))).rstrip()
+            for row in rows]
+
+
+def compare(args):
+    arms = parse_arms(args.arm or [])
+    entries = load_slices(args.sets)
+    by_id = {entry['id']: entry for entry in entries}
+    if args.slices:
+        wanted = [sid.strip() for sid in args.slices.split(',') if sid.strip()]
+        require(wanted, 'no slice ids in --slices')
+        for sid in wanted:
+            require(sid in by_id, f'unknown slice id: {sid}')
+        require(len(set(wanted)) == len(wanted), 'slice listed twice in --slices')
+    else:
+        wanted = [entry['id'] for entry in entries]
+    # results[arm][sid] = (matched, false, Counter-like dict of matched calls)
+    results, withouts = {}, {}
+    for name, folder in arms:
+        per_slice, seen = {}, None
+        for sid in wanted:
+            report = folder / f'{sid}.json'
+            require(report.is_file(), f'missing report for arm {name}: {report}')
+            without = report_without(report)
+            if seen is None:
+                seen = (sid, without)
+            require(without == seen[1], f'arm {name} mixes without values: {seen[0]} has '
+                    f'{",".join(seen[1]) or "none"}, {sid} has {",".join(without) or "none"}')
+            result = score_entry(by_id[sid], report, args.sets)
+            calls = {}
+            for spot in result['tp']:
+                calls[spot['callsign']] = calls.get(spot['callsign'], 0) + 1
+            per_slice[sid] = (len(result['tp']), len(result['false_spots']), calls)
+        results[name], withouts[name] = per_slice, seen[1]
+
+    def totals(name):
+        per_slice = results[name].values()
+        calls = set().union(*(set(c) for _, _, c in per_slice))
+        return sum(m for m, _, _ in per_slice), sum(f for _, f, _ in per_slice), len(calls)
+
+    first = arms[0][0]
+    m0, f0, _ = totals(first)
+    out = [f'Slices: {", ".join(wanted)}', '']
+    rows = [['Arm', 'Without', 'Matched', 'False', 'Calls', 'Matched change', 'False change']]
+    for name, _ in arms:
+        m, f, c = totals(name)
+        change = ['—', '—'] if name == first else [f'{m - m0:+d}', f'{f - f0:+d}']
+        rows.append([name, ','.join(withouts[name]) or 'none', str(m), str(f), str(c)] + change)
+    out += table(rows, 'llrrrrr')
+    out += ['', 'Per slice:']
+    rows = [['Slice', 'Arm', 'Matched', 'False', 'Calls']]
+    for sid in wanted:
+        for name, _ in arms:
+            m, f, calls = results[name][sid]
+            rows.append([sid, name, str(m), str(f), str(len(calls))])
+    out += table(rows, 'llrrr')
+    out += ['', f'Calls whose matched count differs from {first}:']
+    changes = []
+    for sid in wanted:
+        base = results[first][sid][2]
+        for name, _ in arms[1:]:
+            calls = results[name][sid][2]
+            for call in sorted(set(base) | set(calls)):
+                if base.get(call, 0) != calls.get(call, 0):
+                    changes.append([sid, name, f'{call} {base.get(call, 0)} -> {calls.get(call, 0)}'])
+    out += table(changes, 'lll') if changes else ['none']
+    print('\n'.join(out))
+    return 0
 
 
 def read_rows(path):
@@ -289,10 +427,17 @@ def main():
     night.add_argument('--run')
     for command in (night, sub.add_parser('trend')):
         command.add_argument('--trend', default='bench/trend.tsv')
+    comp = sub.add_parser('compare', help='score several arms on chosen slices (MAN-755)')
+    comp.add_argument('--sets', required=True, help='nightly sets file, or {"slices": [...]}')
+    comp.add_argument('--slices', help='comma-separated slice ids (default: every slice in --sets)')
+    comp.add_argument('--arm', action='append', metavar='NAME=DIR',
+                      help='an arm: a name and a directory of <slice id>.json reports (repeat, at least two)')
     args = parser.parse_args()
     try:
         if args.command == 'nightly':
             return nightly(args)
+        if args.command == 'compare':
+            return compare(args)
         try:
             rows = read_rows(Path(args.trend))
         except (ValueError, OSError, TypeError) as exc:

@@ -320,6 +320,71 @@ fn gen_subcommand_writes_fixture_set() {
     assert!(dir.path().join("v1.manifest.json").exists());
 }
 
+/// MAN-755: `decode --without` records its values in the JSON report as
+/// the last key, each once and in declaration order whether the flag is
+/// repeated or comma-separated; a default decode has no `without` key, and
+/// an unknown value is clap's usage error.
+#[test]
+fn decode_without_records_its_values_and_is_absent_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = v1_fixture(dir.path());
+    let decode = |extra: &[&str]| {
+        let out = manta()
+            .arg("decode")
+            .arg(&wav)
+            .arg("--json")
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{extra:?}: stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let plain: serde_json::Value = serde_json::from_str(&decode(&[])).unwrap();
+    assert!(plain.get("without").is_none(), "default report: {plain}");
+
+    let tail = r#","without":["turn-recheck","split-copies"]}"#;
+    for extra in [
+        &["--without", "turn-recheck", "--without", "split-copies"][..],
+        &["--without", "split-copies,turn-recheck"][..],
+        &[
+            "--without",
+            "split-copies",
+            "--without",
+            "turn-recheck,split-copies",
+        ][..],
+    ] {
+        let stdout = decode(extra);
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            report["without"],
+            serde_json::json!(["turn-recheck", "split-copies"]),
+            "{extra:?}"
+        );
+        assert!(
+            stdout.trim_end().ends_with(tail),
+            "{extra:?}: `without` is not the last key: {stdout}"
+        );
+    }
+
+    let out = manta()
+        .arg("decode")
+        .arg(&wav)
+        .args(["--without", "speed"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("possible values: turn-recheck, split-copies"),
+        "stderr: {stderr}"
+    );
+}
+
 #[test]
 fn unknown_vector_errors() {
     let dir = tempfile::tempdir().unwrap();

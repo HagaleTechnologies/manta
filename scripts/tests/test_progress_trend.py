@@ -279,5 +279,112 @@ class ProgressTrendTests(unittest.TestCase):
         self.assertEqual(self.call('trend').returncode, 0)
 
 
+    # MAN-755: `compare` scores several arms on chosen slices.
+    RBN_HEADER = ['callsign', 'de_pfx', 'de_cont', 'freq', 'band', 'dx', 'dx_pfx', 'dx_cont', 'mode', 'db', 'date', 'speed', 'tx_mode']
+
+    def write_truth(self, rows):
+        with self.csv.open('w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(self.RBN_HEADER)
+            for call, khz, when in rows:
+                w.writerow(['K5TR', '', '', khz, '40m', call, '', '', 'CQ', '20', when, '33', 'CW'])
+
+    def write_arm(self, name, spots_by_sid, without=None):
+        def spot(call, frequency=7021000):
+            return dict(dxCall=call, frequency=frequency, sampleTs=0, snr=10, decodeConfidence=0.9, spotType='cq')
+        folder = self.root / 'ladder' / name
+        folder.mkdir(parents=True)
+        for sid, spots in spots_by_sid.items():
+            report = {'spots': [spot(*s) if isinstance(s, tuple) else spot(s) for s in spots]}
+            if without is not None:
+                report['without'] = without
+            (folder / f'{sid}.json').write_text(json.dumps(report))
+        return folder
+
+    def compare(self, *extra, sets=None):
+        args = [sys.executable, str(SCRIPT), 'compare', '--sets', str(sets or self.manifest), *extra]
+        return subprocess.run(args, text=True, capture_output=True, cwd=self.root)
+
+    def ladder(self):
+        self.write_truth([('N4RV', '7021.0', '2026-12-19 00:00:00'), ('K1ABC', '7025.0', '2026-12-19 01:00:00')])
+        k1abc = ('K1ABC', 7025000)
+        arms = [('base', {'s21': ['N4RV', 'N4RV'], 's22': [k1abc]}, None),
+                ('main', {'s21': ['N4RV', ('W9XYZ', 7030000)], 's22': []}, None),
+                ('main-tr', {'s21': ['N4RV', 'N4RV'], 's22': [k1abc]}, ['turn-recheck'])]
+        return [f'--arm={name}={self.write_arm(name, spots, without)}' for name, spots, without in arms]
+
+    def test_compare_prints_ladder_and_call_changes(self):
+        result = self.compare('--slices', 's21,s22', *self.ladder())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, (
+            'Slices: s21, s22\n'
+            '\n'
+            'Arm      Without       Matched  False  Calls  Matched change  False change\n'
+            'base     none                3      0      2               \u2014             \u2014\n'
+            'main     none                1      1      1              -2            +1\n'
+            'main-tr  turn-recheck        3      0      2              +0            +0\n'
+            '\n'
+            'Per slice:\n'
+            'Slice  Arm      Matched  False  Calls\n'
+            's21    base           2      0      1\n'
+            's21    main           1      1      1\n'
+            's21    main-tr        2      0      1\n'
+            's22    base           1      0      1\n'
+            's22    main           0      0      0\n'
+            's22    main-tr        1      0      1\n'
+            '\n'
+            'Calls whose matched count differs from base:\n'
+            's21  main  N4RV 2 -> 1\n'
+            's22  main  K1ABC 1 -> 0\n'))
+
+    def test_compare_totals_equal_nightly_scoring(self):
+        self.set_spots('s00', ['N4RV', 'W1AW'])
+        self.set_spots('s21', ['N4RV'])
+        self.set_spots('s05', ['K2XX'])
+        self.write_truth([('N4RV', '7021.0', '2026-12-16 00:00:00'), ('N4RV', '7021.0', '2026-12-19 00:00:00')])
+        copy = self.root / 'copy'
+        copy.mkdir()
+        for entry in self.slices:
+            (copy / f"{entry['id']}.json").write_text((self.root / f"{entry['id']}.json").read_text())
+        expected = trend.score(self.slices, {e['id']: self.root / f"{e['id']}.json" for e in self.slices}, self.manifest)
+        self.assertEqual(expected, (2, 2))
+        result = self.compare(f'--arm=a={self.root}', f'--arm=b={copy}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[0], 'Slices: ' + ', '.join(e['id'] for e in self.slices))
+        for name in ('a', 'b'):
+            row = next(line.split() for line in lines if line.split()[:1] == [name])
+            self.assertEqual((int(row[2]), int(row[3])), expected)
+        self.assertEqual(lines[-1], 'none')
+
+    def test_compare_reads_a_slices_manifest(self):
+        arms = self.ladder()
+        manifest = self.root / 'slices.json'
+        manifest.write_text(json.dumps({'slices': [self.slices[21], self.slices[22]]}))
+        nightly = self.compare('--slices', 's21,s22', *arms)
+        small = self.compare(*arms, sets=manifest)
+        self.assertEqual(nightly.returncode, 0, nightly.stderr)
+        self.assertEqual(small.returncode, 0, small.stderr)
+        self.assertEqual(small.stdout, nightly.stdout)
+
+    def test_compare_rejects_bad_arms(self):
+        arms = self.ladder()
+        mixed = self.write_arm('mixed', {'s21': ['N4RV']}, ['split-copies'])
+        self.write_arm('mixed-rest', {'s22': []})
+        (self.root / 'ladder/mixed-rest/s22.json').rename(mixed / 's22.json')
+        (self.root / 'ladder/main/s22.json').unlink()
+        for extra, message in [
+                (['--slices', 's21,s22', *arms], 'missing report for arm main'),
+                (['--slices', 's21,s99', arms[0], arms[2]], 'unknown slice id: s99'),
+                (['--slices', 's21', arms[0]], 'at least two --arm'),
+                (['--slices', 's21', arms[0], arms[0]], 'duplicate arm name: base'),
+                (['--slices', 's21,s22', arms[0], f'--arm=mixed={mixed}'],
+                 'arm mixed mixes without values: s21 has split-copies, s22 has none')]:
+            result = self.compare(*extra)
+            self.assertEqual(result.returncode, 2, (extra, result.stdout))
+            self.assertIn(message, result.stderr)
+            self.assertEqual(result.stdout, '')
+
+
 if __name__ == '__main__':
     unittest.main()

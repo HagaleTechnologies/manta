@@ -1236,6 +1236,7 @@ mod tests {
             bad_samples: 0,
             input_conditioning: None,
             ensemble: None,
+            without: Vec::new(),
             sample_rate_hz: 192_000.0,
         }
     }
