@@ -134,6 +134,18 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-627: a key-up track no longer decodes the keying of a strong
+  neighbour one channel (93.75 Hz) away. On the legacy engine's default
+  raw-channel feed, when another track 0.55 to 1.35 channels from both the
+  track's promotion centre and its live centre holds a recent peak 20 dB
+  above the floor, and the track's own channel sits below 0.04 of that
+  peak, the decoder input is capped at the channel floor. In the MAN-619
+  scene the target's unkeyed window drops from 90 characters to 0 (163 to 0
+  with `tau_hi_decay_ms = 10000`), its lead-in copies cleanly, and the
+  neighbour keeps copying on its own track. The +150 Hz scene and the
+  close-pair goldens are unchanged. See
+  docs/DECISIONS/2026-12-22-man627-adjacent-track-selectivity.md.
+
 - MAN-638: a `K` or `E` the decoder fused onto a US 1x1 special-event call
   (`W2TK`, `W2TE`) is split off, so the call spots as sent (`W2T`) and the
   `K` ends the turn. The split applies under every `[spot] resegment`
