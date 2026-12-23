@@ -6,9 +6,12 @@
 //! `iq_start` and `iq_stop`. The radio program owns the dial: a new
 //! receiver-0 `dds` drops the queued samples and [`RETUNE_SETTLE`] of
 //! samples after it, then reports them as one discontinuity at the read
-//! that returns the first sample at the new centre (MAN-733 D8).
+//! that returns the first sample at the new centre (MAN-733 D8). A dropped
+//! malformed receiver-0 IQ frame is a loss of unknown length, reported
+//! through `take_unknown_gap` with the next samples delivered.
 pub mod wire;
 
+use crate::overflow::UnknownGapLatch;
 use crate::stall::{
     NoUsableSamples, StallEpisode, UsableSampleBudget, NO_USABLE_SAMPLES_AFTER, SOFT_STALL_AFTER,
 };
@@ -90,6 +93,9 @@ pub struct TciIqSource {
     retune: Option<Retune>,
     dropped: u64,
     discontinuity: Option<u64>,
+    /// Set by every dropped receiver-0 IQ frame. The socket is read only when
+    /// `pending` is empty, so the next samples delivered follow the hole.
+    unknown_gap: UnknownGapLatch,
     acquisition_offset: Duration,
     last_iq: Instant,
     first_iq: Option<Instant>,
@@ -210,6 +216,7 @@ impl TciIqSource {
             retune: None,
             dropped: 0,
             discontinuity: None,
+            unknown_gap: UnknownGapLatch::default(),
             acquisition_offset,
             last_iq: Instant::now(),
             first_iq: None,
@@ -377,6 +384,12 @@ impl TciIqSource {
                 }
                 Frame::Malformed(reason) => {
                     self.health.record_malformed();
+                    // Every other reason is a receiver-0 IQ frame, whose
+                    // samples are lost; a message shorter than the header
+                    // cannot be shown to be IQ (D3).
+                    if !matches!(reason, wire::MalformedReason::Short { .. }) {
+                        self.unknown_gap.mark();
+                    }
                     if !self.malformed_warned {
                         self.malformed_warned = true;
                         self.notify(TciNotice::MalformedFrame {
@@ -422,6 +435,9 @@ impl IqSource for TciIqSource {
     }
     fn take_discontinuity(&mut self) -> Option<u64> {
         self.discontinuity.take()
+    }
+    fn take_unknown_gap(&mut self) -> bool {
+        self.unknown_gap.take()
     }
     fn take_stalled(&mut self) -> bool {
         self.stall.take()

@@ -575,6 +575,50 @@ fn a_malformed_frame_is_dropped_counted_and_reading_continues() {
     );
 }
 
+/// PR #765 review: a dropped frame is a loss of unknown length, reported
+/// once with the first samples after it, so the engine does not decode
+/// across the hole as contiguous Morse timing.
+#[test]
+fn a_malformed_frame_between_valid_frames_is_reported_as_an_unknown_gap() {
+    let mut bad = iq_frame(96_000, &vec![Complex32::new(5.0, 5.0); 2048]);
+    bad[20..24].copy_from_slice(&4098u32.to_le_bytes());
+    let f = fake(
+        opening(),
+        vec![iq(1.0, 2048), Step::Raw(bad), iq(2.0, 2048)],
+    );
+    let mut src = TciIqSource::connect(config(f.port)).unwrap();
+    let mut buf = vec![Complex32::default(); 4096];
+    let n = src.read(&mut buf).unwrap();
+    assert_eq!(n, 2048);
+    assert!(buf[..n].iter().all(|s| s.re == 1.0));
+    assert!(!src.take_unknown_gap(), "nothing was lost before frame 1");
+    let n = src.read(&mut buf).unwrap();
+    assert_eq!(n, 2048);
+    assert!(buf[..n].iter().all(|s| s.re == 2.0));
+    assert!(src.take_unknown_gap(), "the dropped frame is a loss");
+    assert!(!src.take_unknown_gap(), "reported once");
+    assert_eq!(src.health_counters().unwrap().malformed_packets(), 1);
+}
+
+/// A message shorter than the header cannot be shown to be receiver-0 IQ
+/// (D3), so it is counted but reports no loss.
+#[test]
+fn a_frame_shorter_than_the_header_is_counted_but_reports_no_gap() {
+    let f = fake(
+        opening(),
+        vec![iq(1.0, 2048), Step::Raw(vec![0u8; 40]), iq(2.0, 2048)],
+    );
+    let mut src = TciIqSource::connect(config(f.port)).unwrap();
+    let mut buf = vec![Complex32::default(); 4096];
+    assert_eq!(src.read(&mut buf).unwrap(), 2048);
+    assert!(!src.take_unknown_gap());
+    let n = src.read(&mut buf).unwrap();
+    assert_eq!(n, 2048);
+    assert!(buf[..n].iter().all(|s| s.re == 2.0));
+    assert!(!src.take_unknown_gap(), "nothing shows the message was IQ");
+    assert_eq!(src.health_counters().unwrap().malformed_packets(), 1);
+}
+
 #[test]
 fn a_connection_with_text_but_no_iq_ends_with_no_usable_samples() {
     let f = fake(

@@ -4674,7 +4674,6 @@ fn sdrconnect_decision_record_names_its_sources_and_open_facts() {
     }
 }
 
-<<<<<<< HEAD
 /// MAN-733: the TCI record names the specification it was built from, with
 /// its checksum, and the facts a hardware run still has to confirm.
 #[test]
@@ -4689,7 +4688,9 @@ fn tci_decision_record_names_its_sources_and_open_facts() {
         "## Consequences",
     ] {
         assert!(record.contains(want), "{want}");
-=======
+    }
+}
+
 /// MAN-734: the config scaffold's roster comment is the shared NCDXF roster,
 /// so the third copy of the list cannot drift from `manta_spot::ncdxf`.
 #[test]
@@ -4784,6 +4785,5 @@ fn cli_json_doc_lists_every_beacons_field_both_ways() {
         ),
     ] {
         assert_cli_json_rows(&format!("`## {heading}`"), section(&md, heading), &keys);
->>>>>>> e5687121bf52b7c37875703eb63d4b975a865e58
     }
 }
