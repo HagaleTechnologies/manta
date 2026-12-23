@@ -303,7 +303,8 @@ const TURN_CORROBORATE_RATIO: (f32, f32) = (0.8, 1.25);
 /// MAN-653: the factor on the selected word threshold for a gap after an
 /// incomplete callsign prefix (`TrackDecoder::word_tail_is_incomplete_call`).
 /// The replay prototype gave the same fixture result for 1.3 to 2.0; 1.5
-/// keeps a Farnsworth-scaled sender proportional. The flush still caps it.
+/// keeps a Farnsworth-scaled sender proportional. The flush still caps it,
+/// and so does `SenderTiming::prefix_raise_cap_dits` (MAN-738).
 const CALLSIGN_PREFIX_WORD_SCALE: f32 = 1.5;
 /// MAN-653: the one-letter callsign prefixes the scale accepts (B, F, G, I,
 /// K, M, N, R, W). `S9`, `Q5` and other report shapes stay outside it.
@@ -1525,7 +1526,10 @@ impl TrackDecoder {
                 if self.word_tail_is_incomplete_call() {
                     (
                         CALLSIGN_PREFIX_WORD_SCALE,
-                        self.gaps.flush_threshold_dits(self.cfg.flush_gap_dits),
+                        // MAN-738: and never up to the sender's own word gap.
+                        self.gaps
+                            .flush_threshold_dits(self.cfg.flush_gap_dits)
+                            .min(self.sender.prefix_raise_cap_dits()),
                     )
                 } else {
                     (1.0, f32::INFINITY)
@@ -3193,6 +3197,18 @@ mod tests {
     /// under the flush stays inside the word only after an incomplete
     /// callsign prefix. Other words, element gaps and flushes keep their
     /// classes, and every event keeps its gap-start sample counter.
+    #[test]
+    fn callsign_prefix_keeps_a_nominal_word_gap() {
+        // MAN-738: the prefix raise stops below the sender's word gap, so a
+        // 7-dit word gap after `R0` or `NZ0` is still a word break.
+        let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {
+            parts.iter().flat_map(|&(w, g)| word(w, g)).collect()
+        };
+        assert_eq!(keyed_text(&keyed(&[("R0", 7.0), ("AA", 10.0)])), "R0 AA");
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 7.0), ("T", 10.0)])), "NZ0 T");
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 6.0), ("T", 10.0)])), "NZ0T");
+    }
+
     #[test]
     fn callsign_prefix_extends_closed_gap_only() {
         let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {
