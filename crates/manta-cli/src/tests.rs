@@ -2540,6 +2540,9 @@ const CLI_ONLY: &[&str] = &[
     // choice, like `json`.
     "observations",
     "observation_text",
+    // `decode --weak-report` (MAN-742): a diagnostic report on one file's
+    // answer key, never a configured setting.
+    "weak_report",
     "help",
     "version",
     "reference_hz",
