@@ -78,9 +78,11 @@ fn raise_current_thread() -> Priority {
 
 #[cfg(target_os = "linux")]
 fn raise_current_thread() -> Priority {
-    // SAFETY: gettid and setpriority act on the calling thread only.
+    // SAFETY: the gettid syscall and setpriority act on the calling thread
+    // only. The raw syscall, not `libc::gettid`: the release builds link
+    // against a glibc older than 2.30, which has no `gettid` wrapper.
     let rc = unsafe {
-        let tid = libc::gettid();
+        let tid = libc::syscall(libc::SYS_gettid);
         libc::setpriority(libc::PRIO_PROCESS as _, tid as libc::id_t, LINUX_NICE)
     };
     if rc == 0 {
@@ -141,8 +143,12 @@ mod tests {
         let (p, nice) = std::thread::spawn(|| {
             let p = raise_current_thread();
             // SAFETY: reads the calling thread's own nice value.
-            let nice =
-                unsafe { libc::getpriority(libc::PRIO_PROCESS as _, libc::gettid() as libc::id_t) };
+            let nice = unsafe {
+                libc::getpriority(
+                    libc::PRIO_PROCESS as _,
+                    libc::syscall(libc::SYS_gettid) as libc::id_t,
+                )
+            };
             (p, nice)
         })
         .join()
