@@ -1420,13 +1420,13 @@ impl HpsdrDevice {
         // the slack it bought (macOS caps it at `kern.ipc.maxsockbuf`; Linux
         // reports twice its `rmem_max` cap).
         match socket2::SockRef::from(&socket).recv_buffer_size() {
-            Ok(granted) => eprintln!(
-                "HPSDR {}:{}: socket receive buffer {granted} bytes (requested {RCVBUF_BYTES})",
-                cfg.host, cfg.port
+            Ok(granted) => tracing::info!(
+                endpoint = %format!("{}:{}", cfg.host, cfg.port),
+                "HPSDR socket receive buffer {granted} bytes (requested {RCVBUF_BYTES})"
             ),
-            Err(e) => eprintln!(
-                "HPSDR {}:{}: socket receive buffer unknown ({e})",
-                cfg.host, cfg.port
+            Err(e) => tracing::info!(
+                endpoint = %format!("{}:{}", cfg.host, cfg.port),
+                "HPSDR socket receive buffer unknown ({e})"
             ),
         }
         socket

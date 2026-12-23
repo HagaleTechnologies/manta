@@ -519,8 +519,10 @@ fn input_thread(
         // MAN-736: this thread drives the source's reads (a network radio's
         // UDP pump) as well as its front end; keep it ahead of unrelated
         // host load so the kernel receive buffer does not overflow.
+        // Through `tracing`, not stderr directly: it honours `--log-format
+        // json` and never panics on a closed stderr.
         let priority = crate::thread_priority::raise_live_input_thread();
-        eprintln!("input \"{name}\": reader thread priority {priority}");
+        tracing::info!(input = %name, "reader thread priority {priority}");
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_input_front(

@@ -12,6 +12,7 @@ categories.workspace = true
 publish = false
 
 [dependencies]
+tracing = { workspace = true }
 anyhow = { workspace = true }
 coppa-audio = { workspace = true }
 cpal = { workspace = true }

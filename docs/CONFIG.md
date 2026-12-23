@@ -43,8 +43,8 @@ A live session raises each input thread's scheduling priority, because that
 thread reads the source (a network radio's UDP stream) as well as running
 its front end: QoS user-interactive on macOS, nice `-10` on Linux when the
 process may set it (`CAP_SYS_NICE` or an `RLIMIT_NICE` allowance; otherwise
-unchanged). The log line `input "<name>": reader thread priority ...` says
-what was granted. `MANTA_INPUT_PRIORITY=normal` turns the raise off; it is
+unchanged). The log says
+what was granted (`reader thread priority` in the run log). `MANTA_INPUT_PRIORITY=normal` turns the raise off; it is
 not a config key (MAN-736).
 
 A `MANTA_*` variable set to the empty string counts as unset: it does not
