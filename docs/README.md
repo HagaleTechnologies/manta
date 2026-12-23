@@ -76,6 +76,10 @@ Then:
 - `manta bench sensitivity`: the recall/CER-vs-SNR table on synthetic
   signals, regenerable from any build
   ([decision record](DECISIONS/2026-10-10-man116-sensitivity-benchmark.md)).
+- `manta decode --weak-report KEY`: for each injected station in an
+  answer key, the step that lost it (track start, decoder or copy), with
+  totals per 3 dB SNR band
+  ([decision record](DECISIONS/2026-12-23-man742-weak-signal-report.md)).
 - [DECISIONS/README.md](DECISIONS/README.md): the measurement and gate
   records, such as the decode-core-v2 stage-2 gate.
 - [archive/plans/](archive/plans/): an archive of the plans and design

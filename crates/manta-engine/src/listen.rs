@@ -181,7 +181,8 @@ pub struct ListenObservers {
     pub spectrum: Option<Arc<dyn SpectrumSink>>,
     /// MAN-198: the loss funnel's write-only track trace -- every candidate
     /// birth, confirmation and close (`crate::funnel::FunnelTrace`). Set
-    /// only by `crate::funnel::run_funnel`; decoding and spots are
+    /// only by the funnel's runners (`crate::funnel::run_funnel` and
+    /// MAN-742's `crate::funnel::run_weak_report`); decoding and spots are
     /// unchanged. `None` (the default) records nothing.
     pub funnel_trace: Option<Arc<crate::funnel::FunnelTrace>>,
 }
