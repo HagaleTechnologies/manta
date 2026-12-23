@@ -1101,6 +1101,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "toml",
+ "tracing",
  "windows-sys 0.101.0",
 ]
 
@@ -1121,6 +1122,7 @@ dependencies = [
  "soapysdr",
  "socket2",
  "tempfile",
+ "tracing",
  "tungstenite",
 ]
 

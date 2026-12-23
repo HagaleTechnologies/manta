@@ -39,6 +39,14 @@ cannot be set from the environment. `[callsign_lookup]` can, through
 error that names it; `MANTA_GIT_SHA` and `MANTA_FEATURES` are build-time
 variables and are skipped at run time.
 
+A live session raises each input thread's scheduling priority, because that
+thread reads the source (a network radio's UDP stream) as well as running
+its front end: QoS user-interactive on macOS, nice `-10` on Linux when the
+process may set it (`CAP_SYS_NICE` or an `RLIMIT_NICE` allowance; otherwise
+unchanged). The log says
+what was granted (`reader thread priority` in the run log). `MANTA_INPUT_PRIORITY=normal` turns the raise off; it is
+not a config key (MAN-736).
+
 A `MANTA_*` variable set to the empty string counts as unset: it does not
 override or clear the file's value. `MANTA_INPUT_PASSWORD=""` therefore keeps
 a password set in the file, even alongside a `MANTA_INPUT_HOST` that points at
