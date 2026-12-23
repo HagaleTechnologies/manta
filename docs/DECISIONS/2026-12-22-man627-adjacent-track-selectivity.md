@@ -36,7 +36,11 @@ automatic: no configuration key, CLI flag or schema change.
    over the largest eligible peer home-channel power (about 0.9 s at the
    375 Hz hop rate). It clears when no peer qualifies, on a skipped hop
    and on a MAN-202 unknown-length input gap (`Track::note_input_gap`).
-   A crash-held hop only decays it.
+   A crash-held hop only decays it. A crash is declared on its third
+   lifted hop, so its first two lifted hops reach the limiter unheld. The
+   first held hop therefore first restores the peak from before those two
+   hops, decayed as if they had been held, so the crash's power does not
+   cap the target's marks after it ends (Codex review, PR #748).
 4. **Cap.** When the peak exceeds 100 times (20 dB) the decoder channel's
    effective floor power and the target's home-channel power is below
    `0.04 * peak` (about -14 dB), the entry's amplitude becomes the quieter

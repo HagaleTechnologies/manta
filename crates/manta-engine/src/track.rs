@@ -1166,6 +1166,10 @@ const ADJ_LIMIT_PEAK_OVER_FLOOR: f32 = 100.0;
 /// MAN-627: the target's home-channel power must sit below this fraction
 /// of the retained peak (about -14 dB) for the hop to count as leakage.
 const ADJ_LIMIT_HOME_FRACTION: f32 = 0.04;
+/// MAN-627 (Codex review, PR #748): unheld hops whose pre-update peak the
+/// limiter remembers. A crash is declared on its `CRASH_MIN_HOPS`-th lifted
+/// hop, so these are the lifted hops before it.
+const ADJ_LIMIT_ONSET_HOPS: usize = CRASH_MIN_HOPS as usize - 1;
 
 /// MAN-627: per-track state for the adjacent-leakage limiter on the legacy
 /// raw decoder feed. A one-channel neighbour's keying leaks into the
@@ -1183,6 +1187,12 @@ struct AdjacentLimiter {
     peak: f32,
     /// The hop counter of the last update, to detect input gaps.
     last_hop: Option<u64>,
+    /// The peak before each of the last `ADJ_LIMIT_ONSET_HOPS` unheld
+    /// hops, oldest first; `onset_len` entries are valid. The first held
+    /// hop restores the front entry: the peak from before the crash's
+    /// unflagged lifted hops (Codex review, PR #748).
+    onset: [f32; ADJ_LIMIT_ONSET_HOPS],
+    onset_len: usize,
 }
 
 impl AdjacentLimiter {
@@ -1205,21 +1215,41 @@ impl AdjacentLimiter {
     fn clear_peak(&mut self) {
         self.peak = 0.0;
         self.last_hop = None;
+        self.onset_len = 0;
     }
 
     /// Fold one hop's eligible peer power into the retained peak. A
     /// skipped hop clears the peak first; no eligible peer clears it; a
     /// crash-held hop only decays it (it neither establishes nor raises
-    /// the peak).
+    /// the peak). The first held hop is the crash's declaration hop: it
+    /// first restores the peak from before the `ADJ_LIMIT_ONSET_HOPS`
+    /// unheld lifted hops ahead of it, decayed as if they had been held
+    /// (Codex review, PR #748).
     fn update(&mut self, hop: u64, peer_power: Option<f32>, held: bool) {
         if self.last_hop.is_some_and(|h| h.wrapping_add(1) != hop) {
             self.peak = 0.0;
+            self.onset_len = 0;
         }
         self.last_hop = Some(hop);
-        match peer_power {
-            None => self.peak = 0.0,
-            Some(_) if held => self.peak *= ADJ_LIMIT_PEAK_DECAY,
-            Some(p) => self.peak = p.max(ADJ_LIMIT_PEAK_DECAY * self.peak),
+        let Some(p) = peer_power else {
+            self.peak = 0.0;
+            self.onset_len = 0;
+            return;
+        };
+        if held {
+            if self.onset_len > 0 {
+                self.peak = self.onset[0] * ADJ_LIMIT_PEAK_DECAY.powi(self.onset_len as i32);
+                self.onset_len = 0;
+            }
+            self.peak *= ADJ_LIMIT_PEAK_DECAY;
+        } else {
+            if self.onset_len == ADJ_LIMIT_ONSET_HOPS {
+                self.onset.copy_within(1.., 0);
+                self.onset_len -= 1;
+            }
+            self.onset[self.onset_len] = self.peak;
+            self.onset_len += 1;
+            self.peak = p.max(ADJ_LIMIT_PEAK_DECAY * self.peak);
         }
     }
 
@@ -6423,6 +6453,55 @@ mod tests {
         // And a lease that ends at dormancy disables it.
         w.adj_limit.release();
         assert_eq!(feed(&mut w, &wrap, leak, strong, 63, 1, vec![a]), vec![a]);
+    }
+
+    /// MAN-627 (Codex review, PR #748): a crash is declared only on its
+    /// `CRASH_MIN_HOPS`-th lifted hop, so the lifted hops before it reach
+    /// the limiter unheld. On the declaration hop the retained peer peak
+    /// goes back to its pre-onset value, as `rollback_phase` does for the
+    /// phase sum. Otherwise the crash's power stays in the peak and caps
+    /// the target's real marks for seconds after the crash ends.
+    #[test]
+    fn adjacent_leakage_limit_drops_crash_onset_peak() {
+        const N: usize = 64;
+        let floor = || 1.0f32;
+        let pair = CenterIndex::new([(1, 10.0), (2, 11.0)], N);
+        let mut t = Track::new(1, 10, &cfg());
+        t.adj_limit.seed(10.0);
+        // One hop: target home power `home`, peer home power `peer`, one
+        // entry of power `home` flagged `crash`; returns its amplitude.
+        let mut feed = |hop: u64, home: f32, peer: f32, crash: bool| -> f32 {
+            let mut power = vec![1.0f32; N];
+            power[10] = home;
+            power[11] = peer;
+            let mut b = vec![(home.sqrt(), home, None, hop * 256, 0.0, 0.0, crash)];
+            t.limit_adjacent_leakage(1, &mut b, &pair, &power, hop, crash, floor);
+            b[0].0
+        };
+        let peer = 1_000.0f32;
+        let mark = 500.0f32;
+        let crash = 1e7f32;
+        for hop in 0..10 {
+            assert_eq!(feed(hop, mark, peer, false), mark.sqrt());
+        }
+        // The crash's lifted hops before its declaration are not held.
+        let onset = CRASH_MIN_HOPS - 1;
+        for hop in 10..10 + onset {
+            feed(hop, crash, crash, false);
+        }
+        // From the declaration hop on, the decoder input is held.
+        for hop in 10 + onset..20 {
+            feed(hop, crash, crash, true);
+        }
+        // After the crash the target's mark passes unchanged.
+        assert_eq!(
+            feed(20, mark, peer, false),
+            mark.sqrt(),
+            "crash-onset power must not stay in the retained peak"
+        );
+        // The pre-onset peak still bridges the peer's key-up: a weak leak
+        // is capped at the floor amplitude.
+        assert_eq!(feed(21, 30.0, 1.0, false), 1.0);
     }
 
     #[test]
