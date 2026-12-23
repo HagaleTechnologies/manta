@@ -75,10 +75,11 @@ const ENV_TABLES: &[(&str, &str)] = &[
     ("DETECTOR_", "detector"),
     ("DECODE_", "decode"),
 ];
-/// Build-time only (crates/manta-cli/build.rs), never runtime config.
-/// `cargo run`/`cargo test` export build.rs's `rustc-env` values into the
-/// processes they start, so these must not trip the unknown-name check.
-const ENV_IGNORED: &[&str] = &["MANTA_GIT_SHA", "MANTA_FEATURES"];
+/// Not config keys, so they must not trip the unknown-name check:
+/// - build-time only (crates/manta-cli/build.rs): `cargo run`/`cargo test`
+///   export build.rs's `rustc-env` values into the processes they start;
+/// - `MANTA_INPUT_PRIORITY`, read by `manta_engine::thread_priority` (MAN-736).
+const ENV_IGNORED: &[&str] = &["MANTA_GIT_SHA", "MANTA_FEATURES", "MANTA_INPUT_PRIORITY"];
 /// String-typed keys: an env value is taken verbatim, never TOML-probed, so
 /// `MANTA_INPUT_PASSWORD=12345678` stays a string.
 const STRING_TYPED_ENV_KEYS: &[(&str, &str)] = &[
@@ -419,6 +420,7 @@ pub(crate) struct SpotFile {
     /// self-ID within the hour that confirm it; 0 (default) is off,
     /// otherwise 2 to 5. Restart-only.
     pub known_call_copies: u32,
+<<<<<<< HEAD
     /// MAN-673: cap a probable misread of a known active call at
     /// permissive. Restart-only, default off.
     pub misread_hold: bool,
@@ -426,6 +428,10 @@ pub(crate) struct SpotFile {
     /// `CALL FREQ_KHZ` per line; resolved like `calls_heard_path`. Read
     /// only with `misread_hold` on. Restart-only.
     pub active_calls_path: Option<PathBuf>,
+=======
+    /// MAN-712: prefix-shaped contest names after CQ; restart-only, default off.
+    pub contest_names: bool,
+>>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 }
 
 impl SpotFile {
@@ -468,8 +474,12 @@ struct SpotToml {
     bust_suppression: Option<bool>,
     signoff_self_id_copies: Option<u32>,
     known_call_copies: Option<u32>,
+<<<<<<< HEAD
     misread_hold: Option<bool>,
     active_calls_path: Option<PathBuf>,
+=======
+    contest_names: Option<bool>,
+>>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 }
 
 fn deserialize_repetition_count<'de, D: serde::Deserializer<'de>>(
@@ -1569,6 +1579,7 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         station_memory_unlisted_copies: spot_toml.station_memory_unlisted_copies.unwrap_or(0),
         bust_suppression: spot_toml.bust_suppression.unwrap_or(false),
         signoff_self_id_copies: spot_toml.signoff_self_id_copies.unwrap_or(0),
+        contest_names: spot_toml.contest_names.unwrap_or(false),
         known_call_copies: check_known_call_copies(spot_toml.known_call_copies.unwrap_or(0))
             .map_err(&spot_err)?,
         misread_hold: spot_toml.misread_hold.unwrap_or(false),
@@ -3181,6 +3192,33 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn contest_names_loads() {
+        assert!(!load_file("[spot]\n").unwrap().spot.contest_names);
+        assert!(
+            load_file("[spot]\ncontest_names = true\n")
+                .unwrap()
+                .spot
+                .contest_names
+        );
+        assert!(
+            !load_file("[spot]\ncontest_names = false\n")
+                .unwrap()
+                .spot
+                .contest_names
+        );
+    }
+
+    #[test]
+    fn env_contest_names_overrides_the_file() {
+        let loaded = load_env(
+            Some("[spot]\ncontest_names = false\n"),
+            &[("MANTA_SPOT_CONTEST_NAMES", "true")],
+        )
+        .unwrap();
+        assert!(loaded.spot.contest_names);
     }
 
     #[test]
@@ -6560,6 +6598,13 @@ mod tests {
         )
         .unwrap();
         assert!(loaded.env_vars.is_empty(), "{:?}", loaded.env_vars);
+        // MAN-736: the input-thread priority switch is not an `input` key.
+        let loaded = load_env(None, &[("MANTA_INPUT_PRIORITY", "normal")]).unwrap();
+        assert!(loaded.env_vars.is_empty(), "{:?}", loaded.env_vars);
+        assert_eq!(
+            manta_engine::thread_priority::PRIORITY_ENV,
+            "MANTA_INPUT_PRIORITY"
+        );
     }
 
     /// Both the names build.rs reads (`rerun-if-env-changed=`) and the ones

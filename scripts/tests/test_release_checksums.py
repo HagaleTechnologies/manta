@@ -172,7 +172,7 @@ class OperatorDocsTests(unittest.TestCase):
         rows = [line for line in table.splitlines() if line.startswith("| ") and "`manta-" in line]
         expected = {
             "manta-linux-x86_64.tar.gz": "Supported",
-            "manta-linux-arm64.tar.gz": "Experimental",
+            "manta-linux-arm64.tar.gz": "Supported",
             "manta-macos-arm64.tar.gz": "Supported",
             "manta-windows-x86_64.zip": "Supported",
             "manta-linux-x86_64-soapy.tar.gz": "Supported",
@@ -288,10 +288,9 @@ class ReleaseJobTests(unittest.TestCase):
 
     def test_release_notes_list_platform_support(self):
         body = " ".join((with_field(publish_step(), "body") or "").split())
-        self.assertIn("**Supported:** macOS arm64 (Apple Silicon), Linux x86-64 and Windows x86-64.", body)
-        self.assertIn("**Experimental:** Linux arm64", body)
-        for variant in ("standard", "SoapySDR", "Debian package"):
-            self.assertIn(variant, body)
+        self.assertIn("**Supported:** macOS arm64 (Apple Silicon), Linux x86-64, Linux arm64 and Windows x86-64.", body)
+        # MAN-665: the standard arm64 archive is supported; its SoapySDR and Debian variants are not yet.
+        self.assertIn("**Experimental:** the Linux arm64 SoapySDR archive and the Linux arm64 Debian package", body)
         self.assertIn("https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md", body)
         self.assertLess(body.index(D7_PHRASE.capitalize()), body.index("**Supported:**"))
 

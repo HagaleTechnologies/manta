@@ -24,6 +24,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+<<<<<<< HEAD
 - MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
   probable misread of a known active call: a call on no known-call list
   (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
@@ -39,6 +40,9 @@ the git history and `docs/DECISIONS/`.
   default, so decoder output is unchanged unless set. See
   [the decision record](docs/DECISIONS/2026-12-22-man673-probable-misreads.md).
 
+=======
+- MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
+>>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 - MAN-680 (first slice): the agreement stage for an ensemble of decoder
   settings, `manta_spot::Agreement`. It publishes a call one setting spots
   at `permissive`, and at `canonical` when a second setting spots it
@@ -62,7 +66,6 @@ the git history and `docs/DECISIONS/`.
   the settings in one process is a follow-up.
 
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
-
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
   confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
   separate transmissions of it (6 dB SNR or more, within 100 Hz and the
@@ -148,6 +151,18 @@ the git history and `docs/DECISIONS/`.
   decode path changes.
 
 ### Decoder output
+
+- MAN-627: a key-up track no longer decodes the keying of a strong
+  neighbour one channel (93.75 Hz) away. On the legacy engine's default
+  raw-channel feed, when another track 0.55 to 1.35 channels from both the
+  track's promotion centre and its live centre holds a recent peak 20 dB
+  above the floor, and the track's own channel sits below 0.04 of that
+  peak, the decoder input is capped at the channel floor. In the MAN-619
+  scene the target's unkeyed window drops from 90 characters to 0 (163 to 0
+  with `tau_hi_decay_ms = 10000`), its lead-in copies cleanly, and the
+  neighbour keeps copying on its own track. The +150 Hz scene and the
+  close-pair goldens are unchanged. See
+  docs/DECISIONS/2026-12-22-man627-adjacent-track-selectivity.md.
 
 - MAN-638: a `K` or `E` the decoder fused onto a US 1x1 special-event call
   (`W2TK`, `W2TE`) is split off, so the call spots as sent (`W2T`) and the

@@ -1679,8 +1679,12 @@ fn spec_documents_every_input_and_spot_key() {
                 "bust_suppression",
                 "signoff_self_id_copies",
                 "known_call_copies",
+<<<<<<< HEAD
                 "misread_hold",
                 "active_calls_path",
+=======
+                "contest_names",
+>>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
             ],
         ),
     ];

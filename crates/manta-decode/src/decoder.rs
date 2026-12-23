@@ -303,7 +303,8 @@ const TURN_CORROBORATE_RATIO: (f32, f32) = (0.8, 1.25);
 /// MAN-653: the factor on the selected word threshold for a gap after an
 /// incomplete callsign prefix (`TrackDecoder::word_tail_is_incomplete_call`).
 /// The replay prototype gave the same fixture result for 1.3 to 2.0; 1.5
-/// keeps a Farnsworth-scaled sender proportional. The flush still caps it.
+/// keeps a Farnsworth-scaled sender proportional. The flush still caps it,
+/// and so does `SenderTiming::prefix_raise_cap_dits` (MAN-738).
 const CALLSIGN_PREFIX_WORD_SCALE: f32 = 1.5;
 /// MAN-653: the one-letter callsign prefixes the scale accepts (B, F, G, I,
 /// K, M, N, R, W). `S9`, `Q5` and other report shapes stay outside it.
@@ -1525,7 +1526,10 @@ impl TrackDecoder {
                 if self.word_tail_is_incomplete_call() {
                     (
                         CALLSIGN_PREFIX_WORD_SCALE,
-                        self.gaps.flush_threshold_dits(self.cfg.flush_gap_dits),
+                        // MAN-738: and never up to the sender's own word gap.
+                        self.gaps
+                            .flush_threshold_dits(self.cfg.flush_gap_dits)
+                            .min(self.sender.prefix_raise_cap_dits()),
                     )
                 } else {
                     (1.0, f32::INFINITY)
@@ -1760,26 +1764,20 @@ impl TrackDecoder {
 
     /// Fold one gap of `class`, `dur_ms` long, into the sender's timing and
     /// refresh the sender word boundary the classifier uses (MAN-315 D2,
-    /// D4). A word gap of pause length is not the sender's spacing and is
-    /// not learned.
+    /// D4). The training rule lives in `SenderTiming::learn_gap`: every
+    /// labelled gap trains its class, and a word gap of pause length is not
+    /// the sender's spacing and is not learned, so the boundary is left as
+    /// it is (the classifier may have been rebuilt on its own, MAN-637 D3).
+    /// A gate added here would bypass the MAN-637 long-run guard
+    /// (`tests/man637_sender_long_run.rs`); change `learn_gap` instead.
     fn observe_gap(&mut self, class: GapClass, dur_ms: f32) {
         if !self.learn_gaps {
             return;
         }
-        let unit = self.gap_unit_ms();
-        let class = match class {
-            GapClass::InterElement => TimingClass::ElementGap,
-            GapClass::InterChar => TimingClass::CharGap,
-            GapClass::InterWord => {
-                if self.sender.is_pause(dur_ms / unit) {
-                    return;
-                }
-                TimingClass::WordGap
-            }
-        };
-        self.sender.observe(class, dur_ms, unit);
-        self.gaps
-            .set_sender_word_dits(self.sender.sender_word_dits());
+        if self.sender.learn_gap(class, dur_ms, self.gap_unit_ms()) {
+            self.gaps
+                .set_sender_word_dits(self.sender.sender_word_dits());
+        }
     }
 
     /// Drop the sender's timing when the tracker has rebuilt its mark
@@ -3199,6 +3197,18 @@ mod tests {
     /// under the flush stays inside the word only after an incomplete
     /// callsign prefix. Other words, element gaps and flushes keep their
     /// classes, and every event keeps its gap-start sample counter.
+    #[test]
+    fn callsign_prefix_keeps_a_nominal_word_gap() {
+        // MAN-738: the prefix raise stops below the sender's word gap, so a
+        // 7-dit word gap after `R0` or `NZ0` is still a word break.
+        let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {
+            parts.iter().flat_map(|&(w, g)| word(w, g)).collect()
+        };
+        assert_eq!(keyed_text(&keyed(&[("R0", 7.0), ("AA", 10.0)])), "R0 AA");
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 7.0), ("T", 10.0)])), "NZ0 T");
+        assert_eq!(keyed_text(&keyed(&[("NZ0", 6.0), ("T", 10.0)])), "NZ0T");
+    }
+
     #[test]
     fn callsign_prefix_extends_closed_gap_only() {
         let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {

@@ -185,10 +185,15 @@ pub(crate) struct SpotResolved {
     pub(crate) signoff_self_id_copies: u32,
     /// `[spot] known_call_copies` (MAN-684).
     pub(crate) known_call_copies: u32,
+<<<<<<< HEAD
     /// `[spot] misread_hold` (MAN-673).
     pub(crate) misread_hold: bool,
     /// `[spot] active_calls_path` (MAN-673); read only with `misread_hold`.
     pub(crate) active_calls_path: Option<PathBuf>,
+=======
+    /// [spot] contest_names (MAN-712).
+    pub(crate) contest_names: bool,
+>>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 }
 
 /// MAN-316: `--cty-sha256`/`--scp-sha256`, the only list flags beyond
@@ -264,8 +269,12 @@ pub(crate) fn resolve_spot_pinned(
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
         known_call_copies: spot.known_call_copies,
+<<<<<<< HEAD
         misread_hold: spot.misread_hold,
         active_calls_path: spot.active_calls_path.clone(),
+=======
+        contest_names: spot.contest_names,
+>>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
     }
 }
 

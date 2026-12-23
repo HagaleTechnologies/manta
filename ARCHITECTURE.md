@@ -494,6 +494,10 @@ transmission may never produce again).
    it leads straight into it; a bare `TEST` after a sign-off such as `TU`, or
    between two different callsigns, is ambiguous. Only a `self_id` occurrence
    with a spot form is a candidate, so `DE W1AW DE K1ABC K` spots K1ABC.
+   With `[spot] contest_names` (MAN-712, default off), prefix-shaped names
+   continue the CQ frame, fused CQ is split from a call, and unframed
+   `CQ9A TEST` is not CQ9A's CQ
+   ([decision](docs/DECISIONS/2026-12-21-man712-prefix-contest-names.md)).
 
    A turn ends at `K`, `KN`, `BK`, `AR` or `SK`, and after 5 s with no decoded
    character; frames and mentions never cross a turn end. One exception

@@ -1416,6 +1416,19 @@ impl HpsdrDevice {
         // at zero while the input vanishes. A smaller grant is not an error
         // (MAN-558 finding 4).
         let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(RCVBUF_BYTES);
+        // MAN-736: state the grant, so a loss under load can be read against
+        // the slack it bought (macOS caps it at `kern.ipc.maxsockbuf`; Linux
+        // reports twice its `rmem_max` cap).
+        match socket2::SockRef::from(&socket).recv_buffer_size() {
+            Ok(granted) => tracing::info!(
+                endpoint = %format!("{}:{}", cfg.host, cfg.port),
+                "HPSDR socket receive buffer {granted} bytes (requested {RCVBUF_BYTES})"
+            ),
+            Err(e) => tracing::info!(
+                endpoint = %format!("{}:{}", cfg.host, cfg.port),
+                "HPSDR socket receive buffer unknown ({e})"
+            ),
+        }
         socket
             .set_read_timeout(Some(READ_TIMEOUT))
             .context("set HPSDR UDP read timeout")?;

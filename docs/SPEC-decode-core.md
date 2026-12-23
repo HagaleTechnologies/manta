@@ -1454,6 +1454,12 @@ and resets this model when it switches the primary. A §4.1 drift re-init
 resets every class. Legacy and EdgeLegacy only; the HSMM engine (SPEC v2)
 keeps its own per-token speed and learns none of this.
 
+Every class trains from each gap its label names, through
+`SenderTiming::learn_gap`; there is no confidence gate. MAN-637 measured a
+gate's long-run drift and a dead band's costs and kept this rule
+(`docs/DECISIONS/2026-12-22-man637-sender-gap-long-run.md`);
+`crates/manta-decode/tests/man637_sender_long_run.rs` guards it.
+
 ### 4.2 Gap classification (spaces)
 
 Nominal thresholds in dits (`u = gap_ms / dit_estimate`, §4.1a; was
@@ -1515,8 +1521,12 @@ the word so far then ends in an incomplete callsign (a digit after two
 letters, or after one letter from `B F G I K M N R W` with no letter before
 it; suffix-matched, so a fused `CQDENZ0` counts), the selected word
 threshold above (Farnsworth pair, sender boundary or `5.0`) is multiplied
-by `1.5`, capped at the flush limit below. A sender's long gap before the
-suffix (`NZ0 | T`) then stays inside the call. The context is the current
+by `1.5`, capped at the flush limit below and at `0.9` times the sender's
+expected word gap (the learned word-gap mean, else the char-gap mean times
+`7/3`, else `7.0`; MAN-738), and never lowered below the unscaled
+threshold. A sender's long gap before the suffix (`NZ0 | T`) then stays
+inside the call, while a clean 7-dit word gap (`R0 | AA`, measured 6.8 to
+7.0 dits) still ends the word. The context is the current
 word's last three glyphs; a garble, prosign, word boundary, flush or input
 loss clears it. Learning still sees one observation per closed gap with its
 final class. Decision record:
@@ -2514,11 +2524,16 @@ bust_suppression = false
 signoff_self_id_copies = 0
 # Strong (6 dB) CQ/DE transmissions of a MASTER.SCP call (1 h, 100 Hz) that confirm it; 0 = off, else 2-5.
 known_call_copies = 0
+<<<<<<< HEAD
 # MAN-673: cap a probable misread of a known active call (one edit, 100 Hz, 1 h) at permissive (opt-in).
 misread_hold = false
 # MAN-673: calls active in the hour before the run, "CALL FREQ_KHZ" per line; read only with misread_hold.
 # No default: unset, only this node's own canonical spots are activity. Same path rule.
 # active_calls_path = "active-calls.txt"
+=======
+# MAN-712: prefix-shaped contest names (CQ 9A TEST) as CQ fillers; split CQ off a fused call (opt-in).
+contest_names = false
+>>>>>>> 1bd1fc90967f24e33143e0b321e1f5392dec5c04
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.
