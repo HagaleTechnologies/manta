@@ -66,14 +66,14 @@ listed here change what the command does.
 
 | Command | Tables it applies | Environment |
 |---|---|---|
-| `run` (alias `listen`) | all twelve | yes |
+| `run` (alias `listen`) | all fifteen except `[ensemble]`, which it refuses until the live path builds the ensemble | yes |
 | `soak` | `[input]` `[spot]` `[detector]` `[decode]`; `[server]` is ignored with a note | yes |
 | `doctor` | `[input]` `[spot]` `[detector]` `[decode]`, plus `[server]`, `[[rbn_uplink]]` and `[rbn_compare]` to check them without starting a server or logging in (MAN-126; see [RUNBOOKS/setup-checks.md](RUNBOOKS/setup-checks.md)) | yes |
-| `config check` | all twelve, resolved exactly as `run` resolves them | yes |
+| `config check` | all fifteen, resolved exactly as `run` resolves them; it reads `[ensemble]`'s profiles and prints one `ensemble:` line | yes |
 | `check` | `[input]`: the source, `capture_rate_hz` and `center_freq_hz` | yes |
 | `status` | `[server]` `metrics_bind_addr` and `metrics_port`, to find the daemon | yes, but `MANTA_SERVER_*` only alongside a config file; `--addr` loads no config file and applies no `MANTA_*` variable |
 | `health` | `[server]` `metrics_bind_addr` and `metrics_port`, to find the daemon's `/healthz`; a named config that resolves to no `[server]` table is an error | yes, but `MANTA_SERVER_*` only alongside a config file; `--addr` loads no config file and applies no `MANTA_*` variable |
-| `decode` | `[decode]` `[detector]` `[spot]` and `input.freq_correction_ppm` plus `input.dc_block`, `input.impulse_suppress` and the IQ keys; entries that disagree on ppm need `--freq-correction-ppm`; conflicting conditioning settings require a config for the recording's receiver | no |
+| `decode` | `[decode]` `[detector]` `[spot]` `[ensemble]` and `input.freq_correction_ppm` plus `input.dc_block`, `input.impulse_suppress` and the IQ keys; entries that disagree on ppm need `--freq-correction-ppm`; conflicting conditioning settings require a config for the recording's receiver | no |
 | `oracle` | `[decode]` | no |
 | `bench sensitivity` | `[decode]` `[detector]` | no |
 | `grade` | `[rbn_compare]` `window_secs`, the tolerances and the spotter lists, from the file `--config` names; its flags win | no |
@@ -943,6 +943,46 @@ the measured best values.
 | `speed_alpha` | `0.2` | live: hsmm only | How quickly the speed estimate follows the sender; 0 or more. |
 | `seed_units_hops` | `[9.0, 13.0, 18.0, 26.0, 38.0]` | live: hsmm only | Starting dot lengths tried, hops; at least one, each within the HSMM decoder's supported speed range of 7.5 to 56 hops per dit (fixed, not configurable); `manta config check` and startup reject anything outside it. |
 | `conf_kappa` | `6.0` | live: hsmm only | Confidence scale; above 0. |
+
+## [ensemble]
+
+Runs several decoder settings in one process and publishes a call at
+`canonical` only once `agree` distinct settings have spotted it; a call
+fewer settings spotted is published at `permissive`. The main config's own
+`[decode]`, `[detector]` and `[spot]` settings are the first member, always
+named `primary`. Each `[[ensemble.member]]` names a profile: a whole config
+file, of which the member takes only `[decode]`, `[detector]` and the
+`[spot]` tuning keys (`validation_level`, `repetition_fusion`, `resegment`,
+`repetition_count`, `station_memory_s`, `station_memory_unlisted_copies`,
+`bust_suppression`, `signoff_self_id_copies`, `known_call_copies`,
+`misread_hold`, `contest_names`). A member with `misread_hold` on reads the
+main config's `active_calls_path`. A profile that sets an operator list or
+reference-table key under `[spot]` (`active_calls_path` included),
+or holds its own `[ensemble]`, is refused. A profile must still load as a
+config file on its own, every table checked as usual; the member then
+ignores its other tables, with a note. Relative profile paths resolve
+against the config file's directory. Members whose `[detector]` and
+`[decode]` settings match share one track manager (a decoder group).
+
+`manta decode --config` applies the table to a recording: its JSON report
+gains an `ensemble` key (see [CLI-JSON.md](CLI-JSON.md)) and its summary
+line counts spots by level. `manta config check` reads the profiles and
+prints one `ensemble:` line with the members and the number of decoder
+groups. `--engine` and `--prior` change the main config's `[decode]` only;
+members keep their profile's `[decode]`. `--key-transitions` applies to
+every member. `[ensemble]` needs two or more inputs on `run` and `config
+check`, and in this build `manta run` refuses the table rather than run
+without it (`config check` notes this); the live path follows in MAN-729's
+next change. The table is file-only
+(`MANTA_ENSEMBLE_*` is refused) and restart-only. See
+[DECISIONS/2026-12-22-man729-agreement-ensemble.md](DECISIONS/2026-12-22-man729-agreement-ensemble.md).
+
+| Key | Default | Wired | Notes |
+|---|---|---|---|
+| `agree` | `2` | `decode`, `config check` | Distinct members, `primary` included, that must spot a call before it is canonical; 1 to the member count. |
+| `freq_hz` | `150.0` | `decode`, `config check` | Furthest a report may sit from its cluster's first report, Hz; finite and above 0. |
+| `window_s` | `120` | `decode`, `config check` | Longest gap from the cluster's latest report, seconds; at least 1. |
+| `member` | none; example `[{ name = "v10dw", profile = "v10dw.toml" }]` | `decode`, `config check` | 1 to 7 members besides `primary`, each `{ name, profile }`; also written as `[[ensemble.member]]` tables. Names are 1 to 32 letters, digits, `-` or `_`, unique, and never `primary` or `ensemble`. |
 
 ## Not settable (compile-time constants)
 

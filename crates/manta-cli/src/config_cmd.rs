@@ -54,6 +54,19 @@ pub(crate) fn check(config_flag: Option<PathBuf>) -> Result<()> {
         None,
     )?;
     crate::refuse_rbn_compare_replay(&prepared.resolved, false)?;
+    // MAN-729 (P4, P5): `run`'s ensemble checks; the profiles are read here.
+    crate::ensemble::refuse_single_input(&prepared.loaded, &prepared.resolved)?;
+    let ensemble_line = match (
+        &prepared.loaded.ensemble,
+        crate::ensemble::load_profiles(&prepared.loaded)?,
+    ) {
+        (Some(file), Some(profiles)) => {
+            let mut pipeline = prepared.pipeline.clone();
+            crate::ensemble::attach(&mut pipeline, file, profiles, &prepared.resolved.spot, None)?;
+            Some(crate::ensemble::summary_line(&pipeline, file))
+        }
+        _ => None,
+    };
     reject_placeholders(&prepared.loaded)?;
     reject_duplicate_ports(&prepared.loaded)?;
     // MAN-617: `run`'s required-recording check without CLI overrides; no
@@ -75,15 +88,26 @@ pub(crate) fn check(config_flag: Option<PathBuf>) -> Result<()> {
         }
     };
     let mut stdout = std::io::stdout().lock();
-    for line in summary(&origin_line, &prepared.loaded) {
+    for line in summary(&origin_line, &prepared.loaded)
+        .into_iter()
+        .chain(ensemble_line)
+    {
         writeln!(stdout, "{line}")?;
     }
     stdout.flush()?;
     for note in notes(&prepared.loaded, &prepared.resolved, source) {
         eprintln!("{note}");
     }
+    if prepared.loaded.ensemble.is_some() {
+        eprintln!("{RUN_REFUSES_ENSEMBLE_NOTE}");
+    }
     Ok(())
 }
+
+/// MAN-729: `run` refuses `[ensemble]` until the multi-input runner builds
+/// the ensemble, so a passing check says so rather than promise a start.
+pub(crate) const RUN_REFUSES_ENSEMBLE_NOTE: &str = "note: manta run refuses [ensemble] until \
+    the live path builds the ensemble; manta decode --config applies it";
 
 /// `manta config init` (D8): writes `SCAFFOLD` to `out` (`-` is stdout),
 /// never replacing an existing file unless `force`.
@@ -2460,6 +2484,7 @@ mod tests {
 
     /// Keys with no built-in default: the scaffold shows an example (D10).
     const NO_DEFAULT: &[(&str, &str)] = &[
+        ("ensemble", "member"),
         ("input", "iq_gain_ratio"),
         ("band_set", "name"),
         ("band_set", "at_utc"),
@@ -2648,6 +2673,12 @@ mod tests {
             ("wsjtx_output", _) => {
                 format!("{SERVER}[[wsjtx_output]]\ndestination = \"127.0.0.1:2237\"\n")
             }
+            // MAN-729: an [ensemble] needs a member; the loader never
+            // opens the profile. An absolute path, so two loads from
+            // different temp dirs resolve it alike.
+            ("ensemble", _) => "[ensemble]\nmember = [{ name = \"v10dw\", profile = \
+                                \"/etc/manta/v10dw.toml\" }]\n"
+                .to_string(),
             ("recording", _) => format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n[recording]\ndir='{}'\nmax_bands=1\n", std::env::temp_dir().display()),
             ("input", "port" | "password") => {
                 "[input]\ntype = \"kiwi\"\nhost = \"h\"\nfreq_hz = 7030000.0\n".to_string()
@@ -2687,6 +2718,7 @@ mod tests {
             "spot" => a.spot == b.spot,
             "detector" => a.detector == b.detector,
             "decode" => format!("{:?}", a.decode) == format!("{:?}", b.decode),
+            "ensemble" => a.ensemble == b.ensemble,
             other => panic!("unknown table {other}"),
         }
     }

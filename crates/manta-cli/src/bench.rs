@@ -1235,6 +1235,7 @@ mod tests {
             rtty: Vec::new(),
             bad_samples: 0,
             input_conditioning: None,
+            ensemble: None,
             sample_rate_hz: 192_000.0,
         }
     }

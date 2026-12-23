@@ -164,12 +164,8 @@ pub struct Scene {
 impl Scene {
     /// One scheduler pass at `now`.
     pub fn step(&mut self, now: u64) -> Vec<Spot> {
-        self.scheduler.step(
-            &mut self.buffers,
-            &mut self.validator,
-            &self.decode_cfg,
-            now,
-        )
+        self.scheduler
+            .step(&self.buffers, &mut self.validator, &self.decode_cfg, now)
     }
 
     /// Feeds whole `words` on track 1 starting at `ts`, so the track's
