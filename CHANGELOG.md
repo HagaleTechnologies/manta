@@ -24,6 +24,21 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
+  probable misread of a known active call: a call on no known-call list
+  (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
+  heard in the hour before the run, this node's own canonical spots in the
+  last hour), one character from a call active within 100 Hz in the last
+  hour, copied in fewer than three separate transmissions with the
+  differing character unclear, spots only at `permissive`. Canonical
+  outputs omit it; permissive outputs keep it, and its `candidateDecision`
+  is `withheld`/`misread` with the active call as `rival`. With the key on,
+  `run` and `decode` log a `known calls:` line naming the MASTER.SCP copy
+  in use and the active-calls file, with their ages. `scripts/ensemble.py
+  paired` grades a base and a candidate setting on the same hours. Off by
+  default, so decoder output is unchanged unless set. See
+  [the decision record](docs/DECISIONS/2026-12-22-man673-probable-misreads.md).
+
 - MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
 - MAN-734: `manta beacons PATH` reports which NCDXF/IARU beacons an IQ
   recording heard on each beacon band, with the 100 W dash's SNR (2500 Hz)

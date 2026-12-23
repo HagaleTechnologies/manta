@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-22 | MAN-676 | [MAN-676: fixed build progress and sealed held-out check](2026-12-22-man676-progress-trend-and-heldout-check.md) |
+| 2026-12-22 | MAN-673 | [MAN-673: a probable misread of a known active call is held back from canonical output (`[spot] misread_hold`)](2026-12-22-man673-probable-misreads.md) |
 | 2026-12-22 | MAN-665 | [MAN-665: the standard Linux arm64 archive is supported](2026-12-22-man665-linux-arm64-supported.md) |
 | 2026-12-22 | MAN-637 | [MAN-637: keep ungated sender gap training and guard long transmissions](2026-12-22-man637-sender-gap-long-run.md) |
 | 2026-12-22 | MAN-627 | [MAN-627: a key-up track caps its decoder input when a one-channel neighbour explains the energy](2026-12-22-man627-adjacent-track-selectivity.md) |

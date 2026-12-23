@@ -720,6 +720,11 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.known_call_copies > 0 {
             line.push_str(&format!(" known_call_copies={}", spot.known_call_copies));
         }
+        // MAN-673: shown only when set, so every existing summary is
+        // unchanged.
+        if spot.misread_hold {
+            line.push_str(" misread_hold=on");
+        }
         if spot.contest_names {
             line.push_str(" contest_names=on");
         }
@@ -728,6 +733,11 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
     if let Some(path) = &spot.calls_heard_path {
         if let Some(line) = lines.last_mut() {
             line.push_str(&format!(" calls_heard_path={}", path.display()));
+        }
+    }
+    if let Some(path) = &spot.active_calls_path {
+        if let Some(line) = lines.last_mut() {
+            line.push_str(&format!(" active_calls_path={}", path.display()));
         }
     }
     // MAN-542 D12: shown only when set, so a config without it prints
@@ -1730,6 +1740,41 @@ mod tests {
         );
     }
 
+    /// MAN-673: `misread_hold=on` follows `known_call_copies` and
+    /// `active_calls_path=` comes where `calls_heard_path=` is, both only
+    /// when set, so every existing summary is unchanged.
+    #[test]
+    fn summary_prints_misread_keys_only_when_set() {
+        let base = "[spot]\nknown_call_copies = 2\n";
+        let without = line(&lines_of(base), "spot:");
+        assert!(!without.contains("misread_hold"), "{without}");
+        assert!(!without.contains("active_calls_path"), "{without}");
+        assert!(without.ends_with(" known_call_copies=2"), "{without}");
+        let with = line(
+            &lines_of(&format!(
+                "{base}misread_hold = true\nactive_calls_path = \"/etc/manta/active-calls.txt\"\n"
+            )),
+            "spot:",
+        );
+        assert_eq!(
+            with,
+            format!("{without} misread_hold=on active_calls_path=/etc/manta/active-calls.txt")
+        );
+        let off = line(&lines_of(&format!("{base}misread_hold = false\n")), "spot:");
+        assert_eq!(off, without);
+        // After `calls_heard_path` when both are set.
+        let both = line(
+            &lines_of(&format!(
+                "{base}calls_heard_path = \"/tmp/heard.txt\"\nactive_calls_path = \"/tmp/active.txt\"\n"
+            )),
+            "spot:",
+        );
+        assert!(
+            both.ends_with(" calls_heard_path=/tmp/heard.txt active_calls_path=/tmp/active.txt"),
+            "{both}"
+        );
+    }
+
     #[test]
     fn summary_spot_line_lists_allowlist_and_resolved_paths() {
         let lines = lines_of("");
@@ -2461,6 +2506,7 @@ mod tests {
         ("spot", "cty_path"),
         ("spot", "scp_path"),
         ("spot", "calls_heard_path"),
+        ("spot", "active_calls_path"),
         ("spot", "list_cache_dir"),
         ("spot", "cty_sha256"),
         ("spot", "scp_sha256"),
