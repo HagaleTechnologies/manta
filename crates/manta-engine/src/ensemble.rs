@@ -187,8 +187,7 @@ pub struct MemberReport {
 }
 
 /// MAN-729: what an ensemble decode adds to its report (`ensemble` in its
-/// JSON; docs/CLI-JSON.md lists it once `manta decode` accepts the
-/// `[ensemble]` table). The report's top-level `spots` are
+/// JSON, listed in docs/CLI-JSON.md). The report's top-level `spots` are
 /// the agreement stage's output; this holds the rule and every member's
 /// own spots.
 #[derive(Debug, Clone, serde::Serialize)]

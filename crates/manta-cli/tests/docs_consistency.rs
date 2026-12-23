@@ -4054,7 +4054,17 @@ fn cli_json_doc_lists_every_field_both_ways() {
         }],
         bad_samples: 1,
         input_conditioning: Some(manta_engine::ConditioningReport::default()),
-        ensemble: None,
+        // MAN-729: `manta decode --config` with `[ensemble]` prints it.
+        ensemble: Some(manta_engine::ensemble::EnsembleReport {
+            agree: 2,
+            freq_hz: 150.0,
+            window_s: 120,
+            members: vec![manta_engine::ensemble::MemberReport {
+                name: "primary".into(),
+                decoder_group: 0,
+                spots: Vec::new(),
+            }],
+        }),
         sample_rate_hz: 96_000.0,
     };
     let doctor = DoctorReport {
@@ -4112,6 +4122,11 @@ fn cli_json_doc_lists_every_field_both_ways() {
         ("`timing`", object_keys(&report["timing"])),
         ("Timing classes", object_keys(&report["timing"]["dot"])),
         ("`rtty` entries", object_keys(&report["rtty"][0])),
+        ("`ensemble`", object_keys(&report["ensemble"])),
+        (
+            "`ensemble` members",
+            object_keys(&report["ensemble"]["members"][0]),
+        ),
         ("`doctor --json`", doctor_keys),
         ("`checks` entries", checks_keys),
     ] {

@@ -39,11 +39,22 @@ decisions D1 to D4 and D6 to D17 and replaces D5.
   `--baseline`, `--pid`, `--sample-every` and `--json-out`, and a new
   `station-compare` applies the rule below.
 
-The `[ensemble]` config table, `manta decode` and `manta config check` with
-it, the ensemble on `listen_inputs` and `manta run`, and the three
-per-setting CPU families on `/metrics` are not in this change. They follow
-in a later MAN-729 change, so `manta` still refuses the table and the
-default stays off.
+- **The `[ensemble]` table (plan Phase 2).** `config::load` reads and
+  checks the table (members, names, `agree`, `freq_hz`, `window_s`,
+  profile paths beside the file) and refuses `MANTA_ENSEMBLE_*`.
+  `crate::ensemble` reads the profiles, refuses one that sets a `[spot]`
+  list key or nests its own `[ensemble]`, notes its other tables, and
+  builds the members after the final prior and `emit_key_transitions`
+  (P3). `manta decode --config` applies the table and prints the
+  `ensemble` JSON key and per-level counts; `manta config check` prints
+  one `ensemble:` line with the decoder-group count. Both refuse the
+  table on a single input (P5).
+
+The ensemble on `listen_inputs`, the per-setting CPU families on
+`/metrics`, and the `busy seconds` line are not in this change. Until the
+live path builds the ensemble, `manta run` refuses `[ensemble]` with any
+number of inputs, before any source or listener opens, rather than run
+without it. The default stays off.
 
 ## Decisions
 

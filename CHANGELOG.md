@@ -55,8 +55,14 @@ the git history and `docs/DECISIONS/`.
   `scripts/ensemble.py run-check` gains `--baseline`, `--pid` and
   `--json-out`, and `scripts/ensemble.py station-compare` judges the
   station hour under the host's normal load
-  (`docs/DECISIONS/2026-12-22-man729-agreement-ensemble.md`). The binary
-  still refuses `[ensemble]`, so decoder output is unchanged.
+  (`docs/DECISIONS/2026-12-22-man729-agreement-ensemble.md`).
+  The `[ensemble]` table names member profiles (`[decode]`, `[detector]`
+  and the `[spot]` tuning keys of another config file). `manta decode
+  --config` applies it: a call `agree` settings spotted is `canonical`
+  once, a call fewer settings spotted is `permissive`, and the JSON report
+  gains an `ensemble` key. `manta config check` prints an `ensemble:`
+  line. `manta run` refuses the table until the live path builds the
+  ensemble. Without the table every output is unchanged.
 
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
 

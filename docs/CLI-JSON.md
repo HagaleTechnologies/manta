@@ -68,6 +68,28 @@ lowest-numbered track that sent any event besides `TrackPromoted` and
 | `rtty` | array | never | Every RTTY signal the detector marked (SPEC §2.6); empty when there is none. See [`rtty` entries](#rtty-entries). |
 | `badSamples` | integer | never | Input samples replaced with silence because they were NaN, infinite or too large (SPEC §1.3 step 0). Omitted when 0. |
 | `inputConditioning` | object | when a conditioning stage is on | What the input-conditioning chain did (MAN-496): `impulse` and `dc` stage objects (always both, their `mode` saying `off`), `spans` and `spansDropped` from the bounded span log. Counts are exact. Omitted when every `[input]` stage is `off`, so a clean run's JSON keeps its pre-MAN-496 shape. |
+| `ensemble` | object | without `[ensemble]` | Present only when the config has an `[ensemble]` table (MAN-729). Then `spots` is the agreement stage's output: a call `agree` distinct members spotted is published once at `canonical`, and a call fewer members spotted is published at `permissive`. `events`, `text`, `timing` and `rtty` stay the `primary` member's. See [`ensemble`](#ensemble). Omitted otherwise, so a single-config decode keeps its shape. |
+
+## `ensemble`
+
+What an `[ensemble]` decode adds (MAN-729). Members are `primary` (the main
+config's own settings) and then the `[[ensemble.member]]` entries in config
+order.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `agree` | integer | never | Distinct members that must spot a call before it is canonical. |
+| `freqHz` | number | never | Furthest a report may sit from its cluster's first report, Hz. |
+| `windowS` | integer | never | Longest gap from the cluster's latest report, seconds. |
+| `members` | array | never | One object per member. See [`ensemble` members](#ensemble-members). |
+
+## `ensemble` members
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `name` | string | never | `primary`, or the member's `name`. |
+| `decoderGroup` | integer | never | The member's decoder group: members whose `[detector]` and `[decode]` settings match share one track manager, so their spots share track ids. `primary` is group 0. |
+| `spots` | array | never | The member's own validated spots before agreement, in emission order. Equal to a decode with that member's profile alone, except that `trackId` carries the decoder group's offset (`group × 500000000`). See [Spots](#spots). |
 
 ## `run --json` and `listen --json`
 
@@ -207,7 +229,7 @@ object of a `run --json` spot line.
 | `spotType` | string | never | `cq`, `de`, `beacon` or `unknown`: the context the call was decoded in, with the same labels as LIVE-STATE's `candidateDecision`. |
 | `decodeConfidence` | number | never | Callsign confidence from 0 to 1 (SPEC §4.6), as the stream's `decodeConfidence`. |
 | `emissionState` | string | never | `confirmed` or `tentative` (MAN-106): whether the pattern tier's repetition requirement was met. A spot that would be `abstained` (no acoustic evidence) is never emitted. CLI JSON only; the `:7301` stream does not send it. |
-| `policyLevel` | string | never | `canonical` or `permissive` (MAN-610): the admission level the spot was published at. A spot is `canonical`, including an exempt single-copy spot that is `tentative`, except W1AW, which is always `permissive` (MAN-635): CLI output, local WSJT-X and a `json_spot_policy = "permissive"` stream carry it; telnet, the RBN uplink and the default stream omit it. First-copy spots below the repetition bar are not published yet (MAN-624). CLI JSON only; the `:7301` stream does not send the field. |
+| `policyLevel` | string | never | `canonical` or `permissive` (MAN-610): the admission level the spot was published at. A spot is `canonical`, including an exempt single-copy spot that is `tentative`, except W1AW, which is always `permissive` (MAN-635), and a call fewer than `agree` members of an `[ensemble]` spotted, which is `permissive` (MAN-729): CLI output, local WSJT-X and a `json_spot_policy = "permissive"` stream carry it; telnet, the RBN uplink and the default stream omit it. First-copy spots below the repetition bar are not published yet (MAN-624). CLI JSON only; the `:7301` stream does not send the field. |
 | `trackId` | integer | never | The track that decoded the call. |
 | `sampleTs` | integer | never | Input sample counter at the decode that produced the spot. |
 | `rst` | string or null | when none decoded | The track's latest RST report as three digits (`5NN` reads as `"599"`). `null` when the track decoded none. |

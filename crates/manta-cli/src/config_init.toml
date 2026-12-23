@@ -648,3 +648,14 @@
 # at_utc = "18:00"
 # segments_hz = [[14000000, 14030000]]
 # Full UTC daily/dated semantics: docs/CONFIG.md.
+
+# --- Agreement ensemble -------------------------------------------------------
+# Run several decoder settings in one process; a call is canonical once
+# `agree` of them spot it. Applies to `manta decode`; `manta run` refuses
+# it until its live path builds the ensemble. Profiles contribute
+# [decode], [detector] and the [spot] tuning keys only.
+#[ensemble]
+#agree = 2                          # distinct members, the main config included
+#freq_hz = 150.0                    # furthest from the cluster's first report, Hz
+#window_s = 120                     # longest gap from the cluster's latest report, s
+#member = [{ name = "v10dw", profile = "v10dw.toml" }]   # no default; 1 to 7 members
