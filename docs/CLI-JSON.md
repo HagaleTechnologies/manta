@@ -365,7 +365,7 @@ be off the air, so `notHeard` is not proof that the band was closed.
 | `evidence` | string or null | unless `heard` | `call` or `schedule`, as for the cell. |
 | `callClockOffsetSeconds` | number or null | unless the call was decoded | How late (positive) the decoded call was against the slot. |
 | `freqHz` | number or null | unless `heard` and measured | The measured frequency of the 100 W dash in Hz. |
-| `dashOverNoiseDb` | array of four numbers or nulls | never | Each dash's peak over the mean noise beside it, in dB, in sending order (100, 10, 1, 0.1 W). An entry is `null` when its window falls outside the recording; all four are `null` when nothing was measured. |
+| `dashOverNoiseDb` | array of four numbers or nulls | never | Each dash's peak over the mean noise beside it, in dB, in sending order (100, 10, 1, 0.1 W). An entry is `null` when its window falls outside the recording; all four are `null` when nothing was measured, or when the window one dash pitch before the loudest dash reads below 12 dB and more than 15 dB below that dash, so the loudest dash may be the 10 W dash after a lost 100 W dash. |
 | `dashHeard` | array of four booleans | never | Whether each dash reached 15 dB over the noise. |
 | `snrDb` | number or null | when the 100 W dash was not heard, or under a clock mismatch | The 100 W dash's SNR in dB, 2500 Hz reference. |
 | `lowestStepWatts` | number or null | unless `steps` is `clear` | As for the cell. |

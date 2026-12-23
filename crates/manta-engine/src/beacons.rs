@@ -54,6 +54,16 @@ pub const LOCATE_STEP_S: f64 = 0.02;
 pub const LOCATE_SEARCH_S: f64 = 2.0;
 /// A located dash this close to either end of the search is "not located".
 pub const LOCATE_EDGE_S: f64 = 0.05;
+/// One dash pitch before the located 100 W dash, the call's last letters
+/// read at least this at the locked frequency, dB. Below it, and more than
+/// [`LEAD_DROP_DB`] under the located dash, the located dash may be the
+/// 10 W dash after a lost 100 W dash, so nothing is read.
+/// In AC13's 100 noise-only 0.8 s windows a +/-2 Hz search stays below it.
+pub const LEAD_THRESHOLD_DB: f64 = 12.0;
+/// A lead under [`LEAD_THRESHOLD_DB`] still passes within this of the
+/// located dash, dB: a weak beacon's call end reads about 6 dB under its
+/// 100 W dash, while a lost 100 W dash leaves noise far under the 10 W dash.
+pub const LEAD_DROP_DB: f64 = 15.0;
 /// A call window shorter than this is absent, seconds.
 pub const MIN_CALL_WINDOW_S: f64 = 0.5;
 /// A decoded call counts for its slot within this of the clock, seconds.
@@ -996,13 +1006,33 @@ fn measure_slot(
             }
         }
     }
-    let Some((_, tau, f_hat)) = best else {
+    let Some((r0, tau, f_hat)) = best else {
         return m;
     };
     m.located =
         tau > t1 - LOCATE_SEARCH_S + LOCATE_EDGE_S && tau < t1 + LOCATE_SEARCH_S - LOCATE_EDGE_S;
     m.freq_offset_hz = Some(f_hat);
     let pitch = ncdxf::dash_pitch_s();
+    // The search spans more than a dash pitch, so with the 100 W dash lost
+    // the loudest window can be the 10 W dash. A real 100 W dash has the
+    // call's end one pitch before it; the 10 W dash would have the silent
+    // 100 W dash there. Silence there means the dashes cannot be told apart:
+    // nothing is read, so no step is reported. A 100 W dash that faded below
+    // the 10 W dash but stayed above the noise is not caught by this, and a
+    // lost one may pass when the 10 W dash reads under 27 dB (12 + 15).
+    let lead = st
+        .window(
+            tau - pitch + DASH_TRIM_S,
+            tau - pitch + ncdxf::DASH_S - DASH_TRIM_S,
+            fs,
+        )
+        .and_then(|x| meter.reading(x, out_fs, f_hat, LOCKED_SEARCH_HZ));
+    if lead.is_none_or(|r| {
+        r.peak_over_noise_db < LEAD_THRESHOLD_DB && r0 - r.peak_over_noise_db > LEAD_DROP_DB
+    }) {
+        m.located = false;
+        return m;
+    }
     for j in 0..4 {
         let a = tau + j as f64 * pitch + DASH_TRIM_S;
         let b = tau + j as f64 * pitch + ncdxf::DASH_S - DASH_TRIM_S;

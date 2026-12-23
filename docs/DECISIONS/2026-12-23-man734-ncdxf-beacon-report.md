@@ -86,7 +86,14 @@ is 1.162 s. The longest train (JA2IGY, 73 dots) ends 8.806 s into the slot.
   each dash in a 0.8 s Hann window over its middle (dash 0 with the ±ppm
   search, dashes 1 to 3 with ±2 Hz around the located frequency), and the
   call window before it with the ±ppm search. A position within 0.05 s of
-  either end of the search is not located. Neither neighbouring slot can
+  either end of the search is not located. So is a position whose window
+  one dash pitch earlier reads below 12 dB at ±2 Hz and more than 15 dB
+  below the located window: a real 100 W dash has the call's end there
+  (about 6 dB under the dash), while the 10 W dash after a lost 100 W dash
+  has silence, and the search spans more than a pitch (Codex on PR #760).
+  No dash is then read. A 100 W dash that faded below the 10 W dash but
+  stayed above the noise still passes this check, and a lost one may pass
+  when the 10 W dash reads under 27 dB (12 + 15). Neither neighbouring slot can
   enter these windows. The CW text decoder never reads dash power.
 - **P10 Thresholds.** A dash is heard at 15 dB of peak bin over the mean
   noise bin beside it (150 to 600 Hz away, median / ln 2), which is −16.25 dB

@@ -238,6 +238,38 @@ fn a_missing_10_w_dash_makes_the_power_unclear() {
 }
 
 #[test]
+fn a_missing_100_w_dash_is_not_read_off_the_10_w_dash() {
+    // Codex on PR #760: the 100 W dash is lost and the call has faded
+    // 20 dB, while the 10, 1 and 0.1 W dashes arrive at their nominal
+    // levels for an 8 dB beacon. The 10 W dash is then the loudest window
+    // in the locate search, one dash pitch after the 100 W dash's place.
+    // Read from there, the dashes would show a clear 10 W; with silence one
+    // dash pitch before the located dash, none is read.
+    let mut tx = both_slots(8.0);
+    tx[0].snr_2500_db = -12.0;
+    tx[0].dash_db = [None, Some(10.0), Some(0.0), Some(-10.0)];
+    let f = write(&render(&tx), &spec(0), &[]);
+    let r = run(&f);
+    let c = cell(&r, "4U1UN", "20m");
+    assert_ne!(c.steps, Some(Steps::Clear), "{c:?}");
+    assert_eq!(c.lowest_step_watts, None, "{c:?}");
+    assert_eq!(cell(&r, "VE8AT", "20m").lowest_step_watts, Some(1.0));
+}
+
+#[test]
+fn a_beacon_near_the_schedule_threshold_still_reads_its_dashes() {
+    // At -14 dB the call's end reads about 11 dB one dash pitch before the
+    // 100 W dash: under 12 dB, but within 15 dB of the dash, so the dashes
+    // are still read and the schedule match stands.
+    let f = write(&render(&both_slots(-14.0)), &spec(0), &[]);
+    let r = run(&f);
+    let c = cell(&r, "4U1UN", "20m");
+    assert_eq!(c.state, CellState::Heard, "{c:?}");
+    assert_eq!(c.evidence, Some(Evidence::Schedule), "{c:?}");
+    assert_eq!(c.lowest_step_watts, Some(100.0), "{c:?}");
+}
+
+#[test]
 fn a_weak_beacon_is_heard_by_schedule_match() {
     let f = write(&render(&both_slots(-10.0)), &spec(0), &[]);
     let r = run(&f);
