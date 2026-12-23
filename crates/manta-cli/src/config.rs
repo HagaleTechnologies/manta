@@ -1090,6 +1090,11 @@ fn take_ensemble(
         if m.name == manta_engine::ensemble::PRIMARY {
             bail!("{origin}: [[ensemble.member]] name {quoted} is reserved for the main config's own settings");
         }
+        // scripts/ensemble.py `score_hour` keys the agreed output "ensemble"
+        // and refuses a report with a member of that name.
+        if m.name == "ensemble" {
+            bail!("{origin}: [[ensemble.member]] name {quoted} is reserved for the agreed output that scripts/ensemble.py gate scores");
+        }
         if !seen.insert(m.name.clone()) {
             bail!("{origin}: [[ensemble.member]] name {quoted} is used twice");
         }
@@ -6923,6 +6928,14 @@ mod tests {
         assert_eq!(
             ensemble_err(&format!("[ensemble]\n{}", members(&["primary"]))),
             "[[ensemble.member]] name \"primary\" is reserved for the main config's own settings"
+        );
+    }
+
+    #[test]
+    fn ensemble_refuses_the_reserved_name_ensemble() {
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\n{}", members(&["ensemble"]))),
+            "[[ensemble.member]] name \"ensemble\" is reserved for the agreed output that scripts/ensemble.py gate scores"
         );
     }
 

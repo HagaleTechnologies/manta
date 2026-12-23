@@ -969,7 +969,7 @@ next change. The table is file-only
 | `agree` | `2` | `decode`, `config check` | Distinct members, `primary` included, that must spot a call before it is canonical; 1 to the member count. |
 | `freq_hz` | `150.0` | `decode`, `config check` | Furthest a report may sit from its cluster's first report, Hz; finite and above 0. |
 | `window_s` | `120` | `decode`, `config check` | Longest gap from the cluster's latest report, seconds; at least 1. |
-| `member` | none; example `[{ name = "v10dw", profile = "v10dw.toml" }]` | `decode`, `config check` | 1 to 7 members besides `primary`, each `{ name, profile }`; also written as `[[ensemble.member]]` tables. Names are 1 to 32 letters, digits, `-` or `_`, unique, and never `primary`. |
+| `member` | none; example `[{ name = "v10dw", profile = "v10dw.toml" }]` | `decode`, `config check` | 1 to 7 members besides `primary`, each `{ name, profile }`; also written as `[[ensemble.member]]` tables. Names are 1 to 32 letters, digits, `-` or `_`, unique, and never `primary` or `ensemble`. |
 
 ## Not settable (compile-time constants)
 
