@@ -569,6 +569,7 @@ pub(crate) enum InputKind {
     Hpsdr,
     Ka9q,
     Sdrconnect,
+    Tci,
 }
 
 impl InputKind {
@@ -581,6 +582,7 @@ impl InputKind {
             InputKind::Hpsdr => "hpsdr",
             InputKind::Ka9q => "ka9q",
             InputKind::Sdrconnect => "sdrconnect",
+            InputKind::Tci => "tci",
         }
     }
 
@@ -626,6 +628,7 @@ impl InputKind {
             ],
             InputKind::Ka9q => &["group", "port", "ssrc", "interface"],
             InputKind::Sdrconnect => &["host", "port", "freq_hz", "lna_state"],
+            InputKind::Tci => &["host", "port", "rate_hz"],
         }
     }
 }
@@ -1408,6 +1411,12 @@ pub(crate) enum SourceFromFile {
         freq_hz: f64,
         lna_state: Option<u32>,
     },
+    /// MAN-733: a radio program's TCI server; the program owns the centre.
+    Tci {
+        host: String,
+        port: u16,
+        rate_hz: Option<u32>,
+    },
     Soapy {
         driver: String,
         freq_hz: f64,
@@ -1484,6 +1493,16 @@ impl std::fmt::Debug for SourceFromFile {
                 .field("freq_hz", freq_hz)
                 .field("lna_state", lna_state)
                 .finish(),
+            SourceFromFile::Tci {
+                host,
+                port,
+                rate_hz,
+            } => f
+                .debug_struct("Tci")
+                .field("host", host)
+                .field("port", port)
+                .field("rate_hz", rate_hz)
+                .finish(),
             SourceFromFile::Soapy {
                 driver,
                 freq_hz,
@@ -1542,6 +1561,7 @@ impl SourceFromFile {
             SourceFromFile::Hpsdr { .. } => InputKind::Hpsdr,
             SourceFromFile::Ka9q { .. } => InputKind::Ka9q,
             SourceFromFile::Sdrconnect { .. } => InputKind::Sdrconnect,
+            SourceFromFile::Tci { .. } => InputKind::Tci,
         }
     }
 
@@ -2794,6 +2814,10 @@ fn validate_input(
     t: InputToml,
     resolve_path: &dyn Fn(&str, PathBuf) -> PathBuf,
 ) -> std::result::Result<InputFile, String> {
+    // Before the shared keys are parsed, so each refused key names TCI.
+    if t.kind == Some(InputKind::Tci) {
+        check_tci_shared_keys(&t)?;
+    }
     let shared = SharedInput {
         digital_modes: digital_modes(t.digital_modes.as_deref())?,
         cw_policy: cw_policy(&t)?,
@@ -2868,6 +2892,11 @@ fn validate_input(
             host: req(t.host.clone(), "host", name)?,
             freq_hz: finite_positive("freq_hz", req(t.freq_hz, "freq_hz", name)?)?,
             lna_state: t.lna_state,
+        },
+        InputKind::Tci => SourceFromFile::Tci {
+            port: port(manta_input::tci::DEFAULT_PORT)?,
+            host: req(t.host.clone(), "host", name)?,
+            rate_hz: t.rate_hz.map(tci_rate_hz).transpose()?,
         },
         InputKind::Kiwi => SourceFromFile::Kiwi {
             port: port(8073)?,
@@ -2951,6 +2980,42 @@ fn validate_input(
 
 /// D5: every source key set belongs to `input.type`, and a source key
 /// needs a type.
+/// MAN-733: a TCI `rate_hz` is a whole number in the TCI IQ rate list.
+fn tci_rate_hz(rate: f64) -> std::result::Result<u32, String> {
+    manta_input::tci::TCI_IQ_RATES
+        .into_iter()
+        .find(|&r| f64::from(r) == rate)
+        .ok_or_else(|| {
+            format!(
+                "input.rate_hz must be 24000, 48000, 96000, 192000 or 384000 when input.type = \"tci\", got {rate}"
+            )
+        })
+}
+
+/// MAN-733 D7, D10: the radio program owns a TCI input's centre and can move
+/// it while manta runs, so the shared keys that hold one centre for the
+/// whole run are refused.
+fn check_tci_shared_keys(t: &InputToml) -> std::result::Result<(), String> {
+    for (key, is_set) in [
+        ("center_freq_hz", t.center_freq_hz.is_some()),
+        (
+            "iq_calibrated_center_hz",
+            t.iq_calibrated_center_hz.is_some(),
+        ),
+        ("digital_modes", t.digital_modes.is_some()),
+        ("spectrum_udp", t.spectrum_udp.is_some()),
+        ("record_iq", t.record_iq.is_some()),
+        ("record_required", t.record_required.is_some()),
+    ] {
+        if is_set {
+            return Err(format!(
+                "input.{key} does not apply to input.type = \"tci\": the radio program owns the centre frequency and can move it while manta runs, and {key} holds one centre for the whole run"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
     let set: [(&str, bool); 24] = [
         ("receivers", t.receivers.is_some()),
@@ -2981,7 +3046,7 @@ fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
     let Some(kind) = t.kind else {
         if let Some((key, _)) = set.iter().find(|(_, is_set)| *is_set) {
             return Err(format!(
-                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect)"
+                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect, tci)"
             ));
         }
         return Ok(());
@@ -6097,7 +6162,7 @@ mod tests {
         assert!(
             err.ends_with(
                 "[input]: input.group needs input.type (one of audio, file, kiwi, soapy, hpsdr, \
-                 ka9q, sdrconnect)"
+                 ka9q, sdrconnect, tci)"
             ),
             "{err}"
         );

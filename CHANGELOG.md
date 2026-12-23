@@ -72,6 +72,7 @@ the git history and `docs/DECISIONS/`.
   fails it). Decoder output is unchanged: the `[ensemble]` table that runs
   the settings in one process is a follow-up.
 
+- MAN-733: `[input] type = "tci"` reads IQ from a radio program's TCI server (ExpertSDR, AetherSDR and others). manta only listens: it sends `iq_samplerate` when `rate_hz` is set, `iq_start` and `iq_stop`, and its spots follow the program's dial.
 - MAN-729 (first slice): the engine's offline decode runs an agreement
   ensemble in one process when `PipelineConfig.ensemble` is set: one
   channelizer, one track manager per decoder group, one validator per

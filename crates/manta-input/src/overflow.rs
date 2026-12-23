@@ -1,7 +1,8 @@
 //! SoapySDR driver-overflow accounting (MAN-233, MAN-202), outside the
 //! feature-gated `soapy` module so its tests run in the default build: the
 //! `soapy` feature needs the native SoapySDR library, which neither the
-//! implement nor the validate container has. Only `soapy.rs` calls it.
+//! implement nor the validate container has. Only `soapy.rs` calls it; the
+//! TCI source also latches its dropped frames in [`UnknownGapLatch`].
 #![cfg_attr(not(feature = "soapy"), allow(dead_code))]
 
 use crate::InputHealthCounters;
