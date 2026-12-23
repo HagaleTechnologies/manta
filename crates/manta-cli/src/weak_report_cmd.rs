@@ -120,8 +120,17 @@ fn parse_station(line: &str) -> Result<WeakStation> {
             }
             (start_s + d, false)
         }
-        (None, None) => (start_s + keyed_length_s(&call, wpm)?, true),
+        (None, None) => {
+            let end = start_s + keyed_length_s(&call, wpm)?;
+            if !end.is_finite() || end <= start_s {
+                bail!("field `wpm` gives no keyed length; give `end_s` or `duration_s`");
+            }
+            (end, true)
+        }
     };
+    if !end_s.is_finite() {
+        bail!("field `duration_s` must be a finite number above 0");
+    }
     Ok(WeakStation {
         call,
         freq_hz,

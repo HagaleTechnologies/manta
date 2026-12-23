@@ -229,7 +229,8 @@ pub fn chars_copied(call: &str, text: &str) -> usize {
 /// The lower edge of a station's 3 dB SNR band, `3 * floor(snr_db / 3)`:
 /// 0 dB is in `[0,3)`, -0.1 dB in `[-3,0)`.
 pub fn snr_band_lower_db(snr_db: f64) -> i32 {
-    3 * (snr_db / 3.0).floor() as i32
+    // Clamped so an absurd key value cannot overflow the band edges.
+    3 * (snr_db / 3.0).floor().clamp(-1.0e8, 1.0e8) as i32
 }
 
 fn within(a: f64, b: f64, tol: f64) -> bool {
@@ -259,19 +260,20 @@ pub fn attribute_station(st: &WeakStation, ev: &WeakEvidence, tol: &WeakToleranc
         .filter(|t| matches(t) && t.born_s < open_s && t.closed_s.is_none_or(|c| c >= open_s))
         .collect();
     let births = born.len();
-    let (track, behind) = if births > 0 {
-        (TrackFound::Born, born)
+    let track = if births > 0 {
+        TrackFound::Born
     } else if !pre.is_empty() {
-        (TrackFound::PreExisting, pre)
+        TrackFound::PreExisting
     } else {
-        (TrackFound::None, Vec::new())
+        TrackFound::None
     };
-    let pre_existing_born_s = (track == TrackFound::PreExisting).then(|| {
-        behind
-            .iter()
-            .map(|t| t.born_s)
-            .fold(f64::INFINITY, f64::min)
-    });
+    let pre_existing_born_s = (track == TrackFound::PreExisting)
+        .then(|| pre.iter().map(|t| t.born_s).fold(f64::INFINITY, f64::min));
+    // Every matching track live in the window stands behind `track`: one
+    // born in it, and one already alive when it opened. A noise candidate
+    // born beside a live track that copied the call must not hide it.
+    let mut behind = born;
+    behind.extend(pre);
     let matched_on_decoder_freq = !behind.is_empty() && behind.iter().all(|t| !on_birth(t));
 
     let found = track != TrackFound::None;
@@ -690,6 +692,18 @@ mod tests {
         assert_eq!(r.chars_copied, Some(4));
         assert_eq!(r.lost_at, None);
         assert_eq!(r.open_at_end, 1);
+        // An unleased noise birth inside the window does not hide the live
+        // track that copied the call.
+        let mut noise = track(2, F + 30.0, 30.2);
+        noise.confirmed = false;
+        noise.closed_s = Some(30.6);
+        noise.close = Some(TrackCloseReason::Unconfirmed);
+        let r = row(&st, vec![live.clone(), noise]);
+        assert_eq!(r.track, TrackFound::Born);
+        assert_eq!(r.births, 1);
+        assert_eq!(r.decoder, Some(true));
+        assert_eq!(r.chars_copied, Some(4));
+        assert_eq!(r.lost_at, None);
         // Closed exactly as the window opens: still alive then.
         let mut at_open = live.clone();
         at_open.closed_s = Some(29.5);
@@ -911,6 +925,9 @@ mod tests {
         assert_eq!(snr_band_lower_db(2.999), 0);
         assert_eq!(snr_band_lower_db(3.0), 3);
         assert_eq!(snr_band_lower_db(20.0), 18);
+        // Absurd values saturate instead of overflowing.
+        assert_eq!(snr_band_lower_db(1e10), 300_000_000);
+        assert_eq!(snr_band_lower_db(-1e10), -300_000_000);
     }
 
     #[test]

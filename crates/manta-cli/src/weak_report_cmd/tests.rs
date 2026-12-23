@@ -117,6 +117,16 @@ fn key_errors_name_the_line_and_the_field() {
     }
     assert!(on_line_2("{not json").starts_with("k.jsonl:2: not valid JSON ("));
     assert_eq!(
+        on_line_2(r#"{"call":"W1AW","freq_hz":1,"start_s":0,"wpm":1e-50,"snr_db":20}"#),
+        "k.jsonl:2: field `wpm` gives no keyed length; give `end_s` or `duration_s`"
+    );
+    assert_eq!(
+        on_line_2(
+            r#"{"call":"W1AW","freq_hz":1,"start_s":1e308,"duration_s":1e308,"wpm":20,"snr_db":20}"#
+        ),
+        "k.jsonl:2: field `duration_s` must be a finite number above 0"
+    );
+    assert_eq!(
         err("\n\n"),
         "k.jsonl: no stations (one JSON object per line)"
     );

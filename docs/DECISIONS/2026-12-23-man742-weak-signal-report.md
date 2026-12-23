@@ -66,7 +66,10 @@ station when its birth channel centre, or its decoder frequency from
 - `track`: `born` when a matching track was born in the window; otherwise
   `pre-existing` when a matching track was born before the window and had
   not closed when it opened (a dormant track has not closed); otherwise
-  `no`.
+  `no`. The tracks behind `track` are every matching track born in the
+  window plus every matching track alive when it opened, so a noise
+  candidate born beside a live track that copied the call does not hide
+  that track.
 - `confirmed`: whether any track behind `track` was confirmed (CANDIDATE to
   ACTIVE); `-` when `track` is `no`.
 - `decoder`: whether any track behind `track` received `TrackPromoted` (a
