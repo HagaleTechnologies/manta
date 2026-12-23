@@ -1679,6 +1679,9 @@ fn spec_documents_every_input_and_spot_key() {
                 "bust_suppression",
                 "signoff_self_id_copies",
                 "known_call_copies",
+                "misread_hold",
+                "active_calls_path",
+                "contest_names",
             ],
         ),
     ];
@@ -4716,5 +4719,102 @@ fn sdrconnect_decision_record_names_its_sources_and_open_facts() {
     assert!(record.contains("e6ca8a926f8495cd964a7795500fe5f10caa155b5d0c279b71c01167800e98fe"));
     for want in ["A1", "A2", "Untested on hardware", "## Consequences"] {
         assert!(record.contains(want), "{want}");
+    }
+}
+
+/// MAN-734: the config scaffold's roster comment is the shared NCDXF roster,
+/// so the third copy of the list cannot drift from `manta_spot::ncdxf`.
+#[test]
+fn config_scaffold_lists_the_ncdxf_roster() {
+    let text = fs::read_to_string(repo_root().join("crates/manta-cli/src/config_init.toml"))
+        .expect("read config_init.toml");
+    let marker = "The 18 NCDXF/IARU beacons are:";
+    let at = text.find(marker).expect("roster comment marker") + marker.len();
+    let rest = &text[at..];
+    let end = rest.find(']').expect("roster list end");
+    let calls: Vec<&str> = rest[..end]
+        .split('"')
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, c)| c)
+        .collect();
+    assert_eq!(calls, manta_spot::ncdxf::ROSTER.to_vec());
+}
+
+/// MAN-734: `beacons --json` prints `manta_engine::beacons::BeaconReport`'s
+/// serde form, and docs/CLI-JSON.md lists every key of the report and of its
+/// `clock`, `bands`, `cells` and `slots` objects, both ways.
+#[test]
+fn cli_json_doc_lists_every_beacons_field_both_ways() {
+    use manta_engine::beacons::{
+        BandCoverage, BeaconReport, Cell, CellState, Clock, ClockState, Evidence, Slot, Steps,
+        SCHEMA, SNR_REF_HZ,
+    };
+    let slot = Slot {
+        start_unix_seconds: 1_797_399_900,
+        state: CellState::Heard,
+        evidence: Some(Evidence::Call),
+        call_clock_offset_seconds: Some(-0.04),
+        freq_hz: Some(14_100_000.0),
+        dash_over_noise_db: [Some(39.1), Some(29.0), Some(18.7), Some(12.3)],
+        dash_heard: [true, true, true, false],
+        snr_db: Some(7.8),
+        lowest_step_watts: Some(1.0),
+        steps: Some(Steps::Clear),
+    };
+    let cell = Cell {
+        call: "4U1UN".to_string(),
+        band: "20m".to_string(),
+        freq_hz: 14_100_000.0,
+        state: CellState::Heard,
+        evidence: Some(Evidence::Call),
+        snr_db: Some(7.8),
+        snr_ref_hz: SNR_REF_HZ,
+        lowest_step_watts: Some(1.0),
+        steps: Some(Steps::Clear),
+        slots_covered: 1,
+        slots_heard: 1,
+        slots: vec![slot],
+    };
+    let report = BeaconReport {
+        schema: SCHEMA.to_string(),
+        path: "beacons-20m.cf32".to_string(),
+        start_unix_seconds: 1_797_399_898,
+        start_nanoseconds: 0,
+        duration_seconds: 184.0,
+        sample_rate_hz: 24_000.0,
+        center_freq_hz: 14_098_000.0,
+        covered_hz: [14_090_000.0, 14_110_000.0],
+        search_ppm: 50.0,
+        clock: Clock {
+            state: ClockState::Matches,
+            offset_seconds: -0.04,
+            decoded_calls: 15,
+        },
+        warnings: Vec::new(),
+        bands: manta_spot::ncdxf::BANDS
+            .iter()
+            .map(|b| BandCoverage {
+                band: b.band.to_string(),
+                freq_hz: b.freq_hz,
+                covered: b.band == "20m",
+            })
+            .collect(),
+        cells: vec![cell],
+    };
+    let report = serde_json::to_value(&report).unwrap();
+    assert_eq!(report["bands"].as_array().map(Vec::len), Some(5));
+    let md = doc(CLI_JSON_REF);
+    for (heading, keys) in [
+        ("`beacons --json`", object_keys(&report)),
+        ("`clock`", object_keys(&report["clock"])),
+        ("`bands` entries", object_keys(&report["bands"][0])),
+        ("`cells` entries", object_keys(&report["cells"][0])),
+        (
+            "`slots` entries",
+            object_keys(&report["cells"][0]["slots"][0]),
+        ),
+    ] {
+        assert_cli_json_rows(&format!("`## {heading}`"), section(&md, heading), &keys);
     }
 }

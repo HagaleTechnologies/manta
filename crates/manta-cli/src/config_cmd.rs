@@ -720,11 +720,24 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.known_call_copies > 0 {
             line.push_str(&format!(" known_call_copies={}", spot.known_call_copies));
         }
+        // MAN-673: shown only when set, so every existing summary is
+        // unchanged.
+        if spot.misread_hold {
+            line.push_str(" misread_hold=on");
+        }
+        if spot.contest_names {
+            line.push_str(" contest_names=on");
+        }
     }
 
     if let Some(path) = &spot.calls_heard_path {
         if let Some(line) = lines.last_mut() {
             line.push_str(&format!(" calls_heard_path={}", path.display()));
+        }
+    }
+    if let Some(path) = &spot.active_calls_path {
+        if let Some(line) = lines.last_mut() {
+            line.push_str(&format!(" active_calls_path={}", path.display()));
         }
     }
     // MAN-542 D12: shown only when set, so a config without it prints
@@ -1686,6 +1699,25 @@ mod tests {
     /// MAN-684: `known_call_copies` is printed only when set, after
     /// `signoff_self_id_copies`, so every existing summary is unchanged.
     #[test]
+    fn spot_line_shows_contest_names_only_when_set() {
+        let base = "[spot]\nresegment = true\n";
+        let off = line(&lines_of(base), "spot:");
+        assert!(!off.contains("contest_names"));
+        let on = line(&lines_of(&format!("{base}contest_names = true\n")), "spot:");
+        assert_eq!(on, format!("{off} contest_names=on"));
+        let both = line(
+            &lines_of(&format!(
+                "{base}known_call_copies = 2\ncontest_names = true\n"
+            )),
+            "spot:",
+        );
+        assert!(
+            both.ends_with(" known_call_copies=2 contest_names=on"),
+            "{both}"
+        );
+    }
+
+    #[test]
     fn spot_line_shows_known_call_copies_only_when_set() {
         let base = "[spot]\nstation_memory_s = 600\n";
         let without = line(&lines_of(base), "spot:");
@@ -1704,6 +1736,50 @@ mod tests {
         );
         assert!(
             both.ends_with(" signoff_self_id_copies=3 known_call_copies=2"),
+            "{both}"
+        );
+    }
+
+    /// MAN-673: `misread_hold=on` follows `known_call_copies` and
+    /// `active_calls_path=` comes where `calls_heard_path=` is, both only
+    /// when set, so every existing summary is unchanged.
+    #[test]
+    fn summary_prints_misread_keys_only_when_set() {
+        // `active_calls_path` resolves against the config directory unless it
+        // is absolute, and `/etc/...` is not absolute on Windows.
+        let (active, active_tmp) = if cfg!(windows) {
+            ("C:/etc/manta/active-calls.txt", "C:/tmp/active.txt")
+        } else {
+            ("/etc/manta/active-calls.txt", "/tmp/active.txt")
+        };
+        let base = "[spot]\nknown_call_copies = 2\n";
+        let without = line(&lines_of(base), "spot:");
+        assert!(!without.contains("misread_hold"), "{without}");
+        assert!(!without.contains("active_calls_path"), "{without}");
+        assert!(without.ends_with(" known_call_copies=2"), "{without}");
+        let with = line(
+            &lines_of(&format!(
+                "{base}misread_hold = true\nactive_calls_path = \"{active}\"\n"
+            )),
+            "spot:",
+        );
+        assert_eq!(
+            with,
+            format!("{without} misread_hold=on active_calls_path={active}")
+        );
+        let off = line(&lines_of(&format!("{base}misread_hold = false\n")), "spot:");
+        assert_eq!(off, without);
+        // After `calls_heard_path` when both are set.
+        let both = line(
+            &lines_of(&format!(
+                "{base}calls_heard_path = \"/tmp/heard.txt\"\nactive_calls_path = \"{active_tmp}\"\n"
+            )),
+            "spot:",
+        );
+        assert!(
+            both.ends_with(&format!(
+                " calls_heard_path=/tmp/heard.txt active_calls_path={active_tmp}"
+            )),
             "{both}"
         );
     }
@@ -2439,6 +2515,7 @@ mod tests {
         ("spot", "cty_path"),
         ("spot", "scp_path"),
         ("spot", "calls_heard_path"),
+        ("spot", "active_calls_path"),
         ("spot", "list_cache_dir"),
         ("spot", "cty_sha256"),
         ("spot", "scp_sha256"),

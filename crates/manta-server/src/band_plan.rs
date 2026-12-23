@@ -6,6 +6,8 @@
 //! usable width as an argument, because the decimator's trusted fraction
 //! lives in `manta-dsp`, which this crate does not depend on.
 
+use manta_spot::ncdxf;
+
 /// One band's CW skimming segment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CwSegment {
@@ -49,7 +51,8 @@ const fn seg(band: &'static str, lo_khz: f64, hi_khz: f64, beacon_khz: Option<f6
 /// Ascending by frequency; the rows of docs/CONFIG.md's band table. 80 m
 /// is IARU Region 1's CW segment plus the Region 2 skimming practice; 60 m
 /// is the WRC-15 allocation; the beacons are the NCDXF/IARU frequencies
-/// (`manta_engine::calibrate::REFERENCES`' beacon rows). 6 m is the
+/// of `manta_spot::ncdxf::BANDS`, the one table `manta calibrate` and
+/// `manta beacons` also read (MAN-734). 6 m is the
 /// 50.000 to 50.100 MHz CW segment, whose bottom is the 6 m beacon
 /// sub-band; it has no NCDXF beacon (MAN-543).
 pub const CW_SEGMENTS: &[CwSegment] = &[
@@ -58,11 +61,36 @@ pub const CW_SEGMENTS: &[CwSegment] = &[
     seg("60m", 5351.5, 5366.5, None),
     seg("40m", 7000.0, 7040.0, None),
     seg("30m", 10100.0, 10130.0, None),
-    seg("20m", 14000.0, 14070.0, Some(14100.0)),
-    seg("17m", 18068.0, 18095.0, Some(18110.0)),
-    seg("15m", 21000.0, 21070.0, Some(21150.0)),
-    seg("12m", 24890.0, 24915.0, Some(24930.0)),
-    seg("10m", 28000.0, 28070.0, Some(28200.0)),
+    seg(
+        "20m",
+        14000.0,
+        14070.0,
+        Some(ncdxf::BANDS[0].freq_hz / 1000.0),
+    ),
+    seg(
+        "17m",
+        18068.0,
+        18095.0,
+        Some(ncdxf::BANDS[1].freq_hz / 1000.0),
+    ),
+    seg(
+        "15m",
+        21000.0,
+        21070.0,
+        Some(ncdxf::BANDS[2].freq_hz / 1000.0),
+    ),
+    seg(
+        "12m",
+        24890.0,
+        24915.0,
+        Some(ncdxf::BANDS[3].freq_hz / 1000.0),
+    ),
+    seg(
+        "10m",
+        28000.0,
+        28070.0,
+        Some(ncdxf::BANDS[4].freq_hz / 1000.0),
+    ),
     seg("6m", 50000.0, 50100.0, None),
 ];
 

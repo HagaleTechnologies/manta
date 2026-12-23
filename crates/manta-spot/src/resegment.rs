@@ -12,6 +12,8 @@
 //! MAN-644: `split_signoff` splits a sign-off run fused into one word
 //! (`ES73DE` -> `ES` `73` `DE`) and `split_cq_trailer` a `CQ` fused onto a
 //! call (`K5XXCQ` -> `K5XX` `CQ`), both under `resegment` only.
+//! MAN-712: `split_contest_name` splits CQ off a call and a name off TEST
+//! or CQ under `[spot] contest_names` in every profile.
 //!
 //! Both directions only ever produce a call the caller's `ok_call` accepts
 //! (plausible, allocated, not blocklisted), and never consume an exchange
@@ -20,7 +22,7 @@
 
 use std::ops::Range;
 
-use crate::context::FUSED_FILLER;
+use crate::context::{CONTEST_NAMES, FUSED_FILLER};
 use crate::exchange::{self, TokClass};
 
 /// Find two identical calls directly after a DE token. The midpoint can be
@@ -147,6 +149,55 @@ pub fn join_len(
 }
 
 /// Split a word the decoder fused across a word gap into its pieces, as
+/// MAN-712: split CQ fused onto a call, or a prefix contest name fused
+/// onto TEST/CQ. Known whole calls are preserved (including CQ9A).
+pub fn split_contest_name(
+    word: &str,
+    ok_call: impl Fn(&str) -> bool,
+    keep_whole: impl Fn(&str) -> bool,
+) -> Option<Vec<Range<usize>>> {
+    if !word.is_ascii() || keep_whole(word) {
+        return None;
+    }
+    let mut at = 0;
+    let mut pieces = Vec::new();
+    while word[at..].starts_with("CQ") && word.len() > at + 2 {
+        pieces.push(at..at + 2);
+        at += 2;
+    }
+    let rest = &word[at..];
+    // A `DE` before a non-digit, or a `FUSED_FILLER` before a letter, is a
+    // fused prefix (`CQDENZ0T`), not the start of a call: `split_fused`
+    // strips it, so leave the word for it rather than read `DENZ0T`.
+    let fused_de =
+        rest.starts_with("DE") && rest.as_bytes().get(2).is_none_or(|b| !b.is_ascii_digit());
+    let fused_filler = FUSED_FILLER.iter().any(|f| {
+        rest.starts_with(*f)
+            && rest
+                .as_bytes()
+                .get(f.len())
+                .is_none_or(u8::is_ascii_uppercase)
+    });
+    if !pieces.is_empty() && !fused_de && !fused_filler && ok_call(rest) {
+        let bytes = rest.as_bytes();
+        if bytes[0].is_ascii_uppercase()
+            || (bytes[0].is_ascii_digit() && bytes[1..].iter().any(u8::is_ascii_digit))
+        {
+            pieces.push(at..word.len());
+            return Some(pieces);
+        }
+    }
+    if let Some(name) = CONTEST_NAMES.iter().find(|name| rest.starts_with(**name)) {
+        let suffix = &rest[name.len()..];
+        if suffix == "TEST" || suffix == "CQ" {
+            pieces.push(at..at + name.len());
+            pieces.push(at + name.len()..word.len());
+            return Some(pieces);
+        }
+    }
+    None
+}
+
 /// byte ranges of `word`: leading `CQ`s, an optional activity or contest
 /// filler of `context::FUSED_FILLER` (`CWT`, `POTA`, `TEST`, ...) followed
 /// by a letter or the end, and an optional `DE`, then the rest.
@@ -710,5 +761,66 @@ mod tests {
         assert_eq!(dec("KNOB"), None);
         assert_eq!(dec("EI7M"), None);
         assert_eq!(dec("CQ7ABC"), None);
+    }
+    #[test]
+    fn split_contest_name_splits_cq_and_name_fusions() {
+        let cty = crate::cty::Table::bundled();
+        let scp = crate::scp::Set::bundled();
+        let split = |word: &str| {
+            split_contest_name(
+                word,
+                |c| crate::grammar::is_plausible(c) && cty.is_allocated(c),
+                |c| scp.contains(c),
+            )
+        };
+        assert_eq!(split("CQ9A3J"), Some(vec![0..2, 2..6]));
+        assert_eq!(split("CQCQ9A3J"), Some(vec![0..2, 2..4, 4..8]));
+        assert_eq!(split("CQ9ATEST"), Some(vec![0..2, 2..4, 4..8]));
+        for (word, ranges) in [
+            ("CQK1ABC", vec![0..2, 2..7]),
+            ("9ATEST", vec![0..2, 2..6]),
+            ("9ACQ", vec![0..2, 2..4]),
+            ("OMTEST", vec![0..2, 2..6]),
+        ] {
+            assert_eq!(split(word), Some(ranges), "{word}");
+        }
+    }
+    #[test]
+    fn split_contest_name_keeps_real_calls_whole() {
+        let cty = crate::cty::Table::bundled();
+        let scp = crate::scp::Set::bundled();
+        let split = |word: &str| {
+            split_contest_name(
+                word,
+                |c| crate::grammar::is_plausible(c) && cty.is_allocated(c),
+                |c| scp.contains(c),
+            )
+        };
+        for word in [
+            "CQ9A", "CQ7WWA", "CQ7A", "CQ3A", "CQ5NN", "F5CQ", "9A3SMS", "9A", "CQ", "TEST",
+        ] {
+            assert_eq!(split(word), None, "{word}");
+        }
+        assert_eq!(split_contest_name("CQ9A3J", |_| true, |_| true), None);
+    }
+    #[test]
+    fn split_contest_name_leaves_a_fused_de_or_filler_to_split_fused() {
+        let cty = crate::cty::Table::bundled();
+        let scp = crate::scp::Set::bundled();
+        let split = |word: &str| {
+            split_contest_name(
+                word,
+                |c| crate::grammar::is_plausible(c) && cty.is_allocated(c),
+                |c| scp.contains(c),
+            )
+        };
+        for word in ["CQDENZ0T", "CQCQDENZ0T", "CQDEK1ABC"] {
+            assert_eq!(split(word), None, "{word}");
+        }
+        assert_eq!(split_contest_name("CQPOTAW1AW", |_| true, |_| false), None);
+        assert_eq!(
+            split_contest_name("CQDE1ABC", |_| true, |_| false),
+            Some(vec![0..2, 2..8])
+        );
     }
 }

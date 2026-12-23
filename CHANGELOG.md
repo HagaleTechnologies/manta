@@ -24,6 +24,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+<<<<<<< HEAD
 - MAN-742: `manta decode --weak-report KEY` prints a per-station
   weak-signal report to stderr. For each station in a JSON Lines answer
   key (`call`, `freq_hz`, `start_s`, `wpm`, `snr_db`, optional `end_s` or
@@ -34,6 +35,34 @@ the git history and `docs/DECISIONS/`.
   and the spots are unchanged, so this is not a decoder-output change.
   See
   [docs/DECISIONS/2026-12-23-man742-weak-signal-report.md](docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
+=======
+- MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
+  probable misread of a known active call: a call on no known-call list
+  (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
+  heard in the hour before the run, this node's own canonical spots in the
+  last hour), one character from a call active within 100 Hz in the last
+  hour, copied in fewer than three separate transmissions with the
+  differing character unclear, spots only at `permissive`. Canonical
+  outputs omit it; permissive outputs keep it, and its `candidateDecision`
+  is `withheld`/`misread` with the active call as `rival`. With the key on,
+  `run` and `decode` log a `known calls:` line naming the MASTER.SCP copy
+  in use and the active-calls file, with their ages. `scripts/ensemble.py
+  paired` grades a base and a candidate setting on the same hours. Off by
+  default, so decoder output is unchanged unless set. See
+  [the decision record](docs/DECISIONS/2026-12-22-man673-probable-misreads.md).
+
+- MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
+- MAN-734: `manta beacons PATH` reports which NCDXF/IARU beacons an IQ
+  recording heard on each beacon band, with the 100 W dash's SNR (2500 Hz)
+  and the lowest of the 100, 10, 1 and 0.1 W dashes heard, measured
+  narrowband against the noise beside it. It says whether each beacon was
+  heard by its decoded call or by a schedule match, calls a band the
+  recording does not hold `not covered`, and withholds power steps when the
+  recording's clock does not match the beacon schedule. `--json` prints a
+  `manta-beacons.v1` object (docs/CLI-JSON.md). Spots, labels and wire
+  formats are unchanged; the beacon roster and frequencies now live in one
+  table, `manta_spot::ncdxf`.
+>>>>>>> e5687121bf52b7c37875703eb63d4b975a865e58
 - MAN-680 (first slice): the agreement stage for an ensemble of decoder
   settings, `manta_spot::Agreement`. It publishes a call one setting spots
   at `permissive`, and at `canonical` when a second setting spots it
@@ -57,7 +86,6 @@ the git history and `docs/DECISIONS/`.
   the settings in one process is a follow-up.
 
 - MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
-
 - MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
   confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
   separate transmissions of it (6 dB SNR or more, within 100 Hz and the

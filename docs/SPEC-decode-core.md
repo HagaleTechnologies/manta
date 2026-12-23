@@ -2524,6 +2524,13 @@ bust_suppression = false
 signoff_self_id_copies = 0
 # Strong (6 dB) CQ/DE transmissions of a MASTER.SCP call (1 h, 100 Hz) that confirm it; 0 = off, else 2-5.
 known_call_copies = 0
+# MAN-673: cap a probable misread of a known active call (one edit, 100 Hz, 1 h) at permissive (opt-in).
+misread_hold = false
+# MAN-673: calls active in the hour before the run, "CALL FREQ_KHZ" per line; read only with misread_hold.
+# No default: unset, only this node's own canonical spots are activity. Same path rule.
+# active_calls_path = "active-calls.txt"
+# MAN-712: prefix-shaped contest names (CQ 9A TEST) as CQ fillers; split CQ off a fused call (opt-in).
+contest_names = false
 # Independent list derived from MASTER.SCP. One [+]PATTERN per line, e.g. +K5@@@.
 # Leading # comments; @ for later letters, # for later digits. Same path rule.
 # Unset: bundled. --patterns overrides it.
