@@ -29,6 +29,7 @@ pub use multi::{
 };
 pub mod quality;
 pub mod spectrum;
+pub mod thread_priority;
 pub use quality::{DecodeQualityObserver, DecodeQualitySnapshot, RAIL_RATIO_BUCKETS};
 pub use spectrum::{
     spectrum_span, SpectrumFrame, SpectrumSink, SpectrumSpan, SPECTRUM_HOPS_PER_FRAME,

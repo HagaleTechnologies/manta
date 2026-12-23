@@ -314,6 +314,8 @@ impl Outbox {
 }
 
 struct Go {
+    /// MAN-736: a live session raises the input thread's priority.
+    live: bool,
     cfg: PipelineConfig,
     clock: SourceClock,
     ids: TrackIdSpace,
@@ -505,6 +507,7 @@ fn input_thread(
         return; // startup failed elsewhere: drop the source and exit
     };
     let Go {
+        live,
         cfg,
         clock,
         ids,
@@ -512,6 +515,13 @@ fn input_thread(
         observers,
         outbox,
     } = go;
+    if live {
+        // MAN-736: this thread drives the source's reads (a network radio's
+        // UDP pump) as well as its front end; keep it ahead of unrelated
+        // host load so the kernel receive buffer does not overflow.
+        let priority = crate::thread_priority::raise_live_input_thread();
+        eprintln!("input \"{name}\": reader thread priority {priority}");
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_input_front(
             src.as_mut(),
@@ -582,6 +592,7 @@ pub fn listen_inputs(
         };
         input_cfg.conditioning = opened.conditioning[index].clone();
         let go = Go {
+            live,
             cfg: input_cfg,
             clock: clocks[index],
             ids: TrackIdSpace::for_input(index, n),

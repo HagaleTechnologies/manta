@@ -75,10 +75,11 @@ const ENV_TABLES: &[(&str, &str)] = &[
     ("DETECTOR_", "detector"),
     ("DECODE_", "decode"),
 ];
-/// Build-time only (crates/manta-cli/build.rs), never runtime config.
-/// `cargo run`/`cargo test` export build.rs's `rustc-env` values into the
-/// processes they start, so these must not trip the unknown-name check.
-const ENV_IGNORED: &[&str] = &["MANTA_GIT_SHA", "MANTA_FEATURES"];
+/// Not config keys, so they must not trip the unknown-name check:
+/// - build-time only (crates/manta-cli/build.rs): `cargo run`/`cargo test`
+///   export build.rs's `rustc-env` values into the processes they start;
+/// - `MANTA_INPUT_PRIORITY`, read by `manta_engine::thread_priority` (MAN-736).
+const ENV_IGNORED: &[&str] = &["MANTA_GIT_SHA", "MANTA_FEATURES", "MANTA_INPUT_PRIORITY"];
 /// String-typed keys: an env value is taken verbatim, never TOML-probed, so
 /// `MANTA_INPUT_PASSWORD=12345678` stays a string.
 const STRING_TYPED_ENV_KEYS: &[(&str, &str)] = &[
@@ -6507,6 +6508,13 @@ mod tests {
         )
         .unwrap();
         assert!(loaded.env_vars.is_empty(), "{:?}", loaded.env_vars);
+        // MAN-736: the input-thread priority switch is not an `input` key.
+        let loaded = load_env(None, &[("MANTA_INPUT_PRIORITY", "normal")]).unwrap();
+        assert!(loaded.env_vars.is_empty(), "{:?}", loaded.env_vars);
+        assert_eq!(
+            manta_engine::thread_priority::PRIORITY_ENV,
+            "MANTA_INPUT_PRIORITY"
+        );
     }
 
     /// Both the names build.rs reads (`rerun-if-env-changed=`) and the ones
