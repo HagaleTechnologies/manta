@@ -214,20 +214,21 @@ enum Command {
         /// measure what it costs or gains on a recording.
         ///
         /// turn-recheck: keep the learned speed after a pause of 1.2 s or more
-        /// instead of re-estimating it from the next marks (MAN-612; legacy
-        /// and edge-legacy engines).
+        /// instead of re-estimating it from the next marks (legacy and
+        /// edge-legacy engines).
         ///
         /// split-copies: pieces split from one fused word share their boundary
         /// sample again, so the repetition gate, the support ledger and the
         /// fusion lattice treat neighbouring pieces as the same samples
-        /// (MAN-614; affects words that [spot] resegment or a trailer split
-        /// cuts).
+        /// (affects words that [spot] resegment or a trailer split cuts).
         ///
         /// Repeat the flag or separate values with commas. The JSON report
         /// lists them under `without`. Without this flag the decode is
         /// unchanged.
         // MAN-755: a decode-only diagnostic, like --key-transitions; no
         // config key or environment variable by design (plan D5).
+        // turn-recheck is MAN-612's change, split-copies MAN-614's; ticket
+        // numbers stay out of --help (help_text_is_free_of_internal_process_jargon).
         #[arg(long, value_enum, value_delimiter = ',', value_name = "CHANGE")]
         without: Vec<Without>,
         /// Write why each callsign candidate was or was not spotted to PATH as
