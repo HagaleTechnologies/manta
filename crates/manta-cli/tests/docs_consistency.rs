@@ -1930,6 +1930,55 @@ fn docs_name_the_sensitivity_benchmark() {
     assert!(doc("ARCHITECTURE.md").contains("manta bench sensitivity"));
 }
 
+/// MAN-742: where the per-station weak-signal report's step rules are decided.
+const MAN742_DECISION: &str = "docs/DECISIONS/2026-12-23-man742-weak-signal-report.md";
+
+/// MAN-742: the weak-signal report is findable from ARCHITECTURE, the docs
+/// index, the corpus runbook (with its key schema) and the wiki.
+#[test]
+fn docs_name_the_weak_signal_report() {
+    let record = doc(MAN742_DECISION);
+    assert_eq!(
+        record.lines().next(),
+        Some("# MAN-742: a per-station weak-signal report on manta decode"),
+        "{MAN742_DECISION} must open with its one-line heading"
+    );
+    for file in ["ARCHITECTURE.md", "docs/README.md"] {
+        assert!(
+            doc(file).contains("--weak-report"),
+            "{file} never names --weak-report"
+        );
+    }
+    let runbook_path = "docs/RUNBOOKS/real-audio-corpus.md";
+    let runbook = doc(runbook_path);
+    for needle in ["--weak-report", "freq_hz", "start_s"] {
+        assert!(
+            runbook.contains(needle),
+            "{runbook_path} never says {needle:?}"
+        );
+    }
+    let record_name = MAN742_DECISION.trim_start_matches("docs/DECISIONS/");
+    let links = |file: &str| {
+        link_targets(&doc(file))
+            .into_iter()
+            .filter(|t| {
+                t.split('#')
+                    .next()
+                    .is_some_and(|p| p.ends_with(record_name))
+            })
+            .filter(|t| relative_link_resolves(file, t))
+            .count()
+    };
+    assert!(
+        links(runbook_path) > 0,
+        "{runbook_path} does not link {MAN742_DECISION}"
+    );
+    assert!(
+        links("wiki/INDEX.md") > 0,
+        "wiki/INDEX.md does not link {MAN742_DECISION}"
+    );
+}
+
 /// MAN-83: where `decoderVersion`'s format and the decoder-output versioning
 /// rule are decided.
 const MAN83_DECISION: &str =

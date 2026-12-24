@@ -24,6 +24,16 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-742: `manta decode --weak-report KEY` prints a per-station
+  weak-signal report to stderr. For each station in a JSON Lines answer
+  key (`call`, `freq_hz`, `start_s`, `wpm`, `snr_db`, optional `end_s` or
+  `duration_s`) it says whether a track started within 50 Hz in the
+  station's window, whether a decoder ran on it and how many characters
+  of the call it copied, then totals each step per 3 dB SNR band. The
+  file is decoded a second time with the write-only track trace; stdout
+  and the spots are unchanged, so this is not a decoder-output change.
+  See
+  [docs/DECISIONS/2026-12-23-man742-weak-signal-report.md](docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
 - MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
   probable misread of a known active call: a call on no known-call list
   (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
