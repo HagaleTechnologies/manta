@@ -13,10 +13,13 @@ release archive is validated on both (MAN-665,
 [README](../../README.md#raspberry-pi)): a Pi 4
 (4 GB) replayed a 96 kS/s recording 3.4 times faster than real time, and a Pi 4
 and a Pi 5 each streamed a live KiwiSDR channel for an hour with no input loss
-or throttling. A single KiwiSDR channel is a light load. Whether a Pi 4 keeps up
-with the full 8-band, 300-track CPU budget is still open;
+or throttling. A single KiwiSDR channel is a light load. A Pi 4 does not yet keep
+up with the full 8-band, 300-track CPU budget: its CPU-budget run took 1.55
+times real time against a limit of 1, while a Pi 5 took 0.60. That work was
+paused in
+[D6 of the 2026-09-06 broad review](../DECISIONS/2026-09-06-broad-review-decisions.md#d6--pi4-cpu-budget-story-paused);
 [docs/RUNBOOKS/m2-pi4-cpu-budget.md](../RUNBOOKS/m2-pi4-cpu-budget.md) is how to
-measure it. Neither run is a claim that the Pi 4 CPU-budget gate passed.
+measure it. A Pi with a USB receiver plugged in has not been measured.
 
 Install [64-bit Raspberry Pi OS](https://www.raspberrypi.com/documentation/computers/os.html),
 Bookworm or later. The Lite edition is enough for a headless node. Configure the
