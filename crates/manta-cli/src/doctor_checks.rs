@@ -812,6 +812,7 @@ pub(crate) enum ReceiverKind {
     Hpsdr,
     Ka9q,
     Sdrconnect,
+    Tci,
 }
 
 impl ReceiverKind {
@@ -825,6 +826,7 @@ impl ReceiverKind {
             ReceiverKind::Hpsdr => "HPSDR",
             ReceiverKind::Ka9q => "ka9q-radio",
             ReceiverKind::Sdrconnect => "SDRconnect",
+            ReceiverKind::Tci => "TCI",
         }
     }
 
@@ -850,6 +852,7 @@ impl ReceiverKind {
                  --hpsdr-host/input.host; the radio must be powered on and on this network"
             }
             ReceiverKind::Sdrconnect => "Check that SDRconnect is running with its WebSocket server enabled on HOST:PORT and the RSP selected",
+            ReceiverKind::Tci => "Check that the radio program's TCI server is enabled on HOST:PORT and that it streams IQ",
             ReceiverKind::Ka9q => {
                 "check --ka9q-group/input.group and --ka9q-ssrc/input.ssrc against the radiod \
                  channel section, that radiod is running, and that its ttl is at least 1 when \

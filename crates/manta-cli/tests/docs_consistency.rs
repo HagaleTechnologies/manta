@@ -522,6 +522,7 @@ fn readme_supported_receivers_mark_each_input_proven_or_untested() {
         ("SDRconnect", "Untested on hardware"),
         ("Sound card", "Untested on hardware"),
         ("SoapySDR", "Untested on hardware"),
+        ("TCI", "Untested on hardware"),
     ];
     let rows: Vec<_> = receivers
         .lines()
@@ -4057,6 +4058,17 @@ fn cli_json_doc_lists_every_field_both_ways() {
         }],
         bad_samples: 1,
         input_conditioning: Some(manta_engine::ConditioningReport::default()),
+        // MAN-729: `manta decode --config` with `[ensemble]` prints it.
+        ensemble: Some(manta_engine::ensemble::EnsembleReport {
+            agree: 2,
+            freq_hz: 150.0,
+            window_s: 120,
+            members: vec![manta_engine::ensemble::MemberReport {
+                name: "primary".into(),
+                decoder_group: 0,
+                spots: Vec::new(),
+            }],
+        }),
         sample_rate_hz: 96_000.0,
     };
     let doctor = DoctorReport {
@@ -4114,6 +4126,11 @@ fn cli_json_doc_lists_every_field_both_ways() {
         ("`timing`", object_keys(&report["timing"])),
         ("Timing classes", object_keys(&report["timing"]["dot"])),
         ("`rtty` entries", object_keys(&report["rtty"][0])),
+        ("`ensemble`", object_keys(&report["ensemble"])),
+        (
+            "`ensemble` members",
+            object_keys(&report["ensemble"]["members"][0]),
+        ),
         ("`doctor --json`", doctor_keys),
         ("`checks` entries", checks_keys),
     ] {
@@ -4490,6 +4507,42 @@ fn deny_list_matches_whole_words_in_any_case() {
     assert!(denied_word_lines("examplehosts, example host", &deny).is_empty());
 }
 
+/// MAN-729 (AC11): the agreement-ensemble decision record exists, opens
+/// with a `# ` title and a blank line, and under `## Outstanding` carries
+/// both procedures a person runs after merge: the replay-corpus gate and
+/// the station hour, with the commands that judge them.
+#[test]
+fn decision_record_carries_both_outstanding_procedures() {
+    let dir = repo_root().join("docs/DECISIONS");
+    let records: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-man729-agreement-ensemble.md"))
+        .collect();
+    assert_eq!(records.len(), 1, "one MAN-729 record: {records:?}");
+    let text = fs::read_to_string(dir.join(&records[0])).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().is_some_and(|l| l.starts_with("# ")));
+    assert_eq!(lines.next(), Some(""));
+    let (_, outstanding) = text
+        .split_once("\n## Outstanding\n")
+        .expect("a `## Outstanding` section");
+    for needle in [
+        "scripts/ensemble.py gate",
+        "run-check",
+        "--baseline",
+        "station-compare",
+        "### Replay-corpus gate",
+        "### Station hour",
+    ] {
+        assert!(
+            outstanding.contains(needle),
+            "`## Outstanding` never names `{needle}`"
+        );
+    }
+}
+
 #[test]
 fn public_docs_name_no_internal_machine() {
     let root = repo_root();
@@ -4669,6 +4722,23 @@ fn sdrconnect_decision_record_names_its_sources_and_open_facts() {
         .contains("https://sdrplay.com/wp-content/uploads/2026/04/SDRconnect_WebSocket_API.pdf"));
     assert!(record.contains("e6ca8a926f8495cd964a7795500fe5f10caa155b5d0c279b71c01167800e98fe"));
     for want in ["A1", "A2", "Untested on hardware", "## Consequences"] {
+        assert!(record.contains(want), "{want}");
+    }
+}
+
+/// MAN-733: the TCI record names the specification it was built from, with
+/// its checksum, and the facts a hardware run still has to confirm.
+#[test]
+fn tci_decision_record_names_its_sources_and_open_facts() {
+    let record = doc("docs/DECISIONS/2026-12-23-man733-tci-input.md");
+    for want in [
+        "https://github.com/maksimus1210/TCI",
+        "14f16adc05df13db06926bc68b718f9796d0a05080c3b3f5075e0132e9fd5548",
+        "A1",
+        "A2",
+        "Untested on hardware",
+        "## Consequences",
+    ] {
         assert!(record.contains(want), "{want}");
     }
 }

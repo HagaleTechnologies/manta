@@ -1858,3 +1858,209 @@ fn lna_state_must_be_a_non_negative_integer() {
     std::fs::write(&path,"[input]\ntype = \"sdrconnect\"\nhost = \"localhost\"\nfreq_hz = 7030000\nlna_state = 2.5\n").unwrap();
     assert!(!check_file(&path).status.success());
 }
+
+// MAN-733: the TCI input.
+const TCI: &str = "[input]\ntype = \"tci\"\nhost = \"127.0.0.1\"\n";
+
+#[test]
+fn config_check_summarises_a_tci_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "tci.toml", TCI);
+    assert!(succeeds(&check_file(&path))
+        .contains("input: type=tci host=127.0.0.1 port=40001 rate_hz=unchanged\n"));
+    let path = write_cfg(dir.path(), "rate.toml", &format!("{TCI}rate_hz = 96000\n"));
+    assert!(succeeds(&check_file(&path))
+        .contains("input: type=tci host=127.0.0.1 port=40001 rate_hz=96000\n"));
+    let path = write_cfg(
+        dir.path(),
+        "array.toml",
+        "[[input]]\nname = \"rx1\"\ntype = \"tci\"\nhost = \"127.0.0.1\"\nport = 50001\n",
+    );
+    succeeds(&check_file(&path));
+}
+
+#[test]
+fn tci_requires_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "tci.toml", "[input]\ntype = \"tci\"\n");
+    assert!(fails(&check_file(&path)).contains("input.host is required when input.type = \"tci\""));
+}
+
+#[test]
+fn freq_hz_and_bands_do_not_apply_to_tci() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [("freq_hz", "7030000"), ("bands", "\"40m\"")] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}{key} = {value}\n"));
+        let err = fails(&check_file(&path));
+        assert!(
+            err.contains(&format!(
+                "input.{key} does not apply to input.type = \"tci\" (tci takes host, port, rate_hz)"
+            )),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn tci_rate_hz_must_be_a_tci_iq_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["125000", "96000.5"] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}rate_hz = {bad}\n"));
+        let err = fails(&check_file(&path));
+        assert!(
+            err.contains(
+                "input.rate_hz must be 24000, 48000, 96000, 192000 or 384000 when input.type = \"tci\""
+            ),
+            "{err}"
+        );
+    }
+    for good in ["24000", "48000", "96000.0", "192000", "384000"] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}rate_hz = {good}\n"));
+        succeeds(&check_file(&path));
+    }
+}
+
+#[test]
+fn tci_refuses_keys_that_hold_one_centre() {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("center_freq_hz", "14050000"),
+        ("iq_calibrated_center_hz", "14050000"),
+        ("digital_modes", "[\"FT8\"]"),
+        ("spectrum_udp", "\"127.0.0.1:13064\""),
+        ("record_iq", "\"capture.cf32\""),
+        ("record_required", "true"),
+    ] {
+        let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}{key} = {value}\n"));
+        let err = fails(&check_file(&path));
+        assert!(
+            err.contains(&format!(
+                "input.{key} does not apply to input.type = \"tci\": the radio program owns the centre frequency and can move it while manta runs, and {key} holds one centre for the whole run"
+            )),
+            "{err}"
+        );
+    }
+    let path = write_cfg(dir.path(), "env.toml", TCI);
+    let out = manta()
+        .current_dir(dir.path())
+        .env("MANTA_INPUT_CENTER_FREQ_HZ", "14050000")
+        .args(["config", "check", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(fails(&out).contains("input.center_freq_hz does not apply to input.type = \"tci\""));
+}
+
+#[test]
+fn record_iq_flag_is_refused_for_a_tci_input() {
+    let dir = tempfile::tempdir().unwrap();
+    // Port 9 (discard) is never connected: the refusal comes first.
+    let path = write_cfg(dir.path(), "tci.toml", &format!("{TCI}port = 9\n"));
+    let out = manta()
+        .current_dir(dir.path())
+        .args(["run", "--record-iq", "capture.cf32", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let err = fails(&out);
+    assert!(
+        err.contains("--record-iq does not apply to input.type = \"tci\": a recording holds one centre frequency"),
+        "{err}"
+    );
+    assert!(!dir.path().join("capture.cf32").exists());
+}
+
+#[test]
+fn a_band_set_naming_a_tci_input_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "tci.toml",
+        "[[input]]\nname = \"rx1\"\ntype = \"tci\"\nhost = \"127.0.0.1\"\n\
+         [[input]]\nname = \"rx2\"\ntype = \"tci\"\nhost = \"127.0.0.2\"\n\
+         [[band_set]]\nname = \"night\"\nat_utc = \"21:00\"\nreceivers = { rx1 = 3525000 }\n",
+    );
+    let err = fails(&check_file(&path));
+    assert!(
+        err.contains("input \"rx1\" cannot be retuned while running"),
+        "{err}"
+    );
+}
+
+// ---- MAN-729: [ensemble]
+
+const ENSEMBLE_TWO_HPSDR: &str = "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n";
+
+const ENSEMBLE_TABLE: &str =
+    "[ensemble]\nmember = [{ name = \"v10dw\", profile = \"v10dw.toml\" }, \
+                              { name = \"v11dw\", profile = \"v11dw.toml\" }]\n";
+
+const ENSEMBLE_PROFILE: &str =
+    "[spot]\nresegment = true\nrepetition_fusion = true\n[detector]\nneighbour_mask = true\n";
+
+/// AC7: the `ensemble:` line follows the existing summary only when the
+/// table is present; every other line is unchanged.
+#[test]
+fn config_check_prints_the_ensemble_line_only_with_the_table() {
+    let plain = tempfile::tempdir().unwrap();
+    write_cfg(plain.path(), "manta.toml", ENSEMBLE_TWO_HPSDR);
+    let without = succeeds(&check_in(plain.path(), &["--config", "manta.toml"]));
+    assert!(!without.contains("ensemble:"), "{without}");
+
+    let dir = tempfile::tempdir().unwrap();
+    write_cfg(
+        dir.path(),
+        "manta.toml",
+        &format!("{ENSEMBLE_TWO_HPSDR}{ENSEMBLE_TABLE}"),
+    );
+    write_cfg(dir.path(), "v10dw.toml", ENSEMBLE_PROFILE);
+    write_cfg(
+        dir.path(),
+        "v11dw.toml",
+        "[spot]\nresegment = true\nrepetition_fusion = true\nknown_call_copies = 2\n\
+         [detector]\nneighbour_mask = true\n",
+    );
+    let checked = check_in(dir.path(), &["--config", "manta.toml"]);
+    // `run` refuses the table until the live path builds the ensemble.
+    assert!(
+        stderr(&checked).contains(
+            "note: manta run refuses [ensemble] until the live path builds the ensemble; \
+             manta decode --config applies it"
+        ),
+        "{}",
+        stderr(&checked)
+    );
+    assert!(!stderr(&check_in(plain.path(), &["--config", "manta.toml"])).contains("[ensemble]"));
+    let with = succeeds(&checked);
+    assert_eq!(
+        with,
+        format!(
+            "{without}ensemble: agree=2 freq_hz=150 window_s=120 \
+             members=primary,v10dw(./v10dw.toml),v11dw(./v11dw.toml) decoder_groups=2\n"
+        )
+    );
+}
+
+/// AC7 (P5): `config check` resolves exactly what `run` resolves, so a
+/// single input refuses the table, as does a missing profile.
+#[test]
+fn config_check_refuses_ensemble_with_a_single_input() {
+    let dir = tempfile::tempdir().unwrap();
+    write_cfg(
+        dir.path(),
+        "one.toml",
+        &format!("[input]\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n{ENSEMBLE_TABLE}"),
+    );
+    assert!(
+        fails(&check_in(dir.path(), &["--config", "one.toml"])).contains(
+            "error: [ensemble] runs only with two or more inputs; a single input runs without it"
+        )
+    );
+    write_cfg(
+        dir.path(),
+        "two.toml",
+        &format!("{ENSEMBLE_TWO_HPSDR}{ENSEMBLE_TABLE}"),
+    );
+    assert!(fails(&check_in(dir.path(), &["--config", "two.toml"]))
+        .contains("error: [[ensemble.member]] \"v10dw\": reading config file ./v10dw.toml"));
+}

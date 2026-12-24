@@ -251,7 +251,7 @@ fn a_late_clean_repetition_rescues_the_ambiguous_episode_end_to_end() {
     let now = s.rep_boundary + 32_000;
     let spots = s
         .scheduler
-        .step(&mut s.buffers, &mut s.validator, &s.decode_cfg, now);
+        .step(&s.buffers, &mut s.validator, &s.decode_cfg, now);
     assert_eq!(spots.len(), 1, "{spots:?}");
     assert_eq!(spots[0].callsign, "K3ABD");
     assert_eq!(
@@ -282,11 +282,52 @@ fn a_late_clean_repetition_rescues_the_ambiguous_episode_end_to_end() {
     println!("rescue=K3ABD rf_ts={} decision_ts={} replayed_hops={} admitted={} budget_pauses={} overflow={}", spots[0].sample_ts, now, c.replayed_hops_total, c.admitted_total, c.budget_exhausted_total, c.backlog_overflow_total);
 }
 
+/// MAN-729 (plan P1, AC4): one retention stepped by two schedulers for two
+/// validators gives each validator exactly what a dedicated retention and
+/// scheduler gives it, rescue included. `step` reads its buffers through a
+/// shared reference, so the second scheduler sees the retention exactly as
+/// the first left it.
+#[test]
+fn one_retention_serves_two_schedulers_as_two_retentions_would() {
+    let mut dedicated = scene("K3ABD", "K3ABC", true, true);
+    let now = dedicated.rep_boundary + 32_000;
+    let reference = dedicated.scheduler.step(
+        &dedicated.buffers,
+        &mut dedicated.validator,
+        &dedicated.decode_cfg,
+        now,
+    );
+    assert_eq!(reference.len(), 1, "{reference:?}");
+
+    let mut a = scene("K3ABD", "K3ABC", true, true);
+    let mut b = scene("K3ABD", "K3ABC", true, true);
+    assert_eq!(a.rep_boundary, b.rep_boundary);
+    let a_spots = a
+        .scheduler
+        .step(&a.buffers, &mut a.validator, &a.decode_cfg, now);
+    // B's scheduler and validator, on A's retention (not B's own).
+    let b_spots = b
+        .scheduler
+        .step(&a.buffers, &mut b.validator, &b.decode_cfg, now);
+    for (label, spots) in [("A", &a_spots), ("B", &b_spots)] {
+        assert_eq!(spots.len(), 1, "{label}: {spots:?}");
+        assert_eq!(spots[0].callsign, "K3ABD", "{label}");
+        assert_eq!(spots[0].sample_ts, a.rep_boundary, "{label}");
+        assert_eq!(
+            format!("{:?}", spots[0]),
+            format!("{:?}", reference[0]),
+            "{label}: the shared retention gives the dedicated retention's spot"
+        );
+    }
+    assert_eq!(a.scheduler.counters().rescues_total, 1);
+    assert_eq!(b.scheduler.counters().rescues_total, 1);
+}
+
 #[test]
 fn no_rescue_when_refinement_is_disabled() {
     let mut s = scene("K3ABD", "K3ABC", false, true);
     let spots = s.scheduler.step(
-        &mut s.buffers,
+        &s.buffers,
         &mut s.validator,
         &s.decode_cfg,
         s.rep_boundary + 32_000,
@@ -310,7 +351,7 @@ fn refinement_output_is_byte_identical_across_runs() {
     let run = || {
         let mut s = scene("K3ABD", "K3ABC", true, true);
         let spots = s.scheduler.step(
-            &mut s.buffers,
+            &s.buffers,
             &mut s.validator,
             &s.decode_cfg,
             s.rep_boundary + 32_000,
@@ -365,7 +406,7 @@ fn per_episode_cap_of_two_refinements_is_enforced() {
         }
         let now = s.span.1 + 50_000 + i * 32_000;
         s.scheduler
-            .step(&mut s.buffers, &mut s.validator, &s.decode_cfg, now);
+            .step(&s.buffers, &mut s.validator, &s.decode_cfg, now);
         let admitted_now = s.scheduler.counters().admitted_total;
         assert!(admitted_now >= admitted);
         admitted = admitted_now;
@@ -390,7 +431,7 @@ fn replay_hops_per_batch_is_enforced_and_counted() {
     for batch in 0..200 {
         let before = s.scheduler.counters().replayed_hops_total;
         spots.extend(s.scheduler.step(
-            &mut s.buffers,
+            &s.buffers,
             &mut s.validator,
             &s.decode_cfg,
             now + batch * 256,
@@ -448,7 +489,7 @@ fn backlog_overflow_drops_oldest_and_counts() {
         }
     }
     let mut scheduler = RefineScheduler::new(&decode_cfg, FS);
-    let _ = scheduler.step(&mut buffers, &mut validator, &decode_cfg, base + 1_000_000);
+    let _ = scheduler.step(&buffers, &mut validator, &decode_cfg, base + 1_000_000);
     let c = scheduler.counters();
     assert_eq!(c.admitted_total, 2);
     assert_eq!(c.backlog_overflow_total, 1, "the oldest admission dropped");
@@ -462,7 +503,7 @@ fn a_refinement_agreeing_with_the_causal_decode_changes_nothing() {
     let now = s.rep_boundary + 32_000;
     let spots = s
         .scheduler
-        .step(&mut s.buffers, &mut s.validator, &s.decode_cfg, now);
+        .step(&s.buffers, &mut s.validator, &s.decode_cfg, now);
     assert!(
         spots.is_empty(),
         "an agreeing refinement must not manufacture a spot: {spots:?}"
@@ -510,12 +551,7 @@ fn control_scene_without_ambiguity_emits_no_refined_records() {
         buffers.record(1, *h);
     }
     let mut scheduler = RefineScheduler::new(&decode_cfg, FS);
-    let spots = scheduler.step(
-        &mut buffers,
-        &mut validator,
-        &decode_cfg,
-        rep_boundary + 32_000,
-    );
+    let spots = scheduler.step(&buffers, &mut validator, &decode_cfg, rep_boundary + 32_000);
     assert!(spots.is_empty());
     assert_eq!(scheduler.counters().admitted_total, 0);
     assert!(validator
@@ -606,7 +642,7 @@ fn crowded(per_track_budget: usize) -> Crowded {
     let mut scheduler = RefineScheduler::new(&decode_cfg, FS);
     let (mut now, mut rescued) = (last_rep + 32_000, Vec::new());
     for _ in 0..80 {
-        for sp in scheduler.step(&mut buffers, &mut validator, &decode_cfg, now) {
+        for sp in scheduler.step(&buffers, &mut validator, &decode_cfg, now) {
             rescued.push((sp.callsign, sp.track_id, sp.sample_ts));
         }
         now += 4096;
