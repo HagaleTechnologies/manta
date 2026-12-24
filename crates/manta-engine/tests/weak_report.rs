@@ -84,6 +84,7 @@ struct GappedSource {
     gap: u64,
     cursor: usize,
     pending: Option<u64>,
+    reported: bool,
     fs: f64,
     center_freq_hz: f64,
 }
@@ -105,14 +106,40 @@ impl manta_input::IqSource for GappedSource {
         let n = end - self.cursor;
         buf[..n].copy_from_slice(&self.samples[self.cursor..end]);
         self.cursor = end;
-        if self.pending.is_none() && self.cursor > self.gap_at && n > 0 {
+        if !self.reported && self.cursor > self.gap_at && n > 0 {
             self.pending = Some(self.gap);
+            self.reported = true;
         }
         Ok(n)
     }
     fn take_discontinuity(&mut self) -> Option<u64> {
         self.pending.take()
     }
+}
+
+/// The fixture replays its break the way a recording does: exactly one
+/// discontinuity, with the first post-gap read, never again after.
+#[test]
+fn gapped_source_reports_its_gap_once() {
+    use manta_input::IqSource;
+    let mut src = GappedSource {
+        samples: vec![Complex32::new(0.0, 0.0); 40],
+        gap_at: 10,
+        gap: 7,
+        cursor: 0,
+        pending: None,
+        reported: false,
+        fs: 1.0,
+        center_freq_hz: 0.0,
+    };
+    let mut buf = [Complex32::new(0.0, 0.0); 8];
+    let mut gaps = Vec::new();
+    while src.read(&mut buf).unwrap() > 0 {
+        if let Some(g) = src.take_discontinuity() {
+            gaps.push(g);
+        }
+    }
+    assert_eq!(gaps, vec![7]);
 }
 
 /// A track closed at a recording gap must not satisfy a later station's
@@ -140,6 +167,7 @@ fn a_station_after_a_gap_is_lost_at_track_start() {
         gap: (5.0 * fs) as u64,
         cursor: 0,
         pending: None,
+        reported: false,
         fs,
         center_freq_hz: spec.center_freq_hz,
     };
