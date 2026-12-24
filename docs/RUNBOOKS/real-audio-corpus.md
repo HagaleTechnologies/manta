@@ -404,7 +404,9 @@ same-date retry prints `Already recorded` and leaves the TSV untouched.
 The TSV is replaced atomically under a sibling lock, so the daily digest
 can read it while a nightly job writes. Append `trend` stdout to the daily
 digest even when its status is 2; log stderr and the nonzero status. Its
-unavailable section points the reader to that log. It displays 14 builds,
+unavailable section points the reader to that log. A field node's run-health
+section comes from `scripts/field-node.py digest` and is appended the same
+way ([secondary-skimmer-field-node.md section 7](secondary-skimmer-field-node.md#daily-run-health-digest-man-692)). It displays 14 builds,
 including matched change from the prior recorded build, post-exclusion false
 spots, injection counts and recall, and held-out matched and advisory status.
 
