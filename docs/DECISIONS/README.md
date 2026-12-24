@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-24 | MAN-692 | [MAN-692: the daily digest reports each radio's gap seconds, reconnects and memory by UTC day](2026-12-24-man692-run-health-digest.md) |
 | 2026-12-23 | MAN-742 | [MAN-742: a per-station weak-signal report on manta decode](2026-12-23-man742-weak-signal-report.md) |
 | 2026-12-23 | MAN-734 | [MAN-734: report which NCDXF beacons a recording heard and at what power](2026-12-23-man734-ncdxf-beacon-report.md) |
 | 2026-12-23 | MAN-733 | [MAN-733: TCI input](2026-12-23-man733-tci-input.md) |
