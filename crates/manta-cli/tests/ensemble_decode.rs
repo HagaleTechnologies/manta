@@ -276,11 +276,14 @@ fn decode_refuses_a_profile_setting_a_list_key() {
     );
     assert_eq!(o.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&o.stderr);
+    // The profile path prints natively: `.\v11dw.toml` on Windows.
+    let profile = std::path::Path::new(".").join("v11dw.toml");
     assert!(
-        stderr.contains(
-            "error: [[ensemble.member]] \"v11dw\": ./v11dw.toml sets [spot] scp_path; operator \
-             lists and reference tables come from the main config"
-        ),
+        stderr.contains(&format!(
+            "error: [[ensemble.member]] \"v11dw\": {} sets [spot] scp_path; operator \
+             lists and reference tables come from the main config",
+            profile.display()
+        )),
         "{stderr}"
     );
     assert!(!dir.path().join("obs.jsonl").exists());

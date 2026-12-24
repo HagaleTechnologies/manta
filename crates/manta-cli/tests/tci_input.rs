@@ -162,9 +162,8 @@ fn tci_follows_a_dial_turn_and_no_spot_mixes_the_two_centres() {
     );
 }
 
-// Not on Windows: a peer that closes with unread data resets the
-// connection there, and Windows discards what the fake had not read yet.
-#[cfg(not(windows))]
+// Runs on Windows too: the source drains the socket before it closes, so
+// the close no longer resets the connection and loses `iq_stop:0;` (MAN-762).
 #[test]
 fn tci_soak_sends_only_iq_rate_start_and_stop() {
     let mut fake = FakeTci::start(Script {

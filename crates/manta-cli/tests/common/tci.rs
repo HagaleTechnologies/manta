@@ -80,16 +80,21 @@ impl FakeTci {
                 }
             };
             tcp.set_nonblocking(false).unwrap();
-            tcp.set_read_timeout(Some(Duration::from_millis(1)))
-                .unwrap();
             tcp.set_write_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let Ok(mut ws) = tungstenite::accept(tcp) else {
                 return;
             };
-            // Returns false once the client is gone.
+            // Returns false once the client is gone. The read never waits:
+            // a socket read timeout lasts at least a timer tick on Windows
+            // (about 15.6 ms even when 1 ms is asked), and one per frame held
+            // the stream below real time there (MAN-762). Writes stay
+            // blocking, so every send completes before the next poll.
             let poll = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>| -> bool {
-                match ws.read() {
+                let _ = ws.get_ref().set_nonblocking(true);
+                let read = ws.read();
+                let _ = ws.get_ref().set_nonblocking(false);
+                match read {
                     Ok(Message::Text(text)) => {
                         t.lock().unwrap().push(text.to_string());
                         true

@@ -2032,11 +2032,15 @@ fn config_check_prints_the_ensemble_line_only_with_the_table() {
     );
     assert!(!stderr(&check_in(plain.path(), &["--config", "manta.toml"])).contains("[ensemble]"));
     let with = succeeds(&checked);
+    // Profile paths print natively: `.\v10dw.toml` on Windows.
+    let here = std::path::Path::new(".");
     assert_eq!(
         with,
         format!(
             "{without}ensemble: agree=2 freq_hz=150 window_s=120 \
-             members=primary,v10dw(./v10dw.toml),v11dw(./v11dw.toml) decoder_groups=2\n"
+             members=primary,v10dw({}),v11dw({}) decoder_groups=2\n",
+            here.join("v10dw.toml").display(),
+            here.join("v11dw.toml").display()
         )
     );
 }
@@ -2061,6 +2065,11 @@ fn config_check_refuses_ensemble_with_a_single_input() {
         "two.toml",
         &format!("{ENSEMBLE_TWO_HPSDR}{ENSEMBLE_TABLE}"),
     );
-    assert!(fails(&check_in(dir.path(), &["--config", "two.toml"]))
-        .contains("error: [[ensemble.member]] \"v10dw\": reading config file ./v10dw.toml"));
+    let profile = std::path::Path::new(".").join("v10dw.toml");
+    assert!(
+        fails(&check_in(dir.path(), &["--config", "two.toml"])).contains(&format!(
+            "error: [[ensemble.member]] \"v10dw\": reading config file {}",
+            profile.display()
+        ))
+    );
 }
