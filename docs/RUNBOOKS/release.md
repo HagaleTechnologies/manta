@@ -32,7 +32,7 @@ change to MAN-66's earlier no-reviewer disposition.
 | `ghcr-publish` ref policy | Preserve selected tag policy `v*`, without adding branch deployment permission. |
 | `ghcr-test-publish` reviewers | Sole required reviewer `thagale`; self-review allowed; configure before any workflow references the new environment. |
 | `ghcr-test-publish` ref policy | All branches and tags, preserving deliberate manual builds of arbitrary refs. Approval applies whether `publish` is true or false. |
-| Both environments | Disable administrator bypass using Settings → Environments → the environment → uncheck `Allow administrators to bypass configured protection rules`. The documented REST update schema does not list `can_admins_bypass`, so do not depend on an undocumented PUT field. |
+| Both environments | Administrator bypass (`Allow administrators to bypass configured protection rules`) stays **on** by owner decision (2026-12-23): the owner is both the sole required reviewer and the only admin, so turning it off adds little, and it keeps a stuck release recoverable. An admin must still choose to bypass; nothing is skipped automatically. |
 
 The rules API can omit `bypass_actors` unless the caller has ruleset write
 access. An omitted field is not an empty list, and `current_user_can_bypass:
