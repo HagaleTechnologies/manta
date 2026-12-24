@@ -987,6 +987,7 @@ mod tests {
             port: 8073,
             freq: Some(7_030_000.0),
             password: String::new(),
+            rate_floor_hz: 0,
         }));
         apply_tune_hz(&mut r, 9_998_500.0).unwrap();
         match &r.spec {

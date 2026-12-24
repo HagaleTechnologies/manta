@@ -225,7 +225,10 @@ pub(crate) struct RunArgs {
     ///
     /// Must divide the source's own rate by a power of two, and the
     /// result must itself be a rate the channelizer supports. Omit to
-    /// decode at the source's native rate.
+    /// decode at the source's native rate. A KiwiSDR input is resampled
+    /// straight to 12000, 24000, 48000 or 96000 instead; it streams at
+    /// 12000 when this is omitted (24000 when the input sets
+    /// digital_modes).
     #[arg(long, value_parser = parse_capture_rate_hz)]
     capture_rate_hz: Option<f64>,
     /// Read --source as complex IQ rather than ordinary mono audio.
@@ -433,6 +436,7 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             port: kiwi_port,
             freq: kiwi_freq_hz,
             password: kiwi_password,
+            rate_floor_hz: 0,
         },
         soapy: soapy.into(),
         hpsdr: HpsdrOpts {

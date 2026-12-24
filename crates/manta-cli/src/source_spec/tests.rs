@@ -45,6 +45,7 @@ fn live_source_spec_reports_reconnectable_only_for_live_kinds() {
         port: 8073,
         freq: Some(14_000_000.0),
         password: String::new(),
+        rate_floor_hz: 0,
     })
     .is_reconnectable());
     assert!(LiveSourceSpec::AudioDevice(None).is_reconnectable());
@@ -67,6 +68,7 @@ fn live_source_spec_name_matches_metrics_label() {
             port: 8073,
             freq: Some(14_000_000.0),
             password: String::new(),
+            rate_floor_hz: 0,
         })
         .name(),
         "kiwi"
@@ -101,6 +103,7 @@ fn live_source_spec_open_errors_name_the_hz_flags() {
             port: 8073,
             freq: None,
             password: String::new(),
+            rate_floor_hz: 0,
         })),
         "--kiwi-freq-hz is required with --kiwi-host"
     );
@@ -140,6 +143,7 @@ fn configured_center_and_passband_mirrors_open() {
             port: 8073,
             freq,
             password: String::new(),
+            rate_floor_hz: 0,
         })
     };
     let trusted = |fs_out: f64| manta_dsp::decimate::TRUSTED_HALF_BAND_FRACTION * fs_out;
@@ -477,6 +481,7 @@ fn name_matches_today_source_names() {
         port: 8073,
         freq: Some(7e6),
         password: String::new(),
+        rate_floor_hz: 0,
     };
     assert_eq!(LiveSourceSpec::Kiwi(kiwi()).name(), "kiwi");
     assert_eq!(LiveSourceSpec::AudioDevice(None).name(), "audio");
@@ -735,4 +740,70 @@ fn sdrconnect_has_no_configured_passband_before_connecting() {
     assert!(sdrconnect_spec()
         .configured_center_and_passband(None, None)
         .is_none());
+}
+
+/// MAN-758: a capture rate in the KiwiSDR stream-rate table picks the stream
+/// rate, so it keeps the full ±5 kHz passband with no decimator; other
+/// capture rates still decimate from the chosen stream rate, and one no
+/// power of two reaches plans nothing.
+#[test]
+fn kiwi_capture_rates_pick_the_stream_rate_and_keep_the_passband() {
+    let kiwi = |rate_floor_hz| {
+        LiveSourceSpec::Kiwi(KiwiOpts {
+            host: Some("127.0.0.1".into()),
+            port: 8073,
+            freq: Some(7_030_000.0),
+            password: String::new(),
+            rate_floor_hz,
+        })
+    };
+    for floor in [0, 24_000] {
+        let spec = kiwi(floor);
+        for capture in [
+            Some(96_000.0),
+            Some(48_000.0),
+            Some(24_000.0),
+            Some(12_000.0),
+            None,
+        ] {
+            assert_eq!(
+                spec.configured_center_and_passband(capture, None),
+                Some((7_030_000.0, (-5_000.0, 5_000.0))),
+                "capture {capture:?}, floor {floor}"
+            );
+        }
+        let (center, (lo, hi)) = spec
+            .configured_center_and_passband(Some(6_000.0), None)
+            .expect("6000 decimates from the stream rate");
+        assert_eq!(center, 7_030_000.0);
+        assert!((lo + 2_715.6).abs() < 0.1, "floor {floor}: lo {lo}");
+        assert!((hi - 2_715.6).abs() < 0.1, "floor {floor}: hi {hi}");
+        assert_eq!(
+            spec.configured_center_and_passband(Some(192_000.0), None),
+            None,
+            "floor {floor}"
+        );
+    }
+}
+
+/// MAN-758: only a KiwiSDR input takes the FT8/FT4 floor.
+#[test]
+fn the_kiwi_rate_floor_follows_digital_modes_and_leaves_other_sources_alone() {
+    let kiwi = LiveSourceSpec::Kiwi(KiwiOpts {
+        host: Some("h".into()),
+        port: 8073,
+        freq: Some(7e6),
+        password: String::new(),
+        rate_floor_hz: 0,
+    });
+    let floor = |spec: &LiveSourceSpec| match spec {
+        LiveSourceSpec::Kiwi(k) => k.rate_floor_hz,
+        _ => panic!("not a KiwiSDR spec"),
+    };
+    let ft8 = [manta_engine::ftx::FtxMode::Ft8];
+    let with = kiwi.clone().with_kiwi_rate_floor(&ft8);
+    assert_eq!(floor(&with), 24_000);
+    assert_eq!(floor(&with.with_kiwi_rate_floor(&[])), 0);
+    let audio = LiveSourceSpec::AudioDevice(None).with_kiwi_rate_floor(&ft8);
+    assert!(matches!(audio, LiveSourceSpec::AudioDevice(None)));
 }

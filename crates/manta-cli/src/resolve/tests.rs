@@ -450,6 +450,7 @@ fn a_cli_source_flag_replaces_the_input_list_with_a_note() {
             port: 8073,
             freq: Some(14_030_000.0),
             password: String::new(),
+            rate_floor_hz: 0,
         },
         ..cli_overrides()
     };
@@ -869,6 +870,7 @@ fn realtime_with_a_live_source_is_an_error() {
             port: 8073,
             freq: Some(7_030_000.0),
             password: String::new(),
+            rate_floor_hz: 0,
         },
         realtime: true,
         loop_replay: true,
@@ -1214,4 +1216,56 @@ fn an_input_array_entry_maps_an_sdrconnect_input() {
     assert!(
         matches!(&r.spec, LiveSourceSpec::Sdrconnect(opts) if opts.port == 5454 && opts.lna_state.is_none())
     );
+}
+
+// ---- MAN-758: a KiwiSDR input that decodes FT8/FT4 streams at 24 kS/s
+
+fn kiwi_rate_floor(spec: &LiveSourceSpec) -> u32 {
+    match spec {
+        LiveSourceSpec::Kiwi(kiwi) => kiwi.rate_floor_hz,
+        _ => panic!("expected a KiwiSDR spec"),
+    }
+}
+
+#[test]
+fn a_kiwi_input_with_digital_modes_streams_at_24000() {
+    const ONE_KIWI: &str = "[input]\ntype = \"kiwi\"\nhost = \"127.0.0.1\"\nfreq_hz = 7030000.0\n";
+    // Set directly: a file with `digital_modes` needs the `ftx` feature to load.
+    let mut loaded = loaded_from(ONE_KIWI);
+    loaded.input.shared.digital_modes = vec![manta_engine::ftx::FtxMode::Ft8];
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    assert_eq!(kiwi_rate_floor(&r.spec), 24_000);
+
+    let plain = loaded_from(ONE_KIWI);
+    let r = resolve(cli_overrides(), &plain).unwrap();
+    assert_eq!(kiwi_rate_floor(&r.spec), 0);
+
+    // A flag that replaces the typed [input] drops its digital_modes, as
+    // run_cmd does when it plans FT8/FT4.
+    let cli = CliOverrides {
+        prior: None,
+        kiwi: KiwiOpts {
+            host: Some("kiwi.example.net".into()),
+            port: 8073,
+            freq: Some(14_030_000.0),
+            password: String::new(),
+            rate_floor_hz: 0,
+        },
+        ..cli_overrides()
+    };
+    let r = resolve(cli, &loaded).unwrap();
+    assert_eq!(kiwi_rate_floor(&r.spec), 0);
+}
+
+#[test]
+fn each_kiwi_entry_takes_its_own_digital_modes_floor() {
+    let mut loaded = loaded_from(
+        "[[input]]\nname = \"40m\"\ntype = \"kiwi\"\nhost = \"127.0.0.1\"\nfreq_hz = 7030000.0\n\n\
+         [[input]]\nname = \"20m\"\ntype = \"kiwi\"\nhost = \"127.0.0.1\"\nfreq_hz = 14074000.0\n",
+    );
+    loaded.inputs[1].input.shared.digital_modes = vec![manta_engine::ftx::FtxMode::Ft8];
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    assert_eq!(r.inputs.len(), 2);
+    assert_eq!(kiwi_rate_floor(&r.inputs[0].spec), 0);
+    assert_eq!(kiwi_rate_floor(&r.inputs[1].spec), 24_000);
 }

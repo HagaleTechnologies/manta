@@ -61,17 +61,17 @@ first write the config in step 3, set `[input].password`, then use
 `manta check --config manta.toml --duration 5` instead.
 
 The following is a captured example. Sample counts, power and noise depend on
-your receiver; 96000 Hz is manta's resampled stream, not 96 kHz of RF coverage.
+your receiver; 12000 Hz is manta's resampled stream, not 12 kHz of RF coverage.
 
 ```console
 $ manta check --kiwi-host <your-kiwi-host> --kiwi-freq-hz 7030000 --duration 5
 Source: kiwi
-Stream sample rate: 96000 Hz
+Stream sample rate: 12000 Hz
 Center frequency: 7030000 Hz
 Passband offsets: -5000 to 5000 Hz
-Samples received: 480000 (5.000 s)
-Input power: -17.2 dBFS
-Noise floor: -44.8 dBFS median; -48.2 to -43.2 dBFS range across 107 channels
+Samples received: 60000 (5.000 s)
+Input power: -38.3 dBFS
+Noise floor: -66.9 dBFS median; -69.1 to -64.4 dBFS range across 107 channels
 Floor estimate: brief, per-channel lower quartile; not calibrated RF power.
 Stopped: sample window complete
 ```

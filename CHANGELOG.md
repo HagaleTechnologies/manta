@@ -159,6 +159,18 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-758: a KiwiSDR input now streams at 12000 S/s instead of 96000
+  (24000 when it sets `digital_modes`), so its detector runs 128 channels
+  instead of 1,024. A noise-only KiwiSDR band used 79% less CPU and a
+  13-station band 62% less in a side-by-side x86 run; a Raspberry Pi 4
+  has not been measured yet. Synthetic 13- and 24-station streams spot the
+  same callsigns at 96, 24 and 12 kS/s; SNR, frequency and time of a spot
+  can move slightly. `capture_rate_hz` on a KiwiSDR input now picks the
+  stream rate when it is 12000, 24000, 48000 or 96000, with no decimator;
+  `capture_rate_hz = 96000` keeps the old path exactly. `manta check` and
+  `run --record-iq` report the new rate. File decoding is unchanged. See
+  docs/DECISIONS/2026-12-24-man758-kiwi-stream-rate.md.
+
 - MAN-627: a key-up track no longer decodes the keying of a strong
   neighbour one channel (93.75 Hz) away. On the legacy engine's default
   raw-channel feed, when another track 0.55 to 1.35 channels from both the

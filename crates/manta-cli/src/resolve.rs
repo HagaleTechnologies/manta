@@ -67,6 +67,7 @@ impl CliOverrides {
                 port: 8073,
                 freq: None,
                 password: String::new(),
+                rate_floor_hz: 0,
             },
             soapy: crate::source_spec::SoapyOpts::default(),
             hpsdr: HpsdrOpts {
@@ -544,7 +545,9 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
                     name: n.name.clone(),
                     entry: n.entry.clone(),
                     digital_modes: n.input.shared.digital_modes.clone(),
-                    spec: spec_from_file(source, cli.source_iq)?,
+                    // MAN-758: an entry that decodes FT8/FT4 streams at 24 kS/s.
+                    spec: spec_from_file(source, cli.source_iq)?
+                        .with_kiwi_rate_floor(&n.input.shared.digital_modes),
                     freq_correction_ppm: n.input.shared.freq_correction_ppm.unwrap_or(0.0),
                     conditioning: n.input.shared.conditioning(),
                     dial_freq_hz: n.input.shared.center_freq_hz,
@@ -582,6 +585,10 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
         (Some(_), None) | (None, None) => cli.into_spec(),
         (None, Some(file_source)) => spec_from_file(file_source, cli.source_iq)?,
     };
+    // MAN-758: a KiwiSDR input that decodes FT8/FT4 streams at 24 kS/s. A
+    // flag that replaced a typed [input] reset `shared` above, so the floor
+    // follows the same `digital_modes` run_cmd plans FT8/FT4 from.
+    let spec = spec.with_kiwi_rate_floor(&shared.digital_modes);
     let replay = resolve_replay_mode(cli_realtime, cli_loop, file_replay, &spec)?;
     Ok(Resolved {
         cw_policy: shared.cw_policy.clone(),
@@ -626,6 +633,7 @@ fn spec_from_file(source: &config::SourceFromFile, cli_source_iq: bool) -> Resul
             port: *port,
             freq: Some(*freq_hz),
             password: password.clone(),
+            rate_floor_hz: 0,
         }),
         config::SourceFromFile::Sdrconnect {
             host,

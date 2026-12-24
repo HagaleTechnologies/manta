@@ -21,6 +21,11 @@ pub(crate) struct KiwiOpts {
     pub(crate) port: u16,
     pub(crate) freq: Option<f64>,
     pub(crate) password: String,
+    /// The lowest stream rate this input needs: 24000 when it decodes
+    /// FT8/FT4 (MAN-758), else 0. `manta_input::kiwi::stream_rate_hz`
+    /// turns it and `capture_rate_hz` into the rate the receiver's IQ is
+    /// resampled to.
+    pub(crate) rate_floor_hz: u32,
 }
 
 /// HPSDR/Hermes connection flags, grouped for the same reason.
@@ -195,6 +200,24 @@ pub(crate) struct RawIq {
 }
 
 impl LiveSourceSpec {
+    /// MAN-758: a KiwiSDR input that decodes FT8/FT4 streams at no less than
+    /// `manta_engine::ftx::RATE_STEP_HZ` (24000), the lowest rate the FT8/FT4
+    /// demodulator accepts; without `digital_modes` it takes the default
+    /// 12 kS/s. Other source types are returned unchanged.
+    pub(crate) fn with_kiwi_rate_floor(
+        mut self,
+        digital_modes: &[manta_engine::ftx::FtxMode],
+    ) -> Self {
+        if let LiveSourceSpec::Kiwi(kiwi) = &mut self {
+            kiwi.rate_floor_hz = if digital_modes.is_empty() {
+                0
+            } else {
+                manta_engine::ftx::RATE_STEP_HZ
+            };
+        }
+        self
+    }
+
     pub(crate) fn max_backoff(&self) -> Option<std::time::Duration> {
         if matches!(self, Self::Sdrconnect(_)) {
             Some(std::time::Duration::from_secs(5))
@@ -288,6 +311,7 @@ impl LiveSourceSpec {
                     kiwi.port,
                     freq,
                     &kiwi.password,
+                    manta_input::kiwi::stream_rate_hz(capture_rate_hz, kiwi.rate_floor_hz),
                 )?)
             }
             LiveSourceSpec::Sdrconnect(opts) => {
@@ -448,7 +472,10 @@ impl LiveSourceSpec {
         let (center_hz, rate_hz, passband) = match self {
             LiveSourceSpec::Kiwi(kiwi) => (
                 kiwi.freq?,
-                manta_input::kiwi::OUTPUT_RATE_HZ,
+                f64::from(manta_input::kiwi::stream_rate_hz(
+                    capture_rate_hz,
+                    kiwi.rate_floor_hz,
+                )),
                 manta_input::kiwi::IQ_PASSBAND_HZ,
             ),
             LiveSourceSpec::Soapy(soapy) => {

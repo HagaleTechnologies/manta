@@ -303,8 +303,8 @@ Resolve these before assessing performance. Then read the decode time:
 curl -s 127.0.0.1:7302/metrics | awk '/^manta_decode_latency_seconds_(sum|count) /{v[$1]=$2} END{printf "%.2f ms per chunk\n", 1000*v["manta_decode_latency_seconds_sum"]/v["manta_decode_latency_seconds_count"]}'
 ```
 
-The Pi keeps up while this stays well under 21.3 ms for a KiwiSDR (96 kS/s) or
-10.7 ms at 192 kS/s. That is a running average; for the p99 use the Prometheus
+The Pi keeps up while this stays well under 170.7 ms for a KiwiSDR (12 kS/s,
+85.3 ms at 24 kS/s) or 10.7 ms at 192 kS/s. That is a running average; for the p99 use the Prometheus
 query in [node-health.md](../RUNBOOKS/node-health.md). A low average alone does
 not rule out stalls; keep p99 below the same chunk budget. If the count is zero,
 no chunks were decoded yet: check `/healthz` and the receiver before interpreting

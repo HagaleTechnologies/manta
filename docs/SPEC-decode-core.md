@@ -23,14 +23,18 @@ Notation: `fs` = input complex sample rate (S/s), `N` = FFT/channel count,
 
 | Input rate `fs` | `N` | Spacing `Δ = fs/N` | `hop = N/4` | Output rate `fo = fs/hop` | Hop period |
 |---|---|---|---|---|---|
+| 12 000  | 128  | 93.75 Hz | 32   | 375 Hz | 2.667 ms |
+| 24 000  | 256  | 93.75 Hz | 64   | 375 Hz | 2.667 ms |
 | 96 000  | 1024 | 93.75 Hz | 256  | 375 Hz | 2.667 ms |
 | 192 000 | 2048 | 93.75 Hz | 512  | 375 Hz | 2.667 ms |
 | 384 000 | 4096 | 93.75 Hz | 1024 | 375 Hz | 2.667 ms |
 | 768 000 | 8192 | 93.75 Hz | 2048 | 375 Hz | 2.667 ms |
 
-Non-power-of-two input rates (e.g. KiwiSDR 12 kHz IQ) are rational-resampled
-in `manta-input` to the nearest table rate before the channelizer;
-the channelizer itself only ever sees a table rate. Audio-passband mode
+Non-power-of-two input rates are rational-resampled in `manta-input`
+to a table rate before the channelizer: a KiwiSDR's ~12 kHz IQ goes to 12 000 by default,
+to 24 000 when the input decodes FT8/FT4, or to `capture_rate_hz` when
+that is 12 000, 24 000, 48 000 or 96 000 (MAN-758); the channelizer itself
+only ever sees a table rate. Audio-passband mode
 (48 kHz real) is Hilbert-transformed then treated as `fs = 48 000`, `N = 512`
 (same 93.75 Hz spacing; the table generalizes as `N = fs/93.75`).
 
@@ -660,8 +664,8 @@ source's RF passband, `(lo, hi)` Hz relative to the centre frequency
 - Otherwise channel `k` is live when `lo + Δ ≤ o(k)·Δ ≤ hi − Δ`, where
   `o(k) = ((k + N/2) mod N) − N/2` is §1.3's signed channel offset: one
   channel of margin inside each passband edge, where the source's own
-  filter roll-off sits. A KiwiSDR's ±5 kHz at 96 kS/s gives 105 live
-  channels; 48 kHz rig audio with a 300–3000 Hz passband gives 27.
+  filter roll-off sits. A KiwiSDR's ±5 kHz gives 105 live channels at
+  every table rate (12 kS/s by default); 48 kHz rig audio with a 300–3000 Hz passband gives 27.
 
 The paths that open a live source (`manta-engine::listen`, which `run`
 uses, and the soak harness) give the track manager the source's

@@ -535,8 +535,8 @@ Someone else's KiwiSDR is shared: read [docs/GUIDES/kiwisdr.md](docs/GUIDES/kiwi
 File replay (`listen --source`) takes 48 kHz mono audio, or a raw complex-IQ
 WAV with `--source-iq`. IQ replay is not resampled: the channelizer runs
 only at its table rates — any rate whose `fs / 93.75` is a power of two,
-which among the rates recorders commonly produce means 24, 48, 96, 192,
-384 and 768 kS/s — and `--source-iq` only changes how the WAV is
+which among the rates recorders commonly produce means 12, 24, 48, 96,
+192, 384 and 768 kS/s — and `--source-iq` only changes how the WAV is
 interpreted, so a recording at an off-table rate (100 or 250 kS/s, say) is
 rejected with `unsupported sample rate …: fs/93.75 must be a power of two`.
 That list is examples, not the whole set: divide your own rate by 93.75,
@@ -827,7 +827,7 @@ Which receivers have run on real hardware is in [Supported receivers](#supported
 
 | Source | How | Notes |
 | --- | --- | --- |
-| IQ / audio WAV file | `decode`, `listen --source` (`--dial-freq-hz` sets absolute frequencies for audio files) | `decode` takes IQ; `listen --source` takes 48 kHz mono audio, or raw complex IQ with `--source-iq`. IQ is never resampled: the rate must be one the channelizer supports (`fs / 93.75` a power of two — commonly 24, 48, 96, 192, 384, 768 kS/s, but the rule decides, not that list), and `--capture-rate-hz` only decimates from one of those to a lower one |
+| IQ / audio WAV file | `decode`, `listen --source` (`--dial-freq-hz` sets absolute frequencies for audio files) | `decode` takes IQ; `listen --source` takes 48 kHz mono audio, or raw complex IQ with `--source-iq`. IQ is never resampled: the rate must be one the channelizer supports (`fs / 93.75` a power of two — commonly 12, 24, 48, 96, 192, 384, 768 kS/s, but the rule decides, not that list), and `--capture-rate-hz` only decimates from one of those to a lower one |
 | Sound card (rig audio passband) | `listen --device`, `--dial-freq-hz` for absolute frequencies | 48 kHz input only |
 | KiwiSDR over the network | `listen --kiwi-host` — any receiver from the public directory at <https://kiwisdr.com/public/> | Network input |
 | OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios both connect); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | A Red Pitaya SDRlab 122-16 needs its receiver server rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)) and `iq_swap = true` ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)) |
@@ -908,7 +908,7 @@ The default window is three seconds of delivered samples; `--duration` accepts
 1 to 60 seconds. The report shows the actual **stream sample rate** after
 resampling and `--capture-rate-hz` decimation, center frequency, passband,
 received sample count, input power and a brief per-channel noise-floor estimate.
-KiwiSDR's stream rate is 96000 Hz after resampling, not its native receiver rate.
+KiwiSDR's stream rate is 12000 Hz after resampling (24000 with `digital_modes`, or its `capture_rate_hz`), not its native receiver rate.
 With `--ka9q-group`, the rate and center frequency are the ones the radiod
 channel's status packets report, and the passband is its `low`/`high` filter
 edges ([ka9q-radio guide](docs/GUIDES/ka9q-radio.md#6-check-the-stream)).

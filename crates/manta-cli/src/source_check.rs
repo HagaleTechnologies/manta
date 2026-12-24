@@ -161,7 +161,10 @@ pub(crate) struct Args {
     ///
     /// Must divide the source's own rate by a power of two, and the
     /// result must itself be a rate the channelizer supports. Omit to
-    /// measure at the source's native rate.
+    /// measure at the source's native rate. A KiwiSDR input is resampled
+    /// straight to 12000, 24000, 48000 or 96000 instead; it streams at
+    /// 12000 when this is omitted (24000 when the input sets
+    /// digital_modes).
     #[arg(long, value_parser = parse_capture_rate_hz)]
     capture_rate_hz: Option<f64>,
     /// Read --source as a raw complex-IQ recording rather than ordinary
@@ -215,6 +218,7 @@ pub(crate) fn run(args: Args) -> Result<i32> {
                 port: args.kiwi_port,
                 freq: args.kiwi_freq_hz,
                 password: args.kiwi_password,
+                rate_floor_hz: 0,
             },
             soapy: args.soapy.into(),
             hpsdr: HpsdrOpts {
