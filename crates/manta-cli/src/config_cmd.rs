@@ -1779,10 +1779,19 @@ mod tests {
     fn summary_prints_misread_keys_only_when_set() {
         // `active_calls_path` resolves against the config directory unless it
         // is absolute, and `/etc/...` is not absolute on Windows.
-        let (active, active_tmp) = if cfg!(windows) {
-            ("C:/etc/manta/active-calls.txt", "C:/tmp/active.txt")
+        // The same holds for `calls_heard_path`.
+        let (active, active_tmp, heard) = if cfg!(windows) {
+            (
+                "C:/etc/manta/active-calls.txt",
+                "C:/tmp/active.txt",
+                "C:/tmp/heard.txt",
+            )
         } else {
-            ("/etc/manta/active-calls.txt", "/tmp/active.txt")
+            (
+                "/etc/manta/active-calls.txt",
+                "/tmp/active.txt",
+                "/tmp/heard.txt",
+            )
         };
         let base = "[spot]\nknown_call_copies = 2\n";
         let without = line(&lines_of(base), "spot:");
@@ -1804,13 +1813,13 @@ mod tests {
         // After `calls_heard_path` when both are set.
         let both = line(
             &lines_of(&format!(
-                "{base}calls_heard_path = \"/tmp/heard.txt\"\nactive_calls_path = \"{active_tmp}\"\n"
+                "{base}calls_heard_path = \"{heard}\"\nactive_calls_path = \"{active_tmp}\"\n"
             )),
             "spot:",
         );
         assert!(
             both.ends_with(&format!(
-                " calls_heard_path=/tmp/heard.txt active_calls_path={active_tmp}"
+                " calls_heard_path={heard} active_calls_path={active_tmp}"
             )),
             "{both}"
         );

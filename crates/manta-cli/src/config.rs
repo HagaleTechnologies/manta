@@ -6994,9 +6994,16 @@ mod tests {
 
     #[test]
     fn ensemble_table_loads_and_resolves_profiles_beside_the_file() {
+        // A profile path resolves against the config directory unless it is
+        // absolute, and `/etc/...` is not absolute on Windows.
+        let absolute = if cfg!(windows) {
+            "C:/etc/manta/v11dw.toml"
+        } else {
+            "/etc/manta/v11dw.toml"
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("main.toml");
-        std::fs::write(&path, ENSEMBLE).unwrap();
+        std::fs::write(&path, ENSEMBLE.replace("/etc/manta/v11dw.toml", absolute)).unwrap();
         let loaded = load(Some(&path), Env::Ignore).unwrap();
         assert_eq!(
             loaded.ensemble,
@@ -7011,7 +7018,7 @@ mod tests {
                     },
                     EnsembleMemberFile {
                         name: "v11dw".into(),
-                        profile: PathBuf::from("/etc/manta/v11dw.toml"),
+                        profile: PathBuf::from(absolute),
                     },
                 ],
             })

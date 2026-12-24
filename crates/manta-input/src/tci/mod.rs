@@ -35,6 +35,8 @@ pub const TCI_IQ_RATES: [u32; 5] = [24_000, 48_000, 96_000, 192_000, 384_000];
 const MAX_MESSAGE: usize = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a dropped source waits for the server to answer its close.
+const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 /// How long after a dial turn samples are dropped, so none from the old
 /// centre is labelled with the new one (MAN-733 A4).
 pub const RETUNE_SETTLE: Duration = Duration::from_millis(100);
@@ -511,6 +513,13 @@ impl IqSource for TciIqSource {
 
 impl Drop for TciIqSource {
     /// Stop the IQ stream and close, best effort (MAN-733 D12).
+    ///
+    /// After the close frame, discard what the server still sends until it
+    /// hangs up (at most `CLOSE_DRAIN`). Closing a socket that still holds
+    /// unread IQ resets the connection, and a Windows server then discards
+    /// what it had received but not yet read, `iq_stop:0;` included
+    /// (MAN-762). The drain reads the TCP stream, not the WebSocket, which
+    /// may already have failed.
     fn drop(&mut self) {
         let _ = self
             .socket
@@ -519,6 +528,24 @@ impl Drop for TciIqSource {
         let _ = send(&mut self.socket, Command::IqStop);
         let _ = self.socket.close(None);
         let _ = self.socket.flush();
+        let tcp = self.socket.get_mut();
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut scratch = vec![0u8; 64 * 1024];
+        let end = Instant::now() + CLOSE_DRAIN;
+        while Instant::now() < end {
+            match std::io::Read::read(tcp, &mut scratch) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+        }
     }
 }
 
