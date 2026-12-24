@@ -421,7 +421,6 @@ Then connect subsequent passed nightly builds and the digest. Check that one
 real build adds one row, a retry adds none, and PR scoring uses v1 only. Keep
 per-slice v2 reports private; publish aggregate results in the digest.
 
-<<<<<<< HEAD
 ## Busy-band recall ladder (MAN-755)
 
 Narrow a recall loss between builds on a few held-out slices before a full
@@ -482,7 +481,7 @@ Replace `/opt/manta/bin/manta` with the main build's path, and
 `split-copies` with `turn-recheck` (or `turn-recheck,split-copies`) for the
 other candidates. The reports then carry `without`, so a mixed ladder is
 caught by `compare`.
-=======
+
 ## Where each injected station is lost (MAN-742)
 
 `manta decode FILE --weak-report KEY.jsonl` prints, after the normal decode,
@@ -542,4 +541,3 @@ The report measures call text per step, not the spotted-station recall that
 `scripts/progress-trend.py` counts: a fully copied call may still not be
 spotted. Attach the band table to the next weak-signal ticket; do not commit
 bench outputs.
->>>>>>> f8f4c94b79c768148f9498cb6e45649c968d85d2

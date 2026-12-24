@@ -2156,16 +2156,23 @@ impl Validator {
         // An occurrence whose word has left the bounded window (or whose
         // track is gone) can be revised in the record but never
         // re-evaluated or re-counted: an orphaned revision, not a spot.
-        let Some((old_call, span, end_ts, spot_type)) = self.tracks.get(&track_id).and_then(|t| {
-            t.words.iter().find(|w| w.seq == word_seq).map(|w| {
-                (
-                    w.text.clone(),
-                    ledger_span(w),
-                    w.end_ts,
-                    w.last_spot_type.unwrap_or(SpotType::Unknown),
-                )
+        // `span` is the word's own sample span, the one the repetition gate
+        // and both memories recorded it with; `ledger` is the support
+        // ledger's (`ledger_span`), which differs only for a split piece
+        // with split copies off (MAN-755).
+        let Some((old_call, span, ledger, end_ts, spot_type)) =
+            self.tracks.get(&track_id).and_then(|t| {
+                t.words.iter().find(|w| w.seq == word_seq).map(|w| {
+                    (
+                        w.text.clone(),
+                        (w.start_ts.min(w.end_ts), w.end_ts),
+                        ledger_span(w),
+                        w.end_ts,
+                        w.last_spot_type.unwrap_or(SpotType::Unknown),
+                    )
+                })
             })
-        }) else {
+        else {
             let finding = Finding::Decided(Decision::withheld(
                 track_id,
                 decision_sample_ts,
@@ -2212,7 +2219,7 @@ impl Validator {
                 track_id,
                 word_seq,
                 &old_call,
-                span,
+                ledger,
                 plausible.then(|| {
                     (
                         refined.call.as_str(),
@@ -5374,6 +5381,36 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         }
         assert!(spots.is_empty(), "{spots:?}");
         assert_eq!(v.ledger.support(1, "IO0A", 2200).reps, 1);
+    }
+
+    #[test]
+    fn split_copies_off_refinement_moves_a_non_last_pieces_support() {
+        // MAN-755: the gate recorded the first piece with its own end
+        // (1400), not the fused word's (2200, its ledger end), so a
+        // call-changing refinement must look it up by that span.
+        let mut v = Validator::new(FS, CTY_ITALY, None)
+            .with_resegment(true)
+            .with_split_copies(false);
+        split_fused_copies(&mut v);
+        let first = &v.tracks[&1].words[0];
+        assert_eq!((first.text.as_str(), first.end_ts), ("IO0A", 1400));
+        assert_eq!(first.ledger_end, Some(2200));
+        let seq = first.seq;
+        assert_eq!(v.gate.lost_moves(), 0);
+
+        let (_, outcome) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("IO0B", (1000, 1400), "engine:hsmm"),
+            2300,
+        );
+        assert_eq!(outcome, RefinementOutcome::Changed);
+        assert_eq!(v.gate.lost_moves(), 0, "the piece's support moved");
+        let moved = v
+            .gate
+            .support_snapshot(14_000_000.0, "IO0B", v.now_ts)
+            .expect("IO0B entry");
+        assert_eq!(moved.counted.len(), 1, "{moved:?}");
     }
 
     // ---- MAN-644: prefixed calls and the slash join ----

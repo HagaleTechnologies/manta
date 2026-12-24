@@ -24,13 +24,11 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
-<<<<<<< HEAD
 - MAN-755: `manta decode --without turn-recheck|split-copies` decodes as if
   MAN-612's speed re-estimate after a pause, or MAN-614's disjoint spans for
   split pieces, were absent, to measure them on a recording; the JSON report
   lists the values under `without`. Default decodes are unchanged. See
   [the decision record](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
-=======
 - MAN-742: `manta decode --weak-report KEY` prints a per-station
   weak-signal report to stderr. For each station in a JSON Lines answer
   key (`call`, `freq_hz`, `start_s`, `wpm`, `snr_db`, optional `end_s` or
@@ -41,7 +39,6 @@ the git history and `docs/DECISIONS/`.
   and the spots are unchanged, so this is not a decoder-output change.
   See
   [docs/DECISIONS/2026-12-23-man742-weak-signal-report.md](docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
->>>>>>> f8f4c94b79c768148f9498cb6e45649c968d85d2
 - MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
   probable misread of a known active call: a call on no known-call list
   (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
