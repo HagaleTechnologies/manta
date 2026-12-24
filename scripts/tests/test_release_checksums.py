@@ -288,11 +288,24 @@ class ReleaseJobTests(unittest.TestCase):
 
     def test_release_notes_list_platform_support(self):
         body = " ".join((with_field(publish_step(), "body") or "").split())
-        self.assertIn("**Supported:** macOS arm64 (Apple Silicon), Linux x86-64, Linux arm64 and Windows x86-64.", body)
+        self.assertIn("**Supported:** macOS arm64 (Apple Silicon), Linux x86-64, Linux arm64 and Windows x86-64,", body)
         # MAN-665: the standard arm64 archive is supported; its SoapySDR and Debian variants are not yet.
         self.assertIn("**Experimental:** the Linux arm64 SoapySDR archive and the Linux arm64 Debian package", body)
         self.assertIn("https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md", body)
         self.assertLess(body.index(D7_PHRASE.capitalize()), body.index("**Supported:**"))
+
+    def test_release_notes_summarise_receivers_and_unsigned_macos(self):
+        # The notes say which receivers are proven on hardware and how to run the unsigned
+        # macOS build, linking README at the released tag rather than a fixed version.
+        body = " ".join((with_field(publish_step(), "body") or "").split())
+        for needle in ("**Receivers proven on hardware:**", "Red Pitaya SDRlab 122-16", "iq_swap = true",
+                       "**Software-only so far**", "README.md#supported-receivers",
+                       "not signed or notarized", "xattr -dr com.apple.quarantine",
+                       "README.md#unsigned-macos-download", "gh attestation verify"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, body)
+        self.assertNotRegex(body, r"\bv\d+\.\d+\.\d+", "the body serves every release: no fixed version")
+        self.assertIn("/blob/${{ github.ref_name }}/README.md", body)
 
     def test_release_notes_point_soapy_users_at_their_archive(self):
         # MAN-82, MAN-539: the notes keep the alpha label, the verification link and the ALSA

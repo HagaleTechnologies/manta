@@ -51,7 +51,7 @@ Stop other manta processes using that receiver before checking it.
 | Receiver | Setup |
 | --- | --- |
 | KiwiSDR | Prefer your own receiver, or read [KiwiSDR etiquette](kiwisdr.md) first. Get its hostname, port and any user password. Reserve one channel; obtain the owner's agreement before unattended use of a public receiver. |
-| OpenHPSDR / Hermes-Lite 2 | Use any build and the radio's IP, centre frequency and sample rate. Protocol support has not yet been verified against hardware. |
+| OpenHPSDR / Hermes-Lite 2 | Use any build and the radio's IP, centre frequency and sample rate. Protocol 1 is proven on a Red Pitaya SDRlab 122-16, which needs `iq_swap = true` and a rebuilt receiver server; Hermes-Lite 2 and protocol 2 radios are untested on hardware ([Supported receivers](../../README.md#supported-receivers)). |
 | SoapySDR | On Ubuntu 24.04 x86_64 use `manta-linux-x86_64-soapy.tar.gz`; on 64-bit Raspberry Pi OS bookworm use `manta-linux-arm64-soapy.tar.gz`; install `libsoapysdr0.8` and your receiver's SoapySDR module ([README](../../README.md#soapysdr-on-linux-x86_64)). The Docker image includes SoapySDR. The other release archives do not; elsewhere, install the native SoapySDR library and receiver driver, then build with `--features soapy`. |
 | Sound card | Use a 48000 Hz input device and set `[input].center_freq_hz` to the actual radio dial frequency. The packaged service below needs a network receiver. |
 
