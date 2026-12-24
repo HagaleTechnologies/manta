@@ -722,8 +722,10 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                                 initial_healthy,
                                 on_health,
                             )
-                            .with_max_backoff(spec.max_backoff().unwrap_or(std::time::Duration::from_secs(60)))
-                            .with_loss_sink(on_loss);
+                            .with_max_backoff(spec.max_backoff().unwrap_or(std::time::Duration::from_secs(60)));
+                            // MAN-733 D9: a TCI program owns its centre.
+                            let wrapped = if spec.centre_moves() { wrapped.with_moving_centre() } else { wrapped };
+                            let wrapped = wrapped.with_loss_sink(on_loss);
                             if let Ok(mut slot) = input_counters.lock() {
                                 slot[index] = wrapped.input_health();
                             }

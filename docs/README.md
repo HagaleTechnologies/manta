@@ -22,6 +22,7 @@ Then:
 - [RUNBOOKS/monitoring.md](RUNBOOKS/monitoring.md): a ready Grafana dashboard
   and Prometheus alerts.
 - [GUIDES/sdrconnect.md](GUIDES/sdrconnect.md): receiving SDRplay RSP IQ from SDRconnect headless.
+- [GUIDES/tci.md](GUIDES/tci.md): receiving IQ from a radio program's TCI server (ExpertSDR, AetherSDR).
 - [GUIDES/ka9q-radio.md](GUIDES/ka9q-radio.md): feeding manta one
   ka9q-radio (radiod) channel over multicast.
 - [GUIDES/multiple-receivers.md](GUIDES/multiple-receivers.md): one daemon

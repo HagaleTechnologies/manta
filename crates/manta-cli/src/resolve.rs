@@ -583,6 +583,12 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
         (None, Some(file_source)) => spec_from_file(file_source, cli.source_iq)?,
     };
     let replay = resolve_replay_mode(cli_realtime, cli_loop, file_replay, &spec)?;
+    // MAN-733 D7: the radio program owns a TCI input's centre.
+    if matches!(spec, LiveSourceSpec::Tci(_)) && dial_freq_hz.is_some() {
+        bail!(
+            "--dial-freq-hz does not apply to input.type = \"tci\": the radio program owns the centre frequency"
+        );
+    }
     Ok(Resolved {
         cw_policy: shared.cw_policy.clone(),
         conditioning: shared.conditioning(),
@@ -639,6 +645,15 @@ fn spec_from_file(source: &config::SourceFromFile, cli_source_iq: bool) -> Resul
             lna_state: *lna_state,
             settings_tx: Default::default(),
             settings_generation: Default::default(),
+        }),
+        config::SourceFromFile::Tci {
+            host,
+            port,
+            rate_hz,
+        } => LiveSourceSpec::Tci(crate::source_spec::TciOpts {
+            host: host.clone(),
+            port: *port,
+            rate_hz: *rate_hz,
         }),
         config::SourceFromFile::Soapy {
             driver,

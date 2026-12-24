@@ -163,6 +163,14 @@ pub(crate) struct SdrconnectOpts {
     pub(crate) settings_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// MAN-733: a radio program's TCI server. The program owns the centre.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TciOpts {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) rate_hz: Option<u32>,
+}
+
 /// Everything needed to (re)open the configured live input. MAN-73: a
 /// reconnectable kind (every variant but `File`) is re-opened by
 /// `ReconnectingSource` after a loss; `File` (deterministic replay) never
@@ -175,6 +183,7 @@ pub(crate) enum LiveSourceSpec {
     Hpsdr(HpsdrOpts),
     Ka9q(Ka9qOpts),
     Sdrconnect(SdrconnectOpts),
+    Tci(TciOpts),
     AudioDevice(Option<String>),
     /// `source_iq` selects `WavIqSource` over `AudioIqSource`; see
     /// `open_audio_source`.
@@ -196,11 +205,17 @@ pub(crate) struct RawIq {
 
 impl LiveSourceSpec {
     pub(crate) fn max_backoff(&self) -> Option<std::time::Duration> {
-        if matches!(self, Self::Sdrconnect(_)) {
+        if matches!(self, Self::Sdrconnect(_) | Self::Tci(_)) {
             Some(std::time::Duration::from_secs(5))
         } else {
             None
         }
+    }
+
+    /// MAN-733 D9: whether the input's centre can move while it runs, so
+    /// `ReconnectingSource` follows it instead of freezing it.
+    pub(crate) fn centre_moves(&self) -> bool {
+        matches!(self, Self::Tci(_))
     }
 
     pub(crate) fn name(&self) -> &'static str {
@@ -210,6 +225,7 @@ impl LiveSourceSpec {
             LiveSourceSpec::Hpsdr(_) => "hpsdr",
             LiveSourceSpec::Ka9q(_) => "ka9q",
             LiveSourceSpec::Sdrconnect(_) => "sdrconnect",
+            LiveSourceSpec::Tci(_) => "tci",
             LiveSourceSpec::AudioDevice(_) => "audio",
             LiveSourceSpec::File { .. } => "file",
         }
@@ -346,6 +362,7 @@ impl LiveSourceSpec {
                 ));
                 Box::new(src)
             }
+            LiveSourceSpec::Tci(opts) => open_tci(opts)?,
             LiveSourceSpec::Soapy(soapy) => crate::soapy_opts::open(soapy)?,
             LiveSourceSpec::Hpsdr(hpsdr) => {
                 let freq = hpsdr
@@ -481,6 +498,7 @@ impl LiveSourceSpec {
             ),
             LiveSourceSpec::Ka9q(_)
             | LiveSourceSpec::Sdrconnect(_)
+            | LiveSourceSpec::Tci(_)
             | LiveSourceSpec::File { .. } => return None,
         };
         let passband = match decimation_target(rate_hz, capture_rate_hz) {
@@ -1052,3 +1070,54 @@ pub(crate) fn apply_raw_iq(
 
 #[cfg(test)]
 mod tests;
+
+/// MAN-733: connect to a TCI server, turn its notices into log lines, and
+/// print the note line on every (re)connect (Design §3). Server strings go
+/// through `escape_for_terminal`, so no control character reaches the
+/// terminal.
+fn open_tci(opts: &TciOpts) -> Result<Box<dyn IqSource + Send>> {
+    use manta_input::tci::TciNotice;
+    use manta_server::status_doc::escape_for_terminal;
+    let mut cfg = manta_input::TciConfig::new(&opts.host);
+    cfg.port = opts.port;
+    cfg.rate_hz = opts.rate_hz;
+    let (host, port) = (opts.host.clone(), opts.port);
+    let src = manta_input::TciIqSource::connect(cfg)?.with_notice(Box::new(move |notice| {
+        match notice {
+            TciNotice::SlowIq {
+                measured_sps,
+                declared_sps,
+            } => logging::warning(&format!(
+                "TCI IQ arrives at about {measured_sps:.0} S/s but the server announced {declared_sps:.0} S/s; spot frequencies and times will be wrong"
+            )),
+            TciNotice::MalformedFrame { reason } => logging::warning(&format!(
+                "TCI {host}:{port} sent an IQ frame manta cannot read ({reason}); manta drops such frames and counts them in manta_input_malformed_packets_total"
+            )),
+            TciNotice::CentreMoved { from_hz, to_hz } => logging::note(&format!(
+                "TCI {host}:{port}: the radio program moved its centre from {from_hz} Hz to {to_hz} Hz; spots follow the new centre"
+            )),
+        }
+    }));
+    let server = match (src.protocol(), src.device()) {
+        (None, None) => "protocol not reported".to_string(),
+        (protocol, device) => [protocol, device]
+            .into_iter()
+            .flatten()
+            .map(escape_for_terminal)
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let rate_note = if src.rate_from_config() {
+        "(rate_hz)"
+    } else {
+        "as found"
+    };
+    logging::note(&format!(
+        "TCI {}:{} ({server}): centre {} Hz; IQ at {} S/s {rate_note}",
+        escape_for_terminal(&opts.host),
+        opts.port,
+        src.center_freq_hz().round() as u64,
+        src.sample_rate().round() as u64,
+    ));
+    Ok(Box::new(src))
+}

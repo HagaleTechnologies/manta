@@ -3135,3 +3135,16 @@ fn receiver_desc_names_the_sdrconnect_server() {
     assert_eq!(d.kind, doctor_checks::ReceiverKind::Sdrconnect);
     assert_eq!(d.description, "SDRconnect server 127.0.0.1:5454");
 }
+
+#[test]
+fn receiver_desc_names_the_tci_server() {
+    let opts = crate::source_spec::TciOpts {
+        host: "127.0.0.1".into(),
+        port: 40001,
+        rate_hz: None,
+    };
+    let d = receiver_desc(&LiveSourceSpec::Tci(opts));
+    assert_eq!(d.kind, doctor_checks::ReceiverKind::Tci);
+    assert_eq!(d.kind.label(), "TCI");
+    assert_eq!(d.description, "TCI server 127.0.0.1:40001");
+}

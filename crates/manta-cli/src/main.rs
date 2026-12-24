@@ -81,6 +81,7 @@ mod config_edit;
 mod daemon_client;
 mod devices;
 mod doctor_checks;
+mod ensemble;
 mod fmt;
 mod ftx_run;
 mod funnel_cmd;
@@ -2923,6 +2924,10 @@ fn receiver_desc(spec: &LiveSourceSpec) -> doctor_checks::ReceiverDesc {
             ReceiverKind::Sdrconnect,
             format!("SDRconnect server {}:{}", opts.host, opts.port),
         ),
+        LiveSourceSpec::Tci(opts) => (
+            ReceiverKind::Tci,
+            format!("TCI server {}:{}", opts.host, opts.port),
+        ),
         LiveSourceSpec::Ka9q(ka9q) => (
             ReceiverKind::Ka9q,
             format!(
@@ -3327,7 +3332,13 @@ fn run_command() -> Result<std::process::ExitCode> {
             // read; [decode], [detector], [spot] and input.freq_correction_ppm
             // apply, with the CLI over the file.
             let loaded = config::load(config.as_deref(), config::Env::Ignore)?;
-            note_ignored_tables(&loaded, "decode", &["decode", "detector", "spot", "input"]);
+            note_ignored_tables(
+                &loaded,
+                "decode",
+                &["decode", "detector", "spot", "input", "ensemble"],
+            );
+            // MAN-729 (P4): a bad member profile fails before any decode work.
+            let profiles = ensemble::load_profiles(&loaded)?;
             // MAN-13: a recording came from one receiver, and decode cannot
             // tell which entry that was: entries that disagree on the
             // correction need --freq-correction-ppm, never the first one's.
@@ -3463,6 +3474,11 @@ fn run_command() -> Result<std::process::ExitCode> {
             cfg.decode = decode_cfg;
             cfg.decode.emit_key_transitions = key_transitions;
             attach_language_prior(&mut cfg, &spot, None)?;
+            // MAN-729 (P3): members follow the final prior and key
+            // transitions, so equal settings share a decoder group.
+            if let (Some(file), Some(profiles)) = (&loaded.ensemble, profiles) {
+                ensemble::attach(&mut cfg, file, profiles, &spot, None)?;
+            }
             // MAN-742: the key is read and validated before any file is
             // created or any decoding runs, so a bad key fails fast.
             let weak_key = match &weak_report {

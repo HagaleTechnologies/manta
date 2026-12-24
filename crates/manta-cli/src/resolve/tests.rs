@@ -1215,3 +1215,51 @@ fn an_input_array_entry_maps_an_sdrconnect_input() {
         matches!(&r.spec, LiveSourceSpec::Sdrconnect(opts) if opts.port == 5454 && opts.lna_state.is_none())
     );
 }
+
+#[test]
+fn spec_from_file_maps_a_tci_input() {
+    let loaded = loaded_from(
+        "[input]\ntype = \"tci\"\nhost = \"127.0.0.1\"\nport = 50001\nrate_hz = 192000\n",
+    );
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    assert_eq!(r.spec.name(), "tci");
+    let LiveSourceSpec::Tci(opts) = r.spec else {
+        panic!("expected TCI")
+    };
+    assert_eq!(
+        opts,
+        crate::source_spec::TciOpts {
+            host: "127.0.0.1".into(),
+            port: 50001,
+            rate_hz: Some(192_000),
+        }
+    );
+    assert!(r.dial_freq_hz.is_none());
+}
+
+#[test]
+fn an_input_array_entry_maps_a_tci_input() {
+    let loaded = loaded_from("[[input]]\nname = \"radio\"\ntype = \"tci\"\nhost = \"127.0.0.1\"\n");
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    assert!(
+        matches!(&r.spec, LiveSourceSpec::Tci(opts) if opts.port == 40001 && opts.rate_hz.is_none())
+    );
+}
+
+#[test]
+fn dial_freq_hz_is_refused_for_a_tci_input() {
+    let loaded = loaded_from("[input]\ntype = \"tci\"\nhost = \"127.0.0.1\"\n");
+    let err = resolve(
+        CliOverrides {
+            dial_freq_hz: Some(14_050_000.0),
+            ..cli_overrides()
+        },
+        &loaded,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "--dial-freq-hz does not apply to input.type = \"tci\": the radio program owns the centre frequency"
+    );
+}

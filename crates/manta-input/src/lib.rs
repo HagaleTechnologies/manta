@@ -13,6 +13,9 @@ pub use audio::{AudioIqSource, AUDIO_PASSBAND_HI_HZ, AUDIO_PASSBAND_LO_HZ, TARGE
 pub mod sdrconnect;
 pub use sdrconnect::{SdrconnectConfig, SdrconnectIqSource};
 
+pub mod tci;
+pub use tci::{TciConfig, TciIqSource};
+
 pub mod kiwi;
 pub use kiwi::KiwiIqSource;
 
