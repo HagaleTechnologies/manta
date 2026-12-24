@@ -600,13 +600,20 @@ fn weak_evidence(
 /// reconnect-under-EOF would be padded over). A source at least the
 /// calibration length long is served unchanged, and the gap hooks are
 /// forwarded, so a recording's reported discontinuities still reach the
-/// engine.
+/// engine. A discontinuity before the fill completes restarts the count
+/// at the post-gap read, as `listen_with_observers` discards the pre-gap
+/// fill and keeps that read.
 struct CalibrationPadSource {
     inner: Box<dyn IqSource>,
     /// `sample_rate * STARTUP_CALIBRATION_S`, the calibration fill's
     /// length in samples.
     threshold: u64,
+    /// Samples since the last discontinuity, including the post-gap read
+    /// (the runner's calibration fill).
     served: u64,
+    /// The most recent inner read's length, the post-gap read when a
+    /// discontinuity is taken after it.
+    last_n: u64,
     pad: u64,
     inner_ended: bool,
 }
@@ -617,6 +624,7 @@ impl CalibrationPadSource {
             threshold: (fs * STARTUP_CALIBRATION_S).round() as u64,
             inner,
             served: 0,
+            last_n: 0,
             pad: 0,
             inner_ended: false,
         }
@@ -643,6 +651,7 @@ impl IqSource for CalibrationPadSource {
         if !self.inner_ended {
             let n = self.inner.read(buf)?;
             self.served += n as u64;
+            self.last_n = n as u64;
             if n > 0 {
                 return Ok(n);
             }
@@ -655,7 +664,13 @@ impl IqSource for CalibrationPadSource {
         Ok(n)
     }
     fn take_discontinuity(&mut self) -> Option<u64> {
-        self.inner.take_discontinuity()
+        let gap = self.inner.take_discontinuity();
+        // Once the fill is complete the runner never recalibrates, so a
+        // later gap leaves the count (and so the pad) alone.
+        if gap.is_some() && self.served - self.last_n < self.threshold {
+            self.served = self.last_n;
+        }
+        gap
     }
     fn take_missing_samples(&mut self) -> Option<u64> {
         self.inner.take_missing_samples()
@@ -1293,6 +1308,77 @@ mod tests {
         };
         let total = drain(CalibrationPadSource::new(Box::new(long), fs), &mut buf);
         assert_eq!(total, (2.5 * fs) as usize);
+    }
+
+    #[test]
+    fn a_gap_during_calibration_pads_from_the_post_gap_samples() {
+        // 3.0 s split into two 1.5 s segments: the runner discards the
+        // pre-gap fill, so the pad must bring the post-gap stream to 2.0 s.
+        let fs = 96_000.0;
+        let half = (1.5 * fs) as usize;
+        let split = SplitSource {
+            samples: vec![Complex32::new(0.0, 0.0); 2 * half],
+            gap_at: half,
+            cursor: 0,
+            pending: None,
+            reported: false,
+            fs,
+        };
+        let mut src = CalibrationPadSource::new(Box::new(split), fs);
+        let mut buf = vec![Complex32::new(1.0, 1.0); 4096];
+        let mut since_gap = 0usize;
+        let mut gaps = 0;
+        loop {
+            let n = src.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            if src.take_discontinuity().is_some() {
+                gaps += 1;
+                since_gap = 0;
+            }
+            since_gap += n;
+        }
+        assert_eq!(gaps, 1);
+        assert_eq!(since_gap, (2.0 * fs) as usize);
+    }
+
+    /// `samples` with one reported break at `gap_at`, delivered with the
+    /// first post-gap read, as a recording replays its gaps.
+    struct SplitSource {
+        samples: Vec<Complex32>,
+        gap_at: usize,
+        cursor: usize,
+        pending: Option<u64>,
+        reported: bool,
+        fs: f64,
+    }
+
+    impl IqSource for SplitSource {
+        fn sample_rate(&self) -> f64 {
+            self.fs
+        }
+        fn center_freq_hz(&self) -> f64 {
+            0.0
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+            let end = if self.cursor < self.gap_at {
+                self.gap_at
+            } else {
+                self.samples.len()
+            };
+            let n = buf.len().min(end - self.cursor);
+            buf[..n].copy_from_slice(&self.samples[self.cursor..self.cursor + n]);
+            self.cursor += n;
+            if !self.reported && self.cursor > self.gap_at && n > 0 {
+                self.pending = Some(1);
+                self.reported = true;
+            }
+            Ok(n)
+        }
+        fn take_discontinuity(&mut self) -> Option<u64> {
+            self.pending.take()
+        }
     }
 
     struct ZeroSource {
