@@ -515,7 +515,7 @@ impl Drop for TciIqSource {
     /// Stop the IQ stream and close, best effort (MAN-733 D12).
     ///
     /// After the close frame, discard what the server still sends until it
-    /// hangs up (at most [`CLOSE_DRAIN`]). Closing a socket that still holds
+    /// hangs up (at most `CLOSE_DRAIN`). Closing a socket that still holds
     /// unread IQ resets the connection, and a Windows server then discards
     /// what it had received but not yet read, `iq_stop:0;` included
     /// (MAN-762). The drain reads the TCP stream, not the WebSocket, which
