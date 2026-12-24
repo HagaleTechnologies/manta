@@ -1380,6 +1380,8 @@ gaps and §4.1b sender model, as on a bank switch. The other outcome
 restores the learned tracker. The buffered runs replay in order (through
 the live path on restore). A buffered space that outran the §4.2 flush
 threshold inside a word replays through the flush bookkeeping.
+`DecodeConfig::turn_recheck` (default on, Rust-only; `manta decode
+--without turn-recheck`) turns the recheck off for measurement (MAN-755).
 
 #### 4.1a WPM reporting: symmetric mark/gap dit-period estimate
 

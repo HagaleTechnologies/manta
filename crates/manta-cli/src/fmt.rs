@@ -302,6 +302,7 @@ mod tests {
             bad_samples: 0,
             input_conditioning: None,
             ensemble: None,
+            without: Vec::new(),
             sample_rate_hz: 48_000.0,
         };
         assert_eq!(
@@ -348,6 +349,7 @@ mod tests {
                 window_s: 120,
                 members: Vec::new(),
             }),
+            without: Vec::new(),
             sample_rate_hz: 48_000.0,
         };
         assert_eq!(

@@ -211,6 +211,27 @@ enum Command {
         /// engine only. Requires --json.
         #[arg(long, requires = "json", help_heading = "Output")]
         key_transitions: bool,
+        /// Diagnostic: decode as if one recent decoder change were absent, to
+        /// measure what it costs or gains on a recording.
+        ///
+        /// turn-recheck: keep the learned speed after a pause of 1.2 s or more
+        /// instead of re-estimating it from the next marks (legacy and
+        /// edge-legacy engines).
+        ///
+        /// split-copies: pieces split from one fused word share their boundary
+        /// sample again, so the repetition gate, the support ledger and the
+        /// fusion lattice treat neighbouring pieces as the same samples
+        /// (affects words that [spot] resegment or a trailer split cuts).
+        ///
+        /// Repeat the flag or separate values with commas. The JSON report
+        /// lists them under `without`. Without this flag the decode is
+        /// unchanged.
+        // MAN-755: a decode-only diagnostic, like --key-transitions; no
+        // config key or environment variable by design (plan D5).
+        // turn-recheck is MAN-612's change, split-copies MAN-614's; ticket
+        // numbers stay out of --help (help_text_is_free_of_internal_process_jargon).
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "CHANGE")]
+        without: Vec<Without>,
         /// Write why each callsign candidate was or was not spotted to PATH as
         /// JSON Lines (schema manta-observations.v1, see docs/OBSERVATIONS.md).
         ///
@@ -1041,6 +1062,29 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
+}
+
+/// MAN-755: a decoder change `manta decode --without` turns off, for
+/// measurement (docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
+/// Declaration order is the order the JSON report's `without` lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+enum Without {
+    // Plain comments, not doc comments: `decode --help` describes each
+    // value in the flag's own text and keeps clap's one-line value list.
+    // MAN-612's speed re-estimate after a turn pause.
+    TurnRecheck,
+    // MAN-614's disjoint spans for pieces split from one fused word.
+    SplitCopies,
+}
+
+impl Without {
+    /// The value's name as the flag and the JSON report spell it.
+    fn name(self) -> &'static str {
+        match self {
+            Without::TurnRecheck => "turn-recheck",
+            Without::SplitCopies => "split-copies",
+        }
+    }
 }
 
 // MAN-116: `manta bench sensitivity`; see bench.rs and
@@ -3309,6 +3353,7 @@ fn run_command() -> Result<std::process::ExitCode> {
             json,
             timing,
             key_transitions,
+            without,
             observations,
             observation_text,
             weak_report,
@@ -3473,6 +3518,14 @@ fn run_command() -> Result<std::process::ExitCode> {
             )?;
             cfg.decode = decode_cfg;
             cfg.decode.emit_key_transitions = key_transitions;
+            // MAN-755: each change once, in declaration order, whatever
+            // order the flags came in. Set before the ensemble so members
+            // copy the switches too.
+            let mut without = without;
+            without.sort_unstable();
+            without.dedup();
+            cfg.decode.turn_recheck = !without.contains(&Without::TurnRecheck);
+            cfg.split_copies = !without.contains(&Without::SplitCopies);
             attach_language_prior(&mut cfg, &spot, None)?;
             // MAN-729 (P3): members follow the final prior and key
             // transitions, so equal settings share a decoder group.
@@ -3504,7 +3557,7 @@ fn run_command() -> Result<std::process::ExitCode> {
                 &cfg,
                 policy,
             );
-            let (report, observed) = match decoded {
+            let (mut report, observed) = match decoded {
                 Ok(decoded) => decoded,
                 Err(e) => {
                     if let Some(obs_path) = &observations {
@@ -3533,6 +3586,7 @@ fn run_command() -> Result<std::process::ExitCode> {
                 }
                 _ => None,
             };
+            report.without = without.iter().map(|w| w.name()).collect();
             if json {
                 outln!("{}", serde_json::to_string(&report)?)?;
             } else {
