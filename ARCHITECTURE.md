@@ -1336,14 +1336,17 @@ non-blocking send plus shared atomics and short locks between them.
 
 - **Decode thread.** Every command that decodes runs the pipeline on its
   calling thread; for `run` that is the process's main thread (`main` is not
-  async). `manta-engine::listen` reads up to 2048 samples with
-  `IqSource::read()`, runs `Channelizer::process` and
-  `TrackManager::process_hops`, feeds the batch's events to the validator,
-  and reads again. Validation runs on this thread. With `[input]
-  spectrum_udp` set, `Segment::channelize` also folds each hop's channel
-  power into a 125-hop mean (`manta-engine::spectrum`, write-only, spots
-  unchanged) that a `manta-spectrum-<input>` thread sends to N1MM+'s
-  Spectrum Display as XML over UDP (MAN-141,
+  async). `manta-engine::listen` gathers `IqSource::read()` results into
+  one 2048-sample block (MAN-760: a block ends early only before a read that
+  reports a gap, at a stall, at the end of the stream, on a read error or on
+  a stop; `docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md`),
+  runs `Channelizer::process` and `TrackManager::process_hops` on it, feeds
+  the batch's events to the validator, and reads again. Validation runs on
+  this thread. With `[input] spectrum_udp` set, `Segment::channelize` also
+  folds each hop's channel power into a 125-hop mean
+  (`manta-engine::spectrum`, write-only, spots unchanged) that a
+  `manta-spectrum-<input>` thread sends to N1MM+'s Spectrum Display as XML
+  over UDP (MAN-141,
   `docs/DECISIONS/2026-11-01-man141-n1mm-spectrum-feed.md`).
 - **Several inputs (MAN-13).** With several `[[input]]` entries
   (`manta-engine::multi`) each input's read, channelizer, track manager and
@@ -1355,10 +1358,12 @@ non-blocking send plus shared atomics and short locks between them.
   live inputs merge in arrival order, so no input waits on another. An
   input that fails or panics ends only its own thread.
 - **Decoder pool.** Inside `process_hops` the per-hop work (detector,
-  ownership, promotion, eviction) is sequential. Then one rayon parallel pass
-  on rayon's global pool drains each active track's lead-in (MAN-199: the
-  recorded hops before its promotion, replayed once) and then its `pending`
-  buffer through its decoder: tracks are work items, decoders are independent `Send` state
+  ownership, promotion, eviction) is sequential. Then, when at least one
+  decoding track has queued input or lead-in (MAN-760: an empty batch does
+  not wake the pool), one rayon parallel pass on rayon's global pool drains
+  each active track's lead-in (MAN-199: the recorded hops before its
+  promotion, replayed once) and then its `pending` buffer through its
+  decoder: tracks are work items, decoders are independent `Send` state
   machines with no shared state. The pass is joined before `process_hops`
   returns and its events are sequenced by `(sample_ts, track_id)` (SPEC §6
   rule 6), so thread scheduling never reaches the output. `close_all` runs

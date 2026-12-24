@@ -64,6 +64,9 @@ pub enum Report {
     Disc(u64),
     /// Both `take_discontinuity(Some(g))` and `take_unknown_gap()`.
     DiscAndUnknown(u64),
+    /// MAN-760: `take_missing_samples(Some(len))`, a loss the source
+    /// spliced over (HPSDR protocol 2, KiwiSDR, ka9q-radio).
+    Missing,
 }
 
 /// Drop `len` samples starting at data sample `at`, reported as `report`
@@ -95,6 +98,7 @@ pub struct Chunked {
     unknown_at_end: bool,
     pending_unknown: bool,
     pending_disc: Option<u64>,
+    pending_missing: Option<u64>,
 }
 
 impl Chunked {
@@ -108,6 +112,7 @@ impl Chunked {
             unknown_at_end: false,
             pending_unknown: false,
             pending_disc: None,
+            pending_missing: None,
         }
     }
 
@@ -139,6 +144,7 @@ impl IqSource for Chunked {
                         self.pending_disc = Some(g);
                         self.pending_unknown = true;
                     }
+                    Report::Missing => self.pending_missing = Some(cut.len as u64),
                 }
             } else if self.cursor < cut.at {
                 limit = cut.at;
@@ -160,6 +166,9 @@ impl IqSource for Chunked {
     }
     fn take_unknown_gap(&mut self) -> bool {
         std::mem::take(&mut self.pending_unknown)
+    }
+    fn take_missing_samples(&mut self) -> Option<u64> {
+        self.pending_missing.take()
     }
 }
 

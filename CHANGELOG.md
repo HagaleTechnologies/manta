@@ -613,6 +613,12 @@ the git history and `docs/DECISIONS/`.
 
 ### Changed
 
+- MAN-760: live inputs (HPSDR, ka9q-radio, SDRconnect, TCI, SoapySDR,
+  audio) are now decoded in full 2048-sample blocks, as files are. A live
+  band costs about what the same band replayed from a file costs, live
+  decoding no longer depends on the radio's packet size, and each
+  `manta_decode_latency_seconds` observation for such an input now covers a
+  full block.
 - MAN-662: README adds a one-line source install, Raspberry Pi and unsigned
   macOS download instructions, and a supported-receivers hardware status
   table. 32-bit Raspberry Pi OS is not supported, though the `linux/arm/v7`

@@ -1,5 +1,6 @@
 # manta wiki index
 
+- [Why does a live input cost about what its recording costs, and why can a block not span a gap?](../docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md) — MAN-760: live reads are gathered into 2048-sample blocks, a block ends before any continuity report, and `drain_pool` skips the pool when nothing is queued.
 - [How does `manta beacons` decide a beacon was heard and at what power?](../docs/DECISIONS/2026-12-23-man734-ncdxf-beacon-report.md) — MAN-734: the shared `manta_spot::ncdxf` table, the published in-slot layout, a narrowband dash meter against neighbouring noise (15 dB heard, 5 to 15 dB per step, never a lower step past a missed one), call-or-schedule evidence and the 2 s clock check.
 - [How are prefix-shaped contest names after CQ handled?](../docs/DECISIONS/2026-12-21-man712-prefix-contest-names.md) — MAN-712 records the opt-in rule and grading gate.
 - [How do band sets retune protocol-1 receivers live, and how does [recording] choose bands?](../docs/DECISIONS/2026-12-21-man687-band-sets-and-scheduled-recording.md) — MAN-687: UTC band sets, per-receiver retune without a radio restart, and contest, activity and history based chunk selection.
