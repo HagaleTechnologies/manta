@@ -24,11 +24,24 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+<<<<<<< HEAD
 - MAN-755: `manta decode --without turn-recheck|split-copies` decodes as if
   MAN-612's speed re-estimate after a pause, or MAN-614's disjoint spans for
   split pieces, were absent, to measure them on a recording; the JSON report
   lists the values under `without`. Default decodes are unchanged. See
   [the decision record](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
+=======
+- MAN-742: `manta decode --weak-report KEY` prints a per-station
+  weak-signal report to stderr. For each station in a JSON Lines answer
+  key (`call`, `freq_hz`, `start_s`, `wpm`, `snr_db`, optional `end_s` or
+  `duration_s`) it says whether a track started within 50 Hz in the
+  station's window, whether a decoder ran on it and how many characters
+  of the call it copied, then totals each step per 3 dB SNR band. The
+  file is decoded a second time with the write-only track trace; stdout
+  and the spots are unchanged, so this is not a decoder-output change.
+  See
+  [docs/DECISIONS/2026-12-23-man742-weak-signal-report.md](docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
+>>>>>>> f8f4c94b79c768148f9498cb6e45649c968d85d2
 - MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
   probable misread of a known active call: a call on no known-call list
   (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
@@ -77,6 +90,7 @@ the git history and `docs/DECISIONS/`.
   fails it). Decoder output is unchanged: the `[ensemble]` table that runs
   the settings in one process is a follow-up.
 
+- MAN-733: `[input] type = "tci"` reads IQ from a radio program's TCI server (ExpertSDR, AetherSDR and others). manta only listens: it sends `iq_samplerate` when `rate_hz` is set, `iq_start` and `iq_stop`, and its spots follow the program's dial.
 - MAN-729 (first slice): the engine's offline decode runs an agreement
   ensemble in one process when `PipelineConfig.ensemble` is set: one
   channelizer, one track manager per decoder group, one validator per

@@ -22,6 +22,7 @@ Then:
 - [RUNBOOKS/monitoring.md](RUNBOOKS/monitoring.md): a ready Grafana dashboard
   and Prometheus alerts.
 - [GUIDES/sdrconnect.md](GUIDES/sdrconnect.md): receiving SDRplay RSP IQ from SDRconnect headless.
+- [GUIDES/tci.md](GUIDES/tci.md): receiving IQ from a radio program's TCI server (ExpertSDR, AetherSDR).
 - [GUIDES/ka9q-radio.md](GUIDES/ka9q-radio.md): feeding manta one
   ka9q-radio (radiod) channel over multicast.
 - [GUIDES/multiple-receivers.md](GUIDES/multiple-receivers.md): one daemon
@@ -76,6 +77,10 @@ Then:
 - `manta bench sensitivity`: the recall/CER-vs-SNR table on synthetic
   signals, regenerable from any build
   ([decision record](DECISIONS/2026-10-10-man116-sensitivity-benchmark.md)).
+- `manta decode --weak-report KEY`: for each injected station in an
+  answer key, the step that lost it (track start, decoder or copy), with
+  totals per 3 dB SNR band
+  ([decision record](DECISIONS/2026-12-23-man742-weak-signal-report.md)).
 - [DECISIONS/README.md](DECISIONS/README.md): the measurement and gate
   records, such as the decode-core-v2 stage-2 gate.
 - [archive/plans/](archive/plans/): an archive of the plans and design

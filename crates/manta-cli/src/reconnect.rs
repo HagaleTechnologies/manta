@@ -229,6 +229,10 @@ pub(crate) struct ReconnectingSource<E: ReconnectEnv = RealEnv> {
     reported_healthy: bool,
     fs: f64,
     center_freq_hz: f64,
+    /// MAN-733 D9: the inner source owns its centre (a TCI radio program),
+    /// so `center_freq_hz` follows it after every read and a reopen at
+    /// another centre is a retune, not a fatal error. Off by default.
+    follows_centre: bool,
     /// MAN-312: the first connection's `rf_passband_hz`, reported through
     /// outages like `fs`/`center_freq_hz`, so `listen`'s static-crash
     /// detector judges the real passband (a KiwiSDR's ±5 kHz, rig audio's
@@ -353,6 +357,7 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
             reported_healthy: initial_healthy,
             fs,
             center_freq_hz,
+            follows_centre: false,
             rf_passband_hz,
             trusted_band_hz,
             analytic_guard_hz,
@@ -391,6 +396,23 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
         self.max_backoff = cap;
         self.pace_from_attempt_start = cap < Duration::from_secs(60);
         self
+    }
+
+    /// MAN-733 D9: let the inner source's centre move (see `follows_centre`).
+    /// The engine rebuilds its segment at the new centre on the discontinuity
+    /// the move or the outage reports.
+    pub(crate) fn with_moving_centre(mut self) -> Self {
+        self.follows_centre = true;
+        self
+    }
+
+    /// Copy the inner source's centre when it owns it (MAN-733 D9).
+    fn follow_centre(&mut self) {
+        if self.follows_centre {
+            if let Some(inner) = &self.inner {
+                self.center_freq_hz = inner.center_freq_hz();
+            }
+        }
     }
 
     pub(crate) fn with_loss_sink(mut self, sink: LossSink) -> Self {
@@ -604,7 +626,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                                 rate(self.device_sample_rate_hz)
                             );
                         }
-                        if src.center_freq_hz() != self.center_freq_hz {
+                        if !self.follows_centre && src.center_freq_hz() != self.center_freq_hz {
                             anyhow::bail!(
                                 "source {} reopened with a different center frequency \
                                  ({}, expected {})",
@@ -681,6 +703,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                     // An inner end of stream may leave a gap pending too
                     // (MAN-258).
                     self.absorb_inner_gaps();
+                    self.follow_centre();
                     return Ok(0);
                 }
                 Ok(n) => {
@@ -706,6 +729,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                     // After this wrapper's own outage, so an inner report
                     // adds to it rather than being overwritten.
                     self.absorb_inner_gaps();
+                    self.follow_centre();
                     self.last_ok = self.env.now();
                     self.report_health(true);
                     return Ok(n);
@@ -2761,6 +2785,154 @@ mod tests {
         assert!(
             err.to_string() == format!("source test reopened with a different center frequency ({:.1} kHz, expected {:.1} kHz)", (CENTER + 1000.0) / 1000.0, CENTER / 1000.0),
             "error must mention the center frequency mismatch, got: {err}"
+        );
+    }
+
+    /// MAN-733: an inner source that owns its centre, as a TCI radio
+    /// program does: each read sets the centre and may arm a discontinuity
+    /// (shaped like `listen.rs`'s `GapSource::retune_to`).
+    struct MovingSource {
+        centre: f64,
+        gap: Option<u64>,
+        script: VecDeque<(f64, Option<u64>, usize)>,
+    }
+
+    impl IqSource for MovingSource {
+        fn sample_rate(&self) -> f64 {
+            FS
+        }
+        fn center_freq_hz(&self) -> f64 {
+            self.centre
+        }
+        fn take_discontinuity(&mut self) -> Option<u64> {
+            self.gap.take()
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> anyhow::Result<usize> {
+            let Some((centre, gap, n)) = self.script.pop_front() else {
+                return Ok(0);
+            };
+            self.centre = centre;
+            self.gap = gap;
+            let n = n.min(buf.len());
+            buf[..n].fill(Complex32::new(0.1, 0.0));
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_moving_centre_source_reports_the_inner_centre_after_each_read() {
+        let first = MovingSource {
+            centre: CENTER,
+            gap: None,
+            script: VecDeque::from(vec![
+                (CENTER, None, 8),
+                (CENTER - 7_000_000.0, Some(960), 8),
+                (CENTER - 7_000_000.0, None, 8),
+            ]),
+        };
+        let (opener, _calls) = opener_from(VecDeque::new());
+        let (health, _log) = health_recorder();
+        let mut src = ReconnectingSource::with_env(
+            "test",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            FakeEnv::new(),
+        )
+        .with_moving_centre();
+        let mut b = buf(8);
+        src.read(&mut b).unwrap();
+        assert_eq!(src.center_freq_hz(), CENTER);
+        assert_eq!(src.take_discontinuity(), None);
+        src.read(&mut b).unwrap();
+        assert_eq!(src.center_freq_hz(), CENTER - 7_000_000.0);
+        assert_eq!(src.take_discontinuity(), Some(960));
+        src.read(&mut b).unwrap();
+        assert_eq!(src.center_freq_hz(), CENTER - 7_000_000.0);
+        assert_eq!(src.take_discontinuity(), None);
+
+        // Without the opt-in the centre stays frozen at the first one.
+        let frozen = MovingSource {
+            centre: CENTER,
+            gap: None,
+            script: VecDeque::from(vec![(CENTER - 7_000_000.0, Some(960), 8)]),
+        };
+        let (opener, _calls) = opener_from(VecDeque::new());
+        let (health, _log) = health_recorder();
+        let mut src = ReconnectingSource::with_env(
+            "test",
+            Box::new(frozen),
+            opener,
+            no_stop(),
+            true,
+            health,
+            FakeEnv::new(),
+        );
+        src.read(&mut b).unwrap();
+        assert_eq!(src.center_freq_hz(), CENTER);
+    }
+
+    #[test]
+    fn a_moving_centre_source_accepts_a_reopen_at_another_centre_as_a_retune() {
+        let first = scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("lost")]);
+        let (opener, _calls) = opener_from(VecDeque::from(vec![Ok(scripted(
+            FS,
+            CENTER + 1000.0,
+            vec![ok_chunk(8)],
+        ))]));
+        let (health, _log) = health_recorder();
+        let env = FakeEnv::new();
+        let mut src = ReconnectingSource::with_env(
+            "test",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            env.clone(),
+        )
+        .with_moving_centre()
+        .with_max_backoff(Duration::from_secs(5));
+        let mut b = buf(8);
+        assert_eq!(src.read(&mut b).unwrap(), 8);
+        assert_eq!(src.take_discontinuity(), None);
+        assert_eq!(src.read(&mut b).unwrap(), 8, "the reopen is not fatal");
+        assert_eq!(src.center_freq_hz(), CENTER + 1000.0);
+        let gap = src
+            .take_discontinuity()
+            .expect("the outage is a discontinuity");
+        let slept: u64 = env.sleeps_secs().iter().sum();
+        assert_eq!(gap, (slept as f64 * FS).round() as u64);
+    }
+
+    #[test]
+    fn a_moving_centre_source_still_refuses_a_reopen_at_another_rate() {
+        let first = scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("lost")]);
+        let (opener, _calls) = opener_from(VecDeque::from(vec![Ok(scripted(
+            FS / 2.0,
+            CENTER + 1000.0,
+            vec![ok_chunk(8)],
+        ))]));
+        let (health, _log) = health_recorder();
+        let mut src = ReconnectingSource::with_env(
+            "test",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            FakeEnv::new(),
+        )
+        .with_moving_centre();
+        let mut b = buf(8);
+        src.read(&mut b).unwrap();
+        let err = src.read(&mut b).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("reopened with a different sample rate"),
+            "{err}"
         );
     }
 

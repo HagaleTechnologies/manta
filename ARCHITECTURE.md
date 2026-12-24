@@ -1306,6 +1306,13 @@ truth with realistic HF impairment already exists.**
   recording, AWGN or Watterson good/poor) and reports recall/CER vs SNR in
   500 Hz; same build and flags, same bytes
   (`docs/DECISIONS/2026-10-10-man116-sensitivity-benchmark.md`).
+- Weak-signal report: `manta decode FILE --weak-report KEY` reads a JSON
+  Lines answer key of injected stations and, from a second pass with the
+  write-only track trace attached, says per station whether a track
+  started within 50 Hz in its window, whether a decoder ran and how many
+  characters of the call were copied, with totals per 3 dB SNR band
+  (`manta_engine::funnel::weak`; spots unchanged;
+  `docs/DECISIONS/2026-12-23-man742-weak-signal-report.md`).
 - Independent generator gate (MAN-206): `manta_testkit::baseband` renders
   keyed CW straight to complex baseband with its own Morse table, timeline,
   carrier, fader and noise (no code shared with `keyer`/`scene`/`noise`,

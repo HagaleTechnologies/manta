@@ -939,7 +939,9 @@ jobs:
       # to the generated notes. MAN-298 / decision D7: keep the label until manta clears its
       # M2/M3 acceptance gates. A SemVer pre-release tag (`v0.2.0-rc.1`) is a GitHub
       # pre-release, so releases/latest -- README's download links -- never serves one, and
-      # only the newest stable tag observed by the check above becomes Latest.
+      # only the newest stable tag observed by the check above becomes Latest. The platform
+      # and receiver statuses in `body` summarise README's "Download a release" and
+      # "Supported receivers" tables; change them together.
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*
@@ -951,15 +953,35 @@ jobs:
             > M2/M3 acceptance gates. Command-line flags, configuration keys and output
             > formats can change between releases before 1.0.
 
-            **Supported:** macOS arm64 (Apple Silicon), Linux x86-64, Linux arm64 and Windows x86-64.
+            **Supported:** macOS arm64 (Apple Silicon), Linux x86-64, Linux arm64 and Windows x86-64,
+            plus the Linux x86-64 SoapySDR archive and Debian package. The Linux arm64 archive is
+            validated on a Raspberry Pi 4 and a Raspberry Pi 5; a Pi 4 on a full multi-band load
+            is not yet measured.
 
             **Experimental:** the Linux arm64 SoapySDR archive and the Linux arm64 Debian package,
-            pending real-hardware validation.
-            [Report your results](https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md).
+            pending real-hardware validation. The `linux/arm/v7` Docker image is built but untested.
+            [Platform status](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#download-a-release).
+
+            **Receivers proven on hardware:** WAV and raw IQ file replay, named-pipe IQ, and
+            OpenHPSDR protocol 1 on a Red Pitaya SDRlab 122-16 (needs `iq_swap = true` and a
+            receiver server rebuilt from upstream source). **Run live, not yet stable or
+            decode-checked:** SoapySDR (an SDRplay RSP1B) and KiwiSDR. **Software-only so far**
+            (reference sources or a simulated radio): other protocol 1 radios, protocol 2,
+            ka9q-radio, SDRconnect, TCI and sound-card input. The outbound RBN uplink is
+            experimental and dry-run by default. Details:
+            [Supported receivers](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#supported-receivers).
+            Running an untested receiver?
+            [Report your results](https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md),
+            whether it worked or not.
 
             Download the archive for your platform and `SHA256SUMS`, and check both
-            before running anything:
+            before running anything, checksum first, then `gh attestation verify`:
             [Verifying a downloaded release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RUNBOOKS/release.md#verifying-a-downloaded-release).
+            macOS builds are not signed or notarized: after the checksum passes, run
+            `xattr -dr com.apple.quarantine manta-macos-arm64` on the unpacked folder, or allow it once
+            under System Settings > Privacy & Security > Open Anyway
+            ([Unsigned macOS download](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#unsigned-macos-download)).
+            The Windows ZIP needs no Visual C++ Redistributable.
             Linux binaries need the ALSA runtime library (`libasound2`).
             Debian 12 (bookworm) or later, Ubuntu 24.04 and 64-bit Raspberry Pi OS: `sudo apt install ./manta-linux-arm64.deb` (or `./manta-linux-x86_64.deb`) installs manta and its systemd service, enabled but not started.
             Edit `/etc/manta/manta.toml`, then `sudo systemctl start manta`.

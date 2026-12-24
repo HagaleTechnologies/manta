@@ -498,6 +498,12 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     // CLI > environment > file (`input.record_iq`). A source flag
     // that replaced the configured input(s) drops their record_iq
     // with their other keys, as `resolve` does.
+    // MAN-733 D10: a recording holds one centre; a TCI program can move it.
+    if record_iq.is_some() && matches!(resolved.spec, LiveSourceSpec::Tci(_)) {
+        bail!(
+            "--record-iq does not apply to input.type = \"tci\": a recording holds one centre frequency, and the radio program can move it while manta runs"
+        );
+    }
     let record_iq = record_iq.or_else(|| match resolved.replaced_file_source {
         Some(_) => None,
         None => loaded.input.shared.record_iq.clone(),
@@ -1166,8 +1172,14 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         .with_max_backoff(
             spec.max_backoff()
                 .unwrap_or(std::time::Duration::from_secs(60)),
-        )
-        .with_loss_sink(source_loss_sink(
+        );
+        // MAN-733 D9: a TCI radio program owns the centre and moves it.
+        let wrapped = if spec.centre_moves() {
+            wrapped.with_moving_centre()
+        } else {
+            wrapped
+        };
+        let wrapped = wrapped.with_loss_sink(source_loss_sink(
             name,
             spot_server.as_ref().map(|server| server.metrics.clone()),
         ));

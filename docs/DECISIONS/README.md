@@ -21,7 +21,9 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-23 | MAN-742 | [MAN-742: a per-station weak-signal report on manta decode](2026-12-23-man742-weak-signal-report.md) |
 | 2026-12-23 | MAN-734 | [MAN-734: report which NCDXF beacons a recording heard and at what power](2026-12-23-man734-ncdxf-beacon-report.md) |
+| 2026-12-23 | MAN-733 | [MAN-733: TCI input](2026-12-23-man733-tci-input.md) |
 | 2026-12-22 | MAN-729 | [MAN-729: the agreement ensemble in one process, and the station-hour rule](2026-12-22-man729-agreement-ensemble.md) |
 | 2026-12-22 | MAN-676 | [MAN-676: fixed build progress and sealed held-out check](2026-12-22-man676-progress-trend-and-heldout-check.md) |
 | 2026-12-22 | MAN-673 | [MAN-673: a probable misread of a known active call is held back from canonical output (`[spot] misread_hold`)](2026-12-22-man673-probable-misreads.md) |

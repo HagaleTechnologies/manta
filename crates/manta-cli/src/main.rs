@@ -119,6 +119,7 @@ mod test_ports;
 #[cfg(test)]
 mod test_support;
 mod text_lines;
+mod weak_report_cmd;
 use list_cache::ListKind;
 use stdio::{errln, out, outln};
 
@@ -242,6 +243,18 @@ enum Command {
         /// decoder alternatives. Requires --observations.
         #[arg(long, requires = "observations", help_heading = "Output")]
         observation_text: bool,
+        /// Diagnostic: print a per-station weak-signal report to stderr after the decode.
+        ///
+        /// KEY is a JSON Lines answer key, one injected station per line, with `call`,
+        /// `freq_hz` (absolute RF frequency, Hz), `start_s` (seconds from the start of the
+        /// file), `wpm` and `snr_db`, and optionally `end_s` or `duration_s`; other fields
+        /// are ignored. For each station the report says whether a track started within
+        /// 50 Hz in the station's window, whether a decoder ran on it, and how many
+        /// characters of the call it copied, then totals each step per 3 dB SNR band. The
+        /// file is decoded a second time for the report; stdout and the spots are unchanged.
+        // MAN-742: docs/DECISIONS/2026-12-23-man742-weak-signal-report.md.
+        #[arg(long, value_name = "KEY", help_heading = "Output")]
+        weak_report: Option<PathBuf>,
         /// TOML config file; the whole file is validated.
         ///
         /// Its `[decode]` values are the baseline; an explicit --engine
@@ -2390,12 +2403,30 @@ fn warn_iq_mismatch(
 /// `open WAV` error.
 fn decode_for_cli(
     path: &Path,
-    mut center_freq_hz: Option<f64>,
+    center_freq_hz: Option<f64>,
     iq_format: Option<manta_input::RawIqFormat>,
     sample_rate_hz: Option<f64>,
     cfg: &PipelineConfig,
     policy: manta_engine::ObservationPolicy,
 ) -> Result<(manta_engine::DecodeReport, manta_engine::ObservedRun)> {
+    let mut src = open_decode_source(path, center_freq_hz, iq_format, sample_rate_hz, cfg, true)?;
+    // `decode_source` segments the decode at each recorded gap.
+    manta_engine::decode_source_observed(src.as_mut(), cfg, policy)
+}
+
+/// Opens `manta decode`'s input: a manta IQ recording, headerless IQ or a
+/// stereo WAV with its sidecar centre, IQ-swapped as `cfg` asks. With `warn`
+/// set it prints the centre and IQ-mismatch warnings; MAN-742's report pass
+/// reopens the same file with `warn` unset, so they print once, and gets
+/// the same centre and swap.
+fn open_decode_source(
+    path: &Path,
+    mut center_freq_hz: Option<f64>,
+    iq_format: Option<manta_input::RawIqFormat>,
+    sample_rate_hz: Option<f64>,
+    cfg: &PipelineConfig,
+    warn: bool,
+) -> Result<Box<dyn IqSource>> {
     let native = manta_input::is_native_recording(path);
     if native || iq_format.is_some() {
         if !native && (sample_rate_hz.is_none() || center_freq_hz.is_none()) {
@@ -2409,31 +2440,33 @@ fn decode_for_cli(
                 center_freq_hz,
             },
         )?;
-        if native && center_freq_hz.is_none() && src.center_freq_hz() <= 0.0 {
-            errln!(
-                "warning: IQ recording {} has no RF centre frequency in its \
-                 metadata -- reported frequencies are baseband offsets from the \
-                 recording's centre, not absolute RF frequencies. Pass the centre \
-                 frequency, e.g. --center-freq-hz 14000000.",
-                path.display()
+        if warn {
+            if native && center_freq_hz.is_none() && src.center_freq_hz() <= 0.0 {
+                errln!(
+                    "warning: IQ recording {} has no RF centre frequency in its \
+                     metadata -- reported frequencies are baseband offsets from the \
+                     recording's centre, not absolute RF frequencies. Pass the centre \
+                     frequency, e.g. --center-freq-hz 14000000.",
+                    path.display()
+                );
+            }
+            warn_iq_mismatch(
+                &cfg.conditioning,
+                src.center_freq_hz(),
+                None,
+                &std::sync::atomic::AtomicBool::new(false),
             );
         }
-        warn_iq_mismatch(
-            &cfg.conditioning,
-            src.center_freq_hz(),
-            None,
-            &std::sync::atomic::AtomicBool::new(false),
-        );
-        let mut src = source_spec::apply_iq_swap(src, cfg.conditioning.iq_swap)?;
-        // `decode_source` segments the decode at each recorded gap.
-        manta_engine::decode_source_observed(src.as_mut(), cfg, policy)
+        source_spec::apply_iq_swap(src, cfg.conditioning.iq_swap)
     } else {
         if center_freq_hz.is_none() && path.is_file() {
             let sidecar = manta_input::read_sidecar(path)?;
             if let Some(warning) =
                 recording_center_warning(path, sidecar.map(|sc| sc.center_freq_hz))
             {
-                errln!("{warning}");
+                if warn {
+                    errln!("{warning}");
+                }
                 // Keep the warning true: a negative sidecar centre
                 // decodes at 0.0, not shifted by itself.
                 center_freq_hz = Some(0.0);
@@ -2443,14 +2476,15 @@ fn decode_for_cli(
             Some(hz) => manta_input::WavIqSource::open_with_center_freq_hz(path, hz)?,
             None => manta_input::WavIqSource::open(path)?,
         };
-        warn_iq_mismatch(
-            &cfg.conditioning,
-            src.center_freq_hz(),
-            None,
-            &std::sync::atomic::AtomicBool::new(false),
-        );
-        let mut src = source_spec::apply_iq_swap(Box::new(src), cfg.conditioning.iq_swap)?;
-        manta_engine::decode_source_observed(src.as_mut(), cfg, policy)
+        if warn {
+            warn_iq_mismatch(
+                &cfg.conditioning,
+                src.center_freq_hz(),
+                None,
+                &std::sync::atomic::AtomicBool::new(false),
+            );
+        }
+        source_spec::apply_iq_swap(Box::new(src), cfg.conditioning.iq_swap)
     }
 }
 
@@ -2934,6 +2968,10 @@ fn receiver_desc(spec: &LiveSourceSpec) -> doctor_checks::ReceiverDesc {
             ReceiverKind::Sdrconnect,
             format!("SDRconnect server {}:{}", opts.host, opts.port),
         ),
+        LiveSourceSpec::Tci(opts) => (
+            ReceiverKind::Tci,
+            format!("TCI server {}:{}", opts.host, opts.port),
+        ),
         LiveSourceSpec::Ka9q(ka9q) => (
             ReceiverKind::Ka9q,
             format!(
@@ -3318,6 +3356,7 @@ fn run_command() -> Result<std::process::ExitCode> {
             without,
             observations,
             observation_text,
+            weak_report,
             filters,
             config,
             engine,
@@ -3493,6 +3532,12 @@ fn run_command() -> Result<std::process::ExitCode> {
             if let (Some(file), Some(profiles)) = (&loaded.ensemble, profiles) {
                 ensemble::attach(&mut cfg, file, profiles, &spot, None)?;
             }
+            // MAN-742: the key is read and validated before any file is
+            // created or any decoding runs, so a bad key fails fast.
+            let weak_key = match &weak_report {
+                Some(key_path) => Some(weak_report_cmd::read_key(key_path)?),
+                None => None,
+            };
             // MAN-207: the observation file is created before decoding, so an
             // existing path fails fast and is never truncated.
             let policy = match (&observations, observation_text) {
@@ -3579,6 +3624,29 @@ fn run_command() -> Result<std::process::ExitCode> {
                     "observations: {n} record{} written to {}",
                     if n == 1 { "" } else { "s" },
                     obs_path.display()
+                );
+            }
+            // MAN-742: a second, traced pass over the same file and config,
+            // after all of the decode's output, so stdout and the spots
+            // above are exactly what the decode alone prints.
+            if let (Some(key_path), Some((stations, key_sha256))) = (&weak_report, weak_key) {
+                let src = open_decode_source(
+                    &path,
+                    center_freq_hz,
+                    iq_format,
+                    sample_rate_hz,
+                    &cfg,
+                    false,
+                )?;
+                let tol = manta_engine::funnel::WeakTolerances::default();
+                let weak = manta_engine::funnel::run_weak_report(src, &cfg, &stations, &tol)?;
+                weak_report_cmd::run(
+                    &weak,
+                    &weak_report_cmd::key_name(key_path),
+                    &key_sha256,
+                    &report.spots,
+                    cfg.freq_correction_ppm,
+                    &tol,
                 );
             }
         }

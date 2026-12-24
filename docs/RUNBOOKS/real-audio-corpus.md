@@ -421,6 +421,7 @@ Then connect subsequent passed nightly builds and the digest. Check that one
 real build adds one row, a retry adds none, and PR scoring uses v1 only. Keep
 per-slice v2 reports private; publish aggregate results in the digest.
 
+<<<<<<< HEAD
 ## Busy-band recall ladder (MAN-755)
 
 Narrow a recall loss between builds on a few held-out slices before a full
@@ -481,3 +482,64 @@ Replace `/opt/manta/bin/manta` with the main build's path, and
 `split-copies` with `turn-recheck` (or `turn-recheck,split-copies`) for the
 other candidates. The reports then carry `without`, so a mixed ladder is
 caught by `compare`.
+=======
+## Where each injected station is lost (MAN-742)
+
+`manta decode FILE --weak-report KEY.jsonl` prints, after the normal decode,
+one row per injected station saying whether a track started within 50 Hz in
+the station's window, whether a decoder ran on it, and how many characters
+of the call it copied, then totals each step per 3 dB SNR band. It is a
+diagnostic, not a score: nothing gates on it. The step rules are defined in
+[the decision record](../DECISIONS/2026-12-23-man742-weak-signal-report.md).
+
+The key is JSON Lines, one injected station per line. Blank lines and
+unknown fields are ignored:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `call` | yes | the injected call (`A-Z`, `0-9`, `/`; 1 to 12 characters) |
+| `freq_hz` | yes | absolute RF frequency of the carrier, Hz (not kHz) |
+| `start_s` | yes | key-down, seconds from the first sample of the file |
+| `wpm` | yes | sending speed |
+| `snr_db` | yes | the injector's SNR (500 Hz on the bench); used only for the bands |
+| `end_s` | no | end of the transmission, seconds from the start of the file |
+| `duration_s` | no | length of the transmission; give `end_s` or `duration_s`, not both |
+
+Without an end, the report estimates it from `CQ CQ DE <call> <call> K` at
+`wpm` and notes `end estimated`. A key whose field names differ must be
+renamed first, for example:
+
+```sh
+jq -c '{call: .callsign, freq_hz: .freq, start_s: .t0, wpm: .wpm, snr_db: .snr}' \
+  inject/set-s1/40m.key.raw.jsonl > inject/set-s1/40m.key.jsonl
+```
+
+A bad key fails before any decoding with `<path>:<line>: <problem>`.
+
+On the bench host, with the bench's own config:
+
+```sh
+manta decode inject/set-s1/40m.wav --config <bench config> \
+  --weak-report inject/set-s1/40m.key.jsonl 2> 40m.weak-report.txt
+```
+
+The report decodes the file twice: once as `manta decode` always does, and
+once more with the write-only track trace attached. Stdout and the spots are
+unchanged, and the report's third line says whether its pass emitted the
+same spots as the decode. Expect about twice the plain decode's run time.
+
+Reading the band table: each row is a 3 dB band of the key's `snr_db`
+(`[-3,0)` holds -0.1 dB, `[0,3)` holds 0 dB), then `all`. `lost_track_start`
+counts stations with no track within 50 Hz in their window, `lost_decoder`
+stations whose track never got a decoder, and `lost_copy` stations whose
+decoder copied less than the full call; each station is counted under
+exactly one of them, or under `copied`. The band where `lost_track_start`
+takes over from `lost_decoder` or `lost_copy` is where detection, not the
+decode chain, starts to limit copy. `pre_existing` counts stations credited
+through a track that was already alive when the window opened.
+
+The report measures call text per step, not the spotted-station recall that
+`scripts/progress-trend.py` counts: a fully copied call may still not be
+spotted. Attach the band table to the next weak-signal ticket; do not commit
+bench outputs.
+>>>>>>> f8f4c94b79c768148f9498cb6e45649c968d85d2
