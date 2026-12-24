@@ -22,174 +22,20 @@ the git history and `docs/DECISIONS/`.
 
 ## [Unreleased]
 
-### Added
+## [0.1.0] - 2026-12-24
 
-- MAN-755: `manta decode --without turn-recheck|split-copies` decodes as if
-  MAN-612's speed re-estimate after a pause, or MAN-614's disjoint spans for
-  split pieces, were absent, to measure them on a recording; the JSON report
-  lists the values under `without`. Default decodes are unchanged. See
-  [the decision record](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
-- MAN-742: `manta decode --weak-report KEY` prints a per-station
-  weak-signal report to stderr. For each station in a JSON Lines answer
-  key (`call`, `freq_hz`, `start_s`, `wpm`, `snr_db`, optional `end_s` or
-  `duration_s`) it says whether a track started within 50 Hz in the
-  station's window, whether a decoder ran on it and how many characters
-  of the call it copied, then totals each step per 3 dB SNR band. The
-  file is decoded a second time with the write-only track trace; stdout
-  and the spots are unchanged, so this is not a decoder-output change.
-  See
-  [docs/DECISIONS/2026-12-23-man742-weak-signal-report.md](docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
-- MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
-  probable misread of a known active call: a call on no known-call list
-  (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
-  heard in the hour before the run, this node's own canonical spots in the
-  last hour), one character from a call active within 100 Hz in the last
-  hour, copied in fewer than three separate transmissions with the
-  differing character unclear, spots only at `permissive`. Canonical
-  outputs omit it; permissive outputs keep it, and its `candidateDecision`
-  is `withheld`/`misread` with the active call as `rival`. With the key on,
-  `run` and `decode` log a `known calls:` line naming the MASTER.SCP copy
-  in use and the active-calls file, with their ages. `scripts/ensemble.py
-  paired` grades a base and a candidate setting on the same hours. Off by
-  default, so decoder output is unchanged unless set. See
-  [the decision record](docs/DECISIONS/2026-12-22-man673-probable-misreads.md).
+Pre-stability alpha, expect breakage: manta has not cleared its own M2/M3
+acceptance gates.
 
-- MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
-- MAN-734: `manta beacons PATH` reports which NCDXF/IARU beacons an IQ
-  recording heard on each beacon band, with the 100 W dash's SNR (2500 Hz)
-  and the lowest of the 100, 10, 1 and 0.1 W dashes heard, measured
-  narrowband against the noise beside it. It says whether each beacon was
-  heard by its decoded call or by a schedule match, calls a band the
-  recording does not hold `not covered`, and withholds power steps when the
-  recording's clock does not match the beacon schedule. `--json` prints a
-  `manta-beacons.v1` object (docs/CLI-JSON.md). Spots, labels and wire
-  formats are unchanged; the beacon roster and frequencies now live in one
-  table, `manta_spot::ncdxf`.
-- MAN-680 (first slice): the agreement stage for an ensemble of decoder
-  settings, `manta_spot::Agreement`. It publishes a call one setting spots
-  at `permissive`, and at `canonical` when a second setting spots it
-  within 150 Hz and 120 s. The dedupe judges every later report of that
-  cluster at the frequency its first `canonical` report was judged at,
-  while a canonical spot judged there is inside the 600 s window, so the
-  cluster publishes `canonical` again only when the dedupe's own rules
-  re-spot a report (at least 6 dB louder, a changed spot type, or past
-  600 s). Any other report is judged where one of the call's canonical
-  spots of the 600 s before it, within 300 Hz of it, was judged, when there
-  is one: a spot judged in the report's own 300 Hz dedupe bucket first,
-  else the most recent. A spot counts at its own frequency and at the one
-  it was judged at, and from the time the dedupe stored for it, so a
-  report up to 120 s late still meets every spot live at its own time.
-  `scripts/score-against-rbn.py --policy canonical` scores only canonical
-  spots. `scripts/ensemble.py gate` judges ensemble reports against RBN
-  (every hour must carry the same members), and `scripts/ensemble.py
-  run-check` judges a live run from two `/metrics` scrapes (a changed
-  start time, a missing drop counter or a missing per-setting CPU series
-  fails it). Decoder output is unchanged: the `[ensemble]` table that runs
-  the settings in one process is a follow-up.
+### Known issues
 
-- MAN-733: `[input] type = "tci"` reads IQ from a radio program's TCI server (ExpertSDR, AetherSDR and others). manta only listens: it sends `iq_samplerate` when `rate_hz` is set, `iq_start` and `iq_stop`, and its spots follow the program's dial.
-- MAN-729 (first slice): the engine's offline decode runs an agreement
-  ensemble in one process when `PipelineConfig.ensemble` is set: one
-  channelizer, one track manager per decoder group, one validator per
-  setting, and the agreement stage over their spots. `DecodeReport.ensemble`
-  holds each setting's own spots and decoder group. Settings in one group
-  refine on one shared retention, each through its own scheduler.
-  `scripts/ensemble.py run-check` gains `--baseline`, `--pid` and
-  `--json-out`, and `scripts/ensemble.py station-compare` judges the
-  station hour under the host's normal load
-  (`docs/DECISIONS/2026-12-22-man729-agreement-ensemble.md`).
-  The `[ensemble]` table names member profiles (`[decode]`, `[detector]`
-  and the `[spot]` tuning keys of another config file). `manta decode
-  --config` applies it: a call `agree` settings spotted is `canonical`
-  once, a call fewer settings spotted is `permissive`, and the JSON report
-  gains an `ensemble` key. `manta config check` prints an `ensemble:`
-  line. `manta run` refuses the table until the live path builds the
-  ensemble. Without the table every output is unchanged.
-
-- MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
-- MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
-  confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
-  separate transmissions of it (6 dB SNR or more, within 100 Hz and the
-  last hour) were copied exactly, whatever its pattern tier; its
-  `candidateDecision` carries `"confirmation": "knownCall"`. Off by
-  default, so decoder output is unchanged unless set. Not yet graded
-  against RBN on live recordings. See
-  [the decision record](docs/DECISIONS/2026-12-20-man684-known-call-copies.md).
-- MAN-688: Status shows decoder-input clipping, per-band floor history and reported radiod gain settings. Configuration-only doctor reads the running daemon's floor warnings.
-
-- MAN-608: `manta decode --json --key-transitions` adds each track's raw key
-  decisions as `KeyTransition` events, timing numbers only, so a track's
-  keying can be replayed in a test without the recording. Off by default;
-  decoder output is unchanged.
-- MAN-642: `manta bench rbn-busts` groups public RBN archive spots by
-  skimmer program and reports bust rates. `manta grade --paired --per-node`
-  compares manta with each nearby node using the same independent RBN jury.
-  See [the RBN comparison runbook](docs/RUNBOOKS/rbn-comparison.md).
-- MAN-619: `[decode] tau_hi_decay_ms` (default unset, live: legacy only):
-  `E_hi` rail's downward time constant. Unset keeps the symmetric rail and
-  a bit-identical decode; setting it makes the keying threshold fall
-  slowly after strong keying so adjacent-keying leakage into a key-up
-  track stays below the key-down bound (92 -> 0 unkeyed noise characters
-  at +150 Hz spacing in the MAN-619 scenes, no measured cost on faded
-  copy). The one-channel (93.75 Hz) leak is not cleared and is filed as
-  MAN-627. Also adds `scripts/noise-runs.py`, the per-track noise-run
-  character counter over `manta decode --json` reports. The shipped
-  default stays unset: neither candidate is promoted. See
-  [docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md](docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md).
-- MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
-  `canonical` or `permissive`: the admission level the spot was published
-  at. Every spot is `canonical` for now, an exempt single-copy `tentative`
-  spot included. The decoded spot set is unchanged. Per-output policies
-  follow in MAN-624.
-- MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
-  `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
-  `/usr/bin/manta`, the systemd service (enabled, not started) and
-  `/etc/manta/manta.toml`, which upgrades never replace.
-- MAN-546: a telnet client can send `set/dx/filter cq`, `band <list>` and
-  `snr <n>` (combinable) to receive only matching spots on its own
-  connection, live and from `sh/dx`; `set/dx/filter off` clears it, and
-  `SKIMMER/SETT` reports `CQ` for a connection with the CQ filter. The SNR
-  is the 500 Hz figure the row prints. See
-  [docs/DECISIONS/2026-11-10-man546-telnet-client-filters.md](docs/DECISIONS/2026-11-10-man546-telnet-client-filters.md).
-- MAN-533: `GET /status` carries a `sources` array, one row per input
-  source with `healthy`, `losses_total`, `last_loss_reason`
-  (`no usable samples` or `read failed`) and `last_loss_age_seconds`, and
-  `manta status` prints it as a Sources table. `schema_version` stays 1.
-  `manta_input_malformed_packets_total{source="kiwi"}` now also counts
-  unknown-tag binary frames and text frames from the receiver. See
-  [docs/DECISIONS/2026-11-09-man533-no-usable-samples-reconnect.md](docs/DECISIONS/2026-11-09-man533-no-usable-samples-reconnect.md).
-- MAN-541: a node running `[rbn_compare]` reads its frequency skew from the
-  RBN in ppm. `manta status` (and `GET /status`'s new `rbn_compare` object)
-  shows each band's median offset in Hz and skew in ppm with its precision,
-  and the `freq_correction_ppm` each config entry should set, which replaces
-  the applied value rather than adding to it. A band whose skew stays beyond
-  the new `[rbn_compare].skew_warn_ppm` (default 2 ppm, on by default; 0
-  turns it off) for 30 minutes adds a `WARN rbn skew` line to `/healthz`;
-  the verdict, status code and `manta_healthy` are unchanged. New metrics
-  `manta_rbn_compare_freq_offset_median_ppm` and
-  `manta_rbn_compare_skew_warning`, and a shipped `MantaRbnSkew` alert. See
-  [docs/DECISIONS/2026-11-09-man541-rbn-skew.md](docs/DECISIONS/2026-11-09-man541-rbn-skew.md).
-- MAN-543: `[input] bands` accepts `"6m"`, the 50000 to 50100 kHz CW
-  segment (one stream at 50050 kHz at 192 kS/s). Set `tuning_range_hz` to
-  reach it; the default range stops at 30 MHz. `"all"` adds 6m only when
-  `tuning_range_hz` overlaps its segment, so plans on the default range are
-  unchanged. An `"all"` entry whose range already reached 50 MHz now also
-  plans 6m, and refuses a bare centre inside 6m such as `"50050"` as a
-  repeat. See
-  [docs/DECISIONS/2026-11-08-man543-6m-band.md](docs/DECISIONS/2026-11-08-man543-6m-band.md).
-- MAN-539: a SoapySDR release archive for 64-bit Raspberry Pi OS
-  (`manta-linux-arm64-soapy.tar.gz`, built and verified on Debian bookworm),
-  and SoapySDR with the RTL-SDR, Airspy and HackRF modules in the Docker
-  image on every platform. `manta devices` on a build without SoapySDR names
-  both archives.
-- MAN-493: the three remaining oracle-bypass experiments for
-  `manta oracle --funnel`. `--funnel-bypass known-timing` seeds the bypass
-  decoder at the truth speed, forcing the `usableTiming` stage (unavailable
-  `noRbnWpm`/`hsmmEngine` without a truth speed or on the hsmm engine);
-  `known-transitions` and `known-transcript` take synthetic keying truth
-  through the engine API (`run_synthetic_bypass`, the
-  `loss_funnel_synthetic` example) and stay off the CLI. No production
-  decode path changes.
+- Busy-band spot yield is below the 2026-12-16 build. On the held-out v2
+  corpus with the v10dw profile, manta matches 244 RBN spots with 43
+  false, against 259 with 38 for that build. Two changes account for the
+  recall loss on busy 20 m hours: the speed re-estimate after a pause
+  (MAN-612, tracked in MAN-764) and the distinct-track rule for unlisted
+  calls (MAN-621, tracked in MAN-765). See
+  [the MAN-755 decision record](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
 
 ### Decoder output
 
@@ -384,7 +230,181 @@ the git history and `docs/DECISIONS/`.
   input)`. `manta_active_tracks` counts only keyed CW tracks.
   `[detector] non_cw_filter = false` restores the previous behaviour.
 
+- Strong signals (about +24 dB SNR or more in 2500 Hz) no longer spawn
+  duplicate tracks on adjacent channels that take over their decoder every
+  fraction of a second. They retain one continuous track and recover their
+  text and frequency (MAN-172). HSMM's VR1/VR2 reported-speed gates remain
+  open.
+
 ### Added
+
+- MAN-755: `manta decode --without turn-recheck|split-copies` decodes as if
+  MAN-612's speed re-estimate after a pause, or MAN-614's disjoint spans for
+  split pieces, were absent, to measure them on a recording; the JSON report
+  lists the values under `without`. Default decodes are unchanged. See
+  [the decision record](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
+- MAN-742: `manta decode --weak-report KEY` prints a per-station
+  weak-signal report to stderr. For each station in a JSON Lines answer
+  key (`call`, `freq_hz`, `start_s`, `wpm`, `snr_db`, optional `end_s` or
+  `duration_s`) it says whether a track started within 50 Hz in the
+  station's window, whether a decoder ran on it and how many characters
+  of the call it copied, then totals each step per 3 dB SNR band. The
+  file is decoded a second time with the write-only track trace; stdout
+  and the spots are unchanged, so this is not a decoder-output change.
+  See
+  [docs/DECISIONS/2026-12-23-man742-weak-signal-report.md](docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
+- MAN-673: `[spot] misread_hold` (`MANTA_SPOT_MISREAD_HOLD`) holds back a
+  probable misread of a known active call: a call on no known-call list
+  (MASTER.SCP, the optional `[spot] active_calls_path` snapshot of calls
+  heard in the hour before the run, this node's own canonical spots in the
+  last hour), one character from a call active within 100 Hz in the last
+  hour, copied in fewer than three separate transmissions with the
+  differing character unclear, spots only at `permissive`. Canonical
+  outputs omit it; permissive outputs keep it, and its `candidateDecision`
+  is `withheld`/`misread` with the active call as `rival`. With the key on,
+  `run` and `decode` log a `known calls:` line naming the MASTER.SCP copy
+  in use and the active-calls file, with their ages. `scripts/ensemble.py
+  paired` grades a base and a candidate setting on the same hours. Off by
+  default, so decoder output is unchanged unless set. See
+  [the decision record](docs/DECISIONS/2026-12-22-man673-probable-misreads.md).
+
+- MAN-712 adds opt-in `[spot] contest_names` (`MANTA_SPOT_CONTEST_NAMES`) to read prefix-shaped contest names after CQ and split fused CQ from a call. It is off by default; grading against the 9A contest hours is outstanding.
+- MAN-734: `manta beacons PATH` reports which NCDXF/IARU beacons an IQ
+  recording heard on each beacon band, with the 100 W dash's SNR (2500 Hz)
+  and the lowest of the 100, 10, 1 and 0.1 W dashes heard, measured
+  narrowband against the noise beside it. It says whether each beacon was
+  heard by its decoded call or by a schedule match, calls a band the
+  recording does not hold `not covered`, and withholds power steps when the
+  recording's clock does not match the beacon schedule. `--json` prints a
+  `manta-beacons.v1` object (docs/CLI-JSON.md). Spots, labels and wire
+  formats are unchanged; the beacon roster and frequencies now live in one
+  table, `manta_spot::ncdxf`.
+- MAN-680 (first slice): the agreement stage for an ensemble of decoder
+  settings, `manta_spot::Agreement`. It publishes a call one setting spots
+  at `permissive`, and at `canonical` when a second setting spots it
+  within 150 Hz and 120 s. The dedupe judges every later report of that
+  cluster at the frequency its first `canonical` report was judged at,
+  while a canonical spot judged there is inside the 600 s window, so the
+  cluster publishes `canonical` again only when the dedupe's own rules
+  re-spot a report (at least 6 dB louder, a changed spot type, or past
+  600 s). Any other report is judged where one of the call's canonical
+  spots of the 600 s before it, within 300 Hz of it, was judged, when there
+  is one: a spot judged in the report's own 300 Hz dedupe bucket first,
+  else the most recent. A spot counts at its own frequency and at the one
+  it was judged at, and from the time the dedupe stored for it, so a
+  report up to 120 s late still meets every spot live at its own time.
+  `scripts/score-against-rbn.py --policy canonical` scores only canonical
+  spots. `scripts/ensemble.py gate` judges ensemble reports against RBN
+  (every hour must carry the same members), and `scripts/ensemble.py
+  run-check` judges a live run from two `/metrics` scrapes (a changed
+  start time, a missing drop counter or a missing per-setting CPU series
+  fails it). Decoder output is unchanged: the `[ensemble]` table that runs
+  the settings in one process is a follow-up.
+
+- MAN-733: `[input] type = "tci"` reads IQ from a radio program's TCI server (ExpertSDR, AetherSDR and others). manta only listens: it sends `iq_samplerate` when `rate_hz` is set, `iq_start` and `iq_stop`, and its spots follow the program's dial.
+- MAN-729 (first slice): the engine's offline decode runs an agreement
+  ensemble in one process when `PipelineConfig.ensemble` is set: one
+  channelizer, one track manager per decoder group, one validator per
+  setting, and the agreement stage over their spots. `DecodeReport.ensemble`
+  holds each setting's own spots and decoder group. Settings in one group
+  refine on one shared retention, each through its own scheduler.
+  `scripts/ensemble.py run-check` gains `--baseline`, `--pid` and
+  `--json-out`, and `scripts/ensemble.py station-compare` judges the
+  station hour under the host's normal load
+  (`docs/DECISIONS/2026-12-22-man729-agreement-ensemble.md`).
+  The `[ensemble]` table names member profiles (`[decode]`, `[detector]`
+  and the `[spot]` tuning keys of another config file). `manta decode
+  --config` applies it: a call `agree` settings spotted is `canonical`
+  once, a call fewer settings spotted is `permissive`, and the JSON report
+  gains an `ensemble` key. `manta config check` prints an `ensemble:`
+  line. `manta run` refuses the table until the live path builds the
+  ensemble. Without the table every output is unchanged.
+
+- MAN-686: `[input] type = "sdrconnect"` reads IQ from SDRconnect's WebSocket server, tunes the radio and sets the LNA state. After a server restart it waits 1, 2 and 4 s between attempts and then 5 s, less each failed attempt's own connect time, so it reconnects within 30 s when SDRconnect is serving again within 20 s of the loss and completes its handshake within 5 s.
+- MAN-684: `[spot] known_call_copies` (`MANTA_SPOT_KNOWN_CALL_COPIES`)
+  confirms a strong CQ/DE self-ID of a MASTER.SCP call once that many
+  separate transmissions of it (6 dB SNR or more, within 100 Hz and the
+  last hour) were copied exactly, whatever its pattern tier; its
+  `candidateDecision` carries `"confirmation": "knownCall"`. Off by
+  default, so decoder output is unchanged unless set. Not yet graded
+  against RBN on live recordings. See
+  [the decision record](docs/DECISIONS/2026-12-20-man684-known-call-copies.md).
+- MAN-688: Status shows decoder-input clipping, per-band floor history and reported radiod gain settings. Configuration-only doctor reads the running daemon's floor warnings.
+
+- MAN-608: `manta decode --json --key-transitions` adds each track's raw key
+  decisions as `KeyTransition` events, timing numbers only, so a track's
+  keying can be replayed in a test without the recording. Off by default;
+  decoder output is unchanged.
+- MAN-642: `manta bench rbn-busts` groups public RBN archive spots by
+  skimmer program and reports bust rates. `manta grade --paired --per-node`
+  compares manta with each nearby node using the same independent RBN jury.
+  See [the RBN comparison runbook](docs/RUNBOOKS/rbn-comparison.md).
+- MAN-619: `[decode] tau_hi_decay_ms` (default unset, live: legacy only):
+  `E_hi` rail's downward time constant. Unset keeps the symmetric rail and
+  a bit-identical decode; setting it makes the keying threshold fall
+  slowly after strong keying so adjacent-keying leakage into a key-up
+  track stays below the key-down bound (92 -> 0 unkeyed noise characters
+  at +150 Hz spacing in the MAN-619 scenes, no measured cost on faded
+  copy). The one-channel (93.75 Hz) leak is not cleared and is filed as
+  MAN-627. Also adds `scripts/noise-runs.py`, the per-track noise-run
+  character counter over `manta decode --json` reports. The shipped
+  default stays unset: neither candidate is promoted. See
+  [docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md](docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md).
+- MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
+  `canonical` or `permissive`: the admission level the spot was published
+  at. Every spot is `canonical` for now, an exempt single-copy `tentative`
+  spot included. The decoded spot set is unchanged. Per-output policies
+  follow in MAN-624.
+- MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
+  `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
+  `/usr/bin/manta`, the systemd service (enabled, not started) and
+  `/etc/manta/manta.toml`, which upgrades never replace.
+- MAN-546: a telnet client can send `set/dx/filter cq`, `band <list>` and
+  `snr <n>` (combinable) to receive only matching spots on its own
+  connection, live and from `sh/dx`; `set/dx/filter off` clears it, and
+  `SKIMMER/SETT` reports `CQ` for a connection with the CQ filter. The SNR
+  is the 500 Hz figure the row prints. See
+  [docs/DECISIONS/2026-11-10-man546-telnet-client-filters.md](docs/DECISIONS/2026-11-10-man546-telnet-client-filters.md).
+- MAN-533: `GET /status` carries a `sources` array, one row per input
+  source with `healthy`, `losses_total`, `last_loss_reason`
+  (`no usable samples` or `read failed`) and `last_loss_age_seconds`, and
+  `manta status` prints it as a Sources table. `schema_version` stays 1.
+  `manta_input_malformed_packets_total{source="kiwi"}` now also counts
+  unknown-tag binary frames and text frames from the receiver. See
+  [docs/DECISIONS/2026-11-09-man533-no-usable-samples-reconnect.md](docs/DECISIONS/2026-11-09-man533-no-usable-samples-reconnect.md).
+- MAN-541: a node running `[rbn_compare]` reads its frequency skew from the
+  RBN in ppm. `manta status` (and `GET /status`'s new `rbn_compare` object)
+  shows each band's median offset in Hz and skew in ppm with its precision,
+  and the `freq_correction_ppm` each config entry should set, which replaces
+  the applied value rather than adding to it. A band whose skew stays beyond
+  the new `[rbn_compare].skew_warn_ppm` (default 2 ppm, on by default; 0
+  turns it off) for 30 minutes adds a `WARN rbn skew` line to `/healthz`;
+  the verdict, status code and `manta_healthy` are unchanged. New metrics
+  `manta_rbn_compare_freq_offset_median_ppm` and
+  `manta_rbn_compare_skew_warning`, and a shipped `MantaRbnSkew` alert. See
+  [docs/DECISIONS/2026-11-09-man541-rbn-skew.md](docs/DECISIONS/2026-11-09-man541-rbn-skew.md).
+- MAN-543: `[input] bands` accepts `"6m"`, the 50000 to 50100 kHz CW
+  segment (one stream at 50050 kHz at 192 kS/s). Set `tuning_range_hz` to
+  reach it; the default range stops at 30 MHz. `"all"` adds 6m only when
+  `tuning_range_hz` overlaps its segment, so plans on the default range are
+  unchanged. An `"all"` entry whose range already reached 50 MHz now also
+  plans 6m, and refuses a bare centre inside 6m such as `"50050"` as a
+  repeat. See
+  [docs/DECISIONS/2026-11-08-man543-6m-band.md](docs/DECISIONS/2026-11-08-man543-6m-band.md).
+- MAN-539: a SoapySDR release archive for 64-bit Raspberry Pi OS
+  (`manta-linux-arm64-soapy.tar.gz`, built and verified on Debian bookworm),
+  and SoapySDR with the RTL-SDR, Airspy and HackRF modules in the Docker
+  image on every platform. `manta devices` on a build without SoapySDR names
+  both archives.
+- MAN-493: the three remaining oracle-bypass experiments for
+  `manta oracle --funnel`. `--funnel-bypass known-timing` seeds the bypass
+  decoder at the truth speed, forcing the `usableTiming` stage (unavailable
+  `noRbnWpm`/`hsmmEngine` without a truth speed or on the hsmm engine);
+  `known-transitions` and `known-transcript` take synthetic keying truth
+  through the engine API (`run_synthetic_bypass`, the
+  `loss_funnel_synthetic` example) and stay off the CLI. No production
+  decode path changes.
+
 
 - MAN-485: `[input].digital_modes = ["FT8", "FT4"]` enables FT8/FT4 CQ
   skimming from covered IQ windows in builds with `--features ftx`.
@@ -616,6 +636,79 @@ the git history and `docs/DECISIONS/`.
   samples in 4-byte containers), alongside 32-bit float and 16-bit integer
   (MAN-119).
 
+- Prebuilt archives for Linux (x86-64, arm64), macOS (x86-64, arm64) and
+  Windows (x86-64) on each GitHub Release, with `SHA256SUMS` and a
+  build-provenance attestation (MAN-298).
+- `manta health` asks a running daemon's `/healthz` and exits 0 when it
+  reports healthy, 1 otherwise, reading the metrics port from the same config
+  and `MANTA_*` overrides as `run` (MAN-81).
+- The Docker image runs the daemon from a config mounted at
+  `/etc/manta/manta.toml` (or `MANTA_CONFIG`) when started with no arguments,
+  instead of printing `--help`, and carries a `HEALTHCHECK` that runs
+  `manta health`. Arguments still run `manta <arguments>` unchanged (MAN-81).
+- A `linux/arm/v7` Docker image for 32-bit Raspberry Pi OS, alongside
+  `linux/amd64` and `linux/arm64` (MAN-81).
+- `manta calibrate` measures the receiver's frequency error against a WWV,
+  WWVH, BPM, RWM or NCDXF beacon carrier and, after confirmation, saves
+  `freq_correction_ppm` to `[input]` in the config file (MAN-127).
+- `manta doctor` checks the whole setup before its signal check: the config
+  (`manta run`'s example-callsign and dial-frequency refusals), the audio
+  library and sound-card inputs, that each `[server]` port is free, the
+  clock against an NTP server (and, on Linux, the kernel's NTP sync), and
+  that each enabled `[[rbn_uplink]]` target accepts a connection. Each
+  check prints `PASS`, `WARN`, `FAIL` or `SKIP`, every problem with a
+  `fix:` line, followed by a summary naming each failed and warned check
+  (MAN-126). See `docs/RUNBOOKS/setup-checks.md`.
+- `manta doctor --ntp-server HOST[:PORT]` names the clock check's server
+  (default `pool.ntp.org`).
+- `manta doctor --json` adds `checks` and `checks_status`; every existing
+  key is unchanged.
+- `manta doctor` exits 1 when any check fails. Scripts may now see exit 1
+  for a held port, an unreachable uplink, a clock 60 s or more off, the
+  example callsign, or a missing dial frequency with `[server]`. The signal
+  verdict still does not change the exit code.
+- Operator guides for [running an RBN node](docs/GUIDES/rbn-node.md),
+  [KiwiSDR etiquette](docs/GUIDES/kiwisdr.md), and
+  [Raspberry Pi installation and service setup](docs/GUIDES/raspberry-pi.md) (MAN-148).
+- `manta run` takes `-v`/`-vv` and `-q`/`-qq`/`-qqq` and
+  `--log-level <LEVEL>`, each shorthand for `RUST_LOG=<level>` that
+  overrides it, and `--log-format json`, which writes every stderr log line
+  as one JSON object for a log aggregator (MAN-124).
+- Contributor setup and review guidance, bug and hardware report templates,
+  feature requests, and a MAN-linked pull request template (MAN-151).
+- `manta decode --center-freq-hz HZ` sets the recording's RF centre
+  frequency, overriding its `<name>.json` sidecar. Without the flag, a
+  recording with no sidecar (or a sidecar whose `center_freq_hz` is not
+  positive) gets a warning that its frequencies are baseband offsets,
+  and is decoded at a 0.0 centre (MAN-131).
+- Live comparison with the Reverse Beacon Network (MAN-301). With a new
+  `[rbn_compare]` table enabled, a `[server]` daemon reads RBN's public CW
+  telnet feed and grades each spot, once a window around its time closes
+  (`window_secs`, default 180 s), as `match`, `disagree`, `elsewhere`,
+  `none` or `unknown`. Each grade is a `spotGrade` record on the `:7301`
+  JSON stream, referencing the spot's `id`, and is counted in new
+  `manta_rbn_compare_*` metric families: per-band grade counts over the
+  last hour and the per-band median frequency offset from RBN. manta only
+  reads the feed: it sends its login callsign and nothing else. The table
+  is off by default; without it the JSON stream and `/metrics` are
+  unchanged and no connection is made. Spots themselves do not change.
+  See `docs/RUNBOOKS/rbn-comparison.md`.
+- `manta run --rbn-compare` turns comparison on for one run, and
+  `--rbn-spotter CALL` (repeatable) grades against only that RBN skimmer,
+  for example a co-located one.
+- `manta grade` grades a recorded node's spot log (`field-node.py
+  record-spots`'s `spots-*.jsonl`) against RBN daily-archive CSVs with the
+  daemon's grading code, printing a per-band summary or, with `--json`,
+  the same `spotGrade` records the live stream carries.
+- `scripts/score-against-rbn.py --node-log` replays a node's spot log
+  through `manta grade`, unzipping RBN's archive first; `--spotter K5TR`
+  restricts it to one skimmer as before.
+- `manta doctor` checks that `[rbn_compare]`'s feed accepts a TCP
+  connection (`rbn compare feed`), sending nothing on it.
+- `field-node.py record-spots` writes grade lines to
+  `grades-<UTC day>.jsonl`, and `shadow-compare.py` skips grade lines
+  instead of counting them as spots.
+
 ### Changed
 
 - MAN-662: README adds a one-line source install, Raspberry Pi and unsigned
@@ -676,7 +769,6 @@ the git history and `docs/DECISIONS/`.
   chunk is shorter than its header declares fails when the read reaches the
   gap, naming the file (MAN-119).
 
-### Changed
 
 - MAN-180: the `--soapy-gain` help, the `manta config init` scaffold,
   `docs/CONFIG.md` and the README warn that on an SDRplay a higher value
@@ -693,6 +785,45 @@ the git history and `docs/DECISIONS/`.
 - The in-repo `wiki/` is the project's canonical wiki. GitHub's Wiki tab
   is not used; disabling it remains an owner step. The wiki's stale
   `verified` stamps and `manifest.json` are refreshed and CI-pinned (MAN-152).
+
+- `sh/dx` history now retains every spot heard in the last
+  `[server].history_minutes` minutes (default 30; at least the 50 newest,
+  at most 10,000). `manta_spots_history_truncated_total` counts spots the
+  ceiling drops early (MAN-93). Bare `sh/dx` still shows the last 10;
+  loggers can request `sh/dx 30m`.
+- Command output reads as finished text rather than debug prints (MAN-270).
+  Human reports use shared units: frequencies as `14012.3 kHz`, SNR as
+  integer `dB`, speed as integer `WPM`, confidence to two decimals, and spot
+  types as `CQ`/`DE`/`BEACON`/`unknown`; for example
+  `SPOT: W1AW (CQ) 14000.8 kHz 29 dB 20 WPM conf=0.79`. An application error
+  is one escaped `error: ...` line on stderr instead of Rust's `Error:` chain
+  (still exit 1). `decode` prints its summary on stderr, `soak` and `doctor`
+  print plain reports, and `run`'s startup banner shows
+  `dial_frequency=14060.0 kHz`. JSON output, the RBN wire format and decoder
+  output are unchanged. See
+  [docs/DECISIONS/2026-10-10-man270-cli-output-style.md](docs/DECISIONS/2026-10-10-man270-cli-output-style.md).
+- `manta doctor` no longer prints `note: doctor does not start the spot
+  servers; ignoring [server]`: it checks `[server]`'s ports instead, still
+  starting no server.
+- A receiver that `manta doctor` cannot open is a named `FAIL  receiver:`
+  line with a fix rather than an `Error:` chain (still exit 1). With
+  `--json`, doctor then prints an object holding only `checks` and
+  `checks_status` instead of nothing.
+- JSON spots' `deGrid`/`deLat`/`deLon` are the operator's configured
+  station position (`[server].operator_grid`, or the new `operator_lat`/
+  `operator_lon`), and `null` when none is configured, instead of the
+  station's country centroid from `cty.dat` (MAN-138). Decoder output is
+  unchanged.
+- `manta --version` (and `-V`) names the exact build: crate version, git
+  commit and compiled-in features, for example
+  `manta 0.1.0 (git 1a2b3c4d5e6f; features: hpsdr)` (MAN-83).
+- The JSON spot stream's `decoderVersion` carries the git commit as SemVer
+  build metadata, for example `manta-0.1.0+1a2b3c4d5e6f`, instead of
+  `manta-0.1.0` for every build (MAN-83). Decoder output is unchanged.
+- `manta run` prints decoded text on stderr, one labelled line per track,
+  instead of interleaving every track's characters on stdout. `SPOT:` lines
+  move from stderr to stdout. With a `[server]` table decoded text is off
+  unless `--decoded-text` is given (MAN-123). Decoder output is unchanged.
 
 ### Fixed
 
@@ -824,96 +955,6 @@ the git history and `docs/DECISIONS/`.
   killed save's `.<config>.calibrate-*.tmp` file is left in place and is
   safe to delete.
 
-## [0.1.0] - 2026-10-11
-
-Pre-stability alpha, expect breakage: manta has not cleared its own M2/M3
-acceptance gates.
-
-### Decoder output
-
-- Strong signals (about +24 dB SNR or more in 2500 Hz) no longer spawn
-  duplicate tracks on adjacent channels that take over their decoder every
-  fraction of a second. They retain one continuous track and recover their
-  text and frequency (MAN-172). HSMM's VR1/VR2 reported-speed gates remain
-  open.
-
-### Added
-
-- Prebuilt archives for Linux (x86-64, arm64), macOS (x86-64, arm64) and
-  Windows (x86-64) on each GitHub Release, with `SHA256SUMS` and a
-  build-provenance attestation (MAN-298).
-- `manta health` asks a running daemon's `/healthz` and exits 0 when it
-  reports healthy, 1 otherwise, reading the metrics port from the same config
-  and `MANTA_*` overrides as `run` (MAN-81).
-- The Docker image runs the daemon from a config mounted at
-  `/etc/manta/manta.toml` (or `MANTA_CONFIG`) when started with no arguments,
-  instead of printing `--help`, and carries a `HEALTHCHECK` that runs
-  `manta health`. Arguments still run `manta <arguments>` unchanged (MAN-81).
-- A `linux/arm/v7` Docker image for 32-bit Raspberry Pi OS, alongside
-  `linux/amd64` and `linux/arm64` (MAN-81).
-- `manta calibrate` measures the receiver's frequency error against a WWV,
-  WWVH, BPM, RWM or NCDXF beacon carrier and, after confirmation, saves
-  `freq_correction_ppm` to `[input]` in the config file (MAN-127).
-- `manta doctor` checks the whole setup before its signal check: the config
-  (`manta run`'s example-callsign and dial-frequency refusals), the audio
-  library and sound-card inputs, that each `[server]` port is free, the
-  clock against an NTP server (and, on Linux, the kernel's NTP sync), and
-  that each enabled `[[rbn_uplink]]` target accepts a connection. Each
-  check prints `PASS`, `WARN`, `FAIL` or `SKIP`, every problem with a
-  `fix:` line, followed by a summary naming each failed and warned check
-  (MAN-126). See `docs/RUNBOOKS/setup-checks.md`.
-- `manta doctor --ntp-server HOST[:PORT]` names the clock check's server
-  (default `pool.ntp.org`).
-- `manta doctor --json` adds `checks` and `checks_status`; every existing
-  key is unchanged.
-- `manta doctor` exits 1 when any check fails. Scripts may now see exit 1
-  for a held port, an unreachable uplink, a clock 60 s or more off, the
-  example callsign, or a missing dial frequency with `[server]`. The signal
-  verdict still does not change the exit code.
-- Operator guides for [running an RBN node](docs/GUIDES/rbn-node.md),
-  [KiwiSDR etiquette](docs/GUIDES/kiwisdr.md), and
-  [Raspberry Pi installation and service setup](docs/GUIDES/raspberry-pi.md) (MAN-148).
-- `manta run` takes `-v`/`-vv` and `-q`/`-qq`/`-qqq` and
-  `--log-level <LEVEL>`, each shorthand for `RUST_LOG=<level>` that
-  overrides it, and `--log-format json`, which writes every stderr log line
-  as one JSON object for a log aggregator (MAN-124).
-- Contributor setup and review guidance, bug and hardware report templates,
-  feature requests, and a MAN-linked pull request template (MAN-151).
-- `manta decode --center-freq-hz HZ` sets the recording's RF centre
-  frequency, overriding its `<name>.json` sidecar. Without the flag, a
-  recording with no sidecar (or a sidecar whose `center_freq_hz` is not
-  positive) gets a warning that its frequencies are baseband offsets,
-  and is decoded at a 0.0 centre (MAN-131).
-- Live comparison with the Reverse Beacon Network (MAN-301). With a new
-  `[rbn_compare]` table enabled, a `[server]` daemon reads RBN's public CW
-  telnet feed and grades each spot, once a window around its time closes
-  (`window_secs`, default 180 s), as `match`, `disagree`, `elsewhere`,
-  `none` or `unknown`. Each grade is a `spotGrade` record on the `:7301`
-  JSON stream, referencing the spot's `id`, and is counted in new
-  `manta_rbn_compare_*` metric families: per-band grade counts over the
-  last hour and the per-band median frequency offset from RBN. manta only
-  reads the feed: it sends its login callsign and nothing else. The table
-  is off by default; without it the JSON stream and `/metrics` are
-  unchanged and no connection is made. Spots themselves do not change.
-  See `docs/RUNBOOKS/rbn-comparison.md`.
-- `manta run --rbn-compare` turns comparison on for one run, and
-  `--rbn-spotter CALL` (repeatable) grades against only that RBN skimmer,
-  for example a co-located one.
-- `manta grade` grades a recorded node's spot log (`field-node.py
-  record-spots`'s `spots-*.jsonl`) against RBN daily-archive CSVs with the
-  daemon's grading code, printing a per-band summary or, with `--json`,
-  the same `spotGrade` records the live stream carries.
-- `scripts/score-against-rbn.py --node-log` replays a node's spot log
-  through `manta grade`, unzipping RBN's archive first; `--spotter K5TR`
-  restricts it to one skimmer as before.
-- `manta doctor` checks that `[rbn_compare]`'s feed accepts a TCP
-  connection (`rbn compare feed`), sending nothing on it.
-- `field-node.py record-spots` writes grade lines to
-  `grades-<UTC day>.jsonl`, and `shadow-compare.py` skips grade lines
-  instead of counting them as spots.
-
-### Fixed
-
 - `manta run`'s log lines carry no colour escape codes when stderr is not a
   terminal (a file, a pipe, the journal or a container log); `NO_COLOR` is
   still honoured on a terminal (MAN-124).
@@ -925,44 +966,3 @@ acceptance gates.
   say what to check next, with a macOS microphone-permission hint, and a
   device delivering only digital silence gets a warning (MAN-131).
   Decoder output is unchanged.
-
-### Changed
-
-- `sh/dx` history now retains every spot heard in the last
-  `[server].history_minutes` minutes (default 30; at least the 50 newest,
-  at most 10,000). `manta_spots_history_truncated_total` counts spots the
-  ceiling drops early (MAN-93). Bare `sh/dx` still shows the last 10;
-  loggers can request `sh/dx 30m`.
-- Command output reads as finished text rather than debug prints (MAN-270).
-  Human reports use shared units: frequencies as `14012.3 kHz`, SNR as
-  integer `dB`, speed as integer `WPM`, confidence to two decimals, and spot
-  types as `CQ`/`DE`/`BEACON`/`unknown`; for example
-  `SPOT: W1AW (CQ) 14000.8 kHz 29 dB 20 WPM conf=0.79`. An application error
-  is one escaped `error: ...` line on stderr instead of Rust's `Error:` chain
-  (still exit 1). `decode` prints its summary on stderr, `soak` and `doctor`
-  print plain reports, and `run`'s startup banner shows
-  `dial_frequency=14060.0 kHz`. JSON output, the RBN wire format and decoder
-  output are unchanged. See
-  [docs/DECISIONS/2026-10-10-man270-cli-output-style.md](docs/DECISIONS/2026-10-10-man270-cli-output-style.md).
-- `manta doctor` no longer prints `note: doctor does not start the spot
-  servers; ignoring [server]`: it checks `[server]`'s ports instead, still
-  starting no server.
-- A receiver that `manta doctor` cannot open is a named `FAIL  receiver:`
-  line with a fix rather than an `Error:` chain (still exit 1). With
-  `--json`, doctor then prints an object holding only `checks` and
-  `checks_status` instead of nothing.
-- JSON spots' `deGrid`/`deLat`/`deLon` are the operator's configured
-  station position (`[server].operator_grid`, or the new `operator_lat`/
-  `operator_lon`), and `null` when none is configured, instead of the
-  station's country centroid from `cty.dat` (MAN-138). Decoder output is
-  unchanged.
-- `manta --version` (and `-V`) names the exact build: crate version, git
-  commit and compiled-in features, for example
-  `manta 0.1.0 (git 1a2b3c4d5e6f; features: hpsdr)` (MAN-83).
-- The JSON spot stream's `decoderVersion` carries the git commit as SemVer
-  build metadata, for example `manta-0.1.0+1a2b3c4d5e6f`, instead of
-  `manta-0.1.0` for every build (MAN-83). Decoder output is unchanged.
-- `manta run` prints decoded text on stderr, one labelled line per track,
-  instead of interleaving every track's characters on stdout. `SPOT:` lines
-  move from stderr to stdout. With a `[server]` table decoded text is off
-  unless `--decoded-text` is given (MAN-123). Decoder output is unchanged.
