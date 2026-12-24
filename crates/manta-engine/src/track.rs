@@ -2929,6 +2929,10 @@ pub struct TrackManager {
     /// MAN-208, multi-input front ends: `Some` routes what this manager
     /// would retain to the shared back end instead (`take_refine_feed`).
     refine_export: Option<Vec<crate::refine::RefineFeed>>,
+    /// MAN-760: how often `drain_pool` entered the rayon pool. Tests only:
+    /// it pins that a batch with nothing queued does not wake the pool.
+    #[cfg(test)]
+    pool_passes: u64,
 }
 
 /// MAN-312 (SPEC §2.7): the channels inside `rf_passband_hz` with one
@@ -3115,6 +3119,8 @@ impl TrackManager {
             refine_now_ts: 0,
             refine,
             refine_export: None,
+            #[cfg(test)]
+            pool_passes: 0,
         }
     }
 
@@ -5452,7 +5458,8 @@ impl TrackManager {
     /// `self.tracks` map -- after this batch's merges/evictions have
     /// already removed any tracks whose `pending` would otherwise be
     /// stale, so there is no path to draining a since-removed track's
-    /// queue.
+    /// queue. MAN-760: the parallel pass is skipped when no decoding track
+    /// has queued input or lead-in, so an empty batch never wakes the pool.
     fn drain_pool(&mut self) -> Vec<DecoderEvent> {
         use rayon::prelude::*;
         let quality = self.quality.as_deref();
@@ -5485,6 +5492,21 @@ impl TrackManager {
                     }
                 }
             }
+        }
+        // MAN-760: nothing to decode, so do not wake the pool: `par_bridge`
+        // over an empty iterator still injects a job, wakes the workers and
+        // blocks this thread until they finish. The condition is exactly the
+        // `filter_map` below, so the events cannot change.
+        if !self
+            .tracks
+            .values()
+            .any(|t| t.decoder.is_some() && !(t.pending.is_empty() && t.lead_in.is_empty()))
+        {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        {
+            self.pool_passes += 1;
         }
         let mut events: Vec<DecoderEvent> = self
             .tracks
@@ -12032,6 +12054,40 @@ mod tests {
         tm.tracks.insert(1, t);
         assert!(tm.drain_pool().is_empty());
         assert_eq!(tm.tracks[&1].pending.len(), 1);
+    }
+
+    /// MAN-760: a batch with nothing queued returns no events and does not
+    /// enter the rayon pool, with or without a decoding track.
+    #[test]
+    fn drain_pool_does_not_enter_the_pool_without_queued_input() {
+        let mut tm = mgr_with_one_decoding_track();
+        assert!(tm.drain_pool().is_empty());
+        assert_eq!(tm.pool_passes, 0);
+        let mut bare = nc_mgr(DetectorConfig::default());
+        assert!(bare.drain_pool().is_empty());
+        assert_eq!(bare.pool_passes, 0);
+        // A queued track without a decoder is no work for the pool either
+        // (`drain_pool_skips_queued_tracks_without_a_decoder`).
+        let cfg = bare.cfg;
+        let mut t = Track::new(2, 10, &cfg);
+        t.keying = Some(KeyingEvidence::new(0, 0.0, 0));
+        t.pending.push((1.0, 1.0, None, 0, 10.0, 0.0));
+        bare.tracks.insert(2, t);
+        assert!(bare.drain_pool().is_empty());
+        assert_eq!(bare.pool_passes, 0);
+    }
+
+    /// MAN-760: a decoding track with queued input takes exactly one pass,
+    /// and its decoder sees every queued hop.
+    #[test]
+    fn drain_pool_enters_the_pool_once_when_a_decoding_track_has_input() {
+        let mut tm = mgr_with_one_decoding_track();
+        queue_and_drain(&mut tm, 0, 8);
+        assert_eq!(tm.pool_passes, 1);
+        assert_eq!(tm.tracks[&1].decoder.as_ref().unwrap().hop_count(), 8);
+        // The next, empty batch does not enter the pool again.
+        assert!(tm.drain_pool().is_empty());
+        assert_eq!(tm.pool_passes, 1);
     }
 
     /// MAN-117: a manager holding one decoding track (track 1, decoder

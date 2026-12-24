@@ -1,8 +1,12 @@
 //! Streaming pipeline: live/replayed audio -> PFB channelizer ->
 //! `TrackManager` (SPEC §2), run continuously until Ctrl-C or EOF, emitting
 //! the merged multi-track decode event stream as it's produced. No actor/
-//! ring-thread split; see design doc §4.
+//! ring-thread split; see design doc §4. MAN-760: a source's reads are
+//! gathered into `CHUNK_SAMPLES` blocks before any of that work runs, so a
+//! live source's packet-sized reads cost and decode as a file's full reads do
+//! (`crate::block_fill`).
 
+use crate::block_fill::{BlockFill, Fill};
 use crate::input_levels::{ClippingAccumulator, InputLevelObserver};
 use crate::latency::DecodeLatencyObserver;
 use crate::live::{LiveStateSink, LiveTap};
@@ -20,7 +24,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// One chunk read per loop iteration, in samples.
+/// One block per batch, in samples: a source's reads are gathered into
+/// blocks of this size (MAN-760).
 const CHUNK_SAMPLES: usize = 2048;
 /// Seconds of audio buffered before the channelizer is built and streaming
 /// begins. This buffer is no longer a one-shot channel-pick calibration
@@ -1166,24 +1171,208 @@ pub fn listen_with_observers(
         tap.maybe_tick(&mut seg.tm, seg_base + seg_consumed);
     }
 
-    let mut chunk = vec![Complex32::new(0.0, 0.0); CHUNK_SAMPLES];
-    let mut stalled = false;
+    // MAN-760: reads are gathered into `CHUNK_SAMPLES` blocks, as a file's
+    // arrive, so a live source's packet-sized reads cost one batch per block
+    // and decode as its recording does (see `crate::block_fill`).
+    let mut fill = BlockFill::new(CHUNK_SAMPLES);
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        // A read error must not escape via `?` before the gauge is
-        // zeroed. The end-of-stream `on_tracks(0)` below is only reached
-        // on a clean EOF or a `stop` request, so a mid-stream failure --
-        // an SDR disconnecting, say -- would otherwise leave
-        // `manta_active_tracks` (and the status line's `tracks=`) frozen
-        // at its last nonzero value for the whole shutdown drain, up to
-        // `SHUTDOWN_DRAIN_DEADLINE` (25 s), while the metrics listener is
-        // still answering scrapes with decoders that no longer exist.
-        // Publish 0 first, then propagate the original error unchanged.
-        let n = match src.read(&mut chunk) {
-            Ok(n) => n,
-            Err(e) => {
+        match fill.next(&mut *src, &stop) {
+            Fill::Read { at, n, cont } => {
+                // MAN-305: a short loss the source spliced over. Advancing
+                // `seg_base` mid-segment re-times every later event, including
+                // those of tracks begun before the loss, so spot timestamps
+                // stay wall-clock-true without closing a track (a
+                // discontinuity below would lose a spot whose transmission
+                // spans the loss). MAN-423: the loss is also held at its
+                // boundary (`seg_consumed`), so the hops the channelizer still
+                // buffers from before it keep their time. MAN-201: samples
+                // after a stall start a fresh segment, a zero-length
+                // discontinuity (set by `BlockFill`), as a replay of its `gap`
+                // record does.
+                let reported = cont.missing_samples.is_some()
+                    || cont.discontinuity.is_some()
+                    || cont.unknown_gap;
+                // MAN-760: a report ends the held block before its read, so
+                // it always arrives at the block's start: `seg_consumed` is
+                // the report's position, as it was with one read per batch.
+                debug_assert!(!reported || at == 0);
+                if reported {
+                    if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                        acc.reset(obs);
+                    }
+                }
+                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                    acc.observe(&fill.block()[at..at + n], obs);
+                }
+                if let Some(k) = cont.missing_samples {
+                    seg_base += k;
+                    let filter_len = seg.ch.filter_len() as u64;
+                    seg.held.record(seg_consumed, k, seg_consumed, filter_len);
+                }
+                if let Some(gap) = cont.discontinuity {
+                    // Not `finish()`: an outage is not an end of signal (see
+                    // `TrackManager::finish_for_discontinuity`). MAN-423: losses
+                    // still held are already in `seg_base`, so they stay on the
+                    // clock; the new segment holds none.
+                    if let Some(obs) = lifecycle {
+                        obs.observe_peak(seg.tm.active_track_count());
+                    }
+                    let finish_events = seg.tm.finish_for_discontinuity();
+                    emit(
+                        finish_events,
+                        &mut validator,
+                        Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
+                        &mut ctx,
+                        &mut on_event,
+                        &mut on_spot,
+                    );
+                    let next_id = seg.tm.next_track_id();
+                    if lifecycle.is_some() {
+                        close_base = close_base + seg.tm.close_counts();
+                        spawn_base += seg.tm.total_spawns();
+                    }
+                    confirmations_base += seg.tm.confirmations();
+                    crash_base += seg.tm.static_crash_count();
+                    bad_base += seg.ch.bad_samples();
+                    conditioned_base = conditioning_counts(&seg.ch, conditioned_base);
+                    if let Some(log) = seg.ch.conditioning() {
+                        conditioning_report_base.add(log);
+                    }
+                    // The old segment's marks clear where its samples end.
+                    rtty.restart(seg_base + seg_consumed);
+                    seg_base += seg_consumed + gap;
+                    seg_consumed = 0;
+                    seg = match new_segment(
+                        fs,
+                        src.center_freq_hz(),
+                        rf_passband_hz,
+                        trusted_band_hz,
+                        guard_hz,
+                        analytic,
+                        cfg,
+                        crate::multi::TrackIdSpace::SINGLE,
+                        next_id,
+                        observers.decode_quality.clone(),
+                        occupancy,
+                        spectrum.as_ref(),
+                    ) {
+                        Ok(seg) => seg,
+                        Err(e) => {
+                            // MAN-318: decoding ends here, so no held spot is lost.
+                            settle_lookups(&mut validator, &mut ctx, &mut on_spot);
+                            return Err(e);
+                        }
+                    };
+                    seg.tm.set_funnel_trace(observers.funnel_trace.clone());
+                    let events = seg.track(&padding, seg_base);
+                    emit(
+                        events,
+                        &mut validator,
+                        Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
+                        &mut ctx,
+                        &mut on_event,
+                        &mut on_spot,
+                    );
+                } else if cont.unknown_gap {
+                    // MAN-202: samples of unknown count were lost before this
+                    // read's. No clock advance (there is no count) and no new
+                    // segment; every track's continuity-dependent state is
+                    // invalidated at the first hop holding a post-gap sample.
+                    seg.tm
+                        .note_input_gap(first_hop_after_gap(seg_consumed, seg.hop));
+                }
+            }
+            Fill::Block(len) => {
+                // MAN-128: steady-state chunk latency, timed from here (after the
+                // read and after any outage-segment rebuild above, so a one-off
+                // `new_segment` does not skew the distribution) to the end of the
+                // chunk's processing.
+                let t0 = observers
+                    .decode_latency
+                    .as_ref()
+                    .map(|_| std::time::Instant::now());
+                let events = seg.track(&fill.block()[..len], seg_base);
+                emit(
+                    events,
+                    &mut validator,
+                    Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
+                    &mut ctx,
+                    &mut on_event,
+                    &mut on_spot,
+                );
+                let n_tracks = seg.tm.decoding_track_count();
+                // MAN-760: a block handed over ahead of a stall is processed
+                // after the source reported its outage; republishing its
+                // count would show ghost tracks for the outage (MAN-251).
+                if !fill.stall_follows() {
+                    report_active_tracks(n_tracks);
+                }
+                report_confirmations(confirmations_base + seg.tm.confirmations());
+                report_static_crashes(crash_base + seg.tm.static_crash_count());
+                report_bad_samples(bad_base + seg.ch.bad_samples());
+                if let Some(observer) = &observers.conditioned {
+                    observer.report(conditioning_counts(&seg.ch, conditioned_base));
+                }
+                report_conditioning(
+                    &seg.ch,
+                    &conditioning_report_base,
+                    &observers.conditioning_report,
+                );
+                rtty.update(&seg.tm);
+                if let Some(obs) = lifecycle {
+                    obs.publish_counts(
+                        close_base + seg.tm.close_counts(),
+                        validator.gate_records_total(),
+                        spawn_base + seg.tm.total_spawns(),
+                    );
+                    obs.publish_chunk(seg.tm.active_track_count());
+                }
+                on_tracks(n_tracks);
+                if let (Some(obs), Some(t0)) = (&observers.decode_latency, t0) {
+                    obs.observe(t0.elapsed());
+                }
+                seg_consumed += len as u64;
+                // MAN-324: once per stream second, after the chunk's batch.
+                if let Some(tap) = ctx.live.as_mut() {
+                    tap.maybe_tick(&mut seg.tm, seg_base + seg_consumed);
+                }
+            }
+            Fill::Stalled => {
+                // MAN-201: a stalled stream delivers no hops, so close its
+                // tracks here (the outage teardown) and read on: their last
+                // calls settle now, not when the stream returns.
+                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                    acc.reset(obs);
+                }
+                let finish_events = seg.tm.finish_for_discontinuity();
+                emit(
+                    finish_events,
+                    &mut validator,
+                    Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
+                    &mut ctx,
+                    &mut on_event,
+                    &mut on_spot,
+                );
+                if let Some(obs) = &observers.track_lifecycle {
+                    obs.publish_counts(
+                        close_base + seg.tm.close_counts(),
+                        validator.gate_records_total(),
+                        spawn_base + seg.tm.total_spawns(),
+                    );
+                }
+            }
+            Fill::End => break,
+            Fill::Error(e) => {
+                // A read error must not escape before the gauge is zeroed.
+                // The end-of-stream `on_tracks(0)` below is only reached on a
+                // clean EOF or a `stop` request, so a mid-stream failure -- an
+                // SDR disconnecting, say -- would otherwise leave
+                // `manta_active_tracks` (and the status line's `tracks=`)
+                // frozen at its last nonzero value for the whole shutdown
+                // drain, up to `SHUTDOWN_DRAIN_DEADLINE` (25 s), while the
+                // metrics listener is still answering scrapes with decoders
+                // that no longer exist. Publish 0 first, then propagate the
+                // original error unchanged.
                 // MAN-199: the segment's tracks close through the same
                 // routine as every other close, so their queued evidence is
                 // flushed and each emitting track gets its `TrackClosed`. A
@@ -1218,182 +1407,6 @@ pub fn listen_with_observers(
                 on_tracks(0);
                 return Err(e);
             }
-        };
-        if n == 0 {
-            // MAN-201: a stalled stream delivers no hops, so close its
-            // tracks here (the outage teardown) and read on: their last
-            // calls settle now, not when the stream returns.
-            if src.take_stalled() {
-                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
-                    acc.reset(obs);
-                }
-                let finish_events = seg.tm.finish_for_discontinuity();
-                emit(
-                    finish_events,
-                    &mut validator,
-                    Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
-                    &mut ctx,
-                    &mut on_event,
-                    &mut on_spot,
-                );
-                if let Some(obs) = &observers.track_lifecycle {
-                    obs.publish_counts(
-                        close_base + seg.tm.close_counts(),
-                        validator.gate_records_total(),
-                        spawn_base + seg.tm.total_spawns(),
-                    );
-                }
-                stalled = true;
-                continue;
-            }
-            break;
-        }
-        // MAN-305: a short loss the source spliced over. Advancing
-        // `seg_base` mid-segment re-times every later event, including
-        // those of tracks begun before the loss, so spot timestamps stay
-        // wall-clock-true without closing a track (a discontinuity below
-        // would lose a spot whose transmission spans the loss). MAN-423:
-        // the loss is also held at its boundary (`seg_consumed`), so the
-        // hops the channelizer still buffers from before it keep their
-        // time.
-        let mut cont = ReadContinuity::take(&mut *src);
-        if cont.missing_samples.is_some() || cont.discontinuity.is_some() || cont.unknown_gap {
-            if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
-                acc.reset(obs);
-            }
-        }
-        if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
-            acc.observe(&chunk[..n], obs);
-        }
-        // MAN-201: samples after a stall start a fresh segment, a
-        // zero-length discontinuity, as a replay of its `gap` record does.
-        if std::mem::take(&mut stalled) {
-            cont.discontinuity.get_or_insert(0);
-        }
-        if let Some(k) = cont.missing_samples {
-            seg_base += k;
-            let filter_len = seg.ch.filter_len() as u64;
-            seg.held.record(seg_consumed, k, seg_consumed, filter_len);
-        }
-        if let Some(gap) = cont.discontinuity {
-            // Not `finish()`: an outage is not an end of signal (see
-            // `TrackManager::finish_for_discontinuity`). MAN-423: losses
-            // still held are already in `seg_base`, so they stay on the
-            // clock; the new segment holds none.
-            if let Some(obs) = lifecycle {
-                obs.observe_peak(seg.tm.active_track_count());
-            }
-            let finish_events = seg.tm.finish_for_discontinuity();
-            emit(
-                finish_events,
-                &mut validator,
-                Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
-                &mut ctx,
-                &mut on_event,
-                &mut on_spot,
-            );
-            let next_id = seg.tm.next_track_id();
-            if lifecycle.is_some() {
-                close_base = close_base + seg.tm.close_counts();
-                spawn_base += seg.tm.total_spawns();
-            }
-            confirmations_base += seg.tm.confirmations();
-            crash_base += seg.tm.static_crash_count();
-            bad_base += seg.ch.bad_samples();
-            conditioned_base = conditioning_counts(&seg.ch, conditioned_base);
-            if let Some(log) = seg.ch.conditioning() {
-                conditioning_report_base.add(log);
-            }
-            // The old segment's marks clear where its samples end.
-            rtty.restart(seg_base + seg_consumed);
-            seg_base += seg_consumed + gap;
-            seg_consumed = 0;
-            seg = match new_segment(
-                fs,
-                src.center_freq_hz(),
-                rf_passband_hz,
-                trusted_band_hz,
-                guard_hz,
-                analytic,
-                cfg,
-                crate::multi::TrackIdSpace::SINGLE,
-                next_id,
-                observers.decode_quality.clone(),
-                occupancy,
-                spectrum.as_ref(),
-            ) {
-                Ok(seg) => seg,
-                Err(e) => {
-                    // MAN-318: decoding ends here, so no held spot is lost.
-                    settle_lookups(&mut validator, &mut ctx, &mut on_spot);
-                    return Err(e);
-                }
-            };
-            seg.tm.set_funnel_trace(observers.funnel_trace.clone());
-            let events = seg.track(&padding, seg_base);
-            emit(
-                events,
-                &mut validator,
-                Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
-                &mut ctx,
-                &mut on_event,
-                &mut on_spot,
-            );
-        } else if cont.unknown_gap {
-            // MAN-202: samples of unknown count were lost before this
-            // read's. No clock advance (there is no count) and no new
-            // segment; every track's continuity-dependent state is
-            // invalidated at the first hop holding a post-gap sample.
-            seg.tm
-                .note_input_gap(first_hop_after_gap(seg_consumed, seg.hop));
-        }
-        // MAN-128: steady-state chunk latency, timed from here (after the
-        // read and after any outage-segment rebuild above, so a one-off
-        // `new_segment` does not skew the distribution) to the end of the
-        // chunk's processing.
-        let t0 = observers
-            .decode_latency
-            .as_ref()
-            .map(|_| std::time::Instant::now());
-        let events = seg.track(&chunk[..n], seg_base);
-        emit(
-            events,
-            &mut validator,
-            Some(&mut seg.tm as &mut dyn crate::refine::RefinePass),
-            &mut ctx,
-            &mut on_event,
-            &mut on_spot,
-        );
-        let n_tracks = seg.tm.decoding_track_count();
-        report_active_tracks(n_tracks);
-        report_confirmations(confirmations_base + seg.tm.confirmations());
-        report_static_crashes(crash_base + seg.tm.static_crash_count());
-        report_bad_samples(bad_base + seg.ch.bad_samples());
-        if let Some(observer) = &observers.conditioned {
-            observer.report(conditioning_counts(&seg.ch, conditioned_base));
-        }
-        report_conditioning(
-            &seg.ch,
-            &conditioning_report_base,
-            &observers.conditioning_report,
-        );
-        rtty.update(&seg.tm);
-        if let Some(obs) = lifecycle {
-            obs.publish_counts(
-                close_base + seg.tm.close_counts(),
-                validator.gate_records_total(),
-                spawn_base + seg.tm.total_spawns(),
-            );
-            obs.publish_chunk(seg.tm.active_track_count());
-        }
-        on_tracks(n_tracks);
-        if let (Some(obs), Some(t0)) = (&observers.decode_latency, t0) {
-            obs.observe(t0.elapsed());
-        }
-        seg_consumed += n as u64;
-        // MAN-324: once per stream second, after the chunk's batch.
-        if let Some(tap) = ctx.live.as_mut() {
-            tap.maybe_tick(&mut seg.tm, seg_base + seg_consumed);
         }
     }
     if let Some(obs) = lifecycle {
@@ -1975,23 +1988,116 @@ pub(crate) fn run_input_front(
     }
     seg_consumed += filled as u64;
 
-    let mut chunk = vec![Complex32::new(0.0, 0.0); CHUNK_SAMPLES];
+    // MAN-760: reads are gathered into `CHUNK_SAMPLES` blocks, as a file's
+    // arrive, so a live source's packet-sized reads cost one batch per block
+    // and decode as its recording does (see `crate::block_fill`).
+    let mut fill = BlockFill::new(CHUNK_SAMPLES);
     let mut read_error = None;
-    let mut stalled = false;
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let n = match src.read(&mut chunk) {
-            Ok(n) => n,
-            Err(e) => {
-                read_error = Some(e);
-                break;
+        match fill.next(&mut *src, stop) {
+            Fill::Read { at, n, cont } => {
+                // MAN-305, as `listen_with_observers`: a spliced loss advances
+                // this input's clock without closing its tracks, and (MAN-423)
+                // is held at its boundary, so hops already buffered keep their
+                // time. MAN-201: the first read after a stall carries a
+                // zero-length discontinuity (set by `BlockFill`).
+                let reported = cont.missing_samples.is_some()
+                    || cont.discontinuity.is_some()
+                    || cont.unknown_gap;
+                // MAN-760: a report ends the held block before its read, so
+                // it always arrives at the block's start: `seg_consumed` is
+                // the report's position, as it was with one read per batch.
+                debug_assert!(!reported || at == 0);
+                if reported {
+                    if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                        acc.reset(obs);
+                    }
+                }
+                if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
+                    acc.observe(&fill.block()[at..at + n], obs);
+                }
+                if let Some(k) = cont.missing_samples {
+                    seg_base += k;
+                    let filter_len = seg.ch.filter_len() as u64;
+                    seg.held.record(seg_consumed, k, seg_consumed, filter_len);
+                }
+                if let Some(gap) = cont.discontinuity {
+                    // MAN-423: held losses are already in `seg_base`.
+                    let finish_events = seg.tm.finish_for_discontinuity();
+                    let finish = batch(finish_events, seg_base + seg_consumed, &mut seg.tm);
+                    let next_id = seg.tm.next_track_id();
+                    close_base = close_base + seg.tm.close_counts();
+                    spawn_base += seg.tm.total_spawns();
+                    crash_base += seg.tm.static_crash_count();
+                    bad_base += seg.ch.bad_samples();
+                    conditioned_base = conditioning_counts(&seg.ch, conditioned_base);
+                    rtty.restart(seg_base + seg_consumed);
+                    seg_base += seg_consumed + gap;
+                    seg_consumed = 0;
+                    seg = new_segment(
+                        fs,
+                        src.center_freq_hz(),
+                        rf_passband_hz,
+                        trusted_band_hz,
+                        guard_hz,
+                        analytic,
+                        cfg,
+                        ids,
+                        next_id,
+                        observers.decode_quality.clone(),
+                        observers.live_ids,
+                        spectrum.as_ref(),
+                    )?;
+                    seg.tm.export_refine_feed();
+                    let events = seg.track(&padding, seg_base);
+                    let pad = batch(events, seg_base, &mut seg.tm);
+                    for b in [finish, pad] {
+                        if !send(b) {
+                            return Ok(());
+                        }
+                    }
+                } else if cont.unknown_gap {
+                    // MAN-202, as `listen_with_observers`.
+                    seg.tm
+                        .note_input_gap(first_hop_after_gap(seg_consumed, seg.hop));
+                }
             }
-        };
-        if n == 0 {
-            // MAN-201, as `listen_with_observers`.
-            if src.take_stalled() {
+            Fill::Block(len) => {
+                let t0 = observers
+                    .decode_latency
+                    .as_ref()
+                    .map(|_| std::time::Instant::now());
+                let events = seg.track(&fill.block()[..len], seg_base);
+                seg_consumed += len as u64;
+                let mut b = batch(events, seg_base + seg_consumed, &mut seg.tm);
+                tick(&mut b, &mut seg.tm, seg_base + seg_consumed);
+                // MAN-760, as `listen_with_observers`: no ghost count after
+                // the source reported its outage.
+                if !fill.stall_follows() {
+                    report_active_tracks(seg.tm.decoding_track_count());
+                }
+                report_static_crashes(crash_base + seg.tm.static_crash_count());
+                if let Some(obs) = &observers.track_lifecycle {
+                    obs.publish_counts(
+                        close_base + seg.tm.close_counts(),
+                        0,
+                        spawn_base + seg.tm.total_spawns(),
+                    );
+                }
+                report_bad_samples(bad_base + seg.ch.bad_samples());
+                if let Some(observer) = &observers.conditioned {
+                    observer.report(conditioning_counts(&seg.ch, conditioned_base));
+                }
+                rtty.update(&seg.tm);
+                if let (Some(obs), Some(t0)) = (&observers.decode_latency, t0) {
+                    obs.observe(t0.elapsed());
+                }
+                if !send(b) {
+                    return Ok(());
+                }
+            }
+            Fill::Stalled => {
+                // MAN-201, as `listen_with_observers`.
                 if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
                     acc.reset(obs);
                 }
@@ -2006,98 +2112,11 @@ pub(crate) fn run_input_front(
                 if !send(batch(finish_events, seg_base + seg_consumed, &mut seg.tm)) {
                     return Ok(());
                 }
-                stalled = true;
-                continue;
             }
-            break;
-        }
-        // MAN-305, as `listen_with_observers`: a spliced loss advances
-        // this input's clock without closing its tracks, and (MAN-423) is
-        // held at its boundary, so hops already buffered keep their time.
-        let mut cont = ReadContinuity::take(&mut *src);
-        if cont.missing_samples.is_some() || cont.discontinuity.is_some() || cont.unknown_gap {
-            if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
-                acc.reset(obs);
-            }
-        }
-        if let (Some(acc), Some(obs)) = (&mut clipping, &observers.input_levels) {
-            acc.observe(&chunk[..n], obs);
-        }
-        // MAN-201: samples after a stall start a fresh segment, a
-        // zero-length discontinuity, as a replay of its `gap` record does.
-        if std::mem::take(&mut stalled) {
-            cont.discontinuity.get_or_insert(0);
-        }
-        if let Some(k) = cont.missing_samples {
-            seg_base += k;
-            let filter_len = seg.ch.filter_len() as u64;
-            seg.held.record(seg_consumed, k, seg_consumed, filter_len);
-        }
-        let mut pending = Vec::new();
-        if let Some(gap) = cont.discontinuity {
-            // MAN-423: held losses are already in `seg_base`.
-            let finish_events = seg.tm.finish_for_discontinuity();
-            pending.push(batch(finish_events, seg_base + seg_consumed, &mut seg.tm));
-            let next_id = seg.tm.next_track_id();
-            close_base = close_base + seg.tm.close_counts();
-            spawn_base += seg.tm.total_spawns();
-            crash_base += seg.tm.static_crash_count();
-            bad_base += seg.ch.bad_samples();
-            conditioned_base = conditioning_counts(&seg.ch, conditioned_base);
-            rtty.restart(seg_base + seg_consumed);
-            seg_base += seg_consumed + gap;
-            seg_consumed = 0;
-            seg = new_segment(
-                fs,
-                src.center_freq_hz(),
-                rf_passband_hz,
-                trusted_band_hz,
-                guard_hz,
-                analytic,
-                cfg,
-                ids,
-                next_id,
-                observers.decode_quality.clone(),
-                observers.live_ids,
-                spectrum.as_ref(),
-            )?;
-            seg.tm.export_refine_feed();
-            let events = seg.track(&padding, seg_base);
-            pending.push(batch(events, seg_base, &mut seg.tm));
-        } else if cont.unknown_gap {
-            // MAN-202, as `listen_with_observers`.
-            seg.tm
-                .note_input_gap(first_hop_after_gap(seg_consumed, seg.hop));
-        }
-        let t0 = observers
-            .decode_latency
-            .as_ref()
-            .map(|_| std::time::Instant::now());
-        let events = seg.track(&chunk[..n], seg_base);
-        seg_consumed += n as u64;
-        let mut b = batch(events, seg_base + seg_consumed, &mut seg.tm);
-        tick(&mut b, &mut seg.tm, seg_base + seg_consumed);
-        pending.push(b);
-        report_active_tracks(seg.tm.decoding_track_count());
-        report_static_crashes(crash_base + seg.tm.static_crash_count());
-        if let Some(obs) = &observers.track_lifecycle {
-            obs.publish_counts(
-                close_base + seg.tm.close_counts(),
-                0,
-                spawn_base + seg.tm.total_spawns(),
-            );
-        }
-        report_bad_samples(bad_base + seg.ch.bad_samples());
-        if let Some(observer) = &observers.conditioned {
-            observer.report(conditioning_counts(&seg.ch, conditioned_base));
-        }
-        rtty.update(&seg.tm);
-        if let (Some(obs), Some(t0)) = (&observers.decode_latency, t0) {
-            obs.observe(t0.elapsed());
-        }
-        for b in pending {
-            if !send(b) {
-                return Ok(());
+            Fill::End => break,
+            Fill::Error(e) => {
+                read_error = Some(e);
+                break;
             }
         }
     }
@@ -2637,6 +2656,63 @@ mod tests {
         .unwrap();
         let snap = obs.snapshot();
         assert_eq!(snap.chunks, 4);
+        assert_eq!(snap.peak_active_tracks, 0);
+        assert_eq!(snap.close_counts, crate::track::CloseCounts::default());
+    }
+
+    /// MAN-760: a source whose reads return at most `cap` samples, as a
+    /// live network radio returns one packet's worth.
+    struct CappedReads<S> {
+        inner: S,
+        cap: usize,
+    }
+
+    impl<S: manta_input::IqSource> manta_input::IqSource for CappedReads<S> {
+        fn sample_rate(&self) -> f64 {
+            self.inner.sample_rate()
+        }
+        fn center_freq_hz(&self) -> f64 {
+            self.inner.center_freq_hz()
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+            let n = buf.len().min(self.cap);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    /// MAN-760: the same scene as
+    /// `track_lifecycle_observer_counts_one_chunk_per_steady_state_read`,
+    /// read 20 samples at a time, is processed in the same four blocks: the
+    /// per-batch work runs once per block, not once per read.
+    #[test]
+    fn track_lifecycle_observer_counts_one_chunk_per_block_whatever_the_read_size() {
+        let obs = Arc::new(crate::TrackLifecycleObserver::default());
+        let latency = Arc::new(DecodeLatencyObserver::default());
+        listen_with_observers(
+            Box::new(CappedReads {
+                inner: FixedFreqSource {
+                    samples: vec![Complex32::new(0.0, 0.0); 96_000 + 3 * CHUNK_SAMPLES + 100],
+                    cursor: 0,
+                    fs: 48_000.0,
+                    center_freq_hz: 14_000_000.0,
+                },
+                cap: 20,
+            }),
+            &PipelineConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+            ListenObservers {
+                track_lifecycle: Some(obs.clone()),
+                decode_latency: Some(latency.clone()),
+                ..Default::default()
+            },
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let snap = obs.snapshot();
+        assert_eq!(snap.chunks, 4);
+        assert_eq!(latency.snapshot().count, 4);
         assert_eq!(snap.peak_active_tracks, 0);
         assert_eq!(snap.close_counts, crate::track::CloseCounts::default());
     }
@@ -5802,7 +5878,11 @@ mod tests {
             |_spot| {},
             |_n| {
                 let (snap, sample_ts) = seen.snapshot_with_sample_ts();
-                if gap_taken.load(Ordering::Relaxed) {
+                // MAN-760: the read that reports the gap ends the held block
+                // (the segment's last 256 samples) before itself, so the hook
+                // is taken before that block is processed. Its batch, stamped
+                // before the segment's end, is not yet after the gap.
+                if gap_taken.load(Ordering::Relaxed) && sample_ts >= 2_400_000 {
                     first_after_gap.get_or_insert((snap.len(), sample_ts));
                 } else if snap.len() == 1 && snap[0].shift_hz == 170.0 {
                     marked_before_gap = true;
