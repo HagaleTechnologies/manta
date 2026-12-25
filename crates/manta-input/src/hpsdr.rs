@@ -93,8 +93,8 @@ use anyhow::{bail, Context, Result};
 use num_complex::Complex32;
 use std::collections::VecDeque;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Metis/Hermes discovery and control port. [`discovery`] broadcasts on
@@ -157,6 +157,66 @@ pub(crate) const HARD_STALL_AFTER: Duration =
 /// MAN-489: how long a member that already reported its outage parks
 /// between silent pump windows, leaving the shared socket to siblings.
 const PUMP_HANDOFF: Duration = Duration::from_millis(5);
+
+/// MAN-822: the longest a receiver that just pumped a packet waits for a
+/// sibling blocked on the pump lock to take it (`PumpTurns::pass`).
+const PUMP_TURN_WAIT: Duration = Duration::from_millis(2);
+
+/// MAN-822: turn-taking on one device's pump lock, shared by its receivers.
+///
+/// A receiver whose queue is empty pumps while holding the lock, blocked in
+/// `recv` until the next packet, and every packet fills every receiver's
+/// queue. Since MAN-760 a live loop reads again at once until its 2,048-sample
+/// block is full, so the pumping receiver unlocked and relocked within
+/// nanoseconds, packet after packet. `std::sync::Mutex` promises no
+/// fairness: the unlocking thread takes it back before a woken waiter runs
+/// (on Linux, nearly every time), so one receiver kept the lock for most of
+/// its block while siblings with full queues waited; on a hosted CI runner a
+/// busy band then fell 2 s behind and lost samples to queue eviction
+/// (`manta_input_lost_samples_total`) while the daemon used a fifth of a
+/// core. After
+/// each packet it pumped, a receiver now steps back until a waiting sibling
+/// has taken the lock, the turn per packet the live loop gave siblings before
+/// MAN-760. Any receiver whose queue is empty pumps next, so nothing waits
+/// on the one that stepped back.
+#[derive(Default)]
+struct PumpTurns {
+    /// Receivers blocked in [`PumpTurns::lock`].
+    waiting: AtomicUsize,
+    /// Acquisitions through [`PumpTurns::lock`], counted under the lock.
+    taken: AtomicU64,
+}
+
+impl PumpTurns {
+    fn lock<'a>(&self, inner: &'a Mutex<Inner>) -> MutexGuard<'a, Inner> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = inner.lock().expect("HPSDR pump lock poisoned");
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.taken.fetch_add(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// Release `guard`, held since a packet was pumped, and while a sibling
+    /// waits in [`PumpTurns::lock`], yield until one has taken the lock, for
+    /// at most `Inner::turn_wait`.
+    fn pass(&self, guard: MutexGuard<'_, Inner>) {
+        // Read under the lock: every count before this one was taken by
+        // this thread or earlier holders.
+        let taken = self.taken.load(Ordering::SeqCst);
+        let wait = guard.turn_wait;
+        drop(guard);
+        if self.waiting.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let until = Instant::now() + wait;
+        while self.waiting.load(Ordering::SeqCst) > 0
+            && self.taken.load(Ordering::SeqCst) == taken
+            && Instant::now() < until
+        {
+            std::thread::yield_now();
+        }
+    }
+}
 
 /// Socket receive buffer size (PR #75 review, round 1): deliberately larger
 /// than [`METIS_PACKET_LEN`], not equal to it. A buffer sized exactly to
@@ -1072,6 +1132,8 @@ struct Inner {
     /// MAN-489: hard stall bound (test knob; `HARD_STALL_AFTER` in
     /// production) of actively waited silence (`silent_waited`).
     hard_stall_after: Duration,
+    /// MAN-822: `PUMP_TURN_WAIT` in production (test knob).
+    turn_wait: Duration,
     /// MAN-533: active pump time spent since the last valid Metis packet,
     /// timeouts and malformed datagrams alike; a valid packet refills it.
     /// Lives on `Inner`, as `silent_waited` does, so sibling DDCs and
@@ -1501,6 +1563,7 @@ impl HpsdrDevice {
             silent_waited: Duration::ZERO,
             consecutive_malformed: 0,
             hard_stall_after: HARD_STALL_AFTER,
+            turn_wait: PUMP_TURN_WAIT,
             usable: UsableSampleBudget::new(NO_USABLE_SAMPLES_AFTER),
             read_timeout: READ_TIMEOUT,
         }));
@@ -1553,9 +1616,11 @@ impl HpsdrDevice {
             (acquisition_start_offset, started_at)
         };
 
+        let turns = Arc::new(PumpTurns::default());
         Ok((0..cfg.ddc_count)
             .map(|ddc_index| HpsdrIqSource {
                 inner: inner.clone(),
+                turns: turns.clone(),
                 ddc_index,
                 sample_rate_hz: cfg.sample_rate_hz,
                 center_freq_hz: cfg.center_freq_hz[ddc_index],
@@ -1706,6 +1771,8 @@ pub struct HpsdrIqSource {
     discontinuity: Option<u64>,
     session: HpsdrSession,
     inner: Arc<Mutex<Inner>>,
+    /// MAN-822: turn-taking on `inner`, shared with every sibling DDC.
+    turns: Arc<PumpTurns>,
     ddc_index: usize,
     sample_rate_hz: f64,
     center_freq_hz: f64,
@@ -1764,7 +1831,7 @@ impl IqSource for HpsdrIqSource {
             return Ok(0);
         }
         loop {
-            let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
+            let mut inner = self.turns.lock(&self.inner);
             if inner.retired.load(Ordering::SeqCst) {
                 bail!("HPSDR session retired");
             }
@@ -1819,8 +1886,12 @@ impl IqSource for HpsdrIqSource {
             // member's attempts, instead of one reader monopolizing the
             // pump through the whole hard stall period after its report.
             let got = inner.pump_for(READ_TIMEOUT)?;
-            drop(inner);
-            if !got {
+            if got {
+                // MAN-822: let a waiting sibling drain its queue before this
+                // member takes the lock back for its own samples.
+                self.turns.pass(inner);
+            } else {
+                drop(inner);
                 // A silent window: park briefly so a sibling reader on
                 // this socket takes the pump before the next attempt.
                 // Mutex acquisition is not fair, so an immediate re-lock
@@ -1848,7 +1919,7 @@ impl IqSource for HpsdrIqSource {
         // disjoint samples (never-enqueued versus enqueued-then-evicted),
         // so a hole reported by both carries both counts.
         let marks_break = {
-            let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
+            let mut inner = self.turns.lock(&self.inner);
             inner.marks[self.ddc_index]
                 .take_discontinuity()
                 .unwrap_or(0)
@@ -1863,7 +1934,7 @@ impl IqSource for HpsdrIqSource {
     /// MAN-634: a wire loss under 0.5 s, spliced over, reported at the
     /// hole's position by the marks (see `MetisSeqTracker`).
     fn take_missing_samples(&mut self) -> Option<u64> {
-        let mut inner = self.inner.lock().expect("HPSDR pump lock poisoned");
+        let mut inner = self.turns.lock(&self.inner);
         inner.marks[self.ddc_index].take_missing()
     }
 
@@ -2658,6 +2729,74 @@ mod tests {
         let src = sources.remove(0);
         let client_addr = drain_initial_open_packets(&device_socket, 1);
         (src, device_socket, client_addr)
+    }
+
+    /// MAN-822: a member that pumped a packet while a sibling waited on the
+    /// pump lock lets that sibling take the lock before taking it back. With
+    /// a plain unlock the pumper took the lock straight back on Linux (an
+    /// unfair futex), packet after packet, while the sibling's queue filled.
+    #[test]
+    fn a_member_that_pumped_a_packet_lets_a_waiting_sibling_drain_its_queue_first() {
+        let device_socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        device_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cfg = HpsdrConfig {
+            host: device_addr.ip().to_string(),
+            port: device_addr.port(),
+            ddc_count: 2,
+            sample_rate_hz: 48_000.0,
+            center_freq_hz: vec![7_025_000.0, 14_025_000.0],
+            auto_attenuation: None,
+        };
+        let mut sources = HpsdrDevice::open(cfg).unwrap();
+        let client_addr = drain_initial_open_packets(&device_socket, 2);
+        let mut sibling = sources.pop().unwrap();
+        let mut pumper = sources.pop().unwrap();
+        let shared = pumper.inner.clone();
+        const QUEUED: usize = 100;
+        let mut guard = shared.lock().unwrap();
+        // A loaded host may take a while to schedule the woken sibling.
+        guard.turn_wait = Duration::from_secs(10);
+        guard.queues[1].extend(std::iter::repeat_n(Complex32::new(0.5, 0.0), QUEUED));
+        guard.enqueued[1] += QUEUED as u64;
+        let sibling = std::thread::spawn(move || {
+            let mut buf = vec![Complex32::new(0.0, 0.0); 2048];
+            sibling.read(&mut buf).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pumper.turns.waiting.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the sibling never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The radio streams until the pumper has read; the sibling's queue
+        // already holds samples, so only the pumper pumps.
+        let stop = Arc::new(AtomicBool::new(false));
+        let radio = {
+            let stop = stop.clone();
+            let device_socket = device_socket.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (mut seq, mut first) = (0u32, 0u64);
+                while !stop.load(Ordering::SeqCst) {
+                    let (pkt, next) = fake_iq_packet(2, seq, first);
+                    device_socket.send_to(&pkt, client_addr).unwrap();
+                    (seq, first) = (seq.wrapping_add(1), next);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        drop(guard);
+        let mut buf = [Complex32::new(0.0, 0.0); 16];
+        assert_eq!(pumper.read(&mut buf).unwrap(), 16);
+        let left = shared.lock().unwrap().queues[1].len();
+        stop.store(true, Ordering::SeqCst);
+        radio.join().unwrap();
+        assert!(
+            left < QUEUED,
+            "the sibling still waits with {left} samples queued after the pumper's read"
+        );
+        assert!(sibling.join().unwrap() >= QUEUED);
     }
 
     /// The per-DDC sample count of one Metis packet at one receiver, 96 kS/s.
