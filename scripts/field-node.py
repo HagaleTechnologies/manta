@@ -4,7 +4,7 @@
 MAN-96 asks for a real manta node to run for 30 days behind an RBN
 Aggregator "without manual intervention beyond planned restarts". This
 script collects the evidence for that claim on the node itself and turns it
-into a PASS/FAIL verdict. Four subcommands:
+into a PASS/FAIL verdict. Five subcommands:
 
   sample        Scrape the node's /healthz and /metrics once (or every
                 --interval-s with --loop) and append one JSON line per
@@ -31,6 +31,15 @@ into a PASS/FAIL verdict. Four subcommands:
                 every full UTC day D-C, zero manual interventions D-D) plus
                 an overall verdict. Exit 0 PASS, 1 FAIL or in progress,
                 2 usage/input error.
+  digest        Print the daily digest's run-health section (MAN-692): per
+                radio and complete UTC day, the gap seconds and reconnects
+                from manta_source_down_seconds_total /
+                manta_source_outages_total, and the manta process's memory,
+                flagging any day more than 10% over the first day of the
+                current process. Exit 0 when the section renders (flagged
+                days included), 2 when the ledger cannot be read (stdout
+                still carries the section, in its unavailable form) or a
+                flag is bad.
 
 Why a ledger rather than Prometheus: a 30-day claim has to survive the
 monitoring stack itself restarting, and has to be auditable from one file
@@ -52,6 +61,7 @@ Usage:
   field-node.py note --ledger ledger.jsonl --kind planned --reason "kernel update"
   field-node.py record-spots --json-addr 127.0.0.1:7301 --out-dir /var/lib/manta-field/spots
   field-node.py report --ledger ledger.jsonl --spots-dir spots/ --format markdown
+  field-node.py digest --ledger ledger.jsonl --days 7 --node shack
 """
 from __future__ import annotations
 
@@ -1485,6 +1495,274 @@ def cmd_report(args):
 
 
 # ---------------------------------------------------------------------------
+# run health (MAN-692)
+
+RUN_HEALTH_DECISION_DOC = "docs/DECISIONS/2026-12-24-man692-run-health-digest.md"
+RUN_HEALTH_UNAVAILABLE = "Run health unavailable. See the digest job log."
+RUN_HEALTH_DEFINITIONS = (
+    "Gap is seconds down from manta_source_down_seconds_total, placed on the days each outage "
+    "covered. Reconnects counts drops from manta_source_outages_total. Memory is the manta "
+    "process's median VmRSS for the day, shared by every radio it runs.")
+# D7: a day is flagged when its memory is more than this many percent over the baseline.
+RUN_HEALTH_FLAG_PERCENT = 10
+# The last instant _utc_day and _iso can name (9999-12-31T23:59:59Z).
+_MAX_TS = 253402300799.0
+
+
+def _usable_ts(v):
+    return (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            and 0 <= v <= _MAX_TS)
+
+
+def _finite_map(m):
+    """A ledger counter map with only finite numeric values (D3, D4)."""
+    if not isinstance(m, dict):
+        return {}
+    return {k: v for k, v in m.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+
+
+def _day_of_interval_end(ts):
+    """The UTC day holding the instant just before ts: a counter that rose on
+    a sample at exactly 00:00:00 belongs to the day that just ended (D4)."""
+    return _utc_day((math.ceil(ts / 86400.0) - 1) * 86400.0)
+
+
+def _place_seconds(lo, hi, acc):
+    """Add the length of (lo, hi] to acc, split at UTC midnights, keyed by UTC day (D3)."""
+    t = hi
+    while t > lo:
+        day_start = (math.ceil(t / 86400.0) - 1) * 86400.0
+        seg_lo = max(lo, day_start)
+        day = _utc_day(day_start)
+        acc[day] = acc.get(day, 0.0) + (t - seg_lo)
+        t = seg_lo
+
+
+def _growth_hundredths(m, base):
+    """Growth of m over base in hundredths of a percent, rounded up (D8)."""
+    return -((-10000 * (m - base)) // base)
+
+
+def _fmt_growth(h):
+    a = abs(h)
+    return "%s%d.%02d%%" % ("+" if h >= 0 else "-", a // 100, a % 100)
+
+
+def _sample_order(r):
+    # Ties on ts sort by content, so the output never depends on line order (AC9).
+    return (r["ts"], json.dumps(r, sort_keys=True))
+
+
+def run_health(records, days=7):
+    """Pure: ledger records -> each radio's gap seconds and reconnects, and the
+    manta process's memory, per complete UTC day (MAN-692 D3-D9, D11).
+
+    Reads no clock: the shown days end the day before the newest sample's."""
+    samples = sorted((r for r in records if r.get("kind") == "sample" and _usable_ts(r.get("ts"))),
+                     key=_sample_order)
+    out = {"state": "empty", "first_ts": None, "newest_ts": None, "newest_answered": None,
+           "shown_days": [], "rows": [], "gap_s_by_day": {}, "reconnects_by_day": {},
+           "baseline": None, "memory_recorded": False, "flagged_days": [], "restarts": [],
+           "down_now": []}
+    if not samples:
+        return out
+    first_ts, newest_ts = samples[0]["ts"], samples[-1]["ts"]
+    out["first_ts"], out["newest_ts"] = first_ts, newest_ts
+    out["newest_answered"] = bool(samples[-1].get("reachable"))
+    first_day = int(math.floor(first_ts / 86400.0))
+    newest_day = int(math.floor(newest_ts / 86400.0))
+    # D9: the last `days` complete UTC days, none before the first sample's day.
+    shown_idx = list(range(max(first_day, newest_day - days), newest_day))
+    if not shown_idx:
+        out["state"] = "no_complete_day"
+        return out
+    out["state"] = "ok"
+    shown = [_utc_day(i * 86400.0) for i in shown_idx]
+    out["shown_days"] = shown
+    shown_start = shown_idx[0] * 86400.0
+
+    reach = [s for s in samples if s.get("reachable") and _usable_ts(s.get("start_time"))]
+    gap, reconnects = {}, {}
+    for a, b in zip(reach, reach[1:]):
+        if a["start_time"] != b["start_time"]:
+            # D5: a pair across a restart adds nothing; list the restart.
+            if b["start_time"] >= shown_start:
+                out["restarts"].append(b["start_time"])
+            continue
+        _, per_down = _counter_delta(_finite_map(a.get("source_down_s")), _finite_map(b.get("source_down_s")))
+        for radio, d in per_down.items():
+            # D3: the counter rises when an outage ends, so its seconds lie
+            # before b; none can precede the process's own start.
+            _place_seconds(max(b["ts"] - d, b["start_time"]), b["ts"], gap.setdefault(radio, {}))
+        _, per_out = _counter_delta(_finite_map(a.get("source_outages")), _finite_map(b.get("source_outages")))
+        for radio, n in per_out.items():
+            day = _day_of_interval_end(b["ts"])
+            acc = reconnects.setdefault(radio, {})
+            acc[day] = acc.get(day, 0) + int(n)
+    out["gap_s_by_day"], out["reconnects_by_day"] = gap, reconnects
+
+    # D6: a day's memory comes from the last manta process that ran that day.
+    by_day = {}
+    for s in reach:
+        v = s.get("rss_kb")
+        if type(v) is int and v > 0:
+            by_day.setdefault(_utc_day(s["ts"]), []).append((s["start_time"], v))
+    memory = {}
+    for day, vals in by_day.items():
+        st = vals[-1][0]
+        rss = sorted(v for t, v in vals if t == st)
+        memory[day] = (rss[len(rss) // 2], st)
+    out["memory_recorded"] = bool(memory)
+    # D7: the baseline is the current process's first UTC day with memory.
+    current = reach[-1]["start_time"] if reach else None
+    base_days = sorted(d for d, (_m, st) in memory.items() if st == current)
+    base = None
+    if base_days:
+        base = {"day": base_days[0], "memory_kb": memory[base_days[0]][0], "start_time": current}
+    out["baseline"] = base
+
+    reach_days = {_utc_day(s["ts"]) for s in reach}
+    per_day = {}
+    for i, day in zip(shown_idx, shown):
+        m = memory.get(day)
+        c = {"full_day": first_ts <= i * 86400.0 and day in reach_days,
+             "memory_kb": m[0] if m else None, "compare": None, "growth_hundredths": None,
+             "flagged": False}
+        if m is not None:
+            if m[1] != current:
+                c["compare"] = "earlier run"
+            elif day == base["day"]:
+                c["compare"] = "baseline"
+            else:
+                c["compare"] = "growth"
+                c["growth_hundredths"] = _growth_hundredths(m[0], base["memory_kb"])
+                c["flagged"] = 100 * (m[0] - base["memory_kb"]) > RUN_HEALTH_FLAG_PERCENT * base["memory_kb"]
+                if c["flagged"]:
+                    out["flagged_days"].append((day, c["growth_hundredths"]))
+        per_day[day] = c
+
+    radios = set()
+    for s in samples:
+        if s.get("reachable") and s["ts"] >= shown_start:
+            for key in ("source_health", "source_outages", "source_down_s"):
+                if isinstance(s.get(key), dict):
+                    radios.update(str(k) for k in s[key])
+    for radio in sorted(radios) or [None]:
+        for day in shown:
+            row = {"radio": radio, "day": day,
+                   "gap_s": None if radio is None else gap.get(radio, {}).get(day, 0.0),
+                   "reconnects": None if radio is None else reconnects.get(radio, {}).get(day, 0)}
+            row.update(per_day[day])
+            out["rows"].append(row)
+
+    # D11: an outage still running is named, not estimated.
+    if reach:
+        newest = reach[-1]
+        health = newest.get("source_health")
+        for radio in sorted(health if isinstance(health, dict) else {}):
+            if health[radio] != 0:
+                continue
+            since = newest["ts"]
+            for s in reversed(reach):
+                h = s.get("source_health")
+                if s["start_time"] != newest["start_time"] or not isinstance(h, dict) or h.get(radio) != 0:
+                    break
+                since = s["ts"]
+            out["down_now"].append({"radio": radio, "since": since})
+    return out
+
+
+def _run_health_title(days, node=None):
+    return "### Run health%s (last %d day%s)\n\n" % (": " + node if node else "", days,
+                                                     "" if days == 1 else "s")
+
+
+def _md_cell(text):
+    # Backslashes first, so a name's own `\|` cannot cancel the pipe's escape.
+    return (str(text).replace("\\", "\\\\").replace("|", "\\|")
+            .replace("\r", " ").replace("\n", " "))
+
+
+def render_run_health(rh, days, node=None, unreadable_lines=0):
+    """The daily digest's run-health section, as MAN-692's plan reviewed it."""
+    out = [_run_health_title(days, node)]
+    if rh["state"] == "empty":
+        out.append("No run-health samples recorded yet.\n")
+        return "".join(out)
+    if rh["state"] == "no_complete_day":
+        out.append("No complete UTC day recorded yet. The ledger starts at %s.\n" % _iso(rh["first_ts"]))
+        return "".join(out)
+    shown = rh["shown_days"]
+    out.append("UTC days %s to %s, from ledger samples up to %s.\n\n"
+               % (shown[0], shown[-1], _iso(rh["newest_ts"])))
+    out.append("| Radio | UTC day | Full day | Gap (s) | Reconnects | Memory (kB) | vs first day |\n")
+    out.append("| --- | --- | --- | ---: | ---: | ---: | --- |\n")
+    for r in rh["rows"]:
+        if r["compare"] == "growth":
+            vs = _fmt_growth(r["growth_hundredths"]) + (" flagged" if r["flagged"] else "")
+        else:
+            vs = r["compare"] or "-"
+        out.append("| %s | %s | %s | %s | %s | %s | %s |\n" % (
+            "-" if r["radio"] is None else _md_cell(r["radio"]),
+            r["day"],
+            "yes" if r["full_day"] else "no",
+            "-" if r["gap_s"] is None else "%.0f" % r["gap_s"],
+            "-" if r["reconnects"] is None else "%d" % r["reconnects"],
+            "-" if r["memory_kb"] is None else "%d" % r["memory_kb"],
+            vs))
+    out.append("\n" + RUN_HEALTH_DEFINITIONS + "\n")
+    if not rh["memory_recorded"]:
+        out.append("Memory: not recorded. Run the ledger sampler with --rss-unit to record it.\n")
+    else:
+        b = rh["baseline"]
+        if b is None:
+            out.append("Memory baseline: none. The current manta process has no memory sample.\n")
+        else:
+            out.append("Memory baseline: %s, %d kB, the first UTC day in the ledger of the manta "
+                       "process started %s.\n" % (b["day"], b["memory_kb"], _iso(b["start_time"])))
+        flagged = ", ".join("%s (%s)" % (d, _fmt_growth(h)) for d, h in rh["flagged_days"])
+        out.append("Flagged (memory more than %d%% over the baseline): %s.\n"
+                   % (RUN_HEALTH_FLAG_PERCENT, flagged or "none"))
+    if rh["restarts"]:
+        out.append("Restarts: %d (process started %s).\n"
+                   % (len(rh["restarts"]), ", ".join(_iso(t) for t in rh["restarts"])))
+    else:
+        out.append("Restarts: none.\n")
+    if not rh["newest_answered"]:
+        out.append("manta did not answer at the newest sample (%s).\n" % _iso(rh["newest_ts"]))
+    if rh["down_now"]:
+        named = "; ".join("%s, first seen down %s" % (_md_cell(d["radio"]), _iso(d["since"]))
+                          for d in rh["down_now"])
+        if len(rh["down_now"]) == 1:
+            tail = "Its gap seconds count on the day the outage ends."
+        else:
+            tail = "Their gap seconds count on the days the outages end."
+        out.append("Down at the newest sample: %s. %s\n" % (named, tail))
+    if unreadable_lines:
+        out.append("Ledger lines that could not be read: %d.\n" % unreadable_lines)
+    return "".join(out)
+
+
+def cmd_digest(args):
+    if args.days < 1:
+        raise UsageError("--days must be >= 1")
+    node = None
+    if args.node is not None:
+        node = args.node.strip()
+        if not node or "\n" in node or "\r" in node:
+            raise UsageError("--node must be a non-empty name on one line")
+    try:
+        records, _bad, interior = load_ledger(args.ledger)
+    except UsageError:
+        # D10: the digest still gets a section; main logs the error and exits 2.
+        sys.stdout.write(_run_health_title(args.days, node) + RUN_HEALTH_UNAVAILABLE + "\n")
+        raise
+    sys.stdout.write(render_run_health(run_health(records, args.days), args.days, node, interior))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI
 
 
@@ -1496,7 +1774,7 @@ def build_parser():
                     "procedure: %s." % (DECISION_DOC, RUNBOOK),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    sub = ap.add_subparsers(dest="cmd", metavar="{sample,note,record-spots,report}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{sample,note,record-spots,report,digest}")
     sub.required = True
 
     sp = sub.add_parser("sample", help="append one /healthz + /metrics sample to the ledger (or loop)",
@@ -1562,6 +1840,21 @@ def build_parser():
     rep.add_argument("--planned-window-max-s", type=float, default=1800.0,
                      help="D-E: cap on each planned-restart window excluded from availability")
     rep.add_argument("--format", choices=["markdown", "json"], default="markdown", help="output format")
+
+    dg = sub.add_parser(
+        "digest",
+        help="print the daily digest's run-health section (MAN-692)",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description="Print the daily digest's run-health section from a field-node ledger (MAN-692): "
+                    "per radio and complete UTC day, the gap seconds, reconnects and the manta "
+                    "process's memory, flagging any day more than 10%% over the first day of the "
+                    "current process. Decisions: %s. Exit 0 when the section renders (flagged days "
+                    "included), 2 when the ledger cannot be read (stdout still carries the section) "
+                    "or a flag is bad." % RUN_HEALTH_DECISION_DOC,
+    )
+    dg.add_argument("--ledger", required=True, help="ledger JSON Lines file written by `sample`")
+    dg.add_argument("--days", type=int, default=7, help="complete UTC days to show, newest last")
+    dg.add_argument("--node", default=None, help="name this node in the section title")
     return ap
 
 
@@ -1577,6 +1870,8 @@ def main(argv=None):
             return cmd_record_spots(args)
         if args.cmd == "report":
             return cmd_report(args)
+        if args.cmd == "digest":
+            return cmd_digest(args)
     except UsageError as e:
         print("field-node.py %s: error: %s" % (args.cmd, e), file=sys.stderr)
         return 2

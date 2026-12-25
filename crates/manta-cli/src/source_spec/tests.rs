@@ -807,3 +807,27 @@ fn the_kiwi_rate_floor_follows_digital_modes_and_leaves_other_sources_alone() {
     let audio = LiveSourceSpec::AudioDevice(None).with_kiwi_rate_floor(&ft8);
     assert!(matches!(audio, LiveSourceSpec::AudioDevice(None)));
 }
+
+fn tci_spec() -> LiveSourceSpec {
+    LiveSourceSpec::Tci(TciOpts {
+        host: "127.0.0.1".into(),
+        port: 40001,
+        rate_hz: None,
+    })
+}
+#[test]
+fn tci_caps_reconnect_backoff_at_5_s_and_lets_the_centre_move() {
+    assert_eq!(
+        tci_spec().max_backoff(),
+        Some(std::time::Duration::from_secs(5))
+    );
+    assert!(tci_spec().centre_moves());
+    assert!(!sdrconnect_spec().centre_moves());
+    assert!(!LiveSourceSpec::AudioDevice(None).centre_moves());
+}
+#[test]
+fn tci_has_no_configured_passband_before_connecting() {
+    assert!(tci_spec()
+        .configured_center_and_passband(None, None)
+        .is_none());
+}

@@ -108,7 +108,9 @@ Each archive holds the binary, this README, both licence files, an example
 config, the man pages (see [Tab completion and man pages](#tab-completion-and-man-pages))
 and the kit for running manta as a service
 ([packaging/README.md](packaging/README.md)). The standard release
-archives support KiwiSDR, HPSDR, audio and WAV input. For SoapySDR on
+archives support every input except SoapySDR: KiwiSDR, OpenHPSDR,
+ka9q-radio, SDRconnect, TCI, sound card, and WAV or raw IQ files. There is
+no Windows SoapySDR build. For SoapySDR on
 Ubuntu 24.04 x86_64, download `manta-linux-x86_64-soapy.tar.gz`. On
 64-bit Raspberry Pi OS (bookworm or later), download
 `manta-linux-arm64-soapy.tar.gz`. Each includes the SoapySDR input support
@@ -166,8 +168,9 @@ The package installs `/usr/bin/manta`, its man pages, the systemd unit
 (enabled, not started) and `/etc/manta/manta.toml`, a copy of the
 `manta config init` scaffold. Set your callsign and receiver in that file
 before you start the service. Upgrading to a newer `.deb` never replaces
-your edited config. The package supports KiwiSDR, HPSDR, ka9q-radio, audio
-and WAV input; for SoapySDR use the archives below. Upgrading, moving from
+your edited config. The package supports every input except SoapySDR:
+KiwiSDR, OpenHPSDR, ka9q-radio, SDRconnect, TCI, sound card, and WAV or raw
+IQ files; for SoapySDR use the archives below. Upgrading, moving from
 an archive install and removal are in
 [packaging/README.md](packaging/README.md#debian-ubuntu-and-raspberry-pi-os-the-package).
 
@@ -356,10 +359,16 @@ with `--features soapy` after installing its native library.
 ### Raspberry Pi
 
 manta runs on a Raspberry Pi 4 or 5 with 64-bit Raspberry Pi OS, Bookworm
-or later; `uname -m` must print `aarch64`. A Pi 5 is the board to use. A
-Pi 4 is a project target, but whether it keeps up with a full passband has
-not been measured
-([D6](docs/DECISIONS/2026-09-06-broad-review-decisions.md)).
+or later; `uname -m` must print `aarch64`. The standard arm64 archive is
+validated on both
+([MAN-665](docs/DECISIONS/2026-12-22-man665-linux-arm64-supported.md)): a
+Pi 4 (4 GB) replayed a 96 kS/s recording 3.4 times faster than real time,
+and a Pi 4 and a Pi 5 each streamed a live KiwiSDR channel for an hour with
+no input loss or throttling. A single KiwiSDR channel is a light load:
+a Pi 4 does not yet keep up with the full 8-band, 300-track budget (its
+CPU-budget run took 1.55 times real time against a limit of 1; a Pi 5 took
+0.60; [ROADMAP.md](ROADMAP.md) M2). A Pi 5 remains the board to use. A Pi with a
+USB receiver plugged in has not been measured.
 
 Not supported: 32-bit Raspberry Pi OS, and Pi Zero and Pi Zero W boards,
 whose ARMv6 processor runs none of the release binaries. A Pi Zero 2 W, and
@@ -595,7 +604,7 @@ json_port   = 7301
 metrics_port = 7302
 
 [input]
-type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | sdrconnect
+type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | sdrconnect | tci
 host = "<your-kiwi-host>"   # a receiver from the public directory above
 port = 8073   # <your-kiwi-port>: replace if your receiver is not on 8073
 freq_hz = 7030000.0
@@ -830,9 +839,10 @@ Which receivers have run on real hardware is in [Supported receivers](#supported
 | IQ / audio WAV file | `decode`, `listen --source` (`--dial-freq-hz` sets absolute frequencies for audio files) | `decode` takes IQ; `listen --source` takes 48 kHz mono audio, or raw complex IQ with `--source-iq`. IQ is never resampled: the rate must be one the channelizer supports (`fs / 93.75` a power of two — commonly 12, 24, 48, 96, 192, 384, 768 kS/s, but the rule decides, not that list), and `--capture-rate-hz` only decimates from one of those to a lower one |
 | Sound card (rig audio passband) | `listen --device`, `--dial-freq-hz` for absolute frequencies | 48 kHz input only |
 | KiwiSDR over the network | `listen --kiwi-host` — any receiver from the public directory at <https://kiwisdr.com/public/> | Network input |
-| OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios both connect); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | A Red Pitaya SDRlab 122-16 needs its receiver server rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)) and `iq_swap = true` ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)) |
-| RTL-SDR, Airspy, SDRplay, HackRF, anything SoapySDR drives | `listen --soapy-driver`, feature `soapy` — in the `manta-linux-x86_64-soapy.tar.gz` and `manta-linux-arm64-soapy.tar.gz` release archives ([SoapySDR on Linux x86_64](#soapysdr-on-linux-x86_64), [on Raspberry Pi OS](#soapysdr-on-raspberry-pi-os-arm64)) and the Docker image, **not** in the other archives or the install line above; from source, needs the SoapySDR system library, then `--features soapy` | Needs hardware soak |
+| OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios are expected to answer it, untested on hardware, see [Supported receivers](#supported-receivers)); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | A Red Pitaya SDRlab 122-16 needs its receiver server rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)) and `iq_swap = true` ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)) |
+| RTL-SDR, Airspy, SDRplay, HackRF, anything SoapySDR drives | `listen --soapy-driver`, feature `soapy` — in the `manta-linux-x86_64-soapy.tar.gz` and `manta-linux-arm64-soapy.tar.gz` release archives ([SoapySDR on Linux x86_64](#soapysdr-on-linux-x86_64), [on Raspberry Pi OS](#soapysdr-on-raspberry-pi-os-arm64)) and the Docker image, **not** in the other archives, the Debian packages or the install line above, and there is no Windows SoapySDR build; from source, needs the SoapySDR system library, then `--features soapy` | Needs hardware soak |
 | SDRplay RSPs through SDRconnect headless or GUI | `[input] type = "sdrconnect"` in a config file; no build feature | Resamples to the next channelizer rate below the server's; built from SDRplay's published WebSocket API |
+| Radio programs with a TCI server: ExpertSDR, AetherSDR and others | `[input] type = "tci"` in a config file; no build feature | Listen only; follows the program's dial; built from the published TCI specification |
 | ka9q-radio (radiod) multicast IQ channel: RX-888, Airspy, anything radiod drives | `listen --ka9q-group`; no build feature | Protocol checked against ka9q-radio's docs and headers, not yet against a live radiod |
 
 The source frequency and rate flags end in `-hz`: `--kiwi-freq-hz`,
@@ -857,6 +867,7 @@ run. If you run manta on an untested receiver,
 | HPSDR protocol 2, ANAN-class radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
 | ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | Untested on hardware | Checked against ka9q-radio's docs and headers, not a live radiod. [Send a report][hardware-report] |
 | SDRconnect headless, SDRplay RSPs (`type = "sdrconnect"`) | Untested on hardware | Built from SDRplay's published WebSocket API and tested against a simulated server only. [Send a report][hardware-report] |
+| TCI radio programs, ExpertSDR and AetherSDR (`type = "tci"`) | Untested on hardware | Built from the published TCI 1.6 and 2.1 specifications and tested against a simulated server only. [Send a report][hardware-report] |
 | KiwiSDR over the network (`--kiwi-host`) | Untested on hardware | Streams from public receivers; no on-air decode run recorded yet. [Send a report][hardware-report] |
 | Sound card, rig audio (`--device`) | Untested on hardware | The live W1AW copy through rig audio is still outstanding. [Send a report][hardware-report] |
 | SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | Untested on hardware | An SDRplay RSP1B decoded four callsigns within 6 to 40 Hz of simultaneous RBN spots. Recurring stream failures at 192 kS/s leave stability unproven. [Send a report][hardware-report] |
@@ -1097,8 +1108,10 @@ configuration keys and output formats can change between releases before
 1.0. What is true today:
 
 - **Shipped:** the full wideband pipeline — polyphase channelizer,
-  noise-floor detector, track manager, decoder pool — with five input
-  sources, callsign validation (cty.dat, SCP, CQ/DE parsing, dedupe), and
+  noise-floor detector, track manager, decoder pool — with every input
+  in [Inputs](#inputs) (files, named pipes, sound card, KiwiSDR, OpenHPSDR,
+  SoapySDR, ka9q-radio, SDRconnect, TCI), callsign validation (cty.dat,
+  SCP, CQ/DE parsing, dedupe), and
   every output surface above.
 - **Not yet measured:** the RBN parity benchmark (recall vs. RBN on
   recorded contest IQ), the Raspberry Pi 4 CPU budget, and a 24-hour
@@ -1165,6 +1178,7 @@ criteria.
 ## Documentation
 
 - [SDRconnect headless setup](docs/GUIDES/sdrconnect.md): run an SDRplay RSP directly through SDRconnect.
+- [TCI radio program setup](docs/GUIDES/tci.md): read IQ from ExpertSDR, AetherSDR or another program with a TCI server.
 
 [docs/README.md](docs/README.md) says where operators, contributors and
 researchers each start, and lists every runbook.

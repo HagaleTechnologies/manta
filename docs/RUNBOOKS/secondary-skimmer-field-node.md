@@ -436,6 +436,37 @@ What to do with what it shows:
   now), the spots emitted since the last reachable sample are uncounted. Run the check again
   once the node answers.
 
+### Daily run-health digest (MAN-692)
+
+Once a day, put the node's run health in the daily digest next to decode quality. Run this on
+the node, or against a copy of the ledger:
+
+```sh
+python3 /opt/manta/scripts/field-node.py digest --ledger /var/lib/manta-field/ledger.jsonl
+```
+
+Append `digest` stdout to the daily digest even when its status is 2; log stderr and the nonzero
+status. Status 2 means the ledger could not be read, and stdout then carries the section's
+unavailable form, which points the reader to that log. Add `--node NAME` when the station runs
+more than one node, so each section names its node.
+
+The section has one row per radio per complete UTC day, for the last 7 days (`--days`):
+
+- **Gap (s)** is the seconds the radio was down in outages that ended, from
+  `manta_source_down_seconds_total`, placed on the days each outage covered.
+- **Reconnects** counts the radio's healthy-to-down drops, from `manta_source_outages_total`.
+- **Memory (kB)** is the manta process's median VmRSS for the day. One process runs every radio,
+  so each radio's row shows the same figure.
+- **vs first day** compares that memory with the baseline: the first UTC day of the current
+  manta process. A day more than 10% over the baseline is flagged. A restart starts a new
+  baseline, and days from the earlier process read `earlier run`.
+
+An outage still running at the newest sample is named on its own line. Its seconds count on the
+day it ends. Memory needs `--rss-unit` on the ledger sampler, which
+`manta-field-ledger.service` passes. Without it the memory cells read `-` and nothing is flagged.
+The rules and their reasons are in
+[the MAN-692 decision record](../DECISIONS/2026-12-24-man692-run-health-digest.md).
+
 ## 8. Day 7: record the comparison (scenario 2)
 
 Download the daily archives for every UTC date from the start note to 7 days after it:

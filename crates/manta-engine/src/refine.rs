@@ -168,9 +168,9 @@ impl SharedRefine {
 impl RefinePass for SharedRefine {
     fn refine_pass(&mut self, validator: &mut Validator) -> Vec<Spot> {
         let before = *self.scheduler.counters();
-        let spots =
-            self.scheduler
-                .step(&mut self.buffers, validator, &self.decode_cfg, self.now_ts);
+        let spots = self
+            .scheduler
+            .step(&self.buffers, validator, &self.decode_cfg, self.now_ts);
         publish_refine_deltas(self.quality.as_deref(), &before, self.scheduler.counters());
         spots
     }
@@ -526,9 +526,13 @@ impl RefineScheduler {
     /// normal spot path produces it; `now_ts` (the stream position at the
     /// replay) is the decision's availability time, so nothing is
     /// backdated.
+    ///
+    /// MAN-729: `buffers` is read only, so one retention can serve several
+    /// schedulers (one per ensemble member of a decoder group) and the
+    /// compiler proves no scheduler changes what the others read.
     pub fn step(
         &mut self,
-        buffers: &mut RefineBuffers,
+        buffers: &RefineBuffers,
         validator: &mut Validator,
         decode_cfg: &DecodeConfig,
         now_ts: u64,

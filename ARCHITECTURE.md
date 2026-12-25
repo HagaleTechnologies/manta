@@ -951,7 +951,7 @@ sample time. See
 ## 8. Configuration & observability
 
 - **Single TOML config** (MAN-261,
-  `docs/DECISIONS/2026-10-06-man261-config-surface.md`): one file with twelve
+  `docs/DECISIONS/2026-10-06-man261-config-surface.md`): one file with fifteen
   tables — `[server]` (station callsign, which may carry an RBN `-N`
   per-band SSID per
   `docs/DECISIONS/2026-09-07-man-89-station-callsign-ssid-grammar.md`;
@@ -963,7 +963,10 @@ sample time. See
   spots to PSKReporter and to WSJT-X-aware LAN loggers), `[callsign_lookup]`
   (MAN-318: withhold calls QRZ.com does not list), `[input]` (source type and its keys, dial frequency,
   capture rate, ppm correction), `[spot]` (watch list, blocklist and notch
-  files, and `cty.dat`/`master.scp` overrides), `[detector]` (thresholds, timers, track cap) and `[decode]` —
+  files, and `cty.dat`/`master.scp` overrides), `[detector]` (thresholds, timers, track cap), `[decode]`,
+  `[[band_set]]`, `[recording]` and `[ensemble]` (MAN-729: member profiles
+  whose spots an agreement stage combines; applied by `decode` and `config
+  check`, refused by `run` until the live path builds it) —
   read by `run`, `soak`, `doctor`, `check` and `calibrate` (`--config`, else
   `MANTA_CONFIG`) and by `decode`/`oracle`, and by `bench sensitivity`
   (which reads only `[decode]`/`[detector]`, never the environment).
@@ -1304,6 +1307,13 @@ truth with realistic HF impairment already exists.**
   recording, AWGN or Watterson good/poor) and reports recall/CER vs SNR in
   500 Hz; same build and flags, same bytes
   (`docs/DECISIONS/2026-10-10-man116-sensitivity-benchmark.md`).
+- Weak-signal report: `manta decode FILE --weak-report KEY` reads a JSON
+  Lines answer key of injected stations and, from a second pass with the
+  write-only track trace attached, says per station whether a track
+  started within 50 Hz in its window, whether a decoder ran and how many
+  characters of the call were copied, with totals per 3 dB SNR band
+  (`manta_engine::funnel::weak`; spots unchanged;
+  `docs/DECISIONS/2026-12-23-man742-weak-signal-report.md`).
 - Independent generator gate (MAN-206): `manta_testkit::baseband` renders
   keyed CW straight to complex baseband with its own Morse table, timeline,
   carrier, fader and noise (no code shared with `keyer`/`scene`/`noise`,

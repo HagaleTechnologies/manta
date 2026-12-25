@@ -54,6 +54,19 @@ pub(crate) fn check(config_flag: Option<PathBuf>) -> Result<()> {
         None,
     )?;
     crate::refuse_rbn_compare_replay(&prepared.resolved, false)?;
+    // MAN-729 (P4, P5): `run`'s ensemble checks; the profiles are read here.
+    crate::ensemble::refuse_single_input(&prepared.loaded, &prepared.resolved)?;
+    let ensemble_line = match (
+        &prepared.loaded.ensemble,
+        crate::ensemble::load_profiles(&prepared.loaded)?,
+    ) {
+        (Some(file), Some(profiles)) => {
+            let mut pipeline = prepared.pipeline.clone();
+            crate::ensemble::attach(&mut pipeline, file, profiles, &prepared.resolved.spot, None)?;
+            Some(crate::ensemble::summary_line(&pipeline, file))
+        }
+        _ => None,
+    };
     reject_placeholders(&prepared.loaded)?;
     reject_duplicate_ports(&prepared.loaded)?;
     // MAN-617: `run`'s required-recording check without CLI overrides; no
@@ -75,15 +88,26 @@ pub(crate) fn check(config_flag: Option<PathBuf>) -> Result<()> {
         }
     };
     let mut stdout = std::io::stdout().lock();
-    for line in summary(&origin_line, &prepared.loaded) {
+    for line in summary(&origin_line, &prepared.loaded)
+        .into_iter()
+        .chain(ensemble_line)
+    {
         writeln!(stdout, "{line}")?;
     }
     stdout.flush()?;
     for note in notes(&prepared.loaded, &prepared.resolved, source) {
         eprintln!("{note}");
     }
+    if prepared.loaded.ensemble.is_some() {
+        eprintln!("{RUN_REFUSES_ENSEMBLE_NOTE}");
+    }
     Ok(())
 }
+
+/// MAN-729: `run` refuses `[ensemble]` until the multi-input runner builds
+/// the ensemble, so a passing check says so rather than promise a start.
+pub(crate) const RUN_REFUSES_ENSEMBLE_NOTE: &str = "note: manta run refuses [ensemble] until \
+    the live path builds the ensemble; manta decode --config applies it";
 
 /// `manta config init` (D8): writes `SCAFFOLD` to `out` (`-` is stdout),
 /// never replacing an existing file unless `force`.
@@ -849,6 +873,14 @@ fn input_summary(file: &crate::config::InputFile) -> String {
         }) => format!(
             "input: type=sdrconnect host={host} port={port} freq_hz={freq_hz} lna_state={}",
             lna_state.map_or("unchanged".to_string(), |n| n.to_string())
+        ),
+        Some(SourceFromFile::Tci {
+            host,
+            port,
+            rate_hz,
+        }) => format!(
+            "input: type=tci host={host} port={port} rate_hz={}",
+            rate_hz.map_or("unchanged".to_string(), |n| n.to_string())
         ),
         Some(SourceFromFile::Ka9q {
             group,
@@ -1745,6 +1777,22 @@ mod tests {
     /// when set, so every existing summary is unchanged.
     #[test]
     fn summary_prints_misread_keys_only_when_set() {
+        // `active_calls_path` resolves against the config directory unless it
+        // is absolute, and `/etc/...` is not absolute on Windows.
+        // The same holds for `calls_heard_path`.
+        let (active, active_tmp, heard) = if cfg!(windows) {
+            (
+                "C:/etc/manta/active-calls.txt",
+                "C:/tmp/active.txt",
+                "C:/tmp/heard.txt",
+            )
+        } else {
+            (
+                "/etc/manta/active-calls.txt",
+                "/tmp/active.txt",
+                "/tmp/heard.txt",
+            )
+        };
         let base = "[spot]\nknown_call_copies = 2\n";
         let without = line(&lines_of(base), "spot:");
         assert!(!without.contains("misread_hold"), "{without}");
@@ -1752,25 +1800,27 @@ mod tests {
         assert!(without.ends_with(" known_call_copies=2"), "{without}");
         let with = line(
             &lines_of(&format!(
-                "{base}misread_hold = true\nactive_calls_path = \"/etc/manta/active-calls.txt\"\n"
+                "{base}misread_hold = true\nactive_calls_path = \"{active}\"\n"
             )),
             "spot:",
         );
         assert_eq!(
             with,
-            format!("{without} misread_hold=on active_calls_path=/etc/manta/active-calls.txt")
+            format!("{without} misread_hold=on active_calls_path={active}")
         );
         let off = line(&lines_of(&format!("{base}misread_hold = false\n")), "spot:");
         assert_eq!(off, without);
         // After `calls_heard_path` when both are set.
         let both = line(
             &lines_of(&format!(
-                "{base}calls_heard_path = \"/tmp/heard.txt\"\nactive_calls_path = \"/tmp/active.txt\"\n"
+                "{base}calls_heard_path = \"{heard}\"\nactive_calls_path = \"{active_tmp}\"\n"
             )),
             "spot:",
         );
         assert!(
-            both.ends_with(" calls_heard_path=/tmp/heard.txt active_calls_path=/tmp/active.txt"),
+            both.ends_with(&format!(
+                " calls_heard_path={heard} active_calls_path={active_tmp}"
+            )),
             "{both}"
         );
     }
@@ -2451,6 +2501,7 @@ mod tests {
 
     /// Keys with no built-in default: the scaffold shows an example (D10).
     const NO_DEFAULT: &[(&str, &str)] = &[
+        ("ensemble", "member"),
         ("input", "iq_gain_ratio"),
         ("band_set", "name"),
         ("band_set", "at_utc"),
@@ -2639,6 +2690,12 @@ mod tests {
             ("wsjtx_output", _) => {
                 format!("{SERVER}[[wsjtx_output]]\ndestination = \"127.0.0.1:2237\"\n")
             }
+            // MAN-729: an [ensemble] needs a member; the loader never
+            // opens the profile. An absolute path, so two loads from
+            // different temp dirs resolve it alike.
+            ("ensemble", _) => "[ensemble]\nmember = [{ name = \"v10dw\", profile = \
+                                \"/etc/manta/v10dw.toml\" }]\n"
+                .to_string(),
             ("recording", _) => format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n[recording]\ndir='{}'\nmax_bands=1\n", std::env::temp_dir().display()),
             ("input", "port" | "password") => {
                 "[input]\ntype = \"kiwi\"\nhost = \"h\"\nfreq_hz = 7030000.0\n".to_string()
@@ -2678,6 +2735,7 @@ mod tests {
             "spot" => a.spot == b.spot,
             "detector" => a.detector == b.detector,
             "decode" => format!("{:?}", a.decode) == format!("{:?}", b.decode),
+            "ensemble" => a.ensemble == b.ensemble,
             other => panic!("unknown table {other}"),
         }
     }
@@ -2875,10 +2933,11 @@ mod tests {
             InputKind::Hpsdr,
             InputKind::Ka9q,
             InputKind::Sdrconnect,
+            InputKind::Tci,
         ] {
             // MAN-310: `bands` replaces `freq_hz`, so each is tried alone.
             // MAN-309: the headerless-IQ keys need `iq = true`; checked below.
-            for &skip in if kind == InputKind::Sdrconnect {
+            for &skip in if matches!(kind, InputKind::Sdrconnect | InputKind::Tci) {
                 &["bands"][..]
             } else {
                 &["bands", "freq_hz"][..]

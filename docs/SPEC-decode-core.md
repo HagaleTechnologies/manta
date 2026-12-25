@@ -1384,6 +1384,8 @@ gaps and §4.1b sender model, as on a bank switch. The other outcome
 restores the learned tracker. The buffered runs replay in order (through
 the live path on restore). A buffered space that outran the §4.2 flush
 threshold inside a word replays through the flush bookkeeping.
+`DecodeConfig::turn_recheck` (default on, Rust-only; `manta decode
+--without turn-recheck`) turns the recheck off for measurement (MAN-755).
 
 #### 4.1a WPM reporting: symmetric mark/gap dit-period estimate
 
@@ -2392,10 +2394,11 @@ flush_gap_dits = 7.0
 #   hpsdr: host, mac, freq_hz*, rate_hz*, port, protocol, auto_attenuation (included in every build)
 #   ka9q:  group*, port, ssrc, interface
 #   sdrconnect: host*, freq_hz*, port, lna_state
+#   tci: host*, port, rate_hz
 # Any source flag on the command line (--device, --source, --kiwi-host,
 # --soapy-driver, --hpsdr-host, --ka9q-group) replaces a typed [input]
 # table whole, its shared keys below included. Example:
-# type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | ka9q | sdrconnect
+# type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | ka9q | sdrconnect | tci
 # host = "<your-kiwi-host>"   # kiwi required; hpsdr optional (omit host and mac to discover)
 # mac = "02:11:22:33:44:55"   # hpsdr: pin by MAC instead of host; never set both
 # port = 8073                 # kiwi (default 8073), hpsdr (default 1024), ka9q (default 5004)

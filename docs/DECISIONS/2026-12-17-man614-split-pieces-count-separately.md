@@ -117,3 +117,5 @@ All `manta-spot` tests pass (439 lib tests and the nine golden files).
   support, which can change variant arbitration.
 - Per-character timestamps for split pieces, instead of interpolation,
   stay open as the MAN-607 record lists them.
+
+MAN-755: `manta decode --without split-copies` turns this change off on one decode, for measurement; see [the MAN-755 record](2026-12-23-man755-busy-band-recall-ladder.md).

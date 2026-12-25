@@ -1,5 +1,12 @@
 # 2026-11-24 — Red Pitaya's packaged HPSDR receiver server sends scrambled IQ; rebuild it from upstream source
 
+> **Superseded in part by
+> [2026-12-15-man606-red-pitaya-iq-mirrored.md](2026-12-15-man606-red-pitaya-iq-mirrored.md).**
+> The finding about the packaged server binary stands. Its hardware claim does
+> not: the result below does not verify protocol 1 on a Red Pitaya, because
+> manta read that spectrum mirror-image, reflecting every reported frequency
+> around the tuned centre, until `iq_swap = true` shipped with MAN-648.
+
 **Status:** accepted (field finding; no manta code change).
 
 ## What happened

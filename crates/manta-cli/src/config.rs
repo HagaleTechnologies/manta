@@ -40,6 +40,7 @@ pub(crate) const KNOWN_TABLES: &[&str] = &[
     "spot",
     "detector",
     "decode",
+    "ensemble",
 ];
 
 /// SPEC §9 keys that are still compile-time constants (D3): rejected with a
@@ -201,6 +202,11 @@ pub(crate) struct Loaded {
     pub inputs: Vec<NamedInput>,
     pub band_sets: Option<Vec<BandSet>>,
     pub recording: Option<RecordingConfig>,
+    /// MAN-729: `[ensemble]` as written, validated, with relative profile
+    /// paths resolved against the config file's directory (`None` when the
+    /// table is absent). The profiles themselves load in `crate::ensemble`.
+    /// Restart-only; file-only.
+    pub ensemble: Option<EnsembleFile>,
     /// Top-level tables present after the overlay (for "ignored" notes).
     pub present: BTreeSet<String>,
     /// The whole document after the `MANTA_*` overlay, untyped: which keys
@@ -236,6 +242,7 @@ impl std::fmt::Debug for Loaded {
             inputs,
             band_sets,
             recording,
+            ensemble,
             present,
             raw: _,
             env_vars,
@@ -258,6 +265,7 @@ impl std::fmt::Debug for Loaded {
             .field("inputs", inputs)
             .field("band_sets", band_sets)
             .field("recording", recording)
+            .field("ensemble", ensemble)
             .field("present", present)
             .field("raw", &format_args!("<redacted>"))
             .field("env_vars", env_vars)
@@ -561,6 +569,7 @@ pub(crate) enum InputKind {
     Hpsdr,
     Ka9q,
     Sdrconnect,
+    Tci,
 }
 
 impl InputKind {
@@ -573,6 +582,7 @@ impl InputKind {
             InputKind::Hpsdr => "hpsdr",
             InputKind::Ka9q => "ka9q",
             InputKind::Sdrconnect => "sdrconnect",
+            InputKind::Tci => "tci",
         }
     }
 
@@ -618,6 +628,7 @@ impl InputKind {
             ],
             InputKind::Ka9q => &["group", "port", "ssrc", "interface"],
             InputKind::Sdrconnect => &["host", "port", "freq_hz", "lna_state"],
+            InputKind::Tci => &["host", "port", "rate_hz"],
         }
     }
 }
@@ -1002,6 +1013,142 @@ fn take_recording(
     }))
 }
 
+/// MAN-729: the most members an ensemble holds besides `primary`
+/// (`manta_spot::ensemble::MAX_MEMBERS` counts `primary` too).
+pub(crate) const MAX_ENSEMBLE_MEMBERS: usize = manta_spot::ensemble::MAX_MEMBERS - 1;
+
+/// MAN-729: `[ensemble]` as written. Unknown keys are refused by name.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnsembleToml {
+    #[serde(default = "default_ensemble_agree")]
+    agree: usize,
+    #[serde(default = "default_ensemble_freq_hz")]
+    freq_hz: f64,
+    #[serde(default = "default_ensemble_window_s")]
+    window_s: u32,
+    #[serde(default)]
+    member: Vec<EnsembleMemberToml>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnsembleMemberToml {
+    name: String,
+    profile: PathBuf,
+}
+
+fn default_ensemble_agree() -> usize {
+    2
+}
+
+fn default_ensemble_freq_hz() -> f64 {
+    150.0
+}
+
+fn default_ensemble_window_s() -> u32 {
+    120
+}
+
+/// MAN-729: a validated `[ensemble]` table. `members` excludes `primary`
+/// (the main config's own settings), in config order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EnsembleFile {
+    pub agree: usize,
+    pub freq_hz: f64,
+    pub window_s: u32,
+    pub members: Vec<EnsembleMemberFile>,
+}
+
+/// MAN-729: one `[[ensemble.member]]`: its label and its profile file,
+/// resolved against the config file's directory when relative.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EnsembleMemberFile {
+    pub name: String,
+    pub profile: PathBuf,
+}
+
+fn ensemble_name_ok(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// MAN-729 (plan P6): read and check `[ensemble]`. Profile files are not
+/// opened here; `crate::ensemble::load_profiles` reads them.
+fn take_ensemble(
+    doc: &toml::Table,
+    origin: &str,
+    base_dir: Option<&Path>,
+) -> Result<Option<EnsembleFile>> {
+    let Some(value) = doc.get("ensemble") else {
+        return Ok(None);
+    };
+    let raw: EnsembleToml = value
+        .clone()
+        .try_into()
+        .map_err(|e| anyhow!("{origin}: [ensemble]: {e}"))?;
+    if raw.member.is_empty() {
+        bail!("{origin}: [ensemble] needs at least one [[ensemble.member]]");
+    }
+    if raw.member.len() > MAX_ENSEMBLE_MEMBERS {
+        bail!(
+            "{origin}: [ensemble] allows at most {MAX_ENSEMBLE_MEMBERS} members besides the main config (found {})",
+            raw.member.len()
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut members = Vec::with_capacity(raw.member.len());
+    for m in raw.member {
+        let quoted = crate::fmt::quoted(&m.name);
+        if !ensemble_name_ok(&m.name) {
+            bail!("{origin}: [[ensemble.member]] name {quoted} must be 1 to 32 letters, digits, '-' or '_'");
+        }
+        if m.name == manta_engine::ensemble::PRIMARY {
+            bail!("{origin}: [[ensemble.member]] name {quoted} is reserved for the main config's own settings");
+        }
+        // scripts/ensemble.py `score_hour` keys the agreed output "ensemble"
+        // and refuses a report with a member of that name.
+        if m.name == "ensemble" {
+            bail!("{origin}: [[ensemble.member]] name {quoted} is reserved for the agreed output that scripts/ensemble.py gate scores");
+        }
+        if !seen.insert(m.name.clone()) {
+            bail!("{origin}: [[ensemble.member]] name {quoted} is used twice");
+        }
+        let profile = if m.profile.is_relative() {
+            base_dir.unwrap_or(Path::new(".")).join(m.profile)
+        } else {
+            m.profile
+        };
+        members.push(EnsembleMemberFile {
+            name: m.name,
+            profile,
+        });
+    }
+    let total = members.len() + 1;
+    if !(1..=total).contains(&raw.agree) {
+        bail!(
+            "{origin}: [ensemble] agree = {} must be between 1 and {total} (the main config plus {} member{})",
+            raw.agree,
+            members.len(),
+            if members.len() == 1 { "" } else { "s" }
+        );
+    }
+    if !(raw.freq_hz.is_finite() && raw.freq_hz > 0.0) {
+        bail!("{origin}: [ensemble] freq_hz must be a finite number above 0");
+    }
+    if raw.window_s == 0 {
+        bail!("{origin}: [ensemble] window_s must be at least 1");
+    }
+    Ok(Some(EnsembleFile {
+        agree: raw.agree,
+        freq_hz: raw.freq_hz,
+        window_s: raw.window_s,
+        members,
+    }))
+}
+
 // Validate the Gregorian calendar and count days without a timezone dependency.
 fn cw_utc(v: &toml::value::Datetime) -> Option<i64> {
     if v.offset != Some(toml::value::Offset::Z) {
@@ -1264,6 +1411,12 @@ pub(crate) enum SourceFromFile {
         freq_hz: f64,
         lna_state: Option<u32>,
     },
+    /// MAN-733: a radio program's TCI server; the program owns the centre.
+    Tci {
+        host: String,
+        port: u16,
+        rate_hz: Option<u32>,
+    },
     Soapy {
         driver: String,
         freq_hz: f64,
@@ -1340,6 +1493,16 @@ impl std::fmt::Debug for SourceFromFile {
                 .field("freq_hz", freq_hz)
                 .field("lna_state", lna_state)
                 .finish(),
+            SourceFromFile::Tci {
+                host,
+                port,
+                rate_hz,
+            } => f
+                .debug_struct("Tci")
+                .field("host", host)
+                .field("port", port)
+                .field("rate_hz", rate_hz)
+                .finish(),
             SourceFromFile::Soapy {
                 driver,
                 freq_hz,
@@ -1398,6 +1561,7 @@ impl SourceFromFile {
             SourceFromFile::Hpsdr { .. } => InputKind::Hpsdr,
             SourceFromFile::Ka9q { .. } => InputKind::Ka9q,
             SourceFromFile::Sdrconnect { .. } => InputKind::Sdrconnect,
+            SourceFromFile::Tci { .. } => InputKind::Tci,
         }
     }
 
@@ -1643,6 +1807,7 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
     let input = inputs[0].input.clone();
     let band_sets = take_band_sets(&doc, &inputs, &origin)?;
     let recording = take_recording(&doc, &inputs, &origin, base_dir.as_deref())?;
+    let ensemble = take_ensemble(&doc, &origin, base_dir.as_deref())?;
 
     let mut env_vars: Vec<String> = overlay.vars_by_table.into_values().flatten().collect();
     env_vars.sort();
@@ -1663,6 +1828,7 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         inputs,
         band_sets,
         recording,
+        ensemble,
         present: doc.keys().cloned().collect(),
         raw: doc,
         env_vars,
@@ -2648,6 +2814,10 @@ fn validate_input(
     t: InputToml,
     resolve_path: &dyn Fn(&str, PathBuf) -> PathBuf,
 ) -> std::result::Result<InputFile, String> {
+    // Before the shared keys are parsed, so each refused key names TCI.
+    if t.kind == Some(InputKind::Tci) {
+        check_tci_shared_keys(&t)?;
+    }
     let shared = SharedInput {
         digital_modes: digital_modes(t.digital_modes.as_deref())?,
         cw_policy: cw_policy(&t)?,
@@ -2722,6 +2892,11 @@ fn validate_input(
             host: req(t.host.clone(), "host", name)?,
             freq_hz: finite_positive("freq_hz", req(t.freq_hz, "freq_hz", name)?)?,
             lna_state: t.lna_state,
+        },
+        InputKind::Tci => SourceFromFile::Tci {
+            port: port(manta_input::tci::DEFAULT_PORT)?,
+            host: req(t.host.clone(), "host", name)?,
+            rate_hz: t.rate_hz.map(tci_rate_hz).transpose()?,
         },
         InputKind::Kiwi => SourceFromFile::Kiwi {
             port: port(8073)?,
@@ -2805,6 +2980,42 @@ fn validate_input(
 
 /// D5: every source key set belongs to `input.type`, and a source key
 /// needs a type.
+/// MAN-733: a TCI `rate_hz` is a whole number in the TCI IQ rate list.
+fn tci_rate_hz(rate: f64) -> std::result::Result<u32, String> {
+    manta_input::tci::TCI_IQ_RATES
+        .into_iter()
+        .find(|&r| f64::from(r) == rate)
+        .ok_or_else(|| {
+            format!(
+                "input.rate_hz must be 24000, 48000, 96000, 192000 or 384000 when input.type = \"tci\", got {rate}"
+            )
+        })
+}
+
+/// MAN-733 D7, D10: the radio program owns a TCI input's centre and can move
+/// it while manta runs, so the shared keys that hold one centre for the
+/// whole run are refused.
+fn check_tci_shared_keys(t: &InputToml) -> std::result::Result<(), String> {
+    for (key, is_set) in [
+        ("center_freq_hz", t.center_freq_hz.is_some()),
+        (
+            "iq_calibrated_center_hz",
+            t.iq_calibrated_center_hz.is_some(),
+        ),
+        ("digital_modes", t.digital_modes.is_some()),
+        ("spectrum_udp", t.spectrum_udp.is_some()),
+        ("record_iq", t.record_iq.is_some()),
+        ("record_required", t.record_required.is_some()),
+    ] {
+        if is_set {
+            return Err(format!(
+                "input.{key} does not apply to input.type = \"tci\": the radio program owns the centre frequency and can move it while manta runs, and {key} holds one centre for the whole run"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
     let set: [(&str, bool); 24] = [
         ("receivers", t.receivers.is_some()),
@@ -2835,7 +3046,7 @@ fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
     let Some(kind) = t.kind else {
         if let Some((key, _)) = set.iter().find(|(_, is_set)| *is_set) {
             return Err(format!(
-                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect)"
+                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect, tci)"
             ));
         }
         return Ok(());
@@ -2899,6 +3110,9 @@ fn apply_env_overlay(doc: &mut toml::Table, vars: &[(OsString, OsString)]) -> Re
             // belongs in the reviewed file, like `[[rbn_uplink]]`.
             ("PSKREPORTER_", "[pskreporter]"),
             ("WSJTX_OUTPUT_", "[[wsjtx_output]]"),
+            // MAN-729 (P4): the ensemble names profile files beside the
+            // config file; it is file-only.
+            ("ENSEMBLE_", "[ensemble]"),
         ] {
             if rest.starts_with(prefix) {
                 bail!("{name}: {table} cannot be set from the environment; use the config file");
@@ -4800,6 +5014,11 @@ mod tests {
                 "MANTA_WSJTX_OUTPUT_DESTINATION: [[wsjtx_output]] cannot be set from the \
                  environment; use the config file",
             ),
+            (
+                "MANTA_ENSEMBLE_AGREE",
+                "MANTA_ENSEMBLE_AGREE: [ensemble] cannot be set from the environment; use \
+                 the config file",
+            ),
         ] {
             let err = format!("{:#}", load_env(None, &[(var, "x")]).unwrap_err());
             assert!(err.contains(msg), "{err}");
@@ -5943,7 +6162,7 @@ mod tests {
         assert!(
             err.ends_with(
                 "[input]: input.group needs input.type (one of audio, file, kiwi, soapy, hpsdr, \
-                 ka9q, sdrconnect)"
+                 ka9q, sdrconnect, tci)"
             ),
             "{err}"
         );
@@ -6759,12 +6978,186 @@ mod tests {
             err.ends_with(
                 "-- manta reads [server], [[rbn_uplink]], [rbn_compare], [[skimmer_relay]], \
                  [[wsjtx_relay]], [pskreporter], [[wsjtx_output]], [callsign_lookup], [input], \
-                 [[band_set]], [recording], [spot], [detector], [decode]"
+                 [[band_set]], [recording], [spot], [detector], [decode], [ensemble]"
             ),
             "{err}"
         );
         let err = err_of("[rbn_compar]\nenabled = true\n");
         assert!(err.contains("did you mean [rbn_compare]?"), "{err}");
+    }
+
+    // ---- MAN-729: [ensemble] ----
+
+    const ENSEMBLE: &str = "[ensemble]\nagree = 2\nfreq_hz = 150.0\nwindow_s = 120\n\
+        [[ensemble.member]]\nname = \"v10dw\"\nprofile = \"v10dw.toml\"\n\
+        [[ensemble.member]]\nname = \"v11dw\"\nprofile = \"/etc/manta/v11dw.toml\"\n";
+
+    #[test]
+    fn ensemble_table_loads_and_resolves_profiles_beside_the_file() {
+        // A profile path resolves against the config directory unless it is
+        // absolute, and `/etc/...` is not absolute on Windows.
+        let absolute = if cfg!(windows) {
+            "C:/etc/manta/v11dw.toml"
+        } else {
+            "/etc/manta/v11dw.toml"
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.toml");
+        std::fs::write(&path, ENSEMBLE.replace("/etc/manta/v11dw.toml", absolute)).unwrap();
+        let loaded = load(Some(&path), Env::Ignore).unwrap();
+        assert_eq!(
+            loaded.ensemble,
+            Some(EnsembleFile {
+                agree: 2,
+                freq_hz: 150.0,
+                window_s: 120,
+                members: vec![
+                    EnsembleMemberFile {
+                        name: "v10dw".into(),
+                        profile: dir.path().join("v10dw.toml"),
+                    },
+                    EnsembleMemberFile {
+                        name: "v11dw".into(),
+                        profile: PathBuf::from(absolute),
+                    },
+                ],
+            })
+        );
+        assert_eq!(load_file("").unwrap().ensemble, None);
+    }
+
+    #[test]
+    fn ensemble_inline_member_array_loads_like_the_table_form() {
+        let inline = "[ensemble]\nmember = [{ name = \"v10dw\", profile = \"v10dw.toml\" }, \
+                      { name = \"v11dw\", profile = \"/etc/manta/v11dw.toml\" }]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.toml"), dir.path().join("b.toml"));
+        std::fs::write(&a, ENSEMBLE).unwrap();
+        std::fs::write(&b, inline).unwrap();
+        let a = load(Some(&a), Env::Ignore).unwrap().ensemble;
+        let b = load(Some(&b), Env::Ignore).unwrap().ensemble;
+        assert!(a.is_some());
+        assert_eq!(a, b, "defaults agree = 2, freq_hz = 150, window_s = 120");
+    }
+
+    fn ensemble_err(body: &str) -> String {
+        let f = write_cfg(body);
+        let err = format!("{:#}", load(Some(f.path()), Env::Ignore).unwrap_err());
+        let origin = f.path().display().to_string();
+        err.strip_prefix(&format!("{origin}: "))
+            .unwrap_or_else(|| panic!("{err} does not start with the file name"))
+            .to_string()
+    }
+
+    fn members(names: &[&str]) -> String {
+        names
+            .iter()
+            .map(|n| format!("[[ensemble.member]]\nname = \"{n}\"\nprofile = \"p.toml\"\n"))
+            .collect()
+    }
+
+    #[test]
+    fn ensemble_refuses_without_members() {
+        assert_eq!(
+            ensemble_err("[ensemble]\nagree = 1\n"),
+            "[ensemble] needs at least one [[ensemble.member]]"
+        );
+    }
+
+    #[test]
+    fn ensemble_refuses_more_than_seven_members() {
+        let names: Vec<String> = (0..9).map(|i| format!("m{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\n{}", members(&names))),
+            "[ensemble] allows at most 7 members besides the main config (found 9)"
+        );
+        let seven: Vec<&str> = names[..7].to_vec();
+        assert!(load_file(&format!("[ensemble]\n{}", members(&seven))).is_ok());
+    }
+
+    #[test]
+    fn ensemble_refuses_a_bad_member_name() {
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\n{}", members(&["v10 dw"]))),
+            "[[ensemble.member]] name \"v10 dw\" must be 1 to 32 letters, digits, '-' or '_'"
+        );
+        let long = "a".repeat(33);
+        assert!(ensemble_err(&format!("[ensemble]\n{}", members(&[&long])))
+            .contains("must be 1 to 32 letters"));
+    }
+
+    #[test]
+    fn ensemble_refuses_the_reserved_name_primary() {
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\n{}", members(&["primary"]))),
+            "[[ensemble.member]] name \"primary\" is reserved for the main config's own settings"
+        );
+    }
+
+    #[test]
+    fn ensemble_refuses_the_reserved_name_ensemble() {
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\n{}", members(&["ensemble"]))),
+            "[[ensemble.member]] name \"ensemble\" is reserved for the agreed output that scripts/ensemble.py gate scores"
+        );
+    }
+
+    #[test]
+    fn ensemble_refuses_a_duplicate_name() {
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\n{}", members(&["v10dw", "v10dw"]))),
+            "[[ensemble.member]] name \"v10dw\" is used twice"
+        );
+    }
+
+    #[test]
+    fn ensemble_refuses_agree_above_the_member_count() {
+        assert_eq!(
+            ensemble_err(&format!(
+                "[ensemble]\nagree = 4\n{}",
+                members(&["v10dw", "v11dw"])
+            )),
+            "[ensemble] agree = 4 must be between 1 and 3 (the main config plus 2 members)"
+        );
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\nagree = 0\n{}", members(&["v10dw"]))),
+            "[ensemble] agree = 0 must be between 1 and 2 (the main config plus 1 member)"
+        );
+    }
+
+    #[test]
+    fn ensemble_refuses_a_bad_freq_hz() {
+        for v in ["0.0", "-1.0", "nan", "inf"] {
+            assert_eq!(
+                ensemble_err(&format!(
+                    "[ensemble]\nfreq_hz = {v}\n{}",
+                    members(&["v10dw"])
+                )),
+                "[ensemble] freq_hz must be a finite number above 0",
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensemble_refuses_window_s_zero() {
+        assert_eq!(
+            ensemble_err(&format!(
+                "[ensemble]\nwindow_s = 0\n{}",
+                members(&["v10dw"])
+            )),
+            "[ensemble] window_s must be at least 1"
+        );
+    }
+
+    #[test]
+    fn ensemble_refuses_an_unknown_key() {
+        assert_eq!(
+            ensemble_err(&format!("[ensemble]\nagreee = 2\n{}", members(&["v10dw"]))).trim_end(),
+            "[ensemble]: unknown field `agreee`, expected one of `agree`, `freq_hz`, \
+             `window_s`, `member`"
+        );
     }
 
     // ---- MAN-318: [callsign_lookup] ----

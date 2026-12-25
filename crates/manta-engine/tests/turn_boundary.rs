@@ -80,9 +80,15 @@ fn answer_text(events: &[DecoderEvent], from: u64) -> String {
     events_to_text(&answer).trim().to_string()
 }
 
-/// Decode a two-turn exchange; returns the decoded answer text and the
-/// answer's keyed text.
-fn decode_turns(first_wpm: f32, answer_wpm: f32, pause_ms: f64, seed: u64) -> (String, String) {
+/// Decode a two-turn exchange with `cfg`; returns the decoded answer text
+/// and the answer's keyed text.
+fn decode_turns(
+    first_wpm: f32,
+    answer_wpm: f32,
+    pause_ms: f64,
+    seed: u64,
+    cfg: &PipelineConfig,
+) -> (String, String) {
     let turns = [
         (KeyerSpec::new(first_wpm), FIRST_TURN_S),
         (KeyerSpec::new(answer_wpm), ANSWER_S),
@@ -90,7 +96,7 @@ fn decode_turns(first_wpm: f32, answer_wpm: f32, pause_ms: f64, seed: u64) -> (S
     let k = key_text_turns(TEXT, &turns, pause_ms, FS).unwrap();
     let sig = place_envelope(&k.env, OFFSET_HZ, SNR_2500_DB, FS);
     let iq = mix(&[&sig], sig.len(), Some(seed));
-    let report = decode_samples(&iq, FS, 0.0, &PipelineConfig::default()).unwrap();
+    let report = decode_samples(&iq, FS, 0.0, cfg).unwrap();
     (
         answer_text(&report.events, k.steps[0] as u64),
         k.texts[1].clone(),
@@ -102,7 +108,7 @@ fn decode_turns(first_wpm: f32, answer_wpm: f32, pause_ms: f64, seed: u64) -> (S
 #[test]
 fn answerer_at_16_wpm_after_a_2s_pause_decodes_with_its_own_timing() {
     for seed in 1..=3 {
-        let (decoded, keyed) = decode_turns(25.0, 16.0, 2000.0, seed);
+        let (decoded, keyed) = decode_turns(25.0, 16.0, 2000.0, seed, &PipelineConfig::default());
         assert!(keyed.starts_with(TEXT), "{keyed}");
         assert_eq!(decoded, keyed, "seed {seed}");
         assert!(
@@ -117,7 +123,37 @@ fn answerer_at_16_wpm_after_a_2s_pause_decodes_with_its_own_timing() {
 #[test]
 fn same_sender_turn_keeps_exact_text() {
     for seed in 1..=3 {
-        let (decoded, keyed) = decode_turns(25.0, 25.0, 3000.0, seed);
+        let (decoded, keyed) = decode_turns(25.0, 25.0, 3000.0, seed, &PipelineConfig::default());
+        assert_eq!(decoded, keyed, "seed {seed}");
+    }
+}
+
+/// MAN-755: `PipelineConfig.decode.turn_recheck = false`
+/// (`manta decode --without turn-recheck`), as the MAN-612 diagnostic
+/// switch's off arm.
+fn recheck_off() -> PipelineConfig {
+    let mut cfg = PipelineConfig::default();
+    cfg.decode.turn_recheck = false;
+    cfg
+}
+
+/// MAN-755: the switch reaches the track decoders through
+/// `decode_samples`. With the recheck off, the 16 WPM answer is read with
+/// the 25 WPM sender's timing and `TO1P` splits, MAN-612's "before".
+#[test]
+fn turn_recheck_off_reads_the_answer_with_the_first_senders_timing() {
+    let (decoded, keyed) = decode_turns(25.0, 16.0, 2000.0, 1, &recheck_off());
+    assert_eq!(keyed, "TO1P DE ED1P ED1P K TO");
+    assert_ne!(decoded, keyed);
+    assert_eq!(decoded, "T O1P DE ED1P ED1P K TO");
+}
+
+/// MAN-755: the same sender's turn needs no recheck, so it stays exact
+/// with the switch off.
+#[test]
+fn turn_recheck_off_keeps_a_same_sender_turn_exact() {
+    for seed in 1..=3 {
+        let (decoded, keyed) = decode_turns(25.0, 25.0, 3000.0, seed, &recheck_off());
         assert_eq!(decoded, keyed, "seed {seed}");
     }
 }

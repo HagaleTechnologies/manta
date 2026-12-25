@@ -125,6 +125,11 @@ pub(crate) fn apply_tune_hz(resolved: &mut Resolved, tune_hz: f64) -> Result<()>
             "--tune-hz cannot retune a ka9q-radio channel; retune it in radiod so the reference \
              sits inside its passband, then run calibrate without --tune-hz"
         ),
+        // MAN-733 D14: manta never retunes a TCI radio program.
+        LiveSourceSpec::Tci(_) => bail!(
+            "--tune-hz cannot retune a TCI radio program; manta sends no tune command. Tune the \
+             program so the reference sits inside its passband, then run calibrate without --tune-hz"
+        ),
         LiveSourceSpec::AudioDevice(_) => bail!(
             "--tune-hz cannot retune a sound card; tune the radio so the reference sits 1 to 2 \
              kHz above its dial and pass --dial-freq-hz"
@@ -1034,6 +1039,21 @@ mod tests {
         });
         let e = apply_tune_hz(&mut r, 9_998_500.0).unwrap_err();
         assert!(e.to_string().contains("cannot retune a recording"), "{e}");
+    }
+
+    #[test]
+    fn apply_tune_hz_refuses_a_tci_input() {
+        let mut r = resolved_with(LiveSourceSpec::Tci(crate::source_spec::TciOpts {
+            host: "127.0.0.1".into(),
+            port: 40001,
+            rate_hz: None,
+        }));
+        let e = apply_tune_hz(&mut r, 14_100_000.0).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "--tune-hz cannot retune a TCI radio program; manta sends no tune command. Tune the \
+             program so the reference sits inside its passband, then run calibrate without --tune-hz"
+        );
     }
 
     #[test]

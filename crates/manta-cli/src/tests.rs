@@ -2536,10 +2536,15 @@ const CLI_ONLY: &[&str] = &[
     // `decode --key-transitions` (MAN-608): a diagnostic output choice,
     // like `timing`.
     "key_transitions",
+    // decode --without (MAN-755): a diagnostic that turns off one decoder change for measurement; no config key by design.
+    "without",
     // `decode --observations`/`--observation-text` (MAN-207): an output
     // choice, like `json`.
     "observations",
     "observation_text",
+    // `decode --weak-report` (MAN-742): a diagnostic report on one file's
+    // answer key, never a configured setting.
+    "weak_report",
     "help",
     "version",
     "reference_hz",
@@ -3131,4 +3136,17 @@ fn receiver_desc_names_the_sdrconnect_server() {
     let d = receiver_desc(&LiveSourceSpec::Sdrconnect(opts));
     assert_eq!(d.kind, doctor_checks::ReceiverKind::Sdrconnect);
     assert_eq!(d.description, "SDRconnect server 127.0.0.1:5454");
+}
+
+#[test]
+fn receiver_desc_names_the_tci_server() {
+    let opts = crate::source_spec::TciOpts {
+        host: "127.0.0.1".into(),
+        port: 40001,
+        rate_hz: None,
+    };
+    let d = receiver_desc(&LiveSourceSpec::Tci(opts));
+    assert_eq!(d.kind, doctor_checks::ReceiverKind::Tci);
+    assert_eq!(d.kind.label(), "TCI");
+    assert_eq!(d.description, "TCI server 127.0.0.1:40001");
 }

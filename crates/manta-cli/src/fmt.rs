@@ -49,12 +49,26 @@ pub fn spot_json(spot: &manta_spot::Spot) -> String {
 }
 
 pub fn decode_summary(report: &manta_engine::DecodeReport) -> String {
-    format!(
+    let mut line = format!(
         "frequency: {}  speed: {}  spots: {}",
         khz(report.freq_hz),
         wpm_opt(report.wpm),
         report.spots.len()
-    )
+    );
+    // MAN-729: an ensemble decode publishes a call one member spotted at
+    // permissive; a single-config decode keeps its line.
+    if report.ensemble.is_some() {
+        let canonical = report
+            .spots
+            .iter()
+            .filter(|s| s.policy_level == manta_spot::SpotPolicy::Canonical)
+            .count();
+        line.push_str(&format!(
+            " ({canonical} canonical, {} permissive)",
+            report.spots.len() - canonical
+        ));
+    }
+    line
 }
 
 /// Keep every non-control character, including leading and trailing spaces.
@@ -287,11 +301,60 @@ mod tests {
             rtty: Vec::new(),
             bad_samples: 0,
             input_conditioning: None,
+            ensemble: None,
+            without: Vec::new(),
             sample_rate_hz: 48_000.0,
         };
         assert_eq!(
             decode_summary(&report),
             "frequency: 14012.3 kHz  speed: unknown  spots: 0"
+        );
+    }
+
+    #[test]
+    fn an_ensemble_decode_counts_spots_by_level() {
+        let spot = |policy_level| manta_spot::Spot {
+            callsign: "W1AW".into(),
+            freq_hz: 14_000_759.2,
+            snr_db: 29.2,
+            wpm: 19.9,
+            confidence: 0.794,
+            emission_state: manta_spot::EmissionState::Confirmed,
+            policy_level,
+            spot_type: manta_spot::SpotType::Cq,
+            track_id: 1,
+            sample_ts: 0,
+            rst: None,
+            qrl_query: false,
+            mode: manta_spot::SpotMode::Cw,
+            baud: None,
+        };
+        let report = manta_engine::DecodeReport {
+            freq_hz: 14_012_349.9,
+            wpm: None,
+            text: String::new(),
+            events: Vec::new(),
+            spots: vec![
+                spot(manta_spot::SpotPolicy::Permissive),
+                spot(manta_spot::SpotPolicy::Permissive),
+                spot(manta_spot::SpotPolicy::Canonical),
+            ],
+            timing: None,
+            rtty: Vec::new(),
+            bad_samples: 0,
+            input_conditioning: None,
+            ensemble: Some(manta_engine::ensemble::EnsembleReport {
+                agree: 2,
+                freq_hz: 150.0,
+                window_s: 120,
+                members: Vec::new(),
+            }),
+            without: Vec::new(),
+            sample_rate_hz: 48_000.0,
+        };
+        assert_eq!(
+            decode_summary(&report),
+            "frequency: 14012.3 kHz  speed: unknown  spots: 3 (1 canonical, 2 permissive)"
         );
     }
 

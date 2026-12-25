@@ -66,14 +66,14 @@ listed here change what the command does.
 
 | Command | Tables it applies | Environment |
 |---|---|---|
-| `run` (alias `listen`) | all twelve | yes |
+| `run` (alias `listen`) | all fifteen except `[ensemble]`, which it refuses until the live path builds the ensemble | yes |
 | `soak` | `[input]` `[spot]` `[detector]` `[decode]`; `[server]` is ignored with a note | yes |
 | `doctor` | `[input]` `[spot]` `[detector]` `[decode]`, plus `[server]`, `[[rbn_uplink]]` and `[rbn_compare]` to check them without starting a server or logging in (MAN-126; see [RUNBOOKS/setup-checks.md](RUNBOOKS/setup-checks.md)) | yes |
-| `config check` | all twelve, resolved exactly as `run` resolves them | yes |
+| `config check` | all fifteen, resolved exactly as `run` resolves them; it reads `[ensemble]`'s profiles and prints one `ensemble:` line | yes |
 | `check` | `[input]`: the source, `capture_rate_hz` and `center_freq_hz` | yes |
 | `status` | `[server]` `metrics_bind_addr` and `metrics_port`, to find the daemon | yes, but `MANTA_SERVER_*` only alongside a config file; `--addr` loads no config file and applies no `MANTA_*` variable |
 | `health` | `[server]` `metrics_bind_addr` and `metrics_port`, to find the daemon's `/healthz`; a named config that resolves to no `[server]` table is an error | yes, but `MANTA_SERVER_*` only alongside a config file; `--addr` loads no config file and applies no `MANTA_*` variable |
-| `decode` | `[decode]` `[detector]` `[spot]` and `input.freq_correction_ppm` plus `input.dc_block`, `input.impulse_suppress` and the IQ keys; entries that disagree on ppm need `--freq-correction-ppm`; conflicting conditioning settings require a config for the recording's receiver | no |
+| `decode` | `[decode]` `[detector]` `[spot]` `[ensemble]` and `input.freq_correction_ppm` plus `input.dc_block`, `input.impulse_suppress` and the IQ keys; entries that disagree on ppm need `--freq-correction-ppm`; conflicting conditioning settings require a config for the recording's receiver | no |
 | `oracle` | `[decode]` | no |
 | `bench sensitivity` | `[decode]` `[detector]` | no |
 | `grade` | `[rbn_compare]` `window_secs`, the tolerances and the spotter lists, from the file `--config` names; its flags win | no |
@@ -454,12 +454,17 @@ flag (`--device`, `--source`, `--kiwi-host`, `--soapy-driver`, `--hpsdr-host`,
 `--ka9q-group`) replaces a typed `[input]` whole, its shared keys included. So does a
 `MANTA_INPUT_TYPE` that differs from the file's `type` (see
 [Precedence](#precedence)): only the `MANTA_INPUT_*` variables then set
-`[input]`. SDRconnect is selected by `type = "sdrconnect"` in a config file;
-it has no command-line source flag.
+`[input]`. SDRconnect and TCI are selected by `type = "sdrconnect"` or
+`type = "tci"` in a config file; neither has a command-line source flag.
+A tci input refuses `freq_hz`, `bands`, `center_freq_hz`,
+`iq_calibrated_center_hz`, `digital_modes`, `spectrum_udp`, `record_iq` and
+`record_required`, and the flags `--dial-freq-hz` and `--record-iq`. The radio
+program owns the centre frequency and can move it while manta runs, and those
+keys hold one centre for the whole run. See [GUIDES/tci.md](GUIDES/tci.md).
 
 | Key | Default | Wired | Notes |
 |---|---|---|---|
-| `type` | none; example `"kiwi"`; unset uses the default sound card, or the source the command line names | live: `run`, `soak`, `doctor`, `check` | `"audio"`, `"file"`, `"kiwi"`, `"soapy"`, `"hpsdr"`, `"ka9q"` or `"sdrconnect"`. Each type accepts only its own keys below. |
+| `type` | none; example `"kiwi"`; unset uses the default sound card, or the source the command line names | live: `run`, `soak`, `doctor`, `check` | `"audio"`, `"file"`, `"kiwi"`, `"soapy"`, `"hpsdr"`, `"ka9q"`, `"sdrconnect"` or `"tci"`. Each type accepts only its own keys below. |
 | `name` | none; example `"20m"`; unset uses the input's `type` (`audio` when untyped) | live: `run`, `soak`, `doctor`, `calibrate`, `check` | The input's name in log lines and in `--input NAME`. Letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 32 characters. Required on every entry when there are several `[[input]]` entries (MAN-13). |
 | `device` | none; example `"USB Audio"`; unset uses the system's default input | live: `type = "audio"` | Part of the device's name; `manta devices` lists them. `--device` overrides it. |
 | `path` | none; example `"capture.wav"`; required for `type = "file"` | live: `type = "file"` | WAV recording replayed as if live. A named pipe (with `iq = true` and `iq_format`) is read as a live stream instead: another program writes IQ into it as it receives, spots take the current time, and manta exits when the writer closes the pipe (MAN-632). A relative path set in the file is relative to the file's directory; from `--source`, which overrides it, or `MANTA_INPUT_PATH` it is relative to the working directory. |
@@ -472,9 +477,9 @@ it has no command-line source flag.
 | `sample_rate_hz` | none; example `96000`; required with `iq_format` | live: `type = "file"` with `iq_format` | The headerless file's stored sample rate, above 0 and at most 10 MS/s; `capture_rate_hz` still decimates after it. `--sample-rate-hz` overrides it. |
 | `realtime` | `false` | live: `run`, `type = "file"`; `soak` and `doctor` ignore it with a note | `true` paces the replay to the recording's own clock, so telnet/JSON clients can watch it. `--realtime` sets it; a live source refuses it. See [DECISIONS/2026-10-10-man269-paced-looping-replay.md](DECISIONS/2026-10-10-man269-paced-looping-replay.md). |
 | `loop` | `false` | live: `run`, `type = "file"`; `soak` and `doctor` ignore it with a note | `true` replays the file again from the start each time it ends, until stopped; implies `realtime`. `--loop` sets it; a live source refuses it. |
-| `host` | none; example `"<your-receiver-host>"`; required for kiwi and sdrconnect; optional for hpsdr | live: `type = "kiwi"`, `"hpsdr"` or `"sdrconnect"` | Receiver host name. `--kiwi-host` or `--hpsdr-host` overrides it. For hpsdr, set host or mac, or neither to discover the only available radio. An explicit host skips the LAN broadcast, though under `protocol = "auto"` the protocol probe still goes to that host; host and mac together are refused. |
+| `host` | none; example `"<your-receiver-host>"`; required for kiwi, sdrconnect and tci; optional for hpsdr | live: `type = "kiwi"`, `"hpsdr"`, `"sdrconnect"` or `"tci"` | Receiver host name; for tci, the machine running the radio program. `--kiwi-host` or `--hpsdr-host` overrides it. For hpsdr, set host or mac, or neither to discover the only available radio. An explicit host skips the LAN broadcast, though under `protocol = "auto"` the protocol probe still goes to that host; host and mac together are refused. |
 | `mac` | none; example `"02:11:22:33:44:55"`; unset selects the only discovered radio | live: `type = "hpsdr"` | Pin a radio across address changes. `--hpsdr-mac` or `MANTA_INPUT_MAC` sets it. Accepts colon, dash or bare hexadecimal spelling, case-insensitively; summaries print uppercase colon-separated bytes. Cannot be combined with host. |
-| `port` | `8073`; `1024` for hpsdr; `5004` for ka9q; `5454` for sdrconnect | live: `type = "kiwi"`, `"hpsdr"`, `"ka9q"` or `"sdrconnect"` | Receiver port, 1 to 65535; for ka9q, the group's RTP data port; for an hpsdr protocol-2 radio, the base of its port map (see [HPSDR protocol 2](#hpsdr-protocol-2)). `--kiwi-port`, `--hpsdr-port` or `--ka9q-port` overrides it. |
+| `port` | `8073`; `1024` for hpsdr; `5004` for ka9q; `5454` for sdrconnect; `40001` for tci | live: `type = "kiwi"`, `"hpsdr"`, `"ka9q"`, `"sdrconnect"` or `"tci"` | Receiver port, 1 to 65535; for ka9q, the group's RTP data port; for tci, the radio program's TCI server port; for an hpsdr protocol-2 radio, the base of its port map (see [HPSDR protocol 2](#hpsdr-protocol-2)). `--kiwi-port`, `--hpsdr-port` or `--ka9q-port` overrides it. |
 | `protocol` | `"auto"` | live: `type = "hpsdr"` | openHPSDR protocol the radio speaks: `"auto"`, `"1"` or `"2"`; the integers `1` and `2` are accepted too. `"auto"` sends a discovery probe to `host` on every open and uses protocol 2 when the radio answers as protocol 2, protocol 1 otherwise (a warning names the key when the radio does not answer within 1 s). `"1"` (Hermes-Lite 2) and `"2"` (ANAN) skip the probe. `--hpsdr-protocol` or `MANTA_INPUT_PROTOCOL` (read verbatim as a string) overrides it. Any other `type` refuses the key. |
 | `auto_attenuation` | `false` | live: `type = "hpsdr"` with protocol 2; restart required | `true` lets manta set the radio's ADC0 step attenuator: ADC overload reported for 2 s adds 6 dB (up to 30 dB), and 10 minutes with none removes 6 dB. Off by default because it changes the radio's settings. Refused with `protocol = "1"` and on a radio with several receivers; under `"auto"` a radio that answers as protocol 1 gets a warning and is left alone. `MANTA_INPUT_AUTO_ATTENUATION` sets it. See [Automatic attenuation](#automatic-attenuation). |
 | `password` | `""` | live: `type = "kiwi"` | KiwiSDR password; empty for a public receiver. `config check` prints only whether it is set. `--kiwi-password` overrides it. |
@@ -484,7 +489,7 @@ it has no command-line source flag.
 | `lna_state` | none; example `4` | live: `type = "sdrconnect"`; restart required | RSP RF gain reduction step. The radio reports its range and the applied value; `/status` shows provenance `reported`. `MANTA_INPUT_LNA_STATE` overrides it. |
 | `bands` | none; example `["40m"]`; set instead of `freq_hz` | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"`; restart required | `"all"`, band names such as `"40m"`, or centre frequencies in kHz such as `"7030"` (a string, a number or a list of them). manta plans one stream per slice of each band's CW segment and runs each as an input. `"all"` is 160m to 10m, plus 6m when `tuning_range_hz` overlaps its segment (MAN-543). See [Band plans: bands](#band-plans-bands) (MAN-310). |
 | `tuning_range_hz` | `[0.0, 30000000.0]`; only with `bands` | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"`; restart required | The receiver's tuning range, `[low, high]` in Hz. A band outside it is skipped and a band partly outside it is clipped, each with a note. See [Band plans: bands](#band-plans-bands). |
-| `rate_hz` | none; example `192000.0`; required for soapy and hpsdr | live: `type = "soapy"` or `"hpsdr"` | Sample rate, Hz. `--soapy-rate-hz` or `--hpsdr-rate-hz` overrides it. |
+| `rate_hz` | none; example `192000.0`; required for soapy and hpsdr; optional for tci | live: `type = "soapy"`, `"hpsdr"` or `"tci"` | Sample rate, Hz. `--soapy-rate-hz` or `--hpsdr-rate-hz` overrides it. For tci, one of `24000`, `48000`, `96000`, `192000` or `384000`; manta asks the radio program for that IQ rate. Unset keeps the program's rate. A TCI 1.6 program shares one IQ rate among all its clients, so setting it also changes the rate for every other TCI client of that program. |
 | `receivers` | none; example `4` | live: `type = "hpsdr"` | Optional hardware capacity declaration, integer 1 to 255, on the first entry for a radio only. Shared HL2 radios report capacity at startup; other gateware needs this fallback. The smaller reported/declared count applies. This is not the active receiver count. |
 | `group` | none; example `"239.101.6.1"`; required for ka9q | live: `type = "ka9q"` | Multicast data group of one ka9q-radio (radiod) IQ channel: an IPv4 multicast address, or the name in the channel's `data =` line, resolved by the system resolver when the source opens. Checked when the file loads; an IPv6 group is refused. manta reads the channel's sample rate, encoding and frequency from radiod's status packets. `--ka9q-group` overrides it. |
 | `ssrc` | none; example `14100000`; unset reads the group's only channel | live: `type = "ka9q"` | SSRC of the channel to read, 0 to 4294967295; needed only when the group carries more than one channel. `--ka9q-ssrc` overrides it. |
@@ -943,6 +948,46 @@ the measured best values.
 | `speed_alpha` | `0.2` | live: hsmm only | How quickly the speed estimate follows the sender; 0 or more. |
 | `seed_units_hops` | `[9.0, 13.0, 18.0, 26.0, 38.0]` | live: hsmm only | Starting dot lengths tried, hops; at least one, each within the HSMM decoder's supported speed range of 7.5 to 56 hops per dit (fixed, not configurable); `manta config check` and startup reject anything outside it. |
 | `conf_kappa` | `6.0` | live: hsmm only | Confidence scale; above 0. |
+
+## [ensemble]
+
+Runs several decoder settings in one process and publishes a call at
+`canonical` only once `agree` distinct settings have spotted it; a call
+fewer settings spotted is published at `permissive`. The main config's own
+`[decode]`, `[detector]` and `[spot]` settings are the first member, always
+named `primary`. Each `[[ensemble.member]]` names a profile: a whole config
+file, of which the member takes only `[decode]`, `[detector]` and the
+`[spot]` tuning keys (`validation_level`, `repetition_fusion`, `resegment`,
+`repetition_count`, `station_memory_s`, `station_memory_unlisted_copies`,
+`bust_suppression`, `signoff_self_id_copies`, `known_call_copies`,
+`misread_hold`, `contest_names`). A member with `misread_hold` on reads the
+main config's `active_calls_path`. A profile that sets an operator list or
+reference-table key under `[spot]` (`active_calls_path` included),
+or holds its own `[ensemble]`, is refused. A profile must still load as a
+config file on its own, every table checked as usual; the member then
+ignores its other tables, with a note. Relative profile paths resolve
+against the config file's directory. Members whose `[detector]` and
+`[decode]` settings match share one track manager (a decoder group).
+
+`manta decode --config` applies the table to a recording: its JSON report
+gains an `ensemble` key (see [CLI-JSON.md](CLI-JSON.md)) and its summary
+line counts spots by level. `manta config check` reads the profiles and
+prints one `ensemble:` line with the members and the number of decoder
+groups. `--engine` and `--prior` change the main config's `[decode]` only;
+members keep their profile's `[decode]`. `--key-transitions` applies to
+every member. `[ensemble]` needs two or more inputs on `run` and `config
+check`, and in this build `manta run` refuses the table rather than run
+without it (`config check` notes this); the live path follows in MAN-729's
+next change. The table is file-only
+(`MANTA_ENSEMBLE_*` is refused) and restart-only. See
+[DECISIONS/2026-12-22-man729-agreement-ensemble.md](DECISIONS/2026-12-22-man729-agreement-ensemble.md).
+
+| Key | Default | Wired | Notes |
+|---|---|---|---|
+| `agree` | `2` | `decode`, `config check` | Distinct members, `primary` included, that must spot a call before it is canonical; 1 to the member count. |
+| `freq_hz` | `150.0` | `decode`, `config check` | Furthest a report may sit from its cluster's first report, Hz; finite and above 0. |
+| `window_s` | `120` | `decode`, `config check` | Longest gap from the cluster's latest report, seconds; at least 1. |
+| `member` | none; example `[{ name = "v10dw", profile = "v10dw.toml" }]` | `decode`, `config check` | 1 to 7 members besides `primary`, each `{ name, profile }`; also written as `[[ensemble.member]]` tables. Names are 1 to 32 letters, digits, `-` or `_`, unique, and never `primary` or `ensemble`. |
 
 ## Not settable (compile-time constants)
 

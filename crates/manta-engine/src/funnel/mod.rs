@@ -9,11 +9,17 @@
 //! write-only [`FunnelTrace`] attached; decoding and spots are unchanged.
 //! Diagnostic only: nothing here is a recall score. See
 //! docs/DECISIONS/2026-11-03-man198-loss-funnel.md.
+//!
+//! MAN-742: the weak-signal report (`weak`, behind `manta decode
+//! --weak-report`) reads the same trace to say, per injected station,
+//! whether a track started, whether a decoder ran on it and how much of
+//! the call it copied.
 
 mod attribute;
 mod bypass;
 mod collect;
 mod trace;
+mod weak;
 
 pub use attribute::{
     attribute, summarize, Births, CloseTally, DecisionFact, Evidence, Geometry, Opportunity,
@@ -26,3 +32,7 @@ pub use bypass::{
 };
 pub use collect::{run_funnel, FunnelReport};
 pub use trace::{FunnelTrace, SpawnVeto, TraceLog, TrackCloseReason, TrackTraceRecord, VetoKey};
+pub use weak::{
+    attribute_station, band_totals, chars_copied, run_weak_report, snr_band_lower_db, TrackFound,
+    WeakBand, WeakEvidence, WeakReport, WeakRow, WeakStation, WeakStep, WeakTolerances, WeakTrack,
+};
