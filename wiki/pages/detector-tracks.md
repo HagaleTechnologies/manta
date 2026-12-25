@@ -117,10 +117,13 @@ Order statistics rather than a mean floor is the load-bearing choice: CW is burs
   and [config table](../../docs/CONFIG.md#digital-mode-windows).
 - MAN-526: `FloorBank::update` and `Gate::update` take the same hop in
   dB and linear units (`&hop.power`); the linear EMA and the gate windows
-  never undo `power_db`. `F_rise` and the gate's linear threshold are
-  cached at the decimated push, so any new write to floor state outside
-  the decimated branch must refresh `rise_floor_db`. See the
-  [decision record](../../docs/DECISIONS/2026-11-08-man526-linear-channel-power.md).
+  never undo `power_db`. `F[k]` (MAN-748), `F_rise` and the gate's linear
+  threshold are cached at the decimated push, so any new write to floor
+  state outside the decimated branch must refresh `effective_floor_db`,
+  then `rise_floor_db`, which reads it. See the
+  [MAN-526](../../docs/DECISIONS/2026-11-08-man526-linear-channel-power.md)
+  and [MAN-748](../../docs/DECISIONS/2026-12-25-man748-cached-effective-floor.md)
+  decision records.
 
 - MAN-524: ownership, spawn admission and merge read track centres through
   a per-pass `CenterIndex` (`track/neighbours.rs`), never cached. A test
