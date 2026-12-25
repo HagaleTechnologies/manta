@@ -66,6 +66,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Fixed
 
+- MAN-822: an HPSDR protocol 1 radio with several receivers no longer
+  loses samples on its busy bands while the host has CPU to spare (seen
+  on Linux). Since MAN-760 each receiver reads until its block is full,
+  so the receiver that pumped the shared socket took its lock straight
+  back after every packet, and the other receivers waited with full
+  queues until they fell 2 s behind and dropped samples (counted in
+  `manta_input_lost_samples_total`). A receiver that pumped a packet now
+  lets a waiting receiver take the lock first. File decoding is unchanged.
+
 - MAN-767: the container image builds again. Since MAN-604 (2026-12-15)
   cargo panicked reading the Dockerfile's `--config /vendor.toml`, so
   `v0.1.0` published no image to `ghcr.io/hagaletechnologies/manta`; the
