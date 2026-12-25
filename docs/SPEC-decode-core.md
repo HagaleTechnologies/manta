@@ -1379,7 +1379,13 @@ the next qualifying pause, at end-of-signal, at an input gap, or at a
 bookkeeping close. A new pause closes the buffered turn before any marks
 of the following turn enter the estimate. Adoption requires a confirmed
 pair with a fresh-to-learned `μ_dit` ratio outside the inclusive 0.8–1.25
-band. Adoption resets the §4.2 gap classifier, flushed one-character-word
+band, and the buffered turn's own gaps must corroborate it (MAN-764,
+`docs/DECISIONS/2026-12-25-man764-turn-recheck-gap-corroboration.md`):
+counting the completed inter-mark gaps between 1/√3 and √3 dits (element
+gaps), the fresh dit must find at least one and at least as many as the
+learned dit. A noise blip in the fresh tracker's five-mark init otherwise
+becomes its dit cluster and confirms a pair at a third of the sender's
+dit. Adoption resets the §4.2 gap classifier, flushed one-character-word
 gaps and §4.1b sender model, as on a bank switch. The other outcome
 restores the learned tracker. The buffered runs replay in order (through
 the live path on restore). A buffered space that outran the §4.2 flush
