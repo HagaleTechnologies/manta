@@ -215,6 +215,10 @@ pub struct FloorBank {
     /// after every decimated push, the only place its inputs change.
     /// `Gate` keys its cached linear rise threshold on this value.
     rise_floor_db: Vec<f64>,
+    /// MAN-748: each channel's effective floor `F[k]` (SPEC §2.2), recomputed
+    /// after every decimated push, the only place its inputs change. Refreshed
+    /// before `rise_floor_db`, which reads it.
+    effective_floor_db: Vec<f64>,
 }
 
 /// `10^(db/10)`. MAN-526: used only for `FloorBank::new`'s initial
@@ -243,6 +247,7 @@ impl FloorBank {
             seed_sum_db: vec![0.0; n_blocks],
             seed_pushes: vec![0; n_blocks],
             rise_floor_db: vec![HIST_MIN_DB; n_channels],
+            effective_floor_db: vec![HIST_MIN_DB; n_channels],
         }
     }
 
@@ -332,6 +337,9 @@ impl FloorBank {
                 *block_floor = median(&self.usable_floor_db[start..end]);
             }
             for k in 0..self.channels.len() {
+                self.effective_floor_db[k] = self.compute_effective_floor_db(k);
+            }
+            for k in 0..self.channels.len() {
                 self.rise_floor_db[k] = self.compute_rise_floor_db(k);
             }
         }
@@ -341,6 +349,8 @@ impl FloorBank {
     /// SPEC §2.3's rise floor `F_rise[k]`, from the decimated state. Only
     /// the decimated branch of `update_holding_reference` changes its
     /// inputs, so it is computed there and cached in `rise_floor_db`.
+    /// MAN-748: it reads the effective-floor cache, so that cache is
+    /// refreshed first.
     fn compute_rise_floor_db(&self, k: usize) -> f64 {
         let f = self.effective_floor_db(k);
         // A channel quartile can underestimate noise relative to integrated
@@ -375,7 +385,17 @@ impl FloorBank {
     /// stream that opens with exact zeros) are left out of `F_ch` and
     /// `F_blk` here until they leave the ring; counted, they would pin the
     /// lower quartile at -140 dB. Later bottom-bin entries count as usual.
+    ///
+    /// MAN-748: a cached read. The value is refreshed at each decimated
+    /// push, the only place its inputs change.
+    #[inline]
     pub fn effective_floor_db(&self, k: usize) -> f64 {
+        self.effective_floor_db[k]
+    }
+
+    /// The uncached `F[k]`; `effective_floor_db` reads its value cached at the
+    /// last decimated push.
+    fn compute_effective_floor_db(&self, k: usize) -> f64 {
         let block = k / BLOCK_CHANNELS;
         let f = self.usable_floor_db[k].min(self.block_floor_db[block] + BLOCK_ALLOWANCE_DB);
         let pushes = self.seed_pushes[block];
@@ -1511,6 +1531,45 @@ mod tests {
                         b - a
                     );
                 }
+            }
+        }
+    }
+
+    /// MAN-748: the cached `F[k]` equals the uncached formula, bit for bit,
+    /// on a fresh bank and after every hop, through leading silence, partial
+    /// silence, a band-wide step, a keyed carrier and a crash hold.
+    #[test]
+    fn cached_effective_floor_matches_the_recompute_every_hop() {
+        const N: usize = 70; // two full blocks and a partial third
+        let mut floor = FloorBank::new(N);
+        for k in 0..N {
+            assert_eq!(
+                floor.effective_floor_db(k).to_bits(),
+                floor.compute_effective_floor_db(k).to_bits(),
+                "fresh bank k {k}"
+            );
+        }
+        let rows = noise_rows(N, 300 * DECIMATION_HOPS as usize + 11, -95.0);
+        for (hop, row) in rows.iter().enumerate() {
+            let mut db = row.clone();
+            if hop < 40 {
+                db.iter_mut().for_each(|d| *d = -200.0); // leading silence
+            } else if hop < 90 {
+                db[3..9].iter_mut().for_each(|d| *d = -200.0); // partial silence
+            }
+            if (1500..2500).contains(&hop) {
+                db.iter_mut().for_each(|d| *d += 6.0); // band-wide step
+            }
+            if hop % 400 < 200 {
+                db[17] += 25.0; // keyed carrier
+            }
+            floor.update_holding_reference_db(&db, hop % 5 == 0); // crash hold
+            for k in 0..N {
+                assert_eq!(
+                    floor.effective_floor_db(k).to_bits(),
+                    floor.compute_effective_floor_db(k).to_bits(),
+                    "hop {hop} k {k}"
+                );
             }
         }
     }
