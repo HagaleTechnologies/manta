@@ -132,7 +132,7 @@ equality.
 
 **Real-RF recording (owner step 3), 2026-12-25: FAIL, no calls to
 compare.** Build `7ad94a2` (this branch merged with `origin/main`
-`74c06d2`), on aldebaran (Apple M4 Pro). `manta run` with `[input] type =
+`74c06d2`), on the Apple M4 Pro build host. `manta run` with `[input] type =
 "kiwi"`, `capture_rate_hz = 96000` and `record_iq`, attended and
 time-boxed (one process, one channel, `timeout 1900`, a supervisor that
 killed manta on any disconnect line; none fired), against a public KiwiSDR
@@ -229,7 +229,7 @@ and applied it to the ticket's Pi 4 profile: about 24.4 CPU-seconds in
 a measurement.
 
 **Raspberry Pi 4 measured (owner step 1), 2026-12-25: PASS, 12.06
-CPU-seconds in 300 s.** Host `ross` (Raspberry Pi 4, 4 GB, Debian 13,
+CPU-seconds in 300 s.** The station's Raspberry Pi 4 (4 GB, Debian 13,
 idle apart from this run: load average 0.03 to 0.28 before and during,
 `throttled=0x0`). Both builds are the shipped release profile (fat LTO),
 built for aarch64 in a `rust:1.98-bookworm` container: this branch
@@ -256,7 +256,7 @@ savings do not depend on band activity.
 
 **`ab_gate.sh` on the frozen 96 kS/s bench corpus (owner step 2),
 2026-12-25: GATE PASS, no change.** Frozen corpus `v2` (33 slices, scored
-against RBN, matched / false spots), aldebaran (Apple M4 Pro, macOS),
+against RBN, matched / false spots), on the Apple M4 Pro build host,
 `origin/main` `74c06d2` against this branch merged with it (`7ad94a2`),
 both built with the shipped release profile:
 
