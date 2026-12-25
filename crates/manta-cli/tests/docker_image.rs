@@ -1,7 +1,8 @@
 //! MAN-81: the published image runs a mounted config with no arguments,
 //! reports its health through `manta health`, and is built for the same
-//! three platforms everywhere. CI never builds the image on a PR, so the
-//! entrypoint script runs here under `/bin/sh` with a fake `manta` first on
+//! three platforms everywhere. CI builds the image for linux/amd64 and
+//! linux/arm64 (ci-full.yml's `docker-image`, MAN-767) but runs only the
+//! release image check against it, so the entrypoint script runs here under `/bin/sh` with a fake `manta` first on
 //! `PATH`, and once end to end against the real binary with the Dockerfile's
 //! own `HEALTHCHECK` command. See
 //! docs/DECISIONS/2026-10-11-man81-docker-config-mount-and-healthcheck.md.
@@ -432,6 +433,8 @@ fn dockerfile_base_images_are_pinned_by_tag_and_digest() {
 /// platform, resolves and vendors dependencies; each per-platform `builder`
 /// builds offline from that copy and needs no `git`. See
 /// docs/DECISIONS/2026-12-15-man604-armv7-image-vendored-sources.md.
+/// MAN-767: the vendor config is /vendor-config/vendor.toml, not
+/// /vendor.toml (docs/DECISIONS/2026-12-25-man767-image-build-in-ci.md).
 #[test]
 fn dockerfile_resolves_sources_natively_and_builds_offline() {
     let (sources_from, sources) = named_stage("sources");
@@ -451,8 +454,9 @@ fn dockerfile_resolves_sources_natively_and_builds_offline() {
         .collect();
     assert_eq!(vendors.len(), 1, "one cargo vendor: {vendors:?}");
     assert_eq!(
-        vendors[0].args, "cargo vendor --locked /vendor > /vendor.toml",
-        "the sources stage vendors the locked graph to /vendor and its config to /vendor.toml"
+        vendors[0].args,
+        "mkdir /vendor-config && cargo vendor --locked /vendor > /vendor-config/vendor.toml",
+        "the sources stage vendors the locked graph to /vendor and its config to /vendor-config/vendor.toml"
     );
 
     let (builder_from, builder) = named_stage("builder");
@@ -470,7 +474,7 @@ fn dockerfile_resolves_sources_natively_and_builds_offline() {
         copied,
         [
             "--from=sources /vendor /vendor",
-            "--from=sources /vendor.toml /vendor.toml"
+            "--from=sources /vendor-config/vendor.toml /vendor-config/vendor.toml"
         ],
         "the builder stage must copy the vendored sources and their config"
     );
@@ -488,7 +492,9 @@ fn dockerfile_resolves_sources_natively_and_builds_offline() {
         );
     }
     assert!(
-        words.windows(2).any(|w| w == ["--config", "/vendor.toml"]),
+        words
+            .windows(2)
+            .any(|w| w == ["--config", "/vendor-config/vendor.toml"]),
         "the builder's cargo build must read the vendor config: {}",
         builds[0].args
     );
@@ -505,6 +511,61 @@ fn dockerfile_resolves_sources_natively_and_builds_offline() {
             from.args
         );
     }
+}
+
+/// MAN-767: cargo (1.64 through 1.98.0) panics at
+/// `src/tools/cargo/src/cargo/util/context/value.rs:110:92` (`called
+/// Option::unwrap() on a None value`) for a `--config` file whose path has
+/// no grandparent: `Definition::root()` takes the file's parent's parent,
+/// assuming `<dir>/.cargo/config.toml`. `/vendor.toml` broke every image
+/// build from MAN-604 until MAN-767. The vendor config sits two or more
+/// levels below `/`, and the file `sources` writes is the file `builder`
+/// copies and passes to `--config`.
+#[test]
+fn dockerfile_vendor_config_path_has_a_grandparent() {
+    let (_, sources) = named_stage("sources");
+    let vendor = sources
+        .iter()
+        .find(|d| d.keyword == "RUN" && d.args.contains("cargo vendor"))
+        .expect("the sources stage runs cargo vendor");
+    let written = vendor
+        .args
+        .rsplit_once(" > ")
+        .map(|(_, path)| path.trim())
+        .expect("cargo vendor's printed config is redirected to a file");
+    let (_, builder) = named_stage("builder");
+    let copied: Vec<String> = builder
+        .iter()
+        .filter(|d| d.keyword == "COPY" && d.args.starts_with("--from=sources "))
+        .map(|d| d.args.clone())
+        .collect();
+    assert!(
+        copied.contains(&format!("--from=sources {written} {written}")),
+        "the builder must copy {written} from sources to the same path: {copied:?}"
+    );
+    let build = builder
+        .iter()
+        .find(|d| d.keyword == "RUN" && d.args.contains("cargo build"))
+        .expect("the builder stage runs cargo build");
+    let words: Vec<&str> = build.args.split_whitespace().collect();
+    let configs: Vec<&str> = words
+        .windows(2)
+        .filter(|w| w[0] == "--config")
+        .map(|w| w[1])
+        .collect();
+    assert_eq!(
+        configs,
+        [written],
+        "the builder's one --config must be the file sources wrote: {}",
+        build.args
+    );
+    let path = Path::new(written);
+    assert!(path.is_absolute(), "{written} must be absolute");
+    assert!(
+        path.parent().and_then(Path::parent).is_some(),
+        "cargo panics on `--config {written}`: a --config file needs a grandparent \
+         directory (cargo's Definition::root(), value.rs:110; MAN-767)"
+    );
 }
 
 /// MAN-537: Dependabot moves the `FROM` digests, as it does for Cargo and
@@ -667,6 +728,27 @@ fn every_buildx_call_site_builds_the_same_three_platforms() {
             "{workflow}: one arm64 check build per Docker job"
         );
     }
+}
+
+/// MAN-767: ci-full.yml builds the image for linux/amd64 and linux/arm64 on
+/// every CI run, and the docs maintainers follow must say so.
+#[test]
+fn docs_say_ci_builds_the_image() {
+    let runbook = doc("docs/RUNBOOKS/release.md");
+    for leg in ["docker image (linux/amd64)", "docker image (linux/arm64)"] {
+        assert!(
+            runbook.contains(leg),
+            "docs/RUNBOOKS/release.md never names `{leg}`"
+        );
+    }
+    assert!(
+        !runbook.contains("No PR job builds the image"),
+        "docs/RUNBOOKS/release.md still says no PR job builds the image"
+    );
+    assert!(
+        doc(DOCKERFILE).contains("ci-full.yml"),
+        "the Dockerfile header no longer names ci-full.yml's image job"
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 # manta wiki index
 
+- [Why did no manta image build from MAN-604 to MAN-767, and what builds it now?](../docs/DECISIONS/2026-12-25-man767-image-build-in-ci.md) — MAN-767: cargo panics on a `--config` file with no grandparent (`/vendor.toml`, value.rs:110:92), so the vendor config moved to `/vendor-config/vendor.toml`; ci-full.yml's `docker image (linux/amd64|arm64)` legs build the image natively on every run and a red one blocks the tag; `linux/arm/v7` is still built only at release.
 - [How does `manta beacons` decide a beacon was heard and at what power?](../docs/DECISIONS/2026-12-23-man734-ncdxf-beacon-report.md) — MAN-734: the shared `manta_spot::ncdxf` table, the published in-slot layout, a narrowband dash meter against neighbouring noise (15 dB heard, 5 to 15 dB per step, never a lower step past a missed one), call-or-schedule evidence and the 2 s clock check.
 - [How are prefix-shaped contest names after CQ handled?](../docs/DECISIONS/2026-12-21-man712-prefix-contest-names.md) — MAN-712 records the opt-in rule and grading gate.
 - [How do band sets retune protocol-1 receivers live, and how does [recording] choose bands?](../docs/DECISIONS/2026-12-21-man687-band-sets-and-scheduled-recording.md) — MAN-687: UTC band sets, per-receiver retune without a radio restart, and contest, activity and history based chunk selection.

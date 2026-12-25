@@ -2,7 +2,8 @@
 which runs may write the shared build cache, and that release builds start cold), for MAN-245's
 one Dependabot classification across the gate workflows, for MAN-340's dispatched-tree merge
 (a dispatched run tests the PR head merged with the main commit its workflow file came from),
-and for MAN-380's test-soapy cache key on the installed Homebrew soapysdr.
+and for MAN-380's test-soapy cache key on the installed Homebrew soapysdr. MAN-767's docker-image
+job, which builds the release Dockerfile on every CI run, is one of the test jobs here.
 
 stdlib unittest only -- PyYAML is not available on every runner -- so workflows are read as text.
 Run: python3 -m unittest scripts.tests.test_ci_trust_boundary -v
@@ -25,9 +26,11 @@ DISPATCH_CALL = "actions/workflows/ci-full.yml/dispatches"
 BLOCK_SCALARS = {"|", "|-", "|+", ">", ">-", ">+"}
 CI_TEST_JOBS = ("windows-support", "windows-build", "windows-shards",
                 "ubuntu-support", "ubuntu-build", "ubuntu-shards", "macos-support", "macos-build",
-                "macos-shards", "test-soapy")
+                "macos-shards", "test-soapy", "docker-image")
 # MAN-518: the shards run executables their OS's build job compiled, so they carry no build cache.
 PREBUILT_SHARD_JOBS = ("windows-shards", "ubuntu-shards", "macos-shards")
+# MAN-767: the image job compiles inside `docker build`, which may not use a build cache either.
+IMAGE_BUILD_JOBS = ("docker-image",)
 SAVE_IF = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
 NATIVE_IF = ("github.event_name != 'pull_request' || "
              "github.event.pull_request.head.repo.full_name != github.repository || "
@@ -360,7 +363,8 @@ CACHE_MARKERS = ("actions/cache@", "cache-from:", "cache-to:", "sccache")
 class CiFullCacheTests(unittest.TestCase):
     def test_rust_cache_saves_only_on_push_to_main(self):
         found = rust_cache_steps(read("ci-full.yml"))
-        self.assertEqual({job for job, _ in found}, set(CI_TEST_JOBS) - set(PREBUILT_SHARD_JOBS))
+        self.assertEqual({job for job, _ in found},
+                         set(CI_TEST_JOBS) - set(PREBUILT_SHARD_JOBS) - set(IMAGE_BUILD_JOBS))
         for job, step in found:
             with self.subTest(job=job):
                 with_block = sub(step, "with")

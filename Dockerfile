@@ -24,6 +24,9 @@
 # SoapySDR has its own archives (.github/workflows/release-publish.yml,
 # `build-soapy` and `build-soapy-arm64`). Both Docker jobs there check the
 # arm64 image's SoapySDR input before the multi-platform push.
+# MAN-767: ci-full.yml's `docker-image` job builds linux/amd64 and
+# linux/arm64 natively on every CI run and runs the same check, so a
+# Dockerfile that cannot build fails before a release tag.
 #
 # Built for linux/amd64, linux/arm64 and linux/arm/v7 (32-bit Raspberry Pi
 # OS) via `docker buildx build --platform
@@ -65,11 +68,16 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 WORKDIR /build
 COPY . .
 # The vendored crates go to /vendor and the source-replacement config cargo
-# prints goes to /vendor.toml, both outside /build, so the builder's
-# `COPY . .` cannot collide with them and `directory = "/vendor"` resolves
-# the same way in both stages. `cargo vendor` copies every platform's
-# dependencies, so one run serves all three target platforms.
-RUN cargo vendor --locked /vendor > /vendor.toml
+# prints goes to /vendor-config/vendor.toml, both outside /build, so the
+# builder's `COPY . .` cannot collide with them and `directory = "/vendor"`
+# resolves the same way in both stages. `cargo vendor` copies every
+# platform's dependencies, so one run serves all three target platforms.
+# MAN-767: the config sits two directories below `/`. cargo panics on a
+# `--config` file with no grandparent (`/vendor.toml`: value.rs:110:92,
+# `Option::unwrap()` on `None`), because it takes the file's parent's
+# parent as the config root. That broke every image build from MAN-604
+# (2026-12-15) to MAN-767 (docs/DECISIONS/2026-12-25-man767-image-build-in-ci.md).
+RUN mkdir /vendor-config && cargo vendor --locked /vendor > /vendor-config/vendor.toml
 
 FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
@@ -89,14 +97,14 @@ COPY . .
 # A copy, not a read-only bind mount: some build scripts write next to
 # their sources.
 COPY --from=sources /vendor /vendor
-COPY --from=sources /vendor.toml /vendor.toml
+COPY --from=sources /vendor-config/vendor.toml /vendor-config/vendor.toml
 # MAN-537: the release commit, from `--build-arg MANTA_GIT_SHA=<sha>`.
 # .dockerignore keeps .git out of the context, so without it
 # crates/manta-cli/build.rs reports `unknown`; an unset arg is empty, which
 # build.rs treats as no override. Only this stage sees it.
 ARG MANTA_GIT_SHA
 ENV MANTA_GIT_SHA=${MANTA_GIT_SHA}
-RUN cargo build --release --locked --offline --config /vendor.toml -p manta-cli --features soapy
+RUN cargo build --release --locked --offline --config /vendor-config/vendor.toml -p manta-cli --features soapy
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 

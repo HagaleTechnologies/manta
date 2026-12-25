@@ -502,6 +502,89 @@ class ReleaseCiVerdictTests(unittest.TestCase):
     def test_bad_sha_is_a_usage_error_without_an_api_call(self):
         self.assertEqual(release_ci.main(["x", "HagaleTechnologies/manta", "main"]), 2)
 
+    def test_image_build_failure_is_refused_and_named(self):
+        # MAN-767: ci-full.yml's docker-image legs are not required checks, but a red one in
+        # main's push run must still stop the tag, naming the image build.
+        for leg in ("docker image (linux/amd64)", "docker image (linux/arm64)"):
+            with self.subTest(leg=leg):
+                ok, msg = release_ci.verdict(SHA, [run(conclusion="failure")],
+                                             jobs() + [{"name": leg, "conclusion": "failure"}])
+                self.assertFalse(ok)
+                self.assertIn(f"{leg}=failure", msg)
+
+
+class ImageBuildGateTests(unittest.TestCase):
+    """MAN-767: ci-full.yml builds the release Dockerfile natively for linux/amd64 and linux/arm64
+    on every event, checks the loaded image, and pushes nothing."""
+
+    def setUp(self):
+        self.text = wf.read("ci-full.yml")
+        self.job = wf.job_block(self.text, "docker-image")
+        self.assertTrue(self.job, "ci-full.yml: no docker-image job")
+        self.steps = wf.steps(self.job)
+
+    def test_job_name_names_the_image_build(self):
+        self.assertEqual(wf.field(self.job, "name"), "docker image (${{ matrix.platform }})")
+
+    def test_builds_amd64_and_arm64_natively(self):
+        body = "\n".join(self.job)
+        self.assertIn("- platform: linux/amd64\n            runner: ubuntu-latest", body)
+        self.assertIn("- platform: linux/arm64\n            runner: ubuntu-24.04-arm", body)
+        self.assertEqual(wf.field(self.job, "runs-on"), "${{ matrix.runner }}")
+        self.assertIn("fail-fast: false", body)
+        self.assertNotIn("linux/arm/v7", "\n".join(wf.code_lines(self.job)))
+        self.assertFalse(any((wf.field(s, "uses") or "").startswith("docker/setup-qemu-action@")
+                             for s in self.steps), "the CI image build runs natively, without QEMU")
+
+    def test_runs_on_every_ci_full_event_it_reaches(self):
+        # NATIVE_IF is true for push, merge_group and workflow_dispatch, so main's push run,
+        # the one check-release-ci.py reads, always builds the image.
+        self.assertEqual(wf.field(self.job, "if"), wf.NATIVE_IF)
+        self.assertIsNone(wf.field(self.job, "needs"))
+
+    def test_build_step_loads_the_repo_dockerfile_and_never_pushes(self):
+        builds = [s for s in self.steps
+                  if (wf.field(s, "uses") or "").startswith("docker/build-push-action@")]
+        self.assertEqual(len(builds), 1)
+        w = wf.sub(builds[0], "with")
+        self.assertEqual(wf.field(w, "context"), ".")
+        self.assertEqual(wf.field(w, "platforms"), "${{ matrix.platform }}")
+        self.assertEqual(wf.field(w, "load"), "true")
+        self.assertIsNone(wf.field(w, "push"))
+        self.assertEqual(wf.field(w, "build-args"), "MANTA_GIT_SHA=${{ steps.commit.outputs.sha }}")
+        code = "\n".join(wf.code_lines(self.job))
+        for forbidden in ("docker/login-action@", "packages:", "secrets.", "environment:", "push: true"):
+            self.assertNotIn(forbidden, code)
+
+    def test_loaded_image_is_checked_for_its_commit(self):
+        checks = [s for s in self.steps
+                  if "scripts/check-soapy-release.py --docker-image" in (wf.run_body(s) or "")]
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(wf.run_body(checks[0]).strip(),
+                         'python3 scripts/check-soapy-release.py --docker-image manta-ci-check:local '
+                         '--platform "$PLATFORM" --expect-git-sha "$COMMIT"')
+        env = wf.sub(checks[0], "env")
+        self.assertEqual(wf.field(env, "PLATFORM"), "${{ matrix.platform }}")
+        self.assertEqual(wf.field(env, "COMMIT"), "${{ steps.commit.outputs.sha }}")
+        commit = wf.step_by_id(self.job, "commit")
+        self.assertIsNotNone(commit)
+        self.assertEqual(wf.run_body(commit).strip(),
+                         'echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"')
+        order = [wf.field(s, "id") or wf.field(s, "name") or wf.field(s, "uses") for s in self.steps]
+        self.assertLess(order.index("merge-main"), order.index("commit"))
+
+    def test_not_a_required_aggregate_dependency(self):
+        for platform in ("ubuntu", "macos", "windows"):
+            self.assertNotIn("docker-image",
+                             wf.field(wf.job_block(self.text, f"{platform}-aggregate"), "needs"))
+
+    def test_man767_decision_record_is_named_and_exists(self):
+        refs = set(re.findall(r"docs/DECISIONS/[0-9]{4}-[0-9]{2}-[0-9]{2}-man767-[A-Za-z0-9._-]*?\.md",
+                              self.text))
+        self.assertTrue(refs, "ci-full.yml never names the MAN-767 decision record")
+        for ref in refs:
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, ref)), f"ci-full.yml names missing {ref}")
+
 
 class ReleaseCiWiringTests(unittest.TestCase):
     CMD = 'python3 scripts/check-release-ci.py "$GITHUB_REPOSITORY" "$RELEASE_COMMIT"'

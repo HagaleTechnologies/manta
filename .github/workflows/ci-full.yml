@@ -2035,6 +2035,99 @@ jobs:
             --test field_node_runbook --test operator_guides --test output_style_guard \
             --test packaging_examples --test source_check
 
+  # MAN-767: build the release image's Dockerfile on every CI run, natively on each runner's own
+  # architecture (no QEMU), and run the release workflow's image check on it. Until MAN-767 only
+  # release-publish.yml built the image, so a Dockerfile that could not build (`--config
+  # /vendor.toml`, MAN-604 to MAN-767) kept main green and failed only at the v0.1.0 tag. Not a
+  # required check: a failure in main's push run blocks the next tag through
+  # scripts/check-release-ci.py (validate-tag) and opens Main Alert's "main is red: CI" issue.
+  # linux/arm/v7 is built only by release-publish.yml, under QEMU. Same MAN-243 routing and
+  # MAN-340 merge-main step as the test jobs; no build cache (test_ci_trust_boundary.py) and no
+  # registry login: it pushes nothing. See docs/DECISIONS/2026-12-25-man767-image-build-in-ci.md.
+  docker-image:
+    name: docker image (${{ matrix.platform }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !contains(fromJSON('["thagale","catalyst-cloud-connector[bot]"]'), github.event.pull_request.user.login)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.head_sha || github.sha) || github.sha }}
+          # MAN-340: same dispatch-only full history as `test`'s checkout, for merge-main below.
+          fetch-depth: ${{ github.event_name != 'workflow_dispatch' && 1 || 0 }}
+          persist-credentials: false
+      # MAN-340: identical to `test`'s merge-main step (see the comment there).
+      # MAN-518: the merge's dates are its newest parent's, so every job of a run creates the same
+      # merge commit (the build job's binaries embed it).
+      - name: Merge the main commit this workflow came from into the PR head
+        id: merge-main
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ inputs.head_sha || github.sha }}
+          BASE_SHA: ${{ github.sha }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$(git rev-parse --verify --quiet "$HEAD_SHA^{commit}")" ]; then
+            echo "::error title=Unexpected checkout::checked out $head, expected $HEAD_SHA"
+            exit 1
+          fi
+          if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
+            echo "::error title=Shallow checkout::merging $BASE_SHA needs full history (checkout fetch-depth: 0)"
+            exit 1
+          fi
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            echo "::error title=Default-branch commit missing::$BASE_SHA is not in this checkout"
+            exit 1
+          fi
+          if git merge-base --is-ancestor "$BASE_SHA" "$head"; then
+            echo "$HEAD_SHA already contains $BASE_SHA; testing it as is."
+            exit 0
+          fi
+          merge_date="@$(git show -s --format=%ct "$BASE_SHA" "$head" | sort -n | tail -n 1) +0000"
+          if ! GIT_AUTHOR_DATE="$merge_date" GIT_COMMITTER_DATE="$merge_date" \
+              git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              -c commit.gpgsign=false \
+              merge --no-ff --no-edit -m "CI: test $HEAD_SHA merged with $BASE_SHA" "$BASE_SHA"; then
+            conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+            conflicts=${conflicts% }
+            git merge --abort 2>/dev/null || true
+            echo "::error title=PR head conflicts with main::$HEAD_SHA does not merge cleanly with $BASE_SHA (${conflicts:-see the git output above}). Merge main into the branch, resolve the conflicts and push."
+            exit 1
+          fi
+          echo "::notice title=Tested with main merged in::$HEAD_SHA merged with $BASE_SHA as $(git rev-parse HEAD)"
+      - name: Record the commit under test
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Same Dockerfile, context and build-arg as release-publish.yml's check build, for this
+      # runner's own platform. `load: true` hands the image to the check below; no `push:`.
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: manta-ci-check:local
+          build-args: MANTA_GIT_SHA=${{ steps.commit.outputs.sha }}
+      - name: Check the image's SoapySDR input
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          COMMIT: ${{ steps.commit.outputs.sha }}
+        run: python3 scripts/check-soapy-release.py --docker-image manta-ci-check:local --platform "$PLATFORM" --expect-git-sha "$COMMIT"
+
   # MAN-516: the relay is two jobs, so a Unix result reaches the PR when the Unix aggregates
   # finish instead of when the Windows leg does (53-92 min). Each relays the real conclusion of
   # the jobs it needs onto the explicit check-runs create-ci-check made on head_sha -- a
