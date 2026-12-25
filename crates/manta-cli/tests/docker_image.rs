@@ -559,10 +559,12 @@ fn dockerfile_vendor_config_path_has_a_grandparent() {
         "the builder's one --config must be the file sources wrote: {}",
         build.args
     );
-    let path = Path::new(written);
-    assert!(path.is_absolute(), "{written} must be absolute");
+    // A path inside the Linux image: check it as a POSIX path on every host
+    // (Windows' Path::is_absolute rejects `/a/b` for having no drive).
+    assert!(written.starts_with('/'), "{written} must be absolute");
+    let segments = written[1..].split('/').filter(|s| !s.is_empty()).count();
     assert!(
-        path.parent().and_then(Path::parent).is_some(),
+        segments >= 2,
         "cargo panics on `--config {written}`: a --config file needs a grandparent \
          directory (cargo's Definition::root(), value.rs:110; MAN-767)"
     );
