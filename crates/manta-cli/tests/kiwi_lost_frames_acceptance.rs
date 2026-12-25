@@ -6,8 +6,9 @@
 //! A fake KiwiSDR streams a rendered 12 kHz V1 (a 63 s noise lead-in, then
 //! 12 s of W1AW at +2 kHz, then a noise tail) at 8x real time, once
 //! gap-free and once with SND frames 60-62 lost, to a real `manta run`.
-//! Before MAN-529 the gapped spot came out 12,288 samples (128 ms) early
-//! (measured on `de39a71`).
+//! Before MAN-529 the gapped spot came out 128 ms early (measured on
+//! `de39a71`, then 12,288 samples of the 96 kS/s stream; 1,536 samples at
+//! the 12 kS/s stream a KiwiSDR input uses since MAN-758).
 mod common;
 #[path = "man570/daemon.rs"]
 mod daemon;
@@ -24,6 +25,12 @@ use std::time::Duration;
 const SPEED: f64 = 8.0;
 /// The SND frames the gapped run loses (512 pairs each at 12000 Hz).
 const LOST: [u32; 3] = [60, 61, 62];
+/// MAN-758: the default KiwiSDR stream rate `manta run` resamples to.
+const STREAM_RATE: u64 = 12_000;
+/// The resampler's delay, 12000 Hz in to 12000 out, in output samples.
+const DELAY: u64 = 128;
+/// One channelizer hop at `STREAM_RATE` (N = 128, hop N / 4).
+const HOP: u64 = 32;
 
 /// The 12 kHz stream: 63 s of noise, 12 s of V1 (`CQ CQ DE W1AW W1AW K`
 /// once, +2 kHz), 10 s of noise.
@@ -130,16 +137,15 @@ fn a_kiwi_seq_gap_keeps_a_spot_60_s_later_on_the_gap_free_clock() {
     }
     let clean_ts = clean["sampleTs"].as_u64().unwrap();
     let gapped_ts = gapped["sampleTs"].as_u64().unwrap();
-    // The gap sits at output index 60 x 512 x 8 + 1024 (resampler delay);
-    // the spot is at least 60 s of 96 kHz stream after it.
+    // The gap sits at output index 60 x 512 + DELAY (12000 Hz in, 12000
+    // out); the spot is at least 60 s of stream after it.
     assert!(
-        clean_ts >= (60 * 512 * 8 + 1_024) + 60 * 96_000,
+        clean_ts >= (60 * 512 + DELAY) + 60 * STREAM_RATE,
         "clean spot at {clean_ts} is not 60 s after the gap"
     );
-    // One channelizer hop at 96 kHz is 256 samples.
     assert!(
-        gapped_ts.abs_diff(clean_ts) <= 256,
-        "gapped sampleTs {gapped_ts}, gap-free {clean_ts} (before MAN-529: 12,288 early)"
+        gapped_ts.abs_diff(clean_ts) <= HOP,
+        "gapped sampleTs {gapped_ts}, gap-free {clean_ts} (before MAN-529: 128 ms early)"
     );
     let (fc, fg) = (
         clean["frequency"].as_f64().unwrap(),
