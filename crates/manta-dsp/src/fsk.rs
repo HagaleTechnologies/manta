@@ -240,6 +240,7 @@ impl FskDetector {
     /// nothing else.
     fn row(&self, j: usize) -> &[f32] {
         let r = self.row_of[j];
+        debug_assert!(r != usize::MAX, "row({j}) read before gather_rows");
         &self.rows[r * BLOCK_HOPS..(r + 1) * BLOCK_HOPS]
     }
 
