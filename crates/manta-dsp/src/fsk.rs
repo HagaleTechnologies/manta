@@ -100,7 +100,9 @@ enum Verdict {
 pub struct FskDetector {
     n: usize,
     dwell_blocks: u32,
-    /// Per-hop SNR (dB over the effective floor), row `j`, `BLOCK_HOPS` wide.
+    /// Per-hop SNR (dB over the effective floor), hop-major (MAN-749): hop
+    /// `i` of channel `j` is `buf[i * n + j]`, so one hop's writes are
+    /// consecutive instead of landing `4 * n` bytes apart.
     buf: Vec<f32>,
     pos: usize,
     block: u64,
@@ -117,6 +119,15 @@ pub struct FskDetector {
     next_id: u32,
     demods: BTreeMap<u32, RttyDemod>,
     text_dirty: bool,
+    /// Gathered copies of the rows `judge` and `tone_pos` can read this
+    /// block end (`BLOCK_HOPS` wide each), kept between blocks to avoid
+    /// reallocating.
+    rows: Vec<f32>,
+    /// For each channel `j`: the row index in `rows`, or `usize::MAX` when
+    /// this block end gathered nothing for it.
+    row_of: Vec<usize>,
+    /// The gathered channels, in ascending order, kept between blocks.
+    gathered: Vec<usize>,
 }
 
 impl FskDetector {
@@ -139,6 +150,9 @@ impl FskDetector {
             next_id: 1,
             demods: BTreeMap::new(),
             text_dirty: false,
+            rows: Vec::new(),
+            row_of: vec![usize::MAX; n_channels],
+            gathered: Vec::new(),
         }
     }
 
@@ -160,7 +174,7 @@ impl FskDetector {
         let n = self.n;
         for (k, &s) in snr.iter().enumerate().take(n) {
             let j = (k + n / 2) % n;
-            self.buf[j * BLOCK_HOPS + self.pos] = s;
+            self.buf[self.pos * n + j] = s;
             // A hop without its complex spectrum (power-only test hops)
             // feeds no phase; the shape tests still run on `snr`.
             let xc = x.get(k).copied().unwrap_or_default() * odd_channel_sign_correction(m, k);
@@ -221,16 +235,61 @@ impl FskDetector {
         })
     }
 
+    /// Channel `j`'s gathered row for this block end. Valid only after
+    /// `gather_rows` ran in this block end; `judge` and `tone_pos` read
+    /// nothing else.
     fn row(&self, j: usize) -> &[f32] {
-        &self.buf[j * BLOCK_HOPS..(j + 1) * BLOCK_HOPS]
+        let r = self.row_of[j];
+        &self.rows[r * BLOCK_HOPS..(r + 1) * BLOCK_HOPS]
+    }
+
+    /// MAN-749: with the buffer hop-major, gather once, per block end, the
+    /// rows any read this block end can touch: every channel with a
+    /// neighbour (itself included) whose mean is hot covers `judge`'s pair
+    /// rows and `tone_pos`'s `c - 1..=c + 1` reads. The gather copies 16
+    /// hops of each row at a time so the hop-major buffer is read
+    /// consecutively.
+    fn gather_rows(&mut self) {
+        let n = self.n;
+        self.gathered.clear();
+        for j in 0..n {
+            let hot_nearby =
+                (j.saturating_sub(1)..=(j + 1).min(n - 1)).any(|s| self.mean[s] >= HOT_MEAN_DB);
+            if hot_nearby {
+                self.row_of[j] = self.gathered.len();
+                self.gathered.push(j);
+            } else {
+                self.row_of[j] = usize::MAX;
+            }
+        }
+        self.rows.clear();
+        self.rows.resize(self.gathered.len() * BLOCK_HOPS, 0.0);
+        for t0 in (0..BLOCK_HOPS).step_by(16) {
+            let t1 = (t0 + 16).min(BLOCK_HOPS);
+            for (r, &j) in self.gathered.iter().enumerate() {
+                for t in t0..t1 {
+                    self.rows[r * BLOCK_HOPS + t] = self.buf[t * n + j];
+                }
+            }
+        }
     }
 
     fn end_block(&mut self, m: u64) -> bool {
         let n = self.n;
-        for j in 0..n {
-            let sum: f64 = self.row(j).iter().map(|&v| v as f64).sum();
-            self.mean[j] = sum / BLOCK_HOPS as f64;
+        // Hop-major mean: each channel's slots are added in ascending hop
+        // order starting from `-0.0`, exactly what the channel-major
+        // `.iter().sum()` folded from (MAN-749).
+        self.mean.fill(-0.0);
+        for t in 0..BLOCK_HOPS {
+            let row = &self.buf[t * n..(t + 1) * n];
+            for (sum, &v) in self.mean.iter_mut().zip(row) {
+                *sum += v as f64;
+            }
         }
+        for mean in self.mean.iter_mut() {
+            *mean /= BLOCK_HOPS as f64;
+        }
+        self.gather_rows();
         let block = self.block;
         for ja in 0..n {
             if self.mean[ja] < HOT_MEAN_DB {
@@ -665,5 +724,125 @@ mod tests {
             (det.signals().to_vec(), det.hard.clone())
         };
         assert_eq!(run(), run());
+    }
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn unit(state: &mut u64) -> f64 {
+        ((next_u64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+
+    /// 64-bit FNV-1a, written out so the digest never depends on a std
+    /// hasher.
+    fn fnv(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn fnv_f64(h: &mut u64, v: f64) {
+        fnv(h, &v.to_bits().to_be_bytes());
+    }
+
+    fn fnv_usize(h: &mut u64, v: usize) {
+        fnv(h, &(v as u64).to_be_bytes());
+    }
+
+    /// MAN-749 (AC2): every observable output of `FskDetector` must be
+    /// unchanged by the hop-major buffer. The scene carries xorshift noise,
+    /// two antiphase RTTY pairs (170 Hz and 425 Hz shifts), a CW-like
+    /// on/off pair, band-edge tones that exercise `tone_pos`'s clamp, and
+    /// two all-hot blocks; the FNV-1a digest hashes the per-hop return and,
+    /// at every block end, the means, every pair state, every signal field
+    /// and the hard-span map. The pinned digest was computed on the
+    /// channel-major code; update it only for an intended output change.
+    #[test]
+    fn hop_major_buffer_keeps_every_output() {
+        const PINNED: u64 = 0x14da_8ace_753a_7126;
+        const SCENE_BLOCKS: usize = 14;
+        const HOPS: usize = SCENE_BLOCKS * BLOCK_HOPS;
+        let mut det = FskDetector::new(N, 20);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut h = 0xcbf29ce484222325u64;
+        for hop_index in 0..HOPS {
+            let m = hop_index as u64;
+            let mut snr = vec![0.0f32; N];
+            let mut x = vec![Complex32::new(0.0, 0.0); N];
+            let place = |snr: &mut [f32], x: &mut [Complex32], j: usize, s: f32, off: f64| {
+                let k = (j + N - N / 2) % N;
+                snr[k] = s;
+                let ph = std::f64::consts::TAU * off / CHANNELS_PER_CYCLE * m as f64;
+                x[k] = Complex32::from_polar(1.0, ph as f32) * odd_channel_sign_correction(m, k);
+            };
+            let all_hot = hop_index / BLOCK_HOPS == 9 || hop_index / BLOCK_HOPS == 10;
+            for k in 0..N {
+                if all_hot {
+                    let keyed = (hop_index / (8 + k % 5)) % 2 == k % 2;
+                    snr[k] = 8.0 + if keyed { 16.0 } else { 0.0 };
+                } else {
+                    snr[k] = (unit(&mut state) * 3.0 - 1.5) as f32;
+                }
+                let phase = unit(&mut state) * std::f64::consts::TAU;
+                x[k] = Complex32::from_polar(1.0, phase as f32);
+            }
+            if !all_hot {
+                if (m / 8).is_multiple_of(2) {
+                    place(&mut snr, &mut x, 20, 30.0, 0.0);
+                } else {
+                    place(&mut snr, &mut x, 22, 30.0, HIGH.1);
+                }
+                if (m / 8).is_multiple_of(2) {
+                    place(&mut snr, &mut x, 40, 30.0, 0.0);
+                } else {
+                    place(&mut snr, &mut x, 44, 30.0, 425.0 / CHANNEL_SPACING_HZ - 4.0);
+                }
+                match (m / 8) % 4 {
+                    0 => place(&mut snr, &mut x, 50, 30.0, 0.0),
+                    1 => place(&mut snr, &mut x, 52, 30.0, 0.0),
+                    _ => {}
+                }
+                place(&mut snr, &mut x, 0, 20.0, 0.0);
+                place(&mut snr, &mut x, 63, 20.0, 0.0);
+            }
+            fnv(&mut h, &[det.push_snr(m, &x, &snr) as u8]);
+            if (hop_index + 1) % BLOCK_HOPS == 0 {
+                for j in 0..N {
+                    fnv_f64(&mut h, det.mean[j]);
+                }
+                for (key, p) in &det.pairs {
+                    fnv_usize(&mut h, key.0);
+                    fnv_usize(&mut h, key.1);
+                    fnv(&mut h, &p.evidence.to_be_bytes());
+                    fnv(&mut h, &p.passes.to_be_bytes());
+                    fnv(&mut h, &p.last_pass_block.to_be_bytes());
+                    fnv_f64(&mut h, p.low_sum);
+                    fnv_f64(&mut h, p.high_sum);
+                    fnv_f64(&mut h, p.level_db);
+                    fnv(&mut h, &[u8::from(p.marked)]);
+                }
+                for s in det.signals() {
+                    fnv(&mut h, &s.id.to_be_bytes());
+                    fnv(&mut h, s.decoded_text.as_bytes());
+                    fnv_f64(&mut h, s.low_j);
+                    fnv_f64(&mut h, s.high_j);
+                    fnv_f64(&mut h, s.measured_shift_hz);
+                    fnv_f64(&mut h, s.nominal_shift_hz);
+                    fnv_f64(&mut h, s.level_db);
+                    fnv_usize(&mut h, s.span_j.0);
+                    fnv_usize(&mut h, s.span_j.1);
+                    fnv(&mut h, &s.marked_hop.to_be_bytes());
+                }
+                for k in 0..N {
+                    fnv(&mut h, &[u8::from(det.in_hard_span(k))]);
+                }
+            }
+        }
+        assert_eq!(h, PINNED, "fsk digest drifted: got {h:#018x}");
     }
 }
