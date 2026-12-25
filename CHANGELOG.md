@@ -22,6 +22,23 @@ the git history and `docs/DECISIONS/`.
 
 ## [Unreleased]
 
+### Decoder output
+
+- MAN-764: after a pause of 1.2 s or more, a fresh speed estimate replaces
+  the learned one only when the resumed turn's own gaps corroborate it: the
+  fresh dit must find at least one element gap (1/√3 to √3 dits) among the
+  buffered inter-mark gaps, and at least as many as the learned dit finds.
+  On busy bands a noise blip in the fresh estimate's first five marks used
+  to become its dit cluster, so the decoder adopted a third of the sender's
+  real dit and read the turn as a run of `T`s. With the v10dw profile on
+  the busy 20 m slices `h21_rp20m_d17` and `h23_rp20m_d20`, matched RBN
+  spots rise from 98 to 108 with false spots unchanged at 3. On the
+  held-out v2 corpus (`ab_gate.sh`) v10dw goes from 244 matched / 43 false
+  to 259 / 45, v11dw from 283 / 62 to 298 / 63 and the default profile
+  from 169 / 19 to 168 / 20. An answerer at a different speed is still adopted
+  when no blip precedes it. See
+  [the MAN-764 decision record](docs/DECISIONS/2026-12-25-man764-turn-recheck-gap-corroboration.md).
+
 ## [0.1.0] - 2026-12-24
 
 Pre-stability alpha, expect breakage: manta has not cleared its own M2/M3
