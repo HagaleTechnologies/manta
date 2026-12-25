@@ -1653,6 +1653,7 @@ mod tests {
             port: 8073,
             freq: Some(7_030_000.0),
             password: password.into(),
+            rate_floor_hz: 0,
         })
     }
 

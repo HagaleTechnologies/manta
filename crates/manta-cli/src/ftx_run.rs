@@ -513,6 +513,7 @@ mod tests {
     }
     #[test]
     fn kiwi_20m_streams_report_each_window() {
+        // MAN-758: a KiwiSDR input with digital_modes streams at 24 kS/s.
         let band = manta_server::band_plan::parse_item("20m").unwrap();
         let streams = manta_server::band_plan::plan(
             &[band],
@@ -528,7 +529,7 @@ mod tests {
                 stream.centre_hz,
                 (-5000.0, 5000.0),
                 None,
-                96_000.0,
+                24_000.0,
             );
             assert_eq!(lines.len(), 2);
             if i == 9 {
@@ -550,7 +551,7 @@ mod tests {
             14_079_166.666_7,
             (-5000.0, 5000.0),
             None,
-            96_000.0,
+            24_000.0,
         );
         assert_eq!(
             lines,
@@ -565,10 +566,29 @@ mod tests {
             14_087_500.0,
             (-5000.0, 5000.0),
             None,
-            96_000.0,
+            24_000.0,
         );
         assert_eq!(lines,["input kiwi-20m-11: FT8 on 20m not attempted: 14074.3-14077.0 kHz is outside this stream's 14082.5-14092.5 kHz",
             "input kiwi-20m-11: FT4 on 20m not attempted: 14080.3-14083.0 kHz is only partly inside this stream's 14082.5-14092.5 kHz"]);
+    }
+
+    /// MAN-758: at the default 12 kS/s KiwiSDR stream rate, FT8/FT4 cannot
+    /// run, which is why an input with `digital_modes` streams at 24000.
+    #[test]
+    fn a_12000_hz_kiwi_stream_reports_ft8_not_attempted() {
+        let (windows, lines) = plan(
+            "kiwi-20m-10",
+            &[FtxMode::Ft8],
+            14_079_166.666_7,
+            (-5000.0, 5000.0),
+            None,
+            12_000.0,
+        );
+        assert!(windows.is_empty(), "{lines:?}");
+        assert_eq!(
+            lines,
+            ["input kiwi-20m-10: FT8 on 20m not attempted: its 12000 S/s rate is not a multiple of 24000"]
+        );
     }
     #[test]
     fn the_clock_line_follows_kernel_sync_state() {

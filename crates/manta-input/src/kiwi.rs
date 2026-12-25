@@ -1,8 +1,8 @@
 //! KiwiSDR network IQ source: connects to a public/private KiwiSDR receiver
 //! over its WebSocket protocol, requests raw complex-IQ mode (`mod=iq`), and
 //! rational-resamples the receiver's native (device-specific, non-round)
-//! sample rate up to 96000 Hz before handing samples to the rest of the
-//! pipeline. ARCHITECTURE §3, docs/archive/plans/specs/2026-07-25-m2-kiwisdr-input-design.md.
+//! sample rate to a SPEC §1.1 table rate (12000 Hz by default, MAN-758; see
+//! [`stream_rate_hz`]) before handing samples to the rest of the pipeline. ARCHITECTURE §3, docs/archive/plans/specs/2026-07-25-m2-kiwisdr-input-design.md.
 //!
 //! Protocol notes (real, live-verified against several public receivers
 //! during implementation -- see docs/DECISIONS/2026-07-25-m2-kiwisdr-input-pins.md
@@ -51,9 +51,35 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{Message, WebSocket};
 
-/// Target output rate after resampling -- SPEC-decode-core.md §1.1's table
-/// rate nearest KiwiSDR's native ~12 kHz.
-const TARGET_RATE_HZ: usize = 96_000;
+/// MAN-758: the rates a KiwiSDR stream can be resampled to: SPEC §1.1
+/// table rates from the one nearest the receiver's ~12 kHz up to the
+/// 96 kS/s every stream used before MAN-758.
+pub const STREAM_RATES_HZ: [u32; 4] = [12_000, 24_000, 48_000, 96_000];
+
+/// MAN-758: the stream rate when neither a capture rate nor a floor picks another.
+pub const DEFAULT_STREAM_RATE_HZ: u32 = 12_000;
+
+/// The `out=` of `SET AR OK`: the value live receivers were verified with
+/// (docs/DECISIONS/2026-07-25-m2-kiwisdr-input-pins.md), kept when the
+/// stream rate moved (MAN-758). Nothing in manta reads it back.
+const AR_OK_OUT_RATE_HZ: u32 = 96_000;
+
+/// MAN-758: the rate a KiwiSDR stream is resampled to: `capture_rate_hz`
+/// when it is one of [`STREAM_RATES_HZ`], else the lowest of them at or
+/// above `floor_hz` (96000 if none is). A capture rate outside the table
+/// (6000, say) is then decimated from the returned rate by the caller.
+pub fn stream_rate_hz(capture_rate_hz: Option<f64>, floor_hz: u32) -> u32 {
+    if let Some(rate) =
+        capture_rate_hz.and_then(|c| STREAM_RATES_HZ.iter().copied().find(|&r| f64::from(r) == c))
+    {
+        return rate;
+    }
+    STREAM_RATES_HZ
+        .iter()
+        .copied()
+        .find(|&r| r >= floor_hz)
+        .unwrap_or(96_000)
+}
 
 /// The IQ passband manta asks a KiwiSDR receiver for, as the `low_cut`/
 /// `high_cut` (Hz, relative to the tuned centre) of the `SET mod=iq`
@@ -71,10 +97,6 @@ const IQ_HIGH_CUT_HZ: i32 = 5_000;
 /// `SET mod=iq` cuts, never a separate literal.
 pub const IQ_PASSBAND_HZ: (f64, f64) = (IQ_LOW_CUT_HZ as f64, IQ_HIGH_CUT_HZ as f64);
 
-/// MAN-334: the rate `sample_rate` reports. Every stream is resampled to
-/// it, whatever rate the receiver sends, so it is known before connecting.
-pub const OUTPUT_RATE_HZ: f64 = TARGET_RATE_HZ as f64;
-
 /// Resampler chunk size (in complex sample-pairs) fed to `rubato::Fft` per
 /// `process_into_buffer` call.
 ///
@@ -83,9 +105,10 @@ pub const OUTPUT_RATE_HZ: f64 = TARGET_RATE_HZ as f64;
 /// better" -- see docs/DECISIONS/2026-07-25-m2-kiwisdr-input-pins.md for the
 /// full derivation): with `FixedSync::Input`, `rubato::Fft`'s internal FFT block
 /// size for the input side is (for the always-integer-Hz KiwiSDR rate,
-/// gcd(rate_in, 96000) == 1 for essentially every real device, since a
-/// crystal-derived rate near 12000 Hz shares no factors with
-/// 96000 = 2^8*3*5^3) *equal to the rounded input rate itself* (~12000).
+/// gcd(rate_in, stream_rate) == 1 for essentially every real device, since a
+/// crystal-derived rate near 12000 Hz shares no factors with any stream rate
+/// (12000 = 2^5*3*5^3 up to 96000 = 2^8*3*5^3)) *equal to the rounded input
+/// rate itself* (~12000).
 /// `rubato::Fft::new`'s chosen `chunk_size` must be >= that internal block
 /// size for the resampler to produce output starting from its very first
 /// `process_into_buffer` call; smaller chunk sizes (512, 4096, 8192 were
@@ -98,7 +121,8 @@ pub const OUTPUT_RATE_HZ: f64 = TARGET_RATE_HZ as f64;
 /// per-call working set is trivial.
 ///
 /// Separately, and NOT controlled by this constant: `rubato::Fft::new`
-/// reports `output_delay() == 48000` (0.5 s at 96 kHz) regardless of the
+/// reports `output_delay()` of 0.5 s at the stream rate (48000 samples at
+/// 96 kS/s, 6000 at the default 12 kS/s, MAN-758) regardless of the
 /// chunk size chosen here -- confirmed by direct testing across
 /// {512, 4096, 8192, 11999, 12000, 16384, 32768}. That delay is a fixed
 /// property of resampling between two coprime rates with the exact
@@ -148,15 +172,17 @@ const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 /// round 1). `rubato::Fft` sizes its buffers from the rate ratio, so an
 /// unchecked hostile value is a memory bomb: `sample_rate=1` asks for
 /// ~1.57e9 output frames per `RESAMPLER_CHUNK` (~12.6 GB per stereo f32
-/// buffer), and a huge rate coprime with 96000 makes the FFT block itself
+/// buffer), and a huge rate coprime with the stream rate makes the FFT block itself
 /// that large. An allocation that size can abort the process or get it
 /// OOM-killed instead of returning a reconnectable `Err`. Inside this
 /// range the largest buffer is ~1.63 M frames (~13 MB, at 1001 Hz). Real
 /// receivers report ~12 kHz (measured 11998.860-11998.964 Hz, see
-/// RESAMPLER_CHUNK), so 1 kHz up to `TARGET_RATE_HZ` leaves wide headroom
-/// either side.
+/// RESAMPLER_CHUNK), so 1 kHz up to 96 kHz leaves wide headroom either
+/// side. The bound is on the receiver's rate and is independent of the
+/// stream rate manta resamples to (MAN-758): a receiver whose clock rounds
+/// to 12,001 Hz still connects on a 12 kS/s stream.
 const MIN_PLAUSIBLE_SAMPLE_RATE_HZ: usize = 1_000;
-const MAX_PLAUSIBLE_SAMPLE_RATE_HZ: usize = TARGET_RATE_HZ;
+const MAX_PLAUSIBLE_SAMPLE_RATE_HZ: usize = 96_000;
 
 /// Resolves `host:port` and connects to the first address that accepts,
 /// the whole operation bounded by `OVERALL_CONNECT_TIMEOUT` (MAN-73, code
@@ -307,6 +333,9 @@ const MAX_PLAUSIBLE_SEQ_JUMP: u32 = 65_536;
 pub struct KiwiIqSource {
     socket: WebSocket<TcpStream>,
     fs: f64,
+    /// MAN-758: the rate the resampler outputs (one of `STREAM_RATES_HZ`),
+    /// `fs` as an integer for the loss-clock arithmetic.
+    stream_rate_hz: u64,
     center_freq_hz: f64,
     resampler: Fft<f32>,
     /// Un-resampled input accumulator: interleaved `[I0, Q0, I1, Q1, ...]`.
@@ -364,10 +393,23 @@ pub struct KiwiIqSource {
 
 impl KiwiIqSource {
     /// Connect to a KiwiSDR receiver, complete the SND-channel handshake in
-    /// `mod=iq` (raw complex IQ), and construct the rational resampler up
-    /// to `TARGET_RATE_HZ`. `password` is `""` for anonymous/no-password
+    /// `mod=iq` (raw complex IQ), and construct the rational resampler to
+    /// `stream_rate_hz`, one of [`STREAM_RATES_HZ`] (MAN-758; pick it with
+    /// [`stream_rate_hz`]). `password` is `""` for anonymous/no-password
     /// receivers (most public ones).
-    pub fn connect(host: &str, port: u16, center_freq_hz: f64, password: &str) -> Result<Self> {
+    pub fn connect(
+        host: &str,
+        port: u16,
+        center_freq_hz: f64,
+        password: &str,
+        stream_rate_hz: u32,
+    ) -> Result<Self> {
+        if !STREAM_RATES_HZ.contains(&stream_rate_hz) {
+            bail!(
+                "unsupported KiwiSDR stream rate {stream_rate_hz} Hz; \
+                 expected one of 12000, 24000, 48000, 96000"
+            );
+        }
         let entered = Instant::now();
         let tcp = resolve_and_connect(host, port, center_freq_hz)?;
         // MAN-600: each upgrade read waits up to 10 s; the streaming poll
@@ -506,19 +548,20 @@ impl KiwiIqSource {
         }
         let resampler = Fft::<f32>::new(
             rate_in_hz,
-            TARGET_RATE_HZ,
+            stream_rate_hz as usize,
             RESAMPLER_CHUNK,
             2,
             FixedSync::Input,
         )
         .map_err(|e| {
-            anyhow!("construct KiwiSDR resampler ({rate_in_hz} -> {TARGET_RATE_HZ} Hz): {e}")
+            anyhow!("construct KiwiSDR resampler ({rate_in_hz} -> {stream_rate_hz} Hz): {e}")
         })?;
 
         let output_delay = resampler.output_delay() as u64;
         Ok(KiwiIqSource {
             socket,
-            fs: OUTPUT_RATE_HZ,
+            fs: f64::from(stream_rate_hz),
+            stream_rate_hz: u64::from(stream_rate_hz),
             center_freq_hz,
             resampler,
             raw: Vec::new(),
@@ -531,7 +574,7 @@ impl KiwiIqSource {
             raw_pairs: 0,
             last_frame_pairs: 0,
             lost_carry: 0,
-            losses: LossMarks::new(OUTPUT_RATE_HZ),
+            losses: LossMarks::new(f64::from(stream_rate_hz)),
             acquisition_start_offset,
             last_usable_iq: Instant::now(),
             stall: StallEpisode::new(SOFT_STALL_AFTER),
@@ -619,7 +662,7 @@ impl KiwiIqSource {
     /// `raw_pairs`. A lost frame is assumed to hold the last valid non-empty
     /// frame's pair count, else the arriving frame's (`arriving_pairs`);
     /// with neither, no mark. Raw coordinates convert to output ones with
-    /// `floor(raw x 96000 / rate_in) + output_delay` (measured exact at
+    /// `floor(raw x stream_rate / rate_in) + output_delay` (measured exact at
     /// 12000 Hz, within 5 samples at 11999 Hz); the lost span carries its
     /// remainder so small gaps sum exactly.
     fn mark_lost_frames(&mut self, skipped: u32, arriving_pairs: u64) {
@@ -635,6 +678,7 @@ impl KiwiIqSource {
             self.raw_pairs,
             u64::from(skipped).saturating_mul(pairs),
             self.rate_in_hz,
+            self.stream_rate_hz,
             self.output_delay,
             self.lost_carry,
         );
@@ -691,16 +735,18 @@ impl KiwiIqSource {
 }
 
 /// MAN-529: converts a Kiwi loss in raw (input-rate) pairs to output
-/// coordinates: returns (output position of raw pair `raw_pos`, output
-/// samples for `lost_raw` lost raw pairs, the new carried remainder).
+/// coordinates at `stream_rate_hz` (MAN-758): returns (output position of
+/// raw pair `raw_pos`, output samples for `lost_raw` lost raw pairs, the new
+/// carried remainder).
 fn lost_frame_mark(
     raw_pos: u64,
     lost_raw: u64,
     rate_in_hz: u64,
+    stream_rate_hz: u64,
     output_delay: u64,
     carry: u64,
 ) -> (u64, u64, u64) {
-    let out = TARGET_RATE_HZ as u128;
+    let out = u128::from(stream_rate_hz);
     let rate = u128::from(rate_in_hz.max(1));
     let at = u128::from(raw_pos) * out / rate + u128::from(output_delay);
     let t = u128::from(lost_raw) * out + u128::from(carry);
@@ -714,7 +760,7 @@ fn lost_frame_mark(
 /// `SND` frames (see module docs). No-op if `audio_rate=` isn't present.
 fn ack_audio_rate_if_present(socket: &mut WebSocket<TcpStream>, text: &str) -> Result<()> {
     if let Some(rate) = parse_kv_f64(text, "audio_rate") {
-        let cmd = format!("SET AR OK in={} out={TARGET_RATE_HZ}", rate as i64);
+        let cmd = format!("SET AR OK in={} out={AR_OK_OUT_RATE_HZ}", rate as i64);
         socket
             .send(Message::Text(cmd.into()))
             .context("send SET AR OK")?;
@@ -895,9 +941,10 @@ impl IqSource for KiwiIqSource {
     }
 
     /// The receiver's own IQ passband (`IQ_LOW_CUT_HZ`..`IQ_HIGH_CUT_HZ`),
-    /// NOT `+/- self.fs / 2` -- `fs` is `TARGET_RATE_HZ`, the rate this
-    /// source *upsamples to* from KiwiSDR's ~12 kS/s native stream, and
-    /// carries no signal beyond the 10 kHz the receiver was asked for.
+    /// NOT `+/- self.fs / 2` -- `fs` is the stream rate this source
+    /// resamples KiwiSDR's ~12 kS/s native stream to (12000 by default,
+    /// up to 96000, MAN-758), and carries no signal beyond the 10 kHz the
+    /// receiver was asked for.
     /// MAN-86 review: passing `fs` on to `segments_for_passband` had SETT
     /// claiming centre +/-48 kHz of coverage to Aggregator. The bounds are
     /// the requested cuts verbatim rather than a symmetric width, so an
@@ -1015,7 +1062,8 @@ mod tests {
     fn connect_refused_is_a_clean_error() {
         // Nothing listens on port 1 -- a fast, reliable, always-available
         // "connection refused" path, no real network dependency.
-        let result = KiwiIqSource::connect("127.0.0.1", 1, 14_025_000.0, "");
+        let result =
+            KiwiIqSource::connect("127.0.0.1", 1, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ);
         assert!(result.is_err(), "expected a clean Err, not a panic");
     }
 
@@ -1028,7 +1076,8 @@ mod tests {
         // address (not exercised here; needs network control) would hang
         // for the OS's own connect timeout instead of this crate's bound.
         let start = Instant::now();
-        let result = KiwiIqSource::connect("127.0.0.1", 1, 14_025_000.0, "");
+        let result =
+            KiwiIqSource::connect("127.0.0.1", 1, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ);
         assert!(result.is_err(), "expected a clean Err, not a panic");
         assert!(
             start.elapsed() < CONNECT_TIMEOUT,
@@ -1109,8 +1158,9 @@ mod tests {
 
     #[test]
     fn the_advertised_rf_bandwidth_matches_the_passband_actually_requested() {
-        // MAN-86 review: `sample_rate()` is TARGET_RATE_HZ (96 kS/s), the
-        // rate this source upsamples TO -- the receiver only ever sends
+        // MAN-86 review: `sample_rate()` is the stream rate (12 kS/s by
+        // default, up to 96 kS/s, MAN-758), the rate this source resamples
+        // TO -- the receiver only ever sends
         // the 10 kHz between low_cut and high_cut, and SETT must advertise
         // that, not the processing rate. Parses the numbers back out of
         // the command string that actually goes on the wire so the two
@@ -1132,16 +1182,26 @@ mod tests {
         );
         // MAN-334: and the public const `manta calibrate` plans on.
         assert_eq!(IQ_PASSBAND_HZ, (low, high));
-        assert_ne!(
-            high - low,
-            TARGET_RATE_HZ as f64,
-            "if these ever coincide this test proves nothing"
-        );
+        for rate in STREAM_RATES_HZ {
+            assert_ne!(
+                high - low,
+                f64::from(rate),
+                "if these ever coincide this test proves nothing"
+            );
+        }
     }
 
     /// Plays a loopback fake receiver that reports `MSG sample_rate=<rate>`
-    /// and returns what `connect()` made of it.
+    /// and returns what `connect()` made of it at the default stream rate.
     fn connect_to_a_receiver_reporting(rate: &'static str) -> Result<KiwiIqSource> {
+        connect_to_a_receiver_reporting_at(rate, DEFAULT_STREAM_RATE_HZ)
+    }
+
+    /// `connect_to_a_receiver_reporting` at an explicit stream rate (MAN-758).
+    fn connect_to_a_receiver_reporting_at(
+        rate: &'static str,
+        stream_rate_hz: u32,
+    ) -> Result<KiwiIqSource> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -1158,7 +1218,7 @@ mod tests {
             // (bounded by the read timeout above).
             while ws.read().is_ok() {}
         });
-        let result = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "");
+        let result = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", stream_rate_hz);
         if let Ok(src) = &result {
             // Drop the socket, so the fake receiver sees EOF and exits.
             let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
@@ -1188,11 +1248,12 @@ mod tests {
         });
         // Mapped to text before the join: an `Err` would otherwise keep
         // the socket open and the fake would wait out its 30 s timeout.
-        let result = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "")
-            .map(|src| {
-                let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
-            })
-            .map_err(|e| format!("{e:#}"));
+        let result =
+            KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                .map(|src| {
+                    let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
+                })
+                .map_err(|e| format!("{e:#}"));
         server.join().unwrap();
         result.unwrap();
     }
@@ -1215,11 +1276,12 @@ mod tests {
             while matches!(std::io::Read::read(&mut stream, &mut buf), Ok(n) if n > 0) {}
         });
         let started = Instant::now();
-        let result = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "")
-            .map(|src| {
-                let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
-            })
-            .map_err(|e| format!("{e:#}"));
+        let result =
+            KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                .map(|src| {
+                    let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
+                })
+                .map_err(|e| format!("{e:#}"));
         let elapsed = started.elapsed();
         server.join().unwrap();
         let err = match result {
@@ -1233,21 +1295,94 @@ mod tests {
         );
     }
 
-    /// MAN-334: `manta calibrate` plans on these before it connects, so a
-    /// connected source must report exactly them, whatever rate the receiver
-    /// sends.
+    /// MAN-334/MAN-758: `manta calibrate` plans on the passband before it
+    /// connects, and the caller picks the stream rate, so a connected source
+    /// must report exactly them, whatever rate the receiver sends.
     #[test]
-    fn a_connected_source_reports_the_values_known_before_connecting() {
-        for rate in ["12000.000", "20250"] {
-            let src = connect_to_a_receiver_reporting(rate).unwrap();
-            assert_eq!(src.sample_rate(), OUTPUT_RATE_HZ, "sample_rate={rate}");
-            assert_eq!(src.rf_passband_hz(), IQ_PASSBAND_HZ, "sample_rate={rate}");
-            assert_eq!(src.center_freq_hz(), 14_025_000.0, "sample_rate={rate}");
+    fn a_connected_source_reports_its_stream_rate() {
+        for stream_rate in STREAM_RATES_HZ {
+            for rate in ["12000.000", "20250"] {
+                let src = connect_to_a_receiver_reporting_at(rate, stream_rate).unwrap();
+                let at = format!("sample_rate={rate} stream_rate={stream_rate}");
+                assert_eq!(src.sample_rate(), f64::from(stream_rate), "{at}");
+                assert_eq!(src.rf_passband_hz(), IQ_PASSBAND_HZ, "{at}");
+                assert_eq!(src.center_freq_hz(), 14_025_000.0, "{at}");
+            }
+        }
+    }
+
+    /// MAN-758: the stream rate is `capture_rate_hz` when the table holds
+    /// it, else the lowest table rate at or above the floor.
+    #[test]
+    fn stream_rate_hz_picks_the_default_capture_rate_or_floor() {
+        assert_eq!(stream_rate_hz(None, 0), 12_000);
+        assert_eq!(stream_rate_hz(None, 0), DEFAULT_STREAM_RATE_HZ);
+        assert_eq!(stream_rate_hz(None, 24_000), 24_000);
+        for rate in [12_000u32, 24_000, 48_000, 96_000] {
+            assert_eq!(stream_rate_hz(Some(f64::from(rate)), 0), rate);
+        }
+        assert_eq!(stream_rate_hz(Some(96_000.0), 24_000), 96_000);
+        assert_eq!(stream_rate_hz(Some(6_000.0), 0), 12_000);
+        assert_eq!(stream_rate_hz(Some(6_000.0), 24_000), 24_000);
+        assert_eq!(stream_rate_hz(Some(50_000.0), 0), 12_000);
+        assert_eq!(stream_rate_hz(Some(192_000.0), 0), 12_000);
+    }
+
+    /// MAN-758: a stream rate outside the table fails before any socket
+    /// I/O (port 1 refuses, so a connect attempt would fail differently).
+    #[test]
+    fn connect_refuses_a_stream_rate_outside_the_table() {
+        for rate in [50_000u32, 192_000] {
+            let err = match KiwiIqSource::connect("127.0.0.1", 1, 14_025_000.0, "", rate) {
+                Ok(_) => panic!("stream rate {rate} must be refused"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains("unsupported KiwiSDR stream rate"), "{err}");
+        }
+    }
+
+    /// MAN-758: the protocol does not move with the stream rate: the
+    /// `SET AR OK` ack still says `out=96000`.
+    #[test]
+    fn the_audio_rate_ack_keeps_out_96000_at_every_stream_rate() {
+        for stream_rate in [12_000u32, 96_000] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read(); // SET auth
+                let _ = ws.send(Message::binary(b"MSG audio_rate=12000".to_vec()));
+                let _ = ws.send(Message::binary(b"MSG sample_rate=11998.937786".to_vec()));
+                while let Ok(msg) = ws.read() {
+                    if let Message::Text(t) = msg {
+                        let _ = tx.send(t.to_string());
+                    }
+                }
+            });
+            let result = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", stream_rate);
+            if let Ok(src) = &result {
+                let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
+            }
+            let result = result.map(|_| ()).map_err(|e| format!("{e:#}"));
+            server.join().unwrap();
+            result.unwrap();
+            let sent: Vec<String> = rx.try_iter().collect();
+            assert!(
+                sent.iter().any(|t| t == "SET AR OK in=12000 out=96000"),
+                "stream_rate={stream_rate}: {sent:?}"
+            );
         }
     }
 
     #[test]
     fn an_implausible_reported_sample_rate_fails_connect_before_the_resampler_is_built() {
+        // MAN-758: runs at the default 12 kS/s stream; the receiver-rate
+        // bound stays 96000 whatever the stream rate.
         // MAN-275, Codex review round 1: before the range check,
         // `sample_rate=1` sized rubato's buffers at ~12.6 GB and the huge
         // coprime value made the FFT block itself enormous; either one
@@ -1400,12 +1535,14 @@ mod tests {
         std::sync::mpsc::Sender<FakeOp>,
         std::thread::JoinHandle<()>,
     ) {
-        scripted_kiwi_at("12000")
+        scripted_kiwi_at("12000", DEFAULT_STREAM_RATE_HZ)
     }
 
-    /// `scripted_kiwi` with the receiver reporting `sample_rate=<rate>`.
+    /// `scripted_kiwi` with the receiver reporting `sample_rate=<rate>`,
+    /// resampled to `stream_rate_hz` (MAN-758).
     fn scripted_kiwi_at(
         rate: &'static str,
+        stream_rate_hz: u32,
     ) -> (
         KiwiIqSource,
         std::sync::mpsc::Sender<FakeOp>,
@@ -1430,7 +1567,8 @@ mod tests {
                 }
             }
         });
-        let src = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "").unwrap();
+        let src =
+            KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", stream_rate_hz).unwrap();
         (src, tx, server)
     }
 
@@ -1568,7 +1706,8 @@ mod tests {
     /// a real sequence gap.
     #[test]
     fn an_unknown_tag_frame_does_not_hide_a_seq_gap() {
-        let (mut src, tx, server) = scripted_kiwi();
+        // MAN-758: pinned at the 96 kS/s stream its numbers were taken at.
+        let (mut src, tx, server) = scripted_kiwi_at("12000", 96_000);
         tx.send(FakeOp::Samples(0)).unwrap();
         tx.send(FakeOp::Unknown).unwrap();
         for seq in 2..42 {
@@ -1648,13 +1787,14 @@ mod tests {
     /// inside each `windows` entry (centre, half-width) of output indices.
     fn run_lossy_kiwi(
         rate: &'static str,
+        stream_rate_hz: u32,
         frames: u32,
         skip: &[u32],
         malformed: &[u32],
         pulses: &[u32],
         windows: &[(u64, u64)],
     ) -> LossRun {
-        let (mut src, tx, server) = scripted_kiwi_at(rate);
+        let (mut src, tx, server) = scripted_kiwi_at(rate, stream_rate_hz);
         // Every frame is queued up front, so the first soft stall is the
         // end of the stream. 1.5 s leaves room for a loaded CI scheduler
         // (the hard bound is 10 s).
@@ -1712,9 +1852,15 @@ mod tests {
         run
     }
 
-    /// Output index of raw pair `g` at `rate` Hz with `delay`, per D5.
+    /// Output index of raw pair `g` at `rate` Hz with `delay`, per D5, on
+    /// the 96 kS/s stream these MAN-529 tests were written for.
     fn out_pos(g: u64, rate: u64, delay: u64) -> f64 {
-        (g * 96_000 / rate + delay) as f64
+        out_pos_at(g, rate, delay, 96_000)
+    }
+
+    /// `out_pos` on a `stream` S/s stream (MAN-758).
+    fn out_pos_at(g: u64, rate: u64, delay: u64, stream: u64) -> f64 {
+        (g * stream / rate + delay) as f64
     }
 
     /// The raw index of frame `f`'s pulse after `lost` frames before it.
@@ -1729,6 +1875,7 @@ mod tests {
         let gapped = out_pos(pulse_raw(60, 3), 12_000, delay) as u64;
         let run = run_lossy_kiwi(
             "12000",
+            96_000,
             130,
             &[40, 41, 42],
             &[],
@@ -1755,6 +1902,7 @@ mod tests {
         let gapped = out_pos(pulse_raw(60, 3), 11_999, delay) as u64;
         let run = run_lossy_kiwi(
             "11999",
+            96_000,
             130,
             &[40, 41, 42],
             &[],
@@ -1781,6 +1929,7 @@ mod tests {
         let gapped = out_pos(pulse_raw(1_450, 3), 12_000, delay) as u64;
         let run = run_lossy_kiwi(
             "12000",
+            96_000,
             1_490,
             &[40, 41, 42],
             &[],
@@ -1799,19 +1948,64 @@ mod tests {
     #[test]
     fn eleven_lost_frames_splice_and_twelve_start_a_new_segment() {
         let eleven: Vec<u32> = (40..51).collect();
-        let run = run_lossy_kiwi("12000", 90, &eleven, &[], &[], &[]);
+        let run = run_lossy_kiwi("12000", 96_000, 90, &eleven, &[], &[], &[]);
         assert_eq!(run.report_values(), vec![(Some(45_056), None)]);
 
         let twelve: Vec<u32> = (40..52).collect();
-        let run = run_lossy_kiwi("12000", 90, &twelve, &[], &[], &[]);
+        let run = run_lossy_kiwi("12000", 96_000, 90, &twelve, &[], &[], &[]);
         assert_eq!(run.report_values(), vec![(None, Some(49_152))]);
+    }
+
+    /// MAN-758: the same split on the default 12 kS/s stream, where 0.5 s
+    /// is 6,000 samples: 11 frames (5,632) splice, 12 (6,144) start a new
+    /// segment.
+    #[test]
+    fn eleven_lost_frames_splice_and_twelve_start_a_new_segment_at_12000() {
+        let eleven: Vec<u32> = (40..51).collect();
+        let run = run_lossy_kiwi("12000", 12_000, 90, &eleven, &[], &[], &[]);
+        assert_eq!(run.report_values(), vec![(Some(5_632), None)]);
+
+        let twelve: Vec<u32> = (40..52).collect();
+        let run = run_lossy_kiwi("12000", 12_000, 90, &twelve, &[], &[], &[]);
+        assert_eq!(run.report_values(), vec![(None, Some(6_144))]);
+    }
+
+    /// MAN-758: the 11999 Hz scenario on the default 12 kS/s stream: the
+    /// delay is 0.5 s (6,000 samples) and 1,536 raw pairs are 1,536.13
+    /// output samples, reported at frame 40's output position.
+    #[test]
+    fn three_lost_frames_at_11999_hz_report_1536_samples_at_12000() {
+        let delay = 6_000;
+        let gapped = out_pos_at(pulse_raw(60, 3), 11_999, delay, 12_000) as u64;
+        let run = run_lossy_kiwi(
+            "11999",
+            12_000,
+            130,
+            &[40, 41, 42],
+            &[],
+            &[20, 60],
+            &[(gapped, 256)],
+        );
+        assert_eq!(run.output_delay, delay);
+        assert_eq!(run.reports.len(), 1, "{:?}", run.reports);
+        let (at, m, d) = run.reports[0];
+        assert_eq!((m, d), (Some(1_536), None));
+        let expected_at = out_pos_at(40 * 512, 11_999, delay, 12_000) as u64;
+        assert!(
+            at.abs_diff(expected_at) <= 2,
+            "carried at {at}, expected {expected_at}"
+        );
+        run.assert_no_read_straddles(at);
+        let clean = out_pos_at(pulse_raw(60, 0), 11_999, delay, 12_000);
+        let clocked = run.clock(run.centroids[0]);
+        assert!((clocked - clean).abs() <= 2.0, "{clocked} vs {clean}");
     }
 
     /// At 11999 Hz one frame is 4,096.34 output samples: the carried
     /// remainder makes three one-frame gaps sum to the three-frame span.
     #[test]
     fn small_gaps_sum_to_one_large_gap_at_a_fractional_rate() {
-        let run = run_lossy_kiwi("11999", 110, &[30, 50, 70], &[], &[], &[]);
+        let run = run_lossy_kiwi("11999", 96_000, 110, &[30, 50, 70], &[], &[], &[]);
         assert_eq!(
             run.report_values(),
             vec![
@@ -1827,7 +2021,7 @@ mod tests {
     /// samples, so it moves the clock like a lost one.
     #[test]
     fn a_malformed_frame_in_a_gap_moves_the_clock_by_its_frame() {
-        let run = run_lossy_kiwi("12000", 80, &[41, 42], &[40], &[], &[]);
+        let run = run_lossy_kiwi("12000", 96_000, 80, &[41, 42], &[40], &[], &[]);
         assert_eq!(run.report_values(), vec![(Some(12_288), None)]);
     }
 
@@ -1907,7 +2101,9 @@ mod tests {
                 }
             }
         });
-        let mut src = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "").unwrap();
+        let mut src =
+            KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                .unwrap();
         // Shorten only the soft deadline (the production hard bound stays
         // at ~10 s of no frames at all, which the pings outrun).
         src.stall = StallEpisode::new(Duration::from_millis(250));
@@ -1990,7 +2186,9 @@ mod tests {
                 }
             }
         });
-        let mut src = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "").unwrap();
+        let mut src =
+            KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                .unwrap();
         // Shorten both bounds: the soft deadline to 1 s, the hard budget
         // to 8 x 250 ms = 2 s. A regression that restarts the count after
         // the soft return waits 1 s + a whole 2 s budget; the preserved
@@ -2053,7 +2251,9 @@ mod tests {
                 }
             }
         });
-        let mut src = KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "").unwrap();
+        let mut src =
+            KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                .unwrap();
         let mut buf = vec![Complex32::default(); 1024];
         for seq in 0..40 {
             tx.send(FakeOp::Samples(seq)).unwrap();
@@ -2226,15 +2426,15 @@ mod tests {
     #[test]
     fn lost_frame_mark_converts_raw_to_output_coordinates() {
         assert_eq!(
-            lost_frame_mark(20_480, 1_536, 12_000, 1_024, 0),
+            lost_frame_mark(20_480, 1_536, 12_000, 96_000, 1_024, 0),
             (164_864, 12_288, 0)
         );
-        let (at, lost, _) = lost_frame_mark(20_480, 1_536, 11_999, 48_000, 0);
+        let (at, lost, _) = lost_frame_mark(20_480, 1_536, 11_999, 96_000, 48_000, 0);
         assert_eq!((at, lost), (211_853, 12_289));
         let mut carry = 0;
         let mut total = 0;
         for _ in 0..3 {
-            let (_, lost, c) = lost_frame_mark(0, 512, 11_999, 0, carry);
+            let (_, lost, c) = lost_frame_mark(0, 512, 11_999, 96_000, 0, carry);
             carry = c;
             total += lost;
         }
@@ -2249,15 +2449,12 @@ mod tests {
     /// calls to reach steady state.
     #[test]
     fn resampler_math_converges_to_expected_ratio() {
+        // The pre-MAN-758 96 kS/s stream rate, still one of STREAM_RATES_HZ.
+        const RATE_96K: usize = 96_000;
         let rate_in = 11_999usize; // real, live-measured (rounded) KiwiSDR rate
-        let mut resampler = Fft::<f32>::new(
-            rate_in,
-            TARGET_RATE_HZ,
-            RESAMPLER_CHUNK,
-            2,
-            FixedSync::Input,
-        )
-        .expect("construct resampler");
+        let mut resampler =
+            Fft::<f32>::new(rate_in, RATE_96K, RESAMPLER_CHUNK, 2, FixedSync::Input)
+                .expect("construct resampler");
         assert_eq!(resampler.output_delay(), 48_000);
 
         let mut total_in = 0usize;
@@ -2288,7 +2485,7 @@ mod tests {
             }
         }
         let ratio = total_out as f64 / total_in as f64;
-        let expected = TARGET_RATE_HZ as f64 / rate_in as f64;
+        let expected = RATE_96K as f64 / rate_in as f64;
         assert!(
             (ratio - expected).abs() / expected < 0.02,
             "ratio={ratio} expected={expected}"
@@ -2302,12 +2499,17 @@ mod tests {
     #[test]
     #[ignore]
     fn connects_to_a_real_public_receiver_and_streams_iq() {
-        let mut src =
-            KiwiIqSource::connect("kiwisdr.inf.dhbw-ravensburg.de", 8073, 14_025_000.0, "")
-                .expect("connect to a real public KiwiSDR receiver");
+        let mut src = KiwiIqSource::connect(
+            "kiwisdr.inf.dhbw-ravensburg.de",
+            8073,
+            14_025_000.0,
+            "",
+            DEFAULT_STREAM_RATE_HZ,
+        )
+        .expect("connect to a real public KiwiSDR receiver");
         assert!(
-            (src.sample_rate() - 96_000.0).abs() < 1.0,
-            "expected resampled rate ~96000, got {}",
+            (src.sample_rate() - f64::from(DEFAULT_STREAM_RATE_HZ)).abs() < 1.0,
+            "expected resampled rate ~12000, got {}",
             src.sample_rate()
         );
         let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
