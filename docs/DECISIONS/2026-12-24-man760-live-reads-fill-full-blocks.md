@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented. The engine-harness cost table below was measured in a cloud container. The owner gates were run on 2026-12-24 (results under Owner gates): B1 passes (the Pi 4 live run is 1.07 times its replay, against 1.62 for `origin/main` the same evening), B2 misses (the M4 Pro live run is 5.0 times its replay, against 4.3 for `origin/main`, although its absolute live cost falls from 2.16 to 0.80 cores), and B3 is recorded below. The antennas were disconnected for every live run, so the radio delivered receiver noise only.
+Implemented. The engine-harness cost table below was measured in a cloud container. The owner gates were run on 2026-12-24 (results under Owner gates): B1 passes (the Pi 4 live run is 1.07 times its replay, against 1.62 for `origin/main` the same evening), B2 misses (the M4 Pro live run is 5.0 times its replay, against 4.3 for `origin/main`, although its absolute live cost falls from 2.16 to 0.80 cores), and B3 passes (the decode A/B gate on the frozen corpus scores identically to `origin/main`, and every corpus recording decodes the same at 20 and 2,048 samples per read). The antennas were disconnected for every live run, so the radio delivered receiver noise only.
 
 ## Context
 
@@ -112,6 +112,7 @@ Loss counters (`manta_input_dropped_packets_total`, `_gaps_detected_total`, `_lo
 
 - **B1: pass.** 1.071 and 1.070, against the 1.15 limit; `origin/main` measured 1.619 the same evening (1.65 on 2026-12-23). This change removed 47 CPU-s of the live run's 53 CPU-s excess over its replay, most of it system time (32.5 s to 3.6 s).
 - **B2: miss.** 5.02 against the 1.25 limit, worse than `origin/main`'s 4.32 because the replay got cheaper faster than the live run: the empty-pool skip took the replay from 50.0 to 16.0 CPU-s (its system time from 28.0 s to 0.6 s), and the fill took the live run from 216.2 to 80.3 CPU-s. The live run's residual over its replay is 64.3 CPU-s per 100 s (0.64 cores). The run without `record_iq` splits it: recording eight bands costs 30.9 CPU-s (0.31 cores) and the rest, 33.5 CPU-s (0.33 cores, 24.6 s of it system time), is the HPSDR receive path and the live loop at about 4,800 packets a second. Neither part grows with signals, so the ratio cannot reach 1.25 on a busy band either: the replay would have to cost 2.6 cores.
+- **B3: pass.** `CORPUS=v2 ab_gate.sh <origin/main 74c06d2b> <637a7ae3>` on the bench host's frozen corpus `v2` (33 slices, 99 decodes per build, each scored against RBN) printed `GATE PASS`. Totals, matched / false spots, before and after: v10dw 244 / 43 and 244 / 43, v11dw 283 / 62 and 283 / 62, default 169 / 19 and 169 / 19; every slice's v10dw score is identical. `corpus_recordings_decode_the_same_at_20_and_2048_samples_per_read` with `MANTA_READ_SIZE_CORPUS` set to the same corpus reported `same` (events and spots from `decode_source`, events from `listen_inputs`) for all 33 recordings and no `DIFFERENT`. It ran in four invocations of the release test binary over disjoint parts of the corpus, to finish sooner on a shared host: the first covered 14 recordings and was stopped once its last one reported `same`; the other three (4, 7 and 8 recordings) each ended `test result: ok`.
 
 ## Follow-ups
 
