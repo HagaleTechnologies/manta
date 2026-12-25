@@ -1,5 +1,7 @@
 # 2026-12-15 — MAN-604: the linux/arm/v7 image builds from vendored sources
 
+> **Superseded in part (MAN-767, 2026-12-25).** The vendor config moved from `/vendor.toml` to `/vendor-config/vendor.toml`: cargo panics on a `--config` file with no grandparent directory, so no image built from this change until MAN-767. See [MAN-767](2026-12-25-man767-image-build-in-ci.md).
+
 ## Context
 
 Release-publish dry run 49288692681 (2026-12-14) failed in

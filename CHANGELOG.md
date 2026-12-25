@@ -39,6 +39,16 @@ the git history and `docs/DECISIONS/`.
   when no blip precedes it. See
   [the MAN-764 decision record](docs/DECISIONS/2026-12-25-man764-turn-recheck-gap-corroboration.md).
 
+### Fixed
+
+- MAN-767: the container image builds again. Since MAN-604 (2026-12-15)
+  cargo panicked reading the Dockerfile's `--config /vendor.toml`, so
+  `v0.1.0` published no image to `ghcr.io/hagaletechnologies/manta`; the
+  next release is the first with one. CI now builds the image for
+  `linux/amd64` and `linux/arm64` on every change, and a failed image
+  build on main blocks the release tag. See
+  [docs/DECISIONS/2026-12-25-man767-image-build-in-ci.md](docs/DECISIONS/2026-12-25-man767-image-build-in-ci.md).
+
 ## [0.1.0] - 2026-12-24
 
 Pre-stability alpha, expect breakage: manta has not cleared its own M2/M3

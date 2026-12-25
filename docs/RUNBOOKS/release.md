@@ -243,6 +243,15 @@ Outside a clone, `gh` has no repository to default to: keep
 - GitHub allows a re-run up to 30 days after the original run. After that,
   this version stays without an image; the next release publishes its own.
 
+Since MAN-767, `ci-full.yml` builds the `linux/amd64` and `linux/arm64`
+image on every run (`docker image (linux/amd64)` and
+`docker image (linux/arm64)`), and a red `docker image (…)` leg in the
+commit's push run stops `validate-tag` through
+`scripts/check-release-ci.py`. A `Dockerfile` that cannot build on those
+platforms therefore no longer reaches a tag, so a failure here is more
+likely in `linux/arm/v7`, QEMU, the push or GHCR
+([MAN-767](../DECISIONS/2026-12-25-man767-image-build-in-ci.md)).
+
 If `:latest` then needs repairing, copy the manifest list with
 `docker buildx imagetools create` as "If `:latest` ends up wrong" shows. Do
 not pull and push it: a single-platform Docker engine pulls only its own
@@ -681,14 +690,19 @@ when either digest or tag moves (MAN-537). Such a PR never auto-merges:
 the lockfile, so `dependabot-auto-merge.yml` labels it `needs-review`, as it
 does every Actions bump, and the owner approves it.
 
-No PR job builds the image, so build it before approving:
+The PR's `docker image (linux/amd64)` and `docker image (linux/arm64)`
+checks build the image natively from the PR's `Dockerfile` and run
+`scripts/check-soapy-release.py --docker-image` on it (MAN-767). They do
+not build `linux/arm/v7`, which only the release workflow builds, under
+QEMU, so still run the dispatch below before approving:
 
 ```sh
 gh workflow run release-publish.yml --repo HagaleTechnologies/manta \
     --ref <dependabot-branch> -f publish=false
 ```
 
-Approve only when `docker-build-dispatch` passes. Its arm64 check prints
+Approve only when `docker-build-dispatch` passes and both PR checks pass
+too. Its arm64 check prints
 `OK: image commit <12 hex of the branch head> matches --expect-git-sha`.
 A pinned digest freezes the base OS layer, so a Debian security fix reaches
 the image only when such a PR merges: review these PRs promptly.
