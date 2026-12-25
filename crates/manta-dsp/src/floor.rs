@@ -452,10 +452,19 @@ const SKIRT_CHANNELS: usize = 2;
 // One ring per length, shared cursor across channels. The recent and previous
 // sums always describe adjacent, disjoint M-hop windows. Storage is allocated
 // once; update does no per-look allocation.
+//
+// MAN-749: the ring is hop-major -- slot `s` of channel `k` is
+// `ring[s * n + k]` -- so one hop's writes are consecutive instead of landing
+// `n * 16` bytes apart. The once-per-revolution rebase adds each channel's
+// slots in ascending slot order starting from `-0.0`, the value
+// `Iterator::sum` folds from, so every sum keeps the exact bits of the old
+// channel-major layout.
 struct PowerLooks {
     m: usize,
+    n: usize,
     cursor: usize,
     filled: usize,
+    /// Hop-major: slot `s` of channel `k` is `ring[s * n + k]`.
     ring: Vec<f64>,
     recent: Vec<f64>,
     previous: Vec<f64>,
@@ -469,6 +478,7 @@ impl PowerLooks {
         );
         Self {
             m,
+            n,
             cursor: 0,
             filled: 0,
             ring: vec![0.0; n * 2 * m],
@@ -477,9 +487,8 @@ impl PowerLooks {
         }
     }
     fn push(&mut self, k: usize, power: f64) {
-        let base = k * 2 * self.m;
-        let old = base + self.cursor;
-        let middle = base + (self.cursor + self.m) % (2 * self.m);
+        let old = self.cursor * self.n + k;
+        let middle = ((self.cursor + self.m) % (2 * self.m)) * self.n + k;
         self.previous[k] += self.ring[middle] - self.ring[old];
         self.recent[k] += power - self.ring[middle];
         self.ring[old] = power;
@@ -489,11 +498,21 @@ impl PowerLooks {
         self.filled = (self.filled + 1).min(2 * self.m);
         // Subtraction can erase weak samples after a large level drop.
         // Rebase once per ring revolution, bounding that error to 2*M hops.
-        // At cursor zero the oldest window occupies the first half.
+        // At cursor zero the oldest window occupies the first half. Each
+        // channel's slots are added in ascending order from `-0.0`, exactly
+        // what the channel-major `.iter().sum()` folded from.
         if self.cursor == 0 {
-            for (k, samples) in self.ring.chunks_exact(2 * self.m).enumerate() {
-                self.previous[k] = samples[..self.m].iter().sum();
-                self.recent[k] = samples[self.m..].iter().sum();
+            self.previous.fill(-0.0);
+            self.recent.fill(-0.0);
+            for (s, row) in self.ring.chunks_exact(self.n).enumerate() {
+                let sums = if s < self.m {
+                    &mut self.previous
+                } else {
+                    &mut self.recent
+                };
+                for (sum, &v) in sums.iter_mut().zip(row) {
+                    *sum += v;
+                }
             }
         }
     }
@@ -1470,6 +1489,100 @@ mod tests {
             changed_hops > 10,
             "the floor must actually move: {changed_hops}"
         );
+    }
+
+    /// MAN-749 channel-major reference: the `PowerLooks` layout before the
+    /// hop-major ring, kept bit-exact so the differential test can prove the
+    /// re-laid ring sums the same bits.
+    struct ChannelMajorLooks {
+        m: usize,
+        cursor: usize,
+        filled: usize,
+        ring: Vec<f64>,
+        recent: Vec<f64>,
+        previous: Vec<f64>,
+    }
+
+    impl ChannelMajorLooks {
+        fn new(n: usize, m: usize) -> Self {
+            Self {
+                m,
+                cursor: 0,
+                filled: 0,
+                ring: vec![0.0; n * 2 * m],
+                recent: vec![0.0; n],
+                previous: vec![0.0; n],
+            }
+        }
+        fn push(&mut self, k: usize, power: f64) {
+            let base = k * 2 * self.m;
+            let old = base + self.cursor;
+            let middle = base + (self.cursor + self.m) % (2 * self.m);
+            self.previous[k] += self.ring[middle] - self.ring[old];
+            self.recent[k] += power - self.ring[middle];
+            self.ring[old] = power;
+        }
+        fn advance(&mut self) {
+            self.cursor = (self.cursor + 1) % (2 * self.m);
+            self.filled = (self.filled + 1).min(2 * self.m);
+            if self.cursor == 0 {
+                for (k, samples) in self.ring.chunks_exact(2 * self.m).enumerate() {
+                    self.previous[k] = samples[..self.m].iter().sum();
+                    self.recent[k] = samples[self.m..].iter().sum();
+                }
+            }
+        }
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// One Exp(1) sample from the xorshift stream.
+    fn exp1(state: &mut u64) -> f64 {
+        let u = ((xorshift64(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        -((1.0 - u).ln())
+    }
+
+    /// MAN-749 (AC1): the hop-major ring must give the same `recent` and
+    /// `previous` sums, bit for bit, as the channel-major layout after every
+    /// hop, for every integrator length. 60 dB level steps give the
+    /// once-per-revolution rebase drift to remove, so the test fails if the
+    /// rebase adds a channel's slots in any other order (verified by the
+    /// reversed-iteration mutation).
+    #[test]
+    fn hop_major_looks_match_the_channel_major_reference_bit_for_bit() {
+        const N: usize = 37;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for m in [1usize, 2, 23, 38, 375] {
+            let mut new = PowerLooks::new(N, m);
+            let mut reference = ChannelMajorLooks::new(N, m);
+            for hop in 0..9 * m + 1 {
+                let level = if (hop / (m + 3)) % 2 == 0 { 1.0 } else { 1e6 };
+                for k in 0..N {
+                    let p = level * exp1(&mut state) + 1e-20;
+                    new.push(k, p);
+                    reference.push(k, p);
+                }
+                new.advance();
+                reference.advance();
+                for k in 0..N {
+                    assert_eq!(
+                        new.recent[k].to_bits(),
+                        reference.recent[k].to_bits(),
+                        "m={m} hop={hop} k={k} recent"
+                    );
+                    assert_eq!(
+                        new.previous[k].to_bits(),
+                        reference.previous[k].to_bits(),
+                        "m={m} hop={hop} k={k} previous"
+                    );
+                }
+            }
+        }
     }
 
     /// Deterministic chi-squared 2-DOF noise powers in dB around `mean_db`
