@@ -1016,7 +1016,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "manta-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "manta-decode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "approx",
  "criterion",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "manta-dsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "approx",
  "coppa-dsp",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "manta-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "coppa-audio",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "manta-input"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "coppa-audio",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "manta-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "manta-soak-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "manta-spot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "approx",
  "manta-decode",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "manta-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "coppa-channel",

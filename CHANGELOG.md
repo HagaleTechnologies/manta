@@ -22,7 +22,23 @@ the git history and `docs/DECISIONS/`.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
 ### Decoder output
+
+- MAN-758: a KiwiSDR input now streams at 12000 S/s instead of 96000
+  (24000 when it sets `digital_modes`), so its detector runs 128 channels
+  instead of 1,024. A noise-only KiwiSDR band used 79% less CPU and a
+  13-station band 62% less in a side-by-side x86 run; a Raspberry Pi 4
+  used 12.1 CPU-s per 300 s instead of 62.0. Synthetic 13- and 24-station
+  streams spot the same callsigns at 96, 24 and 12 kS/s, and so does a
+  32-minute 20 m recording when each rate is decoded at four hop phases
+  (MAN-818); SNR, frequency and time of a spot can move slightly.
+  `capture_rate_hz` on a KiwiSDR input now picks the stream rate when it
+  is 12000, 24000, 48000 or 96000, with no decimator;
+  `capture_rate_hz = 96000` keeps the old path exactly. `manta check`
+  and `run --record-iq` report the new rate. File decoding is unchanged. See
+  docs/DECISIONS/2026-12-24-man758-kiwi-stream-rate.md.
 
 - MAN-764: after a pause of 1.2 s or more, a fresh speed estimate replaces
   the learned one only when the resumed turn's own gaps corroborate it: the
@@ -38,6 +54,15 @@ the git history and `docs/DECISIONS/`.
   from 169 / 19 to 168 / 20. An answerer at a different speed is still adopted
   when no blip precedes it. See
   [the MAN-764 decision record](docs/DECISIONS/2026-12-25-man764-turn-recheck-gap-corroboration.md).
+
+### Changed
+
+- MAN-760: live inputs (HPSDR, ka9q-radio, SDRconnect, TCI, SoapySDR,
+  audio) are now decoded in full 2048-sample blocks, as files are. A live
+  band costs about what the same band replayed from a file costs, live
+  decoding no longer depends on the radio's packet size, and each
+  `manta_decode_latency_seconds` observation for such an input now covers a
+  full block.
 
 ### Fixed
 
@@ -65,18 +90,6 @@ acceptance gates.
   [the MAN-755 decision record](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md).
 
 ### Decoder output
-
-- MAN-758: a KiwiSDR input now streams at 12000 S/s instead of 96000
-  (24000 when it sets `digital_modes`), so its detector runs 128 channels
-  instead of 1,024. A noise-only KiwiSDR band used 79% less CPU and a
-  13-station band 62% less in a side-by-side x86 run; a Raspberry Pi 4
-  has not been measured yet. Synthetic 13- and 24-station streams spot the
-  same callsigns at 96, 24 and 12 kS/s; SNR, frequency and time of a spot
-  can move slightly. `capture_rate_hz` on a KiwiSDR input now picks the
-  stream rate when it is 12000, 24000, 48000 or 96000, with no decimator;
-  `capture_rate_hz = 96000` keeps the old path exactly. `manta check` and
-  `run --record-iq` report the new rate. File decoding is unchanged. See
-  docs/DECISIONS/2026-12-24-man758-kiwi-stream-rate.md.
 
 - MAN-627: a key-up track no longer decodes the keying of a strong
   neighbour one channel (93.75 Hz) away. On the legacy engine's default
@@ -750,12 +763,6 @@ acceptance gates.
 
 ### Changed
 
-- MAN-760: live inputs (HPSDR, ka9q-radio, SDRconnect, TCI, SoapySDR,
-  audio) are now decoded in full 2048-sample blocks, as files are. A live
-  band costs about what the same band replayed from a file costs, live
-  decoding no longer depends on the radio's packet size, and each
-  `manta_decode_latency_seconds` observation for such an input now covers a
-  full block.
 - MAN-662: README adds a one-line source install, Raspberry Pi and unsigned
   macOS download instructions, and a supported-receivers hardware status
   table. 32-bit Raspberry Pi OS is not supported, though the `linux/arm/v7`

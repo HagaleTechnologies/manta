@@ -202,7 +202,7 @@ this archive is present. `./manta --version` shows the release's
 version, build ID and selected Cargo feature:
 
 ```text
-manta 0.1.0 (git <build-id>; features: soapy)
+manta 0.2.0 (git <build-id>; features: soapy)
 ```
 
 The example installs the RTL-SDR module. Install your receiver's module
@@ -285,7 +285,7 @@ based on Debian 13 it is `libasound2t64`. `./manta --version` lists the
 feature:
 
 ```text
-manta 0.1.0 (git <build-id>; features: soapy)
+manta 0.2.0 (git <build-id>; features: soapy)
 ```
 
 The module table, the SDRplay prerequisites, the loader error for a
@@ -318,12 +318,12 @@ manta --version
 from and the selected Cargo features:
 
 ```text
-manta 0.1.0 (git <build-id>; features: none)
+manta 0.2.0 (git <build-id>; features: none)
 ```
 
 To install a tagged release instead of `main`, add its tag from the
 [Releases page](https://github.com/HagaleTechnologies/manta/releases), for
-example `--tag v0.1.0`. The build takes a few minutes on a desktop; on a
+example `--tag v0.2.0`. The build takes a few minutes on a desktop; on a
 Raspberry Pi see [Raspberry Pi](#raspberry-pi).
 
 If cargo stops with `it requires rustc 1.98.0 or newer`, run
