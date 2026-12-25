@@ -311,6 +311,15 @@ const TURN_RECHECK_MAX_MARKS: usize = 16;
 /// MAN-612: the inclusive fresh/learned dit ratio band that keeps learned
 /// timing. A confirmed fresh estimate outside the band replaces it.
 const TURN_CORROBORATE_RATIO: (f32, f32) = (0.8, 1.25);
+/// MAN-764: a buffered inter-mark gap of this many dits (half-open) reads
+/// as an element gap: nearer, on a log scale, to one dit than to three or
+/// to a third (the bounds are 1/sqrt(3) and sqrt(3)). An element gap lasts
+/// one dit of the sender's own timing, so a correct dit estimate finds the
+/// resumed turn's element gaps near 1. A fresh pair seeded by a noise blip
+/// (a dit 3x too short) finds them near 3, outside the band. A learned
+/// dit 1.5x too long reads a faster answerer's character gaps near 2,
+/// also outside, so they do not count for it.
+const TURN_ELEMENT_GAP_DITS: (f32, f32) = (0.577_35, 1.732_05);
 /// MAN-653: the factor on the selected word threshold for a gap after an
 /// incomplete callsign prefix (`TrackDecoder::word_tail_is_incomplete_call`).
 /// The replay prototype gave the same fixture result for 1.3 to 2.0; 1.5
@@ -1673,7 +1682,8 @@ impl TrackDecoder {
         let adopt = fresh.ready()
             && fresh.is_confirmed()
             && learned_dit > 0.0
-            && !(lo..=hi).contains(&(fresh.mu_dit_ms() / learned_dit));
+            && !(lo..=hi).contains(&(fresh.mu_dit_ms() / learned_dit))
+            && fresh_timing_explains_gaps(&self.pending, &fresh, &self.tracker);
         if adopt {
             // The fresh tracker's own bad-lock flag concerns a classifier
             // `on_speed_switch` rebuilds anyway.
@@ -2575,10 +2585,31 @@ pub fn events_to_text(events: &[DecoderEvent]) -> String {
     s.trim().to_string()
 }
 
+/// MAN-764: whether the buffered turn's own gaps corroborate a fresh
+/// speed estimate the dit ratio alone would adopt. The fresh tracker sees
+/// marks only, and on a busy band one noise blip in its five-mark init
+/// becomes the dit cluster: real dits then read as dahs, every element gap
+/// as a character gap, and the turn decodes as a run of `T`s. Gaps are
+/// the other half of the timing and the blip does not move them. Adopt
+/// only when the fresh dit finds at least one element gap among the
+/// completed inter-mark gaps and at least as many as the learned dit does.
+fn fresh_timing_explains_gaps(runs: &[Run], fresh: &SpeedTracker, learned: &SpeedTracker) -> bool {
+    let gaps = completed_gaps_ms(runs);
+    let (lo, hi) = TURN_ELEMENT_GAP_DITS;
+    let element_gaps = |dit_ms: f32| {
+        gaps.iter()
+            .filter(|&&g| (lo..hi).contains(&(g / dit_ms)))
+            .count()
+    };
+    let fresh_n = element_gaps(fresh.dit_estimate_ms());
+    fresh_n > 0 && fresh_n >= element_gaps(learned.dit_estimate_ms())
+}
+
 /// MAN-402: the durations, in ms, of the spaces in `runs` bounded by a mark
 /// on both sides. Leading silence and an unfinished trailing space are not
 /// gaps between elements and carry no timing evidence. Over the warmup
-/// `pending` buffer (five marks) this is at most four values.
+/// `pending` buffer (five marks) this is at most four values; over a turn
+/// recheck's buffer (MAN-764), at most `TURN_RECHECK_MAX_MARKS - 1`.
 fn completed_gaps_ms(runs: &[Run]) -> Vec<f32> {
     runs.windows(3)
         .filter(|w| w[0].mark && !w[1].mark && w[2].mark)
@@ -5892,6 +5923,39 @@ mod tests {
             before.dit_ms,
             after.dit_ms
         );
+    }
+
+    /// MAN-764: a noise blip just ahead of a resumed turn lands in the
+    /// fresh tracker's five-mark init and becomes its dit cluster, so the
+    /// fresh pair confirms at a third of the sender's real dit. The ratio
+    /// test alone adopted it: real dits then read as dahs and every element
+    /// gap as a character gap, and the turn decoded as a run of `T`s. The
+    /// turn's own element gaps sit at one learned dit and three fresh ones,
+    /// so the learned timing is kept and the turn decodes. (An answerer at
+    /// another speed behind such a blip also keeps the learned timing, as
+    /// with the recheck off; see the MAN-764 decision record.)
+    #[test]
+    fn noise_blip_before_a_resumed_turn_does_not_replace_the_learned_timing() {
+        for (a_hops, b_hops) in [(18, 18), (28, 28)] {
+            let (mut env, resume) = two_turns(
+                "CQ CQ CQ DE ED1P ED1P K",
+                a_hops,
+                2000.0,
+                "ED1P DE TO1P TO1P K",
+                b_hops,
+            );
+            // A 6-hop (16 ms) blip, past the 12 ms debounce, 300 hops
+            // (0.8 s) ahead of the turn's first mark: a word gap at both
+            // speeds, too short to be a pause of its own.
+            for v in &mut env[resume - 300..resume - 294] {
+                *v = 1.0;
+            }
+            let text = decode_with(Engine::Legacy, &env);
+            assert!(
+                text.ends_with(" ED1P DE TO1P TO1P K"),
+                "{a_hops} -> {b_hops} hops per dit: {text}"
+            );
+        }
     }
 
     /// MAN-755: the MAN-612 recheck is on unless `--without turn-recheck`

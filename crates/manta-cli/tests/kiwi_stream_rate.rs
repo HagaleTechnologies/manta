@@ -19,8 +19,9 @@
 //!   input's `--record-iq` file held a 96 kS/s stream before MAN-758; the
 //!   test decimates such a stream by 8, serves it through the fake receiver
 //!   at 12 kS/s, and requires the same calls from both paths. The `#[ignore]`
-//!   twin runs the same comparison on a real recording named by
-//!   `MANTA_KIWI_RECORDING` (the owner's gate).
+//!   twin runs the comparison on a real recording named by
+//!   `MANTA_KIWI_RECORDING` (the owner's gate), at 96000, 24000 and 12000,
+//!   each over four hop phases (MAN-818).
 //!
 //! The parity fake receiver lives here rather than in `common/mod.rs`:
 //! common's receiver paces real time and reports exactly 12000 Hz, while
@@ -513,6 +514,10 @@ fn a_96k_kiwi_capture_replays_to_the_same_calls_at_12000() {
 /// AC4 (owner gate): the same comparison on a real 96 kS/s recording made
 /// through the KiwiSDR input (`capture_rate_hz = 96000`, `record_iq`),
 /// named by `MANTA_KIWI_RECORDING`. Reads until EOF or the first gap.
+/// MAN-818: each rate (the capture at 96000, its replay at 24000 and
+/// 12000) is decoded at four hop phases, and the calls any phase spotted
+/// must be the same at every rate; the report prints how many phases
+/// spotted each call (docs/DECISIONS/2026-12-25-man818-kiwi-hop-phase-parity.md).
 #[test]
 #[ignore = "MAN-758 owner gate: set MANTA_KIWI_RECORDING to a 96 kS/s KiwiSDR recording"]
 fn a_recorded_kiwi_band_spots_the_same_calls_at_every_kiwi_rate() {
@@ -559,8 +564,172 @@ fn a_recorded_kiwi_band_spots_the_same_calls_at_every_kiwi_rate() {
         path.display(),
         capture.len() as f64 / 96_000.0
     );
-    let (at_96k, at_12k) = replay_at_12000(&capture, center_hz);
-    assert_replay_matches(&at_96k, &at_12k, 1);
+    let phases = recorded_band_across_hop_phases(&capture, center_hz);
+    let (sets, report) = hop_phase_parity(&phases);
+    eprint!("{report}");
+    let (_, baseline) = &sets[0];
+    assert!(
+        !baseline.is_empty(),
+        "the 96000 baseline spotted no call in any hop phase"
+    );
+    for (rate, got) in &sets[1..] {
+        assert_eq!(
+            got,
+            baseline,
+            "{rate} S/s differs from 96000 over every hop phase: missing {:?}, extra {:?}",
+            baseline.difference(got).collect::<Vec<_>>(),
+            got.difference(baseline).collect::<Vec<_>>()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// MAN-818: the recorded-band gate compares rates over every hop phase
+// ---------------------------------------------------------------------
+
+/// Hop phases per rate: the stream's start moved by 0, 1/4, 2/4 and 3/4 of
+/// the channelizer's 2.67 ms hop (`N / 4` samples at every table rate, 375
+/// hops a second). MAN-818: a call copied in full once, at the repetition
+/// gate's threshold, is spotted or not depending on where the hop grid
+/// falls on its keying, at every rate alike, so one decode per rate
+/// cannot tell a rate's sensitivity from that coin flip.
+const HOP_PHASES: usize = 4;
+
+/// Samples in a quarter of a hop at `rate` S/s: 64 at 96000, 8 at 12000.
+fn quarter_hop_samples(rate: u32) -> usize {
+    rate as usize / 375 / HOP_PHASES
+}
+
+/// Each rate's spots in each hop phase: the 96 kS/s capture itself at
+/// 96000 (the baseline), and its decimate-by-8 replay through the fake
+/// receiver read at 24000 and at 12000, each started a quarter hop later
+/// per phase.
+fn recorded_band_across_hop_phases(
+    capture: &[Complex32],
+    center_hz: f64,
+) -> Vec<(u32, Vec<SpotList>)> {
+    let mut decimator = manta_dsp::decimate::Decimator::new(96_000.0, 8).unwrap();
+    let decimated = decimator.process(capture);
+    let mut out = vec![(
+        96_000,
+        (0..HOP_PHASES)
+            .map(|q| {
+                spots(
+                    &capture[q * quarter_hop_samples(96_000)..],
+                    96_000.0,
+                    center_hz,
+                )
+            })
+            .collect(),
+    )];
+    for rate in [24_000u32, 12_000] {
+        let per_phase = (0..HOP_PHASES)
+            .map(|q| {
+                let start = q * quarter_hop_samples(12_000);
+                let replay =
+                    kiwi_stream(Arc::new(decimated[start..].to_vec()), EXACT_12K_RATE, rate);
+                spots(&replay, f64::from(rate), center_hz)
+            })
+            .collect();
+        out.push((rate, per_phase));
+    }
+    out
+}
+
+/// Each rate's calls spotted in any hop phase, and a report of how many
+/// phases spotted each call and its best SNR, per rate.
+fn hop_phase_parity(phases: &[(u32, Vec<SpotList>)]) -> (Vec<(u32, BTreeSet<String>)>, String) {
+    let sets: Vec<(u32, BTreeSet<String>)> = phases
+        .iter()
+        .map(|(rate, per_phase)| (*rate, per_phase.iter().flat_map(|s| call_set(s)).collect()))
+        .collect();
+    let all: BTreeSet<&String> = sets.iter().flat_map(|(_, s)| s).collect();
+    let mut report = String::new();
+    for (rate, per_phase) in phases {
+        let union: BTreeSet<String> = per_phase.iter().flat_map(|s| call_set(s)).collect();
+        report.push_str(&format!(
+            "{rate} S/s: {} calls over {HOP_PHASES} hop phases: {union:?}\n",
+            union.len()
+        ));
+        for call in &all {
+            let hits = per_phase
+                .iter()
+                .filter(|s| best_snr(s, call).is_some())
+                .count();
+            let best = per_phase
+                .iter()
+                .filter_map(|s| best_snr(s, call))
+                .reduce(f32::max);
+            report.push_str(&format!(
+                "  {call}: {hits}/{HOP_PHASES} phases, best SNR {best:?} dB\n"
+            ));
+        }
+    }
+    (sets, report)
+}
+
+fn spot_list(calls: &[(&str, f32)]) -> SpotList {
+    calls.iter().map(|&(c, snr)| (c.to_string(), snr)).collect()
+}
+
+/// MAN-818 (CI): the gate's arithmetic. A quarter hop is 64 samples at
+/// 96000, 16 at 24000 and 8 at 12000, the same 0.67 ms at every rate; a
+/// call spotted in one phase at each rate, in different phases, counts at
+/// every rate; a call no phase of a rate spotted is missing there.
+#[test]
+fn the_recorded_band_gate_compares_calls_over_every_hop_phase() {
+    assert_eq!(quarter_hop_samples(96_000), 64);
+    assert_eq!(quarter_hop_samples(24_000), 16);
+    assert_eq!(quarter_hop_samples(12_000), 8);
+    let a = ("A", 16.0);
+    let b = ("B", -2.0);
+    let c = ("C", -7.5);
+    // The MAN-818 recording's shape: C in one phase of four at each rate.
+    let phases = vec![
+        (
+            96_000,
+            vec![
+                spot_list(&[a, b, c]),
+                spot_list(&[a, b]),
+                spot_list(&[a, b]),
+                spot_list(&[a, b]),
+            ],
+        ),
+        (
+            12_000,
+            vec![
+                spot_list(&[a, b]),
+                spot_list(&[a, b]),
+                spot_list(&[a, b, c]),
+                spot_list(&[a, b]),
+            ],
+        ),
+    ];
+    let (sets, report) = hop_phase_parity(&phases);
+    assert_eq!(sets[0].1, sets[1].1, "{report}");
+    assert!(
+        report.contains("  C: 1/4 phases, best SNR Some(-7.5) dB"),
+        "{report}"
+    );
+    // A call every phase of 12000 misses is a real difference.
+    let phases = vec![
+        (
+            96_000,
+            vec![
+                spot_list(&[a, c]),
+                spot_list(&[a]),
+                spot_list(&[a]),
+                spot_list(&[a]),
+            ],
+        ),
+        (12_000, vec![spot_list(&[a]); HOP_PHASES]),
+    ];
+    let (sets, report) = hop_phase_parity(&phases);
+    assert_ne!(sets[0].1, sets[1].1, "{report}");
+    assert!(
+        report.contains("  C: 0/4 phases, best SNR None dB"),
+        "{report}"
+    );
 }
 
 /// Phase 5 helper: writes the 13-station stream as big-endian i16 I,Q pairs

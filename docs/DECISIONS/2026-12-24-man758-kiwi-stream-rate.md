@@ -172,6 +172,58 @@ off the IQ stream's DC bin. This was a precaution, not a measured fault:
 the KiwiSDR source declares no DC guard (`analytic_guard_hz = 0`), and one
 minute of signal is too short to say whether manta would have spotted it.
 
+**Real-RF recording, second attempt (20 m), 2026-12-25: the sets
+differ by one call; owner decision needed.** Build `30d681d`
+(`origin/main`, which contains #773), on the Apple M4 Pro build host.
+Same method as the first attempt: `manta run` with `[input] type =
+"kiwi"`, `capture_rate_hz = 96000` and `record_iq`, attended and
+time-boxed (one process, one channel, `timeout 1900`, a supervisor that
+killed manta on any disconnect or reconnect line; none fired), against a
+public KiwiSDR in Virginia (beam antennas) from 14:06:43 to 14:38:24 UTC:
+182,323,200 samples, 1,899.2 s, no gaps, `reason: stopped`. Centre
+14,014.6 kHz, so the stream carried 14,009.6 to 14,019.6 kHz with no
+station RBN was spotting within 400 Hz of the DC bin. A one-minute probe
+just before showed keyed signals at the RBN frequencies, and the first
+nine minutes of the recording held keyed signals peaking at about +19 dB
+SNR in 2,500 Hz (max-hold in an 11.7 Hz bin). The live run spotted 3
+calls.
+
+Over the same half hour RBN skimmers spotted 20 calls at least three
+times each inside the recorded 10 kHz, 15 of them by North American
+skimmers. The recorded-band test, run twice with identical output (calls
+replaced by letters here, per the MAN-249 disclosure policy):
+
+```
+read to EOF: 182323200 samples
+kiwi-14014.cf32: 1899.2 s at 14014600 Hz
+96000 S/s: 3 calls: {C, A, B}
+12000 S/s: 2 calls: {A, B}
+differs: C: best SNR Some(-7.4830813) dB at 96000, None dB at 12000
+assertion `left == right` failed: the 12000 replay differs from the 96000 capture
+test a_recorded_kiwi_band_spots_the_same_calls_at_every_kiwi_rate ... FAILED
+test result: FAILED. 0 passed; 1 failed; ... finished in 47.80s
+```
+
+The 12000 side is the test's decimate-by-8 replay of the 96 kS/s
+capture through the fake receiver, not a second live stream.
+
+| Call | Frequency | 96000 | 12000 | RBN in the window |
+| -- | -- | -- | -- | -- |
+| A | 14,010.0 kHz | spotted | spotted | 161 spots, 78 skimmers (28 North American, -1 to 40 dB) |
+| B | 14,012.0 kHz | spotted | spotted | 78 spots, 70 skimmers (4 North American, 5 to 15 dB) |
+| C | 14,016.0 kHz | spotted, best -7.5 dB | missed | 421 spots, 140 skimmers (28 North American, 3 to 24 dB), 30 WPM |
+
+The differing call is real: RBN heard it all half hour, 1.4 kHz from the
+centre and well inside the passband. A skimmer at the receiver's own site
+reported it at 5 to 7 dB, against 17 dB for call A (manta's own SNR
+for A and B is not printed by the test). Under the gate rule this does
+not pass on its own: one weak, fast (30 WPM) call is lost at 12000 on
+real RF, where the CI scenes lost none. One 30-minute recording with
+three calls is too small to tell a systematic sensitivity loss from a
+threshold coin-flip; the owner decides. Kept at
+`/Volumes/data/manta-rec/man758/retry-20m/rec1_va/kiwi-14014.cf32` on the
+build host.
+
 ## CPU
 
 Measured by the implement run on 2026-12-24, on this branch and on its
@@ -275,10 +327,12 @@ change touches no engine or DSP source file.
 
 - Decode parity on a real KiwiSDR band. The parity scenes came from a
   loopback fake receiver carrying synthetic signals (Watterson fading was
-  not used; QSB was a 0.2 Hz sine). The one real 32-minute recording held
-  no copyable calls (see "Parity"), so a real receiver's anti-alias
-  roll-off near ±5 kHz, clock drift, QRM and fading are still untested
-  for parity. A real receiver was used for the Pi 4 CPU run.
+  not used; QSB was a 0.2 Hz sine). Of the two real 32-minute
+  recordings, the 40 m one held no copyable calls and the 20 m one held
+  three, one of which the 12000 replay missed (see "Parity"). Three calls
+  are too few to measure a real receiver's anti-alias roll-off near
+  ±5 kHz, clock drift, QRM or fading for parity. A real receiver was used
+  for the Pi 4 CPU run.
 
 CI's `test (macos-latest)` and `test (ubuntu-latest)` passed on `7ad94a2`,
 including the parity scenes, so macOS's FFT path gave the same call sets.
@@ -287,8 +341,10 @@ including the parity scenes, so macOS's FFT path gave the same call sets.
 
 Status on 2026-12-25, after the change merged as `1066f39` (#773): step 1
 passed (12.06 CPU-seconds), step 2 passed (`GATE PASS`, no change), and
-step 3 failed for lack of copyable signal (0 calls at both rates) and still
-needs a recording on a busier band. Step 4 was not run.
+step 3 failed for lack of copyable signal (0 calls at both rates). A
+second step 3 run on 20 m found 3 calls at 96000 and 2 at 12000; the
+missing call (-7.5 dB, 30 WPM, heard by RBN) awaits the owner's decision
+under the gate rule. Step 4 was not run.
 
 1. **Raspberry Pi 4 (the ticket's host).** `manta run --config
    kiwi_live.toml` with `[input] type = "kiwi"`, `freq_hz = 7030000.0` for
