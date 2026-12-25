@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented. The engine-harness cost table below was measured in a cloud container. The ticket's hardware scenarios (B1 and B2) and the bench-host quality gate (B3) are owner gates, recorded here when run. MAN-760 closes when all three are recorded.
+Implemented. The engine-harness cost table below was measured in a cloud container. The owner gates were run on 2026-12-24 (results under Owner gates): B1 passes (the Pi 4 live run is 1.07 times its replay, against 1.62 for `origin/main` the same evening), B2 misses (the M4 Pro live run is 5.0 times its replay, against 4.3 for `origin/main`, although its absolute live cost falls from 2.16 to 0.80 cores), and B3 is recorded below. The antennas were disconnected for every live run, so the radio delivered receiver noise only.
 
 ## Context
 
@@ -39,7 +39,9 @@ Read-size dependence, full `Vec<DecoderEvent>` equality against 2,048 samples pe
 | Both loops, 150 ms lost at 12 s as an unknown gap, a 1,200-sample discontinuity or a spliced loss, reads of 20 and 72 | at 20: 6 differ (unknown gap), 9 (discontinuity), 6 (spliced loss), in both loops | equal |
 | `decode_source`, reads of 20 (`v1_30s` and `two_signal_30s`) | equal | equal (events and spots) |
 
-Tests: `crates/manta-engine/tests/read_size_invariance.rs`, the `block_fill` unit tests, `track_lifecycle_observer_counts_one_chunk_per_block_whatever_the_read_size` in `listen.rs`, and the two `drain_pool_*` tests added in `track.rs`. At 2,048 samples per read the batch boundaries are the ones the loops used before, so file decoding does not move: every existing test passes unedited.
+Tests: `crates/manta-engine/tests/read_size_invariance.rs`, the `block_fill` unit tests, `track_lifecycle_observer_counts_one_chunk_per_block_whatever_the_read_size` in `listen.rs`, and the two `drain_pool_*` tests added in `track.rs`. At 2,048 samples per read the batch boundaries are the ones the loops used before, so file decoding does not move: every existing test passes, and all but one pass unedited.
+
+The one edited test is `rtty_observer_publishes_marks_and_clears_on_segment_restart` in `listen.rs`; its assertion is unchanged. Its source (`GapSource`) reports a discontinuity after a 25 s segment whose end does not fall on a block boundary. Under D2 the read that reports the discontinuity ends the held block (the segment's tail) before itself, so the source's `gap_taken` flag is already set when that short block is processed. The test read "the flag is set" as "this batch is after the gap", which held only while every read was its own batch. The edit adds `sample_ts >= 2_400_000` (the segment's end) to that condition, so the first batch it counts as after the gap is the first one stamped there. The plan said this test would stay unedited; this is the deviation.
 
 ### Cost by read size
 
@@ -86,7 +88,33 @@ Procedure for B1 and B2:
 2. `manta run --config replay.toml`, with the same `[[input]]` names as `type = "file"`, `iq = true`, `path = "<dir>/<band>.cf32"` and `realtime = true`, over the same window.
 3. Record user and system time separately, the ratio, and the `manta_input_*` loss counters from each run.
 
+### Results (2026-12-24)
+
+Builds: this branch with `origin/main` merged (`637a7ae3`) and `origin/main` (`74c06d2b`), release profile as committed (fat LTO). The Pi 4 builds were native; the M4 Pro builds were the bench host's. Configs as in the procedure, plus a loopback-only `[server]` so the `manta_input_*` counters are served; `iq_swap = true` as the station runs this radio. Bands: two (40 m and 20 m) on the Pi 4, eight (160 m to 10 m) on the M4 Pro. Each row is one 120 s run; CPU is over the 10 s to 110 s window, so 100 s of wall time.
+
+**Caveat on every live row:** the antennas were disconnected, so the radio delivered receiver noise only. The live loop, socket and channelizer costs do not depend on the input; decoder load does, and on noise it is close to its minimum. With signals the replay's cost rises and the live run's residual over it should stay about the same, so these ratios are upper bounds for a busy band, not typical values.
+
+| Host | Build | Run | User (s) | System (s) | Total (CPU-s) | Cores | Live / replay |
+| -- | -- | -- | -- | -- | -- | -- | -- |
+| Pi 4, 2 receivers | this change | live | 87.14 | 3.60 | 90.74 | 0.907 | **1.071** |
+| | | replay | 83.86 | 0.84 | 84.70 | 0.847 | |
+| | this change, repeat | live | 86.95 | 3.17 | 90.12 | 0.901 | **1.070** |
+| | | replay | 83.42 | 0.82 | 84.24 | 0.842 | |
+| | `origin/main` | live | 105.86 | 32.51 | 138.37 | 1.384 | 1.619 |
+| | | replay | 83.07 | 2.40 | 85.47 | 0.855 | |
+| M4 Pro, 8 receivers | this change | live | 44.75 | 35.57 | 80.32 | 0.803 | **5.02** |
+| | | replay | 15.38 | 0.61 | 15.99 | 0.160 | |
+| | this change, live without `record_iq` | live | 24.87 | 24.59 | 49.46 | 0.495 | 3.09 (against the replay above) |
+| | `origin/main` | live | 63.19 | 152.98 | 216.17 | 2.162 | 4.32 |
+| | | replay | 21.99 | 28.03 | 50.02 | 0.500 | |
+
+Loss counters (`manta_input_dropped_packets_total`, `_gaps_detected_total`, `_lost_samples_total`, `_queue_dropped_samples_total`, `_malformed_packets_total`) were 0 on every input of every live run, except the first Pi 4 run of this change: 37 dropped packets, 9 gaps and 2,664 lost samples on each of the two receivers (both receivers share each protocol 1 packet). Its repeat lost nothing, and both runs cost the same, so the loss did not move the CPU figure.
+
+- **B1: pass.** 1.071 and 1.070, against the 1.15 limit; `origin/main` measured 1.619 the same evening (1.65 on 2026-12-23). This change removed 47 CPU-s of the live run's 53 CPU-s excess over its replay, most of it system time (32.5 s to 3.6 s).
+- **B2: miss.** 5.02 against the 1.25 limit, worse than `origin/main`'s 4.32 because the replay got cheaper faster than the live run: the empty-pool skip took the replay from 50.0 to 16.0 CPU-s (its system time from 28.0 s to 0.6 s), and the fill took the live run from 216.2 to 80.3 CPU-s. The live run's residual over its replay is 64.3 CPU-s per 100 s (0.64 cores). The run without `record_iq` splits it: recording eight bands costs 30.9 CPU-s (0.31 cores) and the rest, 33.5 CPU-s (0.33 cores, 24.6 s of it system time), is the HPSDR receive path and the live loop at about 4,800 packets a second. Neither part grows with signals, so the ratio cannot reach 1.25 on a busy band either: the replay would have to cost 2.6 cores.
+
 ## Follow-ups
 
+- B2 missed (5.02 against 1.25, loss counters flat), so the residual is filed as the follow-ups describe: about 0.33 cores of HPSDR receive-path and live-loop cost for eight receivers, mostly system time, against MAN-685's receive worker; and about 0.31 cores for `record_iq` on eight bands, which the replay does not pay. The owner files both with these numbers.
 - If B1 misses 1.15 with flat loss counters, the remaining gap is the HPSDR source's own per-packet cost: the per-packet `vec![Vec::new(); receivers]` and the per-sample `VecDeque` copies (research measured the source alone at 0.035, 0.062 and 0.085 cores for 2, 4 and 8 receivers). The owner files that against MAN-685's receive worker, with the measured residual.
 - MAN-754 keeps the rest of the decoder pool hand-off: running a single work item inline, the pool size, and `close_all`'s pass.
