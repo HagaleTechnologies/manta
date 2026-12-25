@@ -78,9 +78,11 @@ RTTY buffer by `end_block`, `judge` and `tone_pos`.
   full state at every evaluation; the hop-major ring reproduces it.
 - **AC4, whole decoder:** `decode_fingerprints` on this branch (46
   runs: 23 vectors, two engines) produced the same sorted `FINGERPRINT`
-  output as `origin/main` `abb475ae`: SHA-256 `a9aae36fd52f…`. The base
-  side is the hash both the research and plan phases measured at
-  `abb475ae`; the branch side was measured in the implement container.
+  output as `origin/main` `abb475ae`: SHA-256
+  `a9aae36fd52f08b3f77556e03ef0560321fd65928db4f32b1b8ba9c8e52bea65`.
+  The base side is the hash both the research and plan phases measured
+  at `abb475ae`; the branch side was measured in the implement
+  container.
 
 ## Measurements
 
