@@ -523,9 +523,16 @@ class CliTests(unittest.TestCase):
     def test_help_lists_subcommands(self):
         r = run_cli("--help")
         self.assertEqual(r.returncode, 0)
-        for sub in ("sample", "note", "record-spots", "report"):
+        for sub in ("sample", "note", "record-spots", "report", "digest"):
             self.assertIn(sub, r.stdout)
         self.assertIn("2026-10-07-man96-secondary-skimmer-field-node.md", r.stdout)
+
+    def test_digest_help_documents_days_and_node(self):
+        r = run_cli("digest", "--help")
+        self.assertEqual(r.returncode, 0)
+        out = " ".join(r.stdout.split())
+        for text in ("--days", "default: 7", "--node", "--ledger", "MAN-692"):
+            self.assertIn(text, out)
 
     def test_report_help_documents_thresholds_and_decision_doc(self):
         r = run_cli("report", "--help")
@@ -1563,6 +1570,363 @@ class ReportTests(unittest.TestCase):
     def test_missing_ledger_is_usage_error(self):
         r = run_cli("report", "--ledger", os.path.join(self.tmp.name, "nope.jsonl"))
         self.assertEqual(r.returncode, 2)
+
+
+# ---------------------------------------------------------------------------
+# digest: run health (MAN-692)
+
+
+def _at(day, hour=0, minute=0):
+    return datetime(2026, 1, day, hour, minute, tzinfo=timezone.utc).timestamp()
+
+
+H_START = _at(1, 6)
+H_END = _at(8, 6)
+H_RESTART = _at(4, 2, 55)
+WEEK_RSS = {"2026-01-01": 200000, "2026-01-02": 204000, "2026-01-03": 208000, "2026-01-04": 212000,
+            "2026-01-05": 220000, "2026-01-06": 220002, "2026-01-07": 230000, "2026-01-08": 240000}
+RESTART_RSS = {"2026-01-04": 150000, "2026-01-05": 160000, "2026-01-06": 170000, "2026-01-07": 166000,
+               "2026-01-08": 171000}
+# (radio, sample the outage counter rises on, sample the down-seconds counter
+# rises on, seconds, [first, last] sample with health 0)
+H_OUTAGES = (
+    ("radio-a", _at(2, 10), _at(2, 10, 10), 120.0, None),
+    ("radio-a", _at(3, 23), _at(4, 1), 7200.0, (_at(3, 23), _at(4, 0, 50))),
+    ("radio-b", _at(5, 12), _at(6, 18), 108000.0, (_at(5, 12), _at(6, 17, 50))),
+    ("radio-b", _at(7, 20, 10), None, 0.0, (_at(7, 20, 10), H_END)),
+)
+
+
+def make_health_ledger(restart=False, rss=True, extra=None):
+    """The MAN-692 week: 600 s samples from 2026-01-01T06:00Z to
+    2026-01-08T06:00Z inclusive (1009), two radios, four outages, memory by UTC
+    day. With `restart`, a new process (started 2026-01-04T02:55Z) takes the
+    samples from 2026-01-04T03:00Z, its counters rebuilt from 0."""
+    recs = []
+    n = int(round((H_END - H_START) / IV)) + 1
+    for i in range(n):
+        ts = H_START + i * IV
+        new = restart and ts >= _at(4, 3)
+        health = {"radio-a": 1, "radio-b": 1}
+        outages = {"radio-a": 0, "radio-b": 0}
+        down = {"radio-a": 0.0, "radio-b": 0.0}
+        for radio, out_ts, down_ts, secs, zero in H_OUTAGES:
+            if zero is not None and zero[0] <= ts <= zero[1]:
+                health[radio] = 0
+            if new and out_ts < H_RESTART:
+                continue  # the old process's outage: not in the new process's counters
+            if ts >= out_ts:
+                outages[radio] += 1
+            if down_ts is not None and ts >= down_ts:
+                down[radio] += secs
+        rec = {"v": 1, "kind": "sample", "ts": ts, "reachable": True, "healthz": 200,
+               "start_time": H_RESTART if new else H_START - 5.0, "spots_total": i,
+               "telnet_clients": 1, "source_health": health, "source_outages": outages,
+               "source_down_s": down, "missing": []}
+        rec["rss_kb"] = (RESTART_RSS if new else WEEK_RSS)[fn._utc_day(ts)] if rss else None
+        recs.append(rec)
+    recs.extend(extra or [])
+    return recs
+
+
+WEEK_DIGEST = """### Run health (last 7 days)
+
+UTC days 2026-01-01 to 2026-01-07, from ledger samples up to 2026-01-08T06:00:00Z.
+
+| Radio | UTC day | Full day | Gap (s) | Reconnects | Memory (kB) | vs first day |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| radio-a | 2026-01-01 | no | 0 | 0 | 200000 | baseline |
+| radio-a | 2026-01-02 | yes | 120 | 1 | 204000 | +2.00% |
+| radio-a | 2026-01-03 | yes | 3600 | 1 | 208000 | +4.00% |
+| radio-a | 2026-01-04 | yes | 3600 | 0 | 212000 | +6.00% |
+| radio-a | 2026-01-05 | yes | 0 | 0 | 220000 | +10.00% |
+| radio-a | 2026-01-06 | yes | 0 | 0 | 220002 | +10.01% flagged |
+| radio-a | 2026-01-07 | yes | 0 | 0 | 230000 | +15.00% flagged |
+| radio-b | 2026-01-01 | no | 0 | 0 | 200000 | baseline |
+| radio-b | 2026-01-02 | yes | 0 | 0 | 204000 | +2.00% |
+| radio-b | 2026-01-03 | yes | 0 | 0 | 208000 | +4.00% |
+| radio-b | 2026-01-04 | yes | 0 | 0 | 212000 | +6.00% |
+| radio-b | 2026-01-05 | yes | 43200 | 1 | 220000 | +10.00% |
+| radio-b | 2026-01-06 | yes | 64800 | 0 | 220002 | +10.01% flagged |
+| radio-b | 2026-01-07 | yes | 0 | 1 | 230000 | +15.00% flagged |
+
+Gap is seconds down from manta_source_down_seconds_total, placed on the days each outage covered. Reconnects counts drops from manta_source_outages_total. Memory is the manta process's median VmRSS for the day, shared by every radio it runs.
+Memory baseline: 2026-01-01, 200000 kB, the first UTC day in the ledger of the manta process started 2026-01-01T05:59:55Z.
+Flagged (memory more than 10% over the baseline): 2026-01-06 (+10.01%), 2026-01-07 (+15.00%).
+Restarts: none.
+Down at the newest sample: radio-b, first seen down 2026-01-07T20:10:00Z. Its gap seconds count on the day the outage ends.
+"""
+
+
+class RunHealthDigestTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, recs, name="ledger.jsonl", tail=b""):
+        path = os.path.join(self.tmp.name, name)
+        write_ledger(path, recs, tail)
+        return path
+
+    def digest(self, recs, *argv):
+        return run_cli("digest", "--ledger", self.write(recs), *argv)
+
+    @staticmethod
+    def cells(rh):
+        return {(r["radio"], r["day"]): r for r in rh["rows"]}
+
+    def test_week_digest_matches_the_reviewed_section(self):
+        r = self.digest(make_health_ledger())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, WEEK_DIGEST)
+        self.assertEqual(r.stderr, "")
+
+    def test_week_reports_each_radio_each_day(self):
+        rh = fn.run_health(make_health_ledger())
+        self.assertEqual(rh["state"], "ok")
+        days = ["2026-01-0%d" % d for d in range(1, 8)]
+        self.assertEqual(rh["shown_days"], days)
+        got = [(r["radio"], r["day"], r["gap_s"], r["reconnects"], r["memory_kb"]) for r in rh["rows"]]
+        mem = [WEEK_RSS[d] for d in days]
+        gap_a = [0, 120, 3600, 3600, 0, 0, 0]
+        rec_a = [0, 1, 1, 0, 0, 0, 0]
+        gap_b = [0, 0, 0, 0, 43200, 64800, 0]
+        rec_b = [0, 0, 0, 0, 1, 0, 1]
+        want = ([("radio-a", d, g, c, m) for d, g, c, m in zip(days, gap_a, rec_a, mem)]
+                + [("radio-b", d, g, c, m) for d, g, c, m in zip(days, gap_b, rec_b, mem)])
+        self.assertEqual(got, want)
+        self.assertEqual([r["full_day"] for r in rh["rows"]][:7], [False] + [True] * 6)
+
+    def test_memory_flag_is_strictly_more_than_ten_percent(self):
+        rh = fn.run_health(make_health_ledger())
+        c = self.cells(rh)
+        self.assertEqual(rh["baseline"], {"day": "2026-01-01", "memory_kb": 200000,
+                                          "start_time": H_START - 5.0})
+        exact = c[("radio-a", "2026-01-05")]
+        self.assertEqual((exact["memory_kb"], exact["growth_hundredths"], exact["flagged"]), (220000, 1000, False))
+        over = c[("radio-a", "2026-01-06")]
+        self.assertEqual((over["memory_kb"], over["growth_hundredths"], over["flagged"]), (220002, 1001, True))
+        self.assertEqual(rh["flagged_days"], [("2026-01-06", 1001), ("2026-01-07", 1500)])
+        self.assertEqual(fn._fmt_growth(1000), "+10.00%")
+        self.assertEqual(fn._fmt_growth(1001), "+10.01%")
+        self.assertEqual(fn._fmt_growth(-150), "-1.50%")
+        out = fn.render_run_health(rh, 7)
+        self.assertIn("| radio-a | 2026-01-05 | yes | 0 | 0 | 220000 | +10.00% |\n", out)
+        self.assertIn("| radio-a | 2026-01-06 | yes | 0 | 0 | 220002 | +10.01% flagged |\n", out)
+        self.assertEqual(out.count("Flagged ("), 1)
+        self.assertIn("Flagged (memory more than 10% over the baseline): 2026-01-06 (+10.01%), "
+                      "2026-01-07 (+15.00%).\n", out)
+
+    def test_outage_seconds_are_placed_on_the_days_they_covered(self):
+        rh = fn.run_health(make_health_ledger())
+        c = self.cells(rh)
+        self.assertEqual(c[("radio-b", "2026-01-05")]["gap_s"], 43200)
+        self.assertEqual(c[("radio-b", "2026-01-06")]["gap_s"], 64800)
+        self.assertEqual(c[("radio-a", "2026-01-03")]["gap_s"], 3600)
+        self.assertEqual(c[("radio-a", "2026-01-04")]["gap_s"], 3600)
+        for radio, by_day in rh["gap_s_by_day"].items():
+            for day, secs in by_day.items():
+                self.assertLessEqual(secs, DAY, (radio, day))
+        acc = {}
+        fn._place_seconds(_at(5, 12), _at(6, 18), acc)
+        self.assertEqual(acc, {"2026-01-05": 43200.0, "2026-01-06": 64800.0})
+
+    def test_count_on_a_midnight_sample_credits_the_previous_day(self):
+        recs = []
+        t = _at(1)
+        while t <= _at(4):
+            outages = 1 if t >= _at(3) else 0
+            down = 300.0 if t >= _at(3, 0, 10) else 0.0
+            recs.append({"v": 1, "kind": "sample", "ts": t, "reachable": True, "healthz": 200,
+                         "start_time": _at(1) - 5.0, "source_health": {"radio-a": 1},
+                         "source_outages": {"radio-a": outages}, "source_down_s": {"radio-a": down},
+                         "rss_kb": 1000})
+            t += IV
+        rh = fn.run_health(recs)
+        self.assertEqual(rh["shown_days"], ["2026-01-01", "2026-01-02", "2026-01-03"])
+        self.assertEqual(rh["reconnects_by_day"], {"radio-a": {"2026-01-02": 1}})
+        self.assertEqual(rh["gap_s_by_day"], {"radio-a": {"2026-01-03": 300.0}})
+        self.assertEqual(fn._day_of_interval_end(_at(3)), "2026-01-02")
+        self.assertEqual(fn._day_of_interval_end(_at(3) + 1), "2026-01-03")
+
+    def test_daily_totals_reconcile_with_report_source_outages(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                recs = make_health_ledger(restart=restart)
+                rh = fn.run_health(recs)
+                by_source = summ(recs)["source_outages"]["by_source"]
+                self.assertEqual(set(rh["gap_s_by_day"]), set(by_source))
+                for radio, e in by_source.items():
+                    self.assertEqual(sum(rh["gap_s_by_day"][radio].values()), e["down_s"], radio)
+                    self.assertEqual(sum(rh["reconnects_by_day"].get(radio, {}).values()), e["outages"], radio)
+        rh = fn.run_health(make_health_ledger())
+        self.assertEqual(sum(rh["gap_s_by_day"]["radio-a"].values()), 7320)
+        self.assertEqual(sum(rh["reconnects_by_day"]["radio-a"].values()), 2)
+        self.assertEqual(sum(rh["gap_s_by_day"]["radio-b"].values()), 108000)
+        self.assertEqual(sum(rh["reconnects_by_day"]["radio-b"].values()), 2)
+
+    def test_restart_starts_a_new_memory_baseline(self):
+        r = self.digest(make_health_ledger(restart=True), "--node", "shack")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertTrue(out.startswith("### Run health: shack (last 7 days)\n\n"), out)
+        for radio in ("radio-a", "radio-b"):
+            for day in ("2026-01-01", "2026-01-02", "2026-01-03"):
+                self.assertRegex(out, r"\| %s \| %s \| [^\n]* \| earlier run \|\n" % (radio, day))
+            self.assertRegex(out, r"\| %s \| 2026-01-04 \| yes \| \d+ \| \d+ \| 150000 \| baseline \|\n" % radio)
+            self.assertRegex(out, r"\| %s \| 2026-01-05 \| yes \| \d+ \| \d+ \| 160000 \| \+6.67%% \|\n" % radio)
+            self.assertRegex(out, r"\| %s \| 2026-01-06 \| yes \| \d+ \| \d+ \| 170000 \| \+13.34%% flagged \|\n" % radio)
+            self.assertRegex(out, r"\| %s \| 2026-01-07 \| yes \| \d+ \| \d+ \| 166000 \| \+10.67%% flagged \|\n" % radio)
+        self.assertIn("| radio-a | 2026-01-03 | yes | 3600 | 1 | 208000 | earlier run |\n", out)
+        self.assertIn("| radio-a | 2026-01-04 | yes | 3600 | 0 | 150000 | baseline |\n", out)
+        self.assertNotIn("212000", out)
+        self.assertIn("Memory baseline: 2026-01-04, 150000 kB, the first UTC day in the ledger of the manta "
+                      "process started 2026-01-04T02:55:00Z.\n", out)
+        self.assertIn("Flagged (memory more than 10% over the baseline): 2026-01-06 (+13.34%), "
+                      "2026-01-07 (+10.67%).\n", out)
+        self.assertIn("Restarts: 1 (process started 2026-01-04T02:55:00Z).\n", out)
+        rh = fn.run_health(make_health_ledger(restart=True))
+        early = [r for r in rh["rows"] if r["day"] < "2026-01-04"]
+        self.assertTrue(early and all(r["compare"] == "earlier run" and not r["flagged"] for r in early))
+
+    def test_baseline_outside_the_shown_days_still_applies(self):
+        r = self.digest(make_health_ledger(), "--days", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [ln for ln in r.stdout.splitlines() if ln.startswith("| radio-")]
+        self.assertEqual(sorted({ln.split(" | ")[1] for ln in rows}), ["2026-01-05", "2026-01-06", "2026-01-07"])
+        self.assertTrue(r.stdout.startswith("### Run health (last 3 days)\n\nUTC days 2026-01-05 to 2026-01-07,"))
+        self.assertIn("Memory baseline: 2026-01-01, 200000 kB,", r.stdout)
+        self.assertIn("| radio-a | 2026-01-06 | yes | 0 | 0 | 220002 | +10.01% flagged |\n", r.stdout)
+        self.assertIn("| radio-a | 2026-01-07 | yes | 0 | 0 | 230000 | +15.00% flagged |\n", r.stdout)
+        self.assertIn("Flagged (memory more than 10% over the baseline): 2026-01-06 (+10.01%), "
+                      "2026-01-07 (+15.00%).\n", r.stdout)
+
+    def test_outage_in_progress_is_named(self):
+        rh = fn.run_health(make_health_ledger())
+        self.assertEqual(rh["down_now"], [{"radio": "radio-b", "since": _at(7, 20, 10)}])
+        self.assertIn("Down at the newest sample: radio-b, first seen down 2026-01-07T20:10:00Z.",
+                      fn.render_run_health(rh, 7))
+
+    def test_unanswered_newest_sample_is_named(self):
+        extra = [{"v": 1, "kind": "sample", "ts": _at(8, 6, 10), "reachable": False, "healthz": None,
+                  "error": "URLError: refused"}]
+        rh = fn.run_health(make_health_ledger(extra=extra))
+        self.assertEqual(rh["shown_days"], ["2026-01-0%d" % d for d in range(1, 8)])
+        self.assertFalse(rh["newest_answered"])
+        out = fn.render_run_health(rh, 7)
+        self.assertIn("from ledger samples up to 2026-01-08T06:10:00Z.", out)
+        self.assertIn("manta did not answer at the newest sample (2026-01-08T06:10:00Z).\n", out)
+        self.assertNotIn("did not answer", WEEK_DIGEST)
+
+    def test_empty_ledger_prints_the_empty_state(self):
+        note = {"v": 1, "kind": "note", "ts": H_START, "note": "start", "reason": "go"}
+        for recs in ([], [note]):
+            with self.subTest(records=len(recs)):
+                r = self.digest(recs)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, "### Run health (last 7 days)\n\nNo run-health samples recorded yet.\n")
+
+    def test_no_complete_day_yet(self):
+        recs = [s for s in make_health_ledger() if s["ts"] >= _at(8)]
+        r = self.digest(recs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "### Run health (last 7 days)\n\n"
+                                   "No complete UTC day recorded yet. The ledger starts at 2026-01-08T00:00:00Z.\n")
+
+    def test_unreadable_ledger_prints_unavailable_and_exits_2(self):
+        path = os.path.join(self.tmp.name, "nope.jsonl")
+        r = run_cli("digest", "--ledger", path)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stdout, "### Run health (last 7 days)\n\nRun health unavailable. See the digest job log.\n")
+        self.assertIn("field-node.py digest: error: cannot read ledger %s" % path, r.stderr)
+
+    def test_without_rss_memory_is_dashes_and_nothing_flags(self):
+        r = self.digest(make_health_ledger(rss=False))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("| radio-a | 2026-01-02 | yes | 120 | 1 | - | - |\n", r.stdout)
+        rows = [ln for ln in r.stdout.splitlines() if ln.startswith("| radio-")]
+        self.assertEqual(len(rows), 14)
+        self.assertTrue(all(ln.endswith("| - | - |") for ln in rows))
+        self.assertIn("Memory: not recorded. Run the ledger sampler with --rss-unit to record it.\n", r.stdout)
+        self.assertNotIn("Memory baseline", r.stdout)
+        self.assertNotIn("Flagged", r.stdout)
+        self.assertNotIn("flagged", r.stdout)
+
+    def test_corrupt_line_is_counted_not_fatal(self):
+        recs = make_health_ledger()
+        path = os.path.join(self.tmp.name, "ledger.jsonl")
+        with open(path, "wb") as f:
+            for i, rec in enumerate(recs):
+                f.write(json.dumps(rec).encode() + b"\n")
+                if i == 500:
+                    f.write(b"{not json\n")
+        r = run_cli("digest", "--ledger", path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.endswith("Ledger lines that could not be read: 1.\n"), r.stdout)
+        self.assertEqual(r.stdout[:-len("Ledger lines that could not be read: 1.\n")], WEEK_DIGEST)
+
+    def test_bad_days_or_node_is_usage_error(self):
+        path = self.write(make_health_ledger())
+        for argv in (("--days", "0"), ("--days", "-1"), ("--days", "x"), ("--node", ""),
+                     ("--node", "   "), ("--node", "a\nb")):
+            with self.subTest(argv=argv):
+                r = run_cli("digest", "--ledger", path, *argv)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertIn("error", r.stderr)
+
+    def test_node_names_the_section_and_one_day_is_singular(self):
+        path = self.write(make_health_ledger())
+        r = run_cli("digest", "--ledger", path, "--node", "shack")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("### Run health: shack (last 7 days)\n\n"), r.stdout)
+        r = run_cli("digest", "--ledger", path, "--days", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("### Run health (last 1 day)\n\nUTC days 2026-01-07 to 2026-01-07,"),
+                        r.stdout)
+        r = run_cli("digest", "--ledger", os.path.join(self.tmp.name, "nope.jsonl"), "--node", "shack")
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stdout.startswith("### Run health: shack (last 7 days)\n\n"), r.stdout)
+
+    def test_digest_is_deterministic_and_order_independent(self):
+        import random
+        recs = make_health_ledger(restart=True)
+        want = fn.render_run_health(fn.run_health(recs), 7)
+        shuffled = list(recs)
+        random.Random(692).shuffle(shuffled)
+        self.assertEqual(fn.render_run_health(fn.run_health(shuffled), 7), want)
+        path = self.write(shuffled)
+        a = run_cli("digest", "--ledger", path)
+        b = run_cli("digest", "--ledger", path)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        self.assertEqual(a.stdout, want)
+        # run_health never reads the wall clock.
+        real_time = fn.time.time
+        fn.time.time = lambda: (_ for _ in ()).throw(AssertionError("run_health read the clock"))
+        try:
+            fn.run_health(recs)
+        finally:
+            fn.time.time = real_time
+
+    def test_radio_name_with_a_pipe_is_escaped(self):
+        recs = make_health_ledger()
+        for rec in recs:
+            for key in ("source_health", "source_outages", "source_down_s"):
+                rec[key] = {k.replace("radio-a", "a|b"): v for k, v in rec[key].items()}
+        out = fn.render_run_health(fn.run_health(recs), 7)
+        self.assertIn("| a\\|b | 2026-01-02 | yes | 120 | 1 | 204000 | +2.00% |\n", out)
+        self.assertEqual(fn._md_cell("a\\|b"), "a\\\\\\|b")
+        self.assertEqual(fn._md_cell("x\ny"), "x y")
+
+    def test_ledger_without_radios_shows_one_dash_row_per_day(self):
+        recs = make_health_ledger()
+        for rec in recs:
+            for key in ("source_health", "source_outages", "source_down_s"):
+                rec[key] = {}
+        rh = fn.run_health(recs)
+        self.assertEqual(len(rh["rows"]), 7)
+        self.assertIn("| - | 2026-01-01 | no | - | - | 200000 | baseline |\n", fn.render_run_health(rh, 7))
 
 
 if __name__ == "__main__":

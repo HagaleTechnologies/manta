@@ -69,6 +69,7 @@ lowest-numbered track that sent any event besides `TrackPromoted` and
 | `badSamples` | integer | never | Input samples replaced with silence because they were NaN, infinite or too large (SPEC §1.3 step 0). Omitted when 0. |
 | `inputConditioning` | object | when a conditioning stage is on | What the input-conditioning chain did (MAN-496): `impulse` and `dc` stage objects (always both, their `mode` saying `off`), `spans` and `spansDropped` from the bounded span log. Counts are exact. Omitted when every `[input]` stage is `off`, so a clean run's JSON keeps its pre-MAN-496 shape. |
 | `ensemble` | object | without `[ensemble]` | Present only when the config has an `[ensemble]` table (MAN-729). Then `spots` is the agreement stage's output: a call `agree` distinct members spotted is published once at `canonical`, and a call fewer members spotted is published at `permissive`. `events`, `text`, `timing` and `rtty` stay the `primary` member's. See [`ensemble`](#ensemble). Omitted otherwise, so a single-config decode keeps its shape. |
+| `without` | array of strings | never | The `--without` values this decode ran with (MAN-755), each once, in the order `turn-recheck`, `split-copies`. Spots can differ from a default decode. Omitted when the flag was not given, so a default report keeps its shape. |
 
 ## `ensemble`
 

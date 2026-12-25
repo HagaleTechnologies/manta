@@ -208,6 +208,11 @@ pub struct PipelineConfig {
     /// resegment`, default off). See
     /// docs/DECISIONS/2026-12-16-man607-resegmentation-and-spot-yield.md.
     pub resegment: bool,
+    /// MAN-755 diagnostic switch, Rust-only (no `[spot]` key): pieces split
+    /// from one fused word get disjoint sample spans, MAN-614's rule.
+    /// Default true; `manta decode --without split-copies` clears it. See
+    /// `manta_spot::Validator::with_split_copies`.
+    pub split_copies: bool,
     /// MAN-609: how separate copies are counted (`[spot]
     /// repetition_count`, default strict).
     pub repetition_count: manta_spot::RepetitionCount,
@@ -281,6 +286,7 @@ impl PipelineConfig {
                 .with_repetition_count(self.repetition_count)
                 .with_repetition_fusion(self.repetition_fusion)
                 .with_resegment(self.resegment)
+                .with_split_copies(self.split_copies)
                 .with_station_memory(self.station_memory_s)
                 .with_station_memory_unlisted_copies(self.station_memory_unlisted_copies)
                 .with_bust_suppression(self.bust_suppression)
@@ -316,6 +322,7 @@ impl Default for PipelineConfig {
             conditioning: ConditioningConfig::default(),
             repetition_fusion: false,
             resegment: false,
+            split_copies: true,
             repetition_count: manta_spot::RepetitionCount::Strict,
             station_memory_s: 0,
             station_memory_unlisted_copies: 0,
@@ -371,6 +378,13 @@ pub struct DecodeReport {
     /// single-config report keeps its shape byte for byte.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ensemble: Option<EnsembleReport>,
+    /// MAN-755: the decoder changes this decode ran without (`manta decode
+    /// --without`), each once, in the order `turn-recheck`,
+    /// `split-copies`. `without` in JSON, omitted when empty, so a default
+    /// report keeps its shape. The engine leaves it empty; the CLI fills
+    /// it from the flag before printing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<&'static str>,
     /// Input sample rate, for turning `rtty` sample timestamps into
     /// seconds; not serialized.
     #[serde(skip)]
@@ -1105,6 +1119,7 @@ pub fn decode_source_observed(
         bad_samples,
         input_conditioning,
         ensemble: None,
+        without: Vec::new(),
         sample_rate_hz: fs,
     };
     Ok((report, observed))
@@ -1512,6 +1527,7 @@ fn decode_source_ensemble(
             window_s: ensemble.window_s,
             members: report_members,
         }),
+        without: Vec::new(),
         sample_rate_hz: fs,
     };
     Ok((report, observed))
@@ -1972,6 +1988,7 @@ mod tests {
             bad_samples: 1,
             input_conditioning: None,
             ensemble: None,
+            without: Vec::new(),
             sample_rate_hz: 96_000.0,
         };
         let s = serde_json::to_string(&report).unwrap();

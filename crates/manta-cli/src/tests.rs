@@ -2536,6 +2536,8 @@ const CLI_ONLY: &[&str] = &[
     // `decode --key-transitions` (MAN-608): a diagnostic output choice,
     // like `timing`.
     "key_transitions",
+    // decode --without (MAN-755): a diagnostic that turns off one decoder change for measurement; no config key by design.
+    "without",
     // `decode --observations`/`--observation-text` (MAN-207): an output
     // choice, like `json`.
     "observations",

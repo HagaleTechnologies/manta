@@ -95,6 +95,14 @@ pub struct DecodeConfig {
     /// --key-transitions` sets it); off is byte-identical to the historical
     /// stream, and on adds those events and changes nothing else.
     pub emit_key_transitions: bool,
+    /// MAN-755 diagnostic switch for MAN-612's turn-boundary recheck.
+    /// Rust-only and default `true`: no TOML key reaches it, and `manta
+    /// decode --without turn-recheck` clears it. Off, a qualifying turn
+    /// pause (the same two checks as on) is processed as an ordinary space
+    /// and still breaks short-gap corroboration (MAN-653's gap-note break),
+    /// but no fresh `SpeedTracker` is armed, so the next marks are read
+    /// with the learned timing, as before MAN-612.
+    pub turn_recheck: bool,
     /// MAN-208: the `[decode.refine]` table -- the deterministic,
     /// budget-bounded delayed-refinement scheduler's tunables. Carried on
     /// `DecodeConfig` so every consumer of a decoded `[decode]` table (the
@@ -206,6 +214,7 @@ impl DecodeConfig {
             steered_frontend,
             legacy_alternatives,
             emit_key_transitions,
+            turn_recheck,
             refine,
             speed_bank,
         } = self;
@@ -230,6 +239,7 @@ impl DecodeConfig {
             && *steered_frontend == other.steered_frontend
             && *legacy_alternatives == other.legacy_alternatives
             && *emit_key_transitions == other.emit_key_transitions
+            && *turn_recheck == other.turn_recheck
             && *refine == other.refine
             && *speed_bank == other.speed_bank
     }
@@ -255,6 +265,7 @@ impl Default for DecodeConfig {
             steered_frontend: false,
             legacy_alternatives: false,
             emit_key_transitions: false,
+            turn_recheck: true,
             refine: RefineConfig::default(),
             speed_bank: SpeedBankConfig::default(),
         }
@@ -1591,6 +1602,14 @@ impl TrackDecoder {
         if !learned.ready() || !self.sender.is_pause(closed_ms / learned.dit_estimate_ms()) {
             return false;
         }
+        if !self.cfg.turn_recheck {
+            // MAN-755 `--without turn-recheck`: process the pause as an
+            // ordinary space and keep its gap-note break (MAN-653), but arm
+            // no fresh tracker. `turn_recheck` is never armed on this path.
+            self.process_run(space, true, events);
+            self.gap_notes_break = true;
+            return true;
+        }
 
         // A pause closes a buffered turn before the next turn contributes
         // marks to its estimate. Replay that final space with the turn it
@@ -2589,7 +2608,7 @@ mod tests {
         assert!(base.same_settings(&DecodeConfig::default()));
 
         type Edit = fn(&mut DecodeConfig);
-        let edits: [(&str, Edit); 17] = [
+        let edits: [(&str, Edit); 18] = [
             ("prior_enabled", |c| c.prior_enabled = true),
             ("prior_weight", |c| c.prior_weight += 1.0),
             ("reading_margin", |c| c.reading_margin += 1.0),
@@ -2605,6 +2624,7 @@ mod tests {
             ("steered_frontend", |c| c.steered_frontend = true),
             ("legacy_alternatives", |c| c.legacy_alternatives = true),
             ("emit_key_transitions", |c| c.emit_key_transitions = true),
+            ("turn_recheck", |c| c.turn_recheck = false),
             ("refine", |c| {
                 c.refine = RefineConfig {
                     enabled: !c.refine.enabled,
@@ -5872,6 +5892,48 @@ mod tests {
             before.dit_ms,
             after.dit_ms
         );
+    }
+
+    /// MAN-755: the MAN-612 recheck is on unless `--without turn-recheck`
+    /// clears it.
+    #[test]
+    fn turn_recheck_is_on_by_default() {
+        assert!(DecodeConfig::default().turn_recheck);
+    }
+
+    /// MAN-755: with the recheck off, a qualifying pause never arms a
+    /// fresh tracker, and both directions read the answer with the first
+    /// sender's timing: MAN-612's documented "before" readings.
+    #[test]
+    fn turn_recheck_off_reads_the_answer_with_the_learned_timing() {
+        for (a_hops, answer, b_hops, expected) in [
+            (
+                18,
+                "TO1P DE ED1P ED1P K",
+                28,
+                "CQ CQ CQ DE ED1P ED1P K T O1P DE ED1P ED1P K",
+            ),
+            (
+                28,
+                "ED1P DE TO1P TO1P K",
+                18,
+                "CQ CQ CQ DE ED1P ED1P K L1P DE TO1P TO1P K",
+            ),
+        ] {
+            let (env, _) = two_turns("CQ CQ CQ DE ED1P ED1P K", a_hops, 2000.0, answer, b_hops);
+            let cfg = DecodeConfig {
+                turn_recheck: false,
+                ..Default::default()
+            };
+            let mut dec = TrackDecoder::new(1, cfg);
+            let mut events = Vec::new();
+            for (i, &a) in env.iter().enumerate() {
+                events.extend(dec.push_envelope(a, i as u64 * 256));
+                assert!(dec.turn_recheck.is_none(), "recheck armed at hop {i}");
+            }
+            events.extend(dec.finish());
+            assert_eq!(events_to_text(&events), expected, "answer: {answer}");
+        }
     }
 
     /// MAN-264: one-character words at ordinary spacing, two of them
