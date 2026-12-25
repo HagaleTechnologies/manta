@@ -238,8 +238,9 @@ merged with `origin/main` (`7ad94a2`) and `origin/main` itself
 "kiwi"`, `freq_hz = 7030000.0`, no `capture_rate_hz`, the same `[spot]`
 and `[detector]` settings as the config left from the ticket's profile
 run, against the same public KiwiSDR in Pennsylvania, one run after the
-other, each under `timeout 330`. CPU is utime + stime from `/proc/<pid>/stat`, sampled at
-15 s (after connecting) and again 300 s later:
+other, each under `timeout 330`. CPU is utime + stime from
+`/proc/<pid>/stat`, sampled at 15 s (after connecting) and again 300 s
+later:
 
 | Build | Stream rate | CPU in 300 s | Share of one core |
 | -- | -- | -- | -- |
@@ -253,8 +254,21 @@ empty during both runs (0 to 3 tracks, no spots), so a busy band adds
 decoder work to both figures; the channelizer, detector and resampler
 savings do not depend on band activity.
 
-**`ab_gate.sh` on the frozen 96 kS/s bench corpus:** not run. Owner step 2
-fills this in. Those inputs do not go through the KiwiSDR source, and this
+**`ab_gate.sh` on the frozen 96 kS/s bench corpus (owner step 2),
+2026-12-25: GATE PASS, no change.** Frozen corpus `v2` (33 slices, scored
+against RBN, matched / false spots), aldebaran (Apple M4 Pro, macOS),
+`origin/main` `74c06d2` against this branch merged with it (`7ad94a2`),
+both built with the shipped release profile:
+
+| Profile | `origin/main` | this branch |
+| -- | -- | -- |
+| v10dw | 244 / 43 | 244 / 43 |
+| v11dw | 283 / 62 | 283 / 62 |
+| default | 169 / 19 | 169 / 19 |
+
+Every slice is unchanged under every profile, and all 99 decode outputs
+(33 slices by 3 profiles) are byte-identical between the two builds. That
+is expected: those inputs do not go through the KiwiSDR source, and this
 change touches no engine or DSP source file.
 
 ## What was not tested
@@ -265,11 +279,16 @@ change touches no engine or DSP source file.
   no copyable calls (see "Parity"), so a real receiver's anti-alias
   roll-off near ±5 kHz, clock drift, QRM and fading are still untested
   for parity. A real receiver was used for the Pi 4 CPU run.
-- macOS's FFT code path for the parity scenes, until CI runs them there. A
-  call-set difference on macOS is a real parity finding at a marginal
-  signal, to investigate rather than retry.
+
+CI's `test (macos-latest)` and `test (ubuntu-latest)` passed on `7ad94a2`,
+including the parity scenes, so macOS's FFT path gave the same call sets.
 
 ## Owner steps
+
+Status on 2026-12-25, after the change merged as `1066f39` (#773): step 1
+passed (12.06 CPU-seconds), step 2 passed (`GATE PASS`, no change), and
+step 3 failed for lack of copyable signal (0 calls at both rates) and still
+needs a recording on a busier band. Step 4 was not run.
 
 1. **Raspberry Pi 4 (the ticket's host).** `manta run --config
    kiwi_live.toml` with `[input] type = "kiwi"`, `freq_hz = 7030000.0` for
