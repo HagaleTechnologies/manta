@@ -130,6 +130,48 @@ does not pass on its own: the owner lists each differing call here, with
 its SNR and whether RBN heard it, and decides. The CI scenes require strict
 equality.
 
+**Real-RF recording (owner step 3), 2026-12-25: FAIL, no calls to
+compare.** Build `7ad94a2` (this branch merged with `origin/main`
+`74c06d2`), on aldebaran (Apple M4 Pro). `manta run` with `[input] type =
+"kiwi"`, `capture_rate_hz = 96000` and `record_iq`, attended and
+time-boxed (one process, one channel, `timeout 1900`, a supervisor that
+killed manta on any disconnect line; none fired), against a public KiwiSDR
+in Pennsylvania (80 m OCF dipole) from 03:36 to 04:08 UTC: 182,114,048
+samples, 1,897.0 s, no gaps, `reason: stopped`. Centre 7,031 kHz, not
+7,030 kHz; see below. The recorded-band test:
+
+```
+read to EOF: 182114048 samples
+kiwi-7030.cf32: 1897.0 s at 7031000 Hz
+96000 S/s: 0 calls: {}
+12000 S/s: 0 calls: {}
+the 96000 baseline spotted 0 calls, want at least 1: {}
+test a_recorded_kiwi_band_spots_the_same_calls_at_every_kiwi_rate ... FAILED
+```
+
+The sets are equal but empty, so the test's one-call floor fails and the
+recording proves nothing about parity. The live run spotted nothing in
+32 minutes either (at most 3 tracks at once). Over the same half hour RBN
+skimmers spotted 19 distinct calls (two of them beacons) between 7,026 and
+7,036 kHz. The recording shows energy at several of their frequencies,
+averaging 2 to 8 dB above the noise in an 11.7 Hz bin over the half hour
+(about -15 to -21 dB SNR in 2,500 Hz), and no keying visible above the
+noise in 23 Hz frames: too weak to copy. Christmas Eve, 03:00 to 04:10
+UTC, did not carry copyable CW on the receivers that would stream. Of eight
+public North American receivers tried (short probes, one at a time), two
+streamed: this one, and one in Alabama (doublet) that gave nothing in a
+5-minute probe. Two refused the TCP connection, two stalled the handshake
+and two closed it after about 10 s. Still needed: a recording on a
+receiver and hour where the band carries copyable CW.
+
+Why 7,031 kHz: RBN was spotting most of the window's stations exactly on
+7,030.0, the QRP calling frequency, and in a first 6.5-minute recording
+centred there the one strong keyed signal (about +4 dB SNR in 2,500 Hz,
+first minute only) sat on DC. Moving the centre 1 kHz kept those stations
+off the IQ stream's DC bin. This was a precaution, not a measured fault:
+the KiwiSDR source declares no DC guard (`analytic_guard_hz = 0`), and one
+minute of signal is too short to say whether manta would have spotted it.
+
 ## CPU
 
 Measured by the implement run on 2026-12-24, on this branch and on its
@@ -186,7 +228,30 @@ and applied it to the ticket's Pi 4 profile: about 24.4 CPU-seconds in
 (misses narrowly, inside the projection error). This is a projection, not
 a measurement.
 
-**Raspberry Pi 4 measured:** not measured. Owner step 1 fills this in.
+**Raspberry Pi 4 measured (owner step 1), 2026-12-25: PASS, 12.06
+CPU-seconds in 300 s.** Host `ross` (Raspberry Pi 4, 4 GB, Debian 13,
+idle apart from this run: load average 0.03 to 0.28 before and during,
+`throttled=0x0`). Both builds are the shipped release profile (fat LTO),
+built for aarch64 in a `rust:1.98-bookworm` container: this branch
+merged with `origin/main` (`7ad94a2`) and `origin/main` itself
+(`74c06d2`). `manta run --config kiwi_live.toml` with `[input] type =
+"kiwi"`, `freq_hz = 7030000.0`, no `capture_rate_hz`, the same `[spot]`
+and `[detector]` settings as the config left from the ticket's profile
+run, against the same public KiwiSDR in Pennsylvania, one run after the
+other, each under `timeout 330`. CPU is utime + stime from `/proc/<pid>/stat`, sampled at
+15 s (after connecting) and again 300 s later:
+
+| Build | Stream rate | CPU in 300 s | Share of one core |
+| -- | -- | -- | -- |
+| `origin/main` `74c06d2` | 96,000 S/s | 61.95 s | 20.7% |
+| this branch `7ad94a2` | 12,000 S/s | 12.06 s | 4.0% |
+
+The branch used 19% of main's CPU (-81%), under the ticket's 30 s limit
+and below the research projection of 24.4 s. Main's 61.95 s is close to
+the ticket's 69.7 s profile on a different receiver. The band was nearly
+empty during both runs (0 to 3 tracks, no spots), so a busy band adds
+decoder work to both figures; the channelizer, detector and resampler
+savings do not depend on band activity.
 
 **`ab_gate.sh` on the frozen 96 kS/s bench corpus:** not run. Owner step 2
 fills this in. Those inputs do not go through the KiwiSDR source, and this
@@ -194,11 +259,12 @@ change touches no engine or DSP source file.
 
 ## What was not tested
 
-- A real KiwiSDR: its anti-alias roll-off near ±5 kHz, its real clock
-  drift, real QRM and real fading. Every stream here came from a loopback
-  fake receiver carrying synthetic signals (Watterson fading was not used;
-  QSB was a 0.2 Hz sine).
-- A Raspberry Pi 4 or any ARM host.
+- Decode parity on a real KiwiSDR band. The parity scenes came from a
+  loopback fake receiver carrying synthetic signals (Watterson fading was
+  not used; QSB was a 0.2 Hz sine). The one real 32-minute recording held
+  no copyable calls (see "Parity"), so a real receiver's anti-alias
+  roll-off near ±5 kHz, clock drift, QRM and fading are still untested
+  for parity. A real receiver was used for the Pi 4 CPU run.
 - macOS's FFT code path for the parity scenes, until CI runs them there. A
   call-set difference on macOS is a real parity finding at a marginal
   signal, to investigate rather than retry.
