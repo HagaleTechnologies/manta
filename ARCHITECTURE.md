@@ -190,7 +190,8 @@ trait IqSource: sample_rate(), center_freq_hz(), rf_passband_hz(), read(&mut [Co
   loss of 0.5 s or more goes through `take_discontinuity()`; a read ends at
   the loss
   ([docs/DECISIONS/2026-11-10-man529-kiwi-ka9q-lost-packet-clock.md](docs/DECISIONS/2026-11-10-man529-kiwi-ka9q-lost-packet-clock.md)).
-- **KiwiSDR client**: the kiwisdr websocket IQ protocol (12 kHz IQ per channel) —
+- **KiwiSDR client**: the kiwisdr websocket IQ protocol (12 kHz IQ per channel,
+  resampled to 12 kS/s, or 24 kS/s for FT8/FT4) —
   narrow, but gives instant worldwide receiver access for development and lets
   low-budget nodes contribute spots. Its SND frames are numbered, so a short
   loss is converted to output samples at the negotiated rate and reported

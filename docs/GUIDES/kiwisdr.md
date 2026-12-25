@@ -13,9 +13,13 @@ several bands at once. A Kiwi-fed manta is not an RBN-grade node on its own.
 It is a way to try manta, a local spot feed, or, with the collector's agreement,
 extra coverage where there are no skimmers.
 
-The Kiwi's native IQ stream is about 12 kHz. manta resamples it to 96 kS/s for
-its channelizer; that does not widen the 10 kHz of RF it requested. See the
-[KiwiSDR input notes](../DECISIONS/2026-07-25-m2-kiwisdr-input-pins.md).
+The Kiwi's native IQ stream is about 12 kHz. manta resamples it to 12 kS/s
+(24 kS/s when the input sets `digital_modes`) and runs 128 channels over it;
+that does not widen the 10 kHz of RF it requested. `capture_rate_hz = 96000`
+restores the 96 kS/s stream manta used before MAN-758. See the
+[KiwiSDR input notes](../DECISIONS/2026-07-25-m2-kiwisdr-input-pins.md); the
+stream-rate decision is `docs/DECISIONS/2026-12-24-man758-kiwi-stream-rate.md`
+in the source repository.
 
 Lost SND frames show on manta's metrics endpoint as
 `manta_input_dropped_packets_total{source="kiwi"}` and
