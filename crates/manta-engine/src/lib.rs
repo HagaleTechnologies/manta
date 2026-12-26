@@ -213,6 +213,20 @@ pub struct PipelineConfig {
     /// Default true; `manta decode --without split-copies` clears it. See
     /// `manta_spot::Validator::with_split_copies`.
     pub split_copies: bool,
+    /// MAN-825 diagnostic switch for MAN-638's K/E trailer split and its
+    /// US 1x1 admission tier, Rust-only. Default true; `manta decode
+    /// --without trailer-split` clears it. See
+    /// `manta_spot::Validator::with_trailer_split`.
+    pub trailer_split: bool,
+    /// MAN-825 diagnostic switch for MAN-640's exact-pair recovery
+    /// (`resegment` only), Rust-only. Default true; `manta decode --without
+    /// exact-pairs` clears it. See `manta_spot::Validator::with_exact_pairs`.
+    pub exact_pairs: bool,
+    /// MAN-825 diagnostic switch for MAN-644's sign-off and CQ-trailer
+    /// splits (`resegment` only), Rust-only. Default true; `manta decode
+    /// --without contest-splits` clears it. See
+    /// `manta_spot::Validator::with_contest_splits`.
+    pub contest_splits: bool,
     /// MAN-609: how separate copies are counted (`[spot]
     /// repetition_count`, default strict).
     pub repetition_count: manta_spot::RepetitionCount,
@@ -287,6 +301,9 @@ impl PipelineConfig {
                 .with_repetition_fusion(self.repetition_fusion)
                 .with_resegment(self.resegment)
                 .with_split_copies(self.split_copies)
+                .with_trailer_split(self.trailer_split)
+                .with_exact_pairs(self.exact_pairs)
+                .with_contest_splits(self.contest_splits)
                 .with_station_memory(self.station_memory_s)
                 .with_station_memory_unlisted_copies(self.station_memory_unlisted_copies)
                 .with_bust_suppression(self.bust_suppression)
@@ -323,6 +340,9 @@ impl Default for PipelineConfig {
             repetition_fusion: false,
             resegment: false,
             split_copies: true,
+            trailer_split: true,
+            exact_pairs: true,
+            contest_splits: true,
             repetition_count: manta_spot::RepetitionCount::Strict,
             station_memory_s: 0,
             station_memory_unlisted_copies: 0,
@@ -379,10 +399,12 @@ pub struct DecodeReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ensemble: Option<EnsembleReport>,
     /// MAN-755: the decoder changes this decode ran without (`manta decode
-    /// --without`), each once, in the order `turn-recheck`,
-    /// `split-copies`. `without` in JSON, omitted when empty, so a default
-    /// report keeps its shape. The engine leaves it empty; the CLI fills
-    /// it from the flag before printing.
+    /// --without`), each once, in the flag's declaration order (MAN-825:
+    /// `turn-recheck`, `split-copies`, `trailer-split`, `prefix-gap`,
+    /// `short-breaks`, `exact-pairs`, `contest-splits`, `adjacent-cap`,
+    /// `turn-gap-check`, `final-element`). `without` in JSON, omitted when
+    /// empty, so a default report keeps its shape. The engine leaves it
+    /// empty; the CLI fills it from the flag before printing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<&'static str>,
     /// Input sample rate, for turning `rtty` sample timestamps into
@@ -1596,6 +1618,23 @@ pub use track::CloseCounts;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MAN-825 AC1: every `--without` switch is on by default, so a decode
+    /// without the flag is unchanged.
+    #[test]
+    fn pipeline_without_switches_are_on_by_default() {
+        let cfg = PipelineConfig::default();
+        assert!(cfg.split_copies);
+        assert!(cfg.trailer_split);
+        assert!(cfg.exact_pairs);
+        assert!(cfg.contest_splits);
+        assert!(cfg.decode.turn_recheck);
+        assert!(cfg.decode.restore_final_element);
+        assert!(cfg.decode.prefix_gap);
+        assert!(cfg.decode.short_breaks);
+        assert!(cfg.decode.turn_gap_check);
+        assert!(cfg.decode.adjacent_cap);
+    }
 
     #[test]
     fn pipeline_config_passes_repetition_fusion_to_the_validator() {

@@ -3150,3 +3150,43 @@ fn receiver_desc_names_the_tci_server() {
     assert_eq!(d.kind.label(), "TCI");
     assert_eq!(d.description, "TCI server 127.0.0.1:40001");
 }
+
+/// MAN-825 AC9: each `--without` value clears exactly its own switch and
+/// leaves the other nine on, and no value leaves its switch on.
+#[test]
+fn each_without_value_clears_only_its_switch() {
+    fn switches(cfg: &PipelineConfig) -> [(&'static str, bool); 10] {
+        [
+            ("turn-recheck", cfg.decode.turn_recheck),
+            ("split-copies", cfg.split_copies),
+            ("trailer-split", cfg.trailer_split),
+            ("prefix-gap", cfg.decode.prefix_gap),
+            ("short-breaks", cfg.decode.short_breaks),
+            ("exact-pairs", cfg.exact_pairs),
+            ("contest-splits", cfg.contest_splits),
+            ("adjacent-cap", cfg.decode.adjacent_cap),
+            ("turn-gap-check", cfg.decode.turn_gap_check),
+            ("final-element", cfg.decode.restore_final_element),
+        ]
+    }
+    let variants = <Without as clap::ValueEnum>::value_variants();
+    assert_eq!(variants.len(), 10);
+    let mut none = PipelineConfig::default();
+    apply_without(&mut none, &[]);
+    assert!(
+        switches(&none).iter().all(|(_, on)| *on),
+        "{:?}",
+        switches(&none)
+    );
+    for &w in variants {
+        let mut cfg = PipelineConfig::default();
+        apply_without(&mut cfg, &[w]);
+        for (name, on) in switches(&cfg) {
+            assert_eq!(on, name != w.name(), "--without {}: {name}", w.name());
+        }
+    }
+    // Declaration order is the JSON order the help text and docs list.
+    let names: Vec<&str> = variants.iter().map(|w| w.name()).collect();
+    let expected: Vec<&str> = switches(&none).iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, expected);
+}

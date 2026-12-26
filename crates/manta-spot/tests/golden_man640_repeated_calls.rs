@@ -296,3 +296,29 @@ fn repeated_calls_spot_at_real_keying_speed() {
         assert_confirmed(&spots, "K5ARH", 14_012_000.0);
     }
 }
+
+/// MAN-825 AC7: `with_exact_pairs(false)` (`manta decode --without
+/// exact-pairs`) drops MAN-640's recovery: neither split pair confirms,
+/// while both still confirm with the default.
+#[test]
+fn exact_pairs_off_does_not_recover_split_pairs() {
+    let validator = |exact_pairs: bool| {
+        Validator::from_tables(
+            FS,
+            Arc::new(cty::Table::bundled()),
+            Some(Arc::new(scp::Set::bundled())),
+        )
+        .with_resegment(true)
+        .with_repetition_fusion(true)
+        .with_exact_pairs(exact_pairs)
+    };
+    for (text, call, freq) in [
+        ("DE N1BB RN1BB R", "N1BBR", 14_012_000.0),
+        ("CQ CQ DE W A 0 G T R W A 0 GT R K", "WA0GTR", 10_120_000.0),
+    ] {
+        let on = replay_with(text, freq, validator(true), 0.95);
+        assert_confirmed(&on, call, freq);
+        let off = replay_with(text, freq, validator(false), 0.95);
+        assert!(off.iter().all(|s| s.callsign != call), "{text}: {off:?}");
+    }
+}

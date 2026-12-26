@@ -110,6 +110,28 @@ pub struct DecodeConfig {
     /// are unchanged. Rust-only (no TOML key), like `legacy_alternatives`;
     /// off, every `restored` is `None`.
     pub restore_final_element: bool,
+    /// MAN-825 diagnostic switch for MAN-653's callsign-prefix gap (and
+    /// MAN-738's cap on it). Rust-only, default `true`; `manta decode
+    /// --without prefix-gap` clears it. Off, a long gap after a callsign
+    /// prefix ends the word as any other gap does (scale `1.0`, no flush
+    /// deadline).
+    pub prefix_gap: bool,
+    /// MAN-825 diagnostic switch for MAN-653's short-break stage. Rust-only,
+    /// default `true`; `manta decode --without short-breaks` clears it. Off,
+    /// two similar long character gaps around one word break are not turned
+    /// into word breaks: text is delivered as the gap classifier read it.
+    pub short_breaks: bool,
+    /// MAN-825 diagnostic switch for MAN-764's gap check on a fresh speed
+    /// estimate after a turn pause. Rust-only, default `true`; `manta decode
+    /// --without turn-gap-check` clears it. Off, the estimate is adopted on
+    /// MAN-612's speed-ratio test alone. No effect with `turn_recheck` off.
+    pub turn_gap_check: bool,
+    /// MAN-825 diagnostic switch for MAN-627's adjacent-channel cap, read by
+    /// the engine's track manager (`Legacy` engine, `refine_bw_hz <= 0`).
+    /// Rust-only, default `true`; `manta decode --without adjacent-cap`
+    /// clears it. Off, a track's decoder input is not capped at its noise
+    /// floor while a much stronger track one channel away explains it.
+    pub adjacent_cap: bool,
     /// MAN-208: the `[decode.refine]` table -- the deterministic,
     /// budget-bounded delayed-refinement scheduler's tunables. Carried on
     /// `DecodeConfig` so every consumer of a decoded `[decode]` table (the
@@ -223,6 +245,10 @@ impl DecodeConfig {
             emit_key_transitions,
             turn_recheck,
             restore_final_element,
+            prefix_gap,
+            short_breaks,
+            turn_gap_check,
+            adjacent_cap,
             refine,
             speed_bank,
         } = self;
@@ -249,6 +275,10 @@ impl DecodeConfig {
             && *emit_key_transitions == other.emit_key_transitions
             && *turn_recheck == other.turn_recheck
             && *restore_final_element == other.restore_final_element
+            && *prefix_gap == other.prefix_gap
+            && *short_breaks == other.short_breaks
+            && *turn_gap_check == other.turn_gap_check
+            && *adjacent_cap == other.adjacent_cap
             && *refine == other.refine
             && *speed_bank == other.speed_bank
     }
@@ -276,6 +306,10 @@ impl Default for DecodeConfig {
             emit_key_transitions: false,
             turn_recheck: true,
             restore_final_element: true,
+            prefix_gap: true,
+            short_breaks: true,
+            turn_gap_check: true,
+            adjacent_cap: true,
             refine: RefineConfig::default(),
             speed_bank: SpeedBankConfig::default(),
         }
@@ -1561,7 +1595,8 @@ impl TrackDecoder {
             let (scale, flush_dits) = if dur_ms / unit >= self.gaps.char_gap_dits() {
                 self.final_element = self.absorbed_final_element(run.start_ts, Some(run.hops));
                 self.emit_char(run.start_ts, events);
-                if self.word_tail_is_incomplete_call() {
+                // MAN-825: `--without prefix-gap` skips the prefix branch.
+                if self.cfg.prefix_gap && self.word_tail_is_incomplete_call() {
                     (
                         CALLSIGN_PREFIX_WORD_SCALE,
                         // MAN-738: and never up to the sender's own word gap.
@@ -1701,7 +1736,9 @@ impl TrackDecoder {
             && fresh.is_confirmed()
             && learned_dit > 0.0
             && !(lo..=hi).contains(&(fresh.mu_dit_ms() / learned_dit))
-            && fresh_timing_explains_gaps(&self.pending, &fresh, &self.tracker);
+            // MAN-825: `--without turn-gap-check` drops MAN-764's gap check.
+            && (!self.cfg.turn_gap_check
+                || fresh_timing_explains_gaps(&self.pending, &fresh, &self.tracker));
         if adopt {
             // The fresh tracker's own bad-lock flag concerns a classifier
             // `on_speed_switch` rebuilds anyway.
@@ -2307,7 +2344,8 @@ impl TrackDecoder {
     /// opt-in held-readings prior settles on its own word boundaries and
     /// bypasses it.
     fn short_breaks_active(&self) -> bool {
-        self.cfg.engine != Engine::Hsmm && !self.cfg.prior_enabled
+        // MAN-825: `--without short-breaks` turns the stage off.
+        self.cfg.engine != Engine::Hsmm && !self.cfg.prior_enabled && self.cfg.short_breaks
     }
 
     /// MAN-653: pass the events this call appended (`out[start..]`) through
@@ -2730,7 +2768,7 @@ mod tests {
         assert!(base.same_settings(&DecodeConfig::default()));
 
         type Edit = fn(&mut DecodeConfig);
-        let edits: [(&str, Edit); 19] = [
+        let edits: [(&str, Edit); 23] = [
             ("prior_enabled", |c| c.prior_enabled = true),
             ("prior_weight", |c| c.prior_weight += 1.0),
             ("reading_margin", |c| c.reading_margin += 1.0),
@@ -2748,6 +2786,10 @@ mod tests {
             ("emit_key_transitions", |c| c.emit_key_transitions = true),
             ("turn_recheck", |c| c.turn_recheck = false),
             ("restore_final_element", |c| c.restore_final_element = false),
+            ("prefix_gap", |c| c.prefix_gap = false),
+            ("short_breaks", |c| c.short_breaks = false),
+            ("turn_gap_check", |c| c.turn_gap_check = false),
+            ("adjacent_cap", |c| c.adjacent_cap = false),
             ("refine", |c| {
                 c.refine = RefineConfig {
                     enabled: !c.refine.enabled,
@@ -3438,10 +3480,17 @@ mod tests {
     }
 
     fn decode_with(engine: Engine, env: &[f32]) -> String {
-        let cfg = DecodeConfig {
-            engine,
-            ..Default::default()
-        };
+        decode_with_cfg(
+            DecodeConfig {
+                engine,
+                ..Default::default()
+            },
+            env,
+        )
+    }
+
+    /// MAN-825: `decode_with` on an explicit config.
+    fn decode_with_cfg(cfg: DecodeConfig, env: &[f32]) -> String {
         let mut dec = TrackDecoder::new(1, cfg);
         let mut events = Vec::new();
         for (i, &a) in env.iter().enumerate() {
@@ -3483,7 +3532,16 @@ mod tests {
     /// MAN-653: decode `env` on a `Legacy` decoder seeded at 25 WPM (18
     /// hops per dit), calling `note_input_gap` before sample `loss_at`.
     fn decode_seeded(env: &[f32], loss_at: Option<usize>) -> Vec<DecoderEvent> {
-        let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+        decode_seeded_with(DecodeConfig::default(), env, loss_at)
+    }
+
+    /// MAN-825: `decode_seeded` on an explicit config.
+    fn decode_seeded_with(
+        cfg: DecodeConfig,
+        env: &[f32],
+        loss_at: Option<usize>,
+    ) -> Vec<DecoderEvent> {
+        let mut dec = TrackDecoder::new(1, cfg);
         assert!(dec.seed_speed_wpm(25.0));
         let mut events = Vec::new();
         for (i, &a) in env.iter().enumerate() {
@@ -3497,8 +3555,86 @@ mod tests {
     }
 
     fn keyed_text(glyphs: &[(char, f32)]) -> String {
+        keyed_text_with(DecodeConfig::default(), glyphs)
+    }
+
+    /// MAN-825: `keyed_text` on an explicit config.
+    fn keyed_text_with(cfg: DecodeConfig, glyphs: &[(char, f32)]) -> String {
         let (env, _) = keyed_gaps(glyphs, 18);
-        events_to_text(&decode_seeded(&env, None))
+        events_to_text(&decode_seeded_with(cfg, &env, None))
+    }
+
+    /// MAN-825 AC1: every `--without` switch on `DecodeConfig` is on by
+    /// default, so a decode without the flag is unchanged.
+    #[test]
+    fn without_switches_are_on_by_default() {
+        let cfg = DecodeConfig::default();
+        assert!(cfg.turn_recheck);
+        assert!(cfg.restore_final_element);
+        assert!(cfg.prefix_gap);
+        assert!(cfg.short_breaks);
+        assert!(cfg.turn_gap_check);
+        assert!(cfg.adjacent_cap);
+    }
+
+    /// MAN-825 AC3: `--without prefix-gap` restores the word break after a
+    /// callsign prefix that MAN-653 removed.
+    #[test]
+    fn prefix_gap_off_ends_the_word_at_a_long_prefix_gap() {
+        let keyed = |parts: &[(&str, f32)]| -> Vec<(char, f32)> {
+            parts.iter().flat_map(|&(w, g)| word(w, g)).collect()
+        };
+        let off = || DecodeConfig {
+            prefix_gap: false,
+            ..Default::default()
+        };
+        for (parts, on, without) in [
+            (&[("NZ0", 6.0), ("T", 10.0)][..], "NZ0T", "NZ0 T"),
+            (
+                &[("CQDENZ0", 6.0), ("T", 10.0)][..],
+                "CQDENZ0T",
+                "CQDENZ0 T",
+            ),
+            (&[("K4", 6.0), ("X", 10.0)][..], "K4X", "K4 X"),
+        ] {
+            assert_eq!(keyed_text(&keyed(parts)), on, "{parts:?}");
+            assert_eq!(keyed_text_with(off(), &keyed(parts)), without, "{parts:?}");
+        }
+    }
+
+    /// MAN-825 AC4: `--without short-breaks` delivers text as the gap
+    /// classifier read it: the `TEST RIG S OK` keying of
+    /// `paired_short_gaps_commit_at_original_timestamps` loses the two
+    /// word breaks MAN-653's stage added.
+    #[test]
+    fn short_breaks_off_delivers_text_as_classified() {
+        let glyphs = [
+            ('T', 3.0),
+            ('E', 3.0),
+            ('S', 3.0),
+            ('T', 4.5),
+            ('R', 3.0),
+            ('I', 3.0),
+            ('G', 10.0),
+            ('S', 4.4),
+            ('O', 3.0),
+            ('K', 10.0),
+        ];
+        let (env, starts) = keyed_gaps(&glyphs, 18);
+        assert_eq!(events_to_text(&decode_seeded(&env, None)), "TEST RIG S OK");
+        let cfg = DecodeConfig {
+            short_breaks: false,
+            ..Default::default()
+        };
+        let events = decode_seeded_with(cfg, &env, None);
+        assert_eq!(events_to_text(&events), "TESTRIG SOK");
+        let words: Vec<u64> = text_events(&events)
+            .iter()
+            .filter(|t| t.0.is_none())
+            .map(|t| t.1)
+            .collect();
+        assert!(!words.contains(&starts[3]), "{words:?}");
+        assert!(!words.contains(&starts[7]), "{words:?}");
     }
 
     fn word(text: &str, gap: f32) -> Vec<(char, f32)> {
@@ -6219,6 +6355,55 @@ mod tests {
             assert!(
                 text.ends_with(" ED1P DE TO1P TO1P K"),
                 "{a_hops} -> {b_hops} hops per dit: {text}"
+            );
+        }
+    }
+
+    /// MAN-825 AC2: `--without turn-gap-check` restores MAN-612's
+    /// ratio-only adoption, so the blip-seeded estimate MAN-764 rejects is
+    /// adopted again and the answer reads as a `T` run. With the recheck
+    /// off as well, the gap check has no effect.
+    #[test]
+    fn turn_gap_check_off_adopts_a_blip_seeded_estimate() {
+        for (a_hops, b_hops) in [(18, 18), (28, 28)] {
+            let (mut env, resume) = two_turns(
+                "CQ CQ CQ DE ED1P ED1P K",
+                a_hops,
+                2000.0,
+                "ED1P DE TO1P TO1P K",
+                b_hops,
+            );
+            for v in &mut env[resume - 300..resume - 294] {
+                *v = 1.0;
+            }
+            let speeds = format!("{a_hops} -> {b_hops} hops per dit");
+            assert_eq!(
+                decode_with_cfg(DecodeConfig::default(), &env),
+                "CQ CQ CQ DE ED1P ED1P K E ED1P DE TO1P TO1P K",
+                "{speeds}"
+            );
+            let no_gap_check = DecodeConfig {
+                turn_gap_check: false,
+                ..Default::default()
+            };
+            assert_eq!(
+                decode_with_cfg(no_gap_check, &env),
+                "CQ CQ CQ DE ED1P ED1P K E T TTT TTTTT TTTT TTEE TO1P TO1P K",
+                "{speeds}"
+            );
+            let no_recheck = DecodeConfig {
+                turn_recheck: false,
+                ..Default::default()
+            };
+            let neither = DecodeConfig {
+                turn_recheck: false,
+                turn_gap_check: false,
+                ..Default::default()
+            };
+            assert_eq!(
+                decode_with_cfg(neither, &env),
+                decode_with_cfg(no_recheck, &env),
+                "{speeds}"
             );
         }
     }

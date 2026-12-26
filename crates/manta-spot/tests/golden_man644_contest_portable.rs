@@ -51,6 +51,12 @@ fn default_profile() -> Validator {
 /// Replays `text` `copies` times with `gap_s` seconds of silence after each
 /// copy, collecting the spots every `ingest` returns.
 fn replay_with(mut validator: Validator, text: &str, copies: usize, gap_s: f64) -> Vec<Spot> {
+    replay_into(&mut validator, text, copies, gap_s)
+}
+
+/// `replay_with` on a borrowed validator, so a test can read its decision
+/// record afterwards (MAN-825).
+fn replay_into(validator: &mut Validator, text: &str, copies: usize, gap_s: f64) -> Vec<Spot> {
     let dit = dit();
     let mut spots = validator.ingest(&DecoderEvent::TrackMeta {
         track_id: 1,
@@ -349,6 +355,43 @@ fn replays_are_deterministic() {
                 serde_json::to_vec(&second).unwrap(),
                 "{text} / {gap} s / sign-off {signoff}"
             );
+        }
+    }
+}
+
+/// MAN-825 AC8: `with_contest_splits(false)` (`manta decode --without
+/// contest-splits`) keeps MAN-644's fused sign-off run and fused CQ whole.
+/// With the measured sign-off self-ID setting (3 copies) each fused word
+/// reaches the decision record as one word; without sign-off copies the
+/// fused word is no call candidate at all, so the record is empty. Either
+/// way `K5XX` is no longer spotted. With the default neither fused word is
+/// ever a decision and `K5XX` spots.
+#[test]
+fn contest_splits_off_keeps_fused_signoffs_and_cq_whole() {
+    for (text, fused) in [("TU ES73DE K5XX", "ES73DE"), ("TU K5XXCQ", "K5XXCQ")] {
+        for signoff in SIGNOFF_COPIES {
+            for contest_splits in [true, false] {
+                let scene =
+                    format!("{text} / sign-off {signoff} / contest_splits {contest_splits}");
+                let mut v = canonical(signoff).with_contest_splits(contest_splits);
+                v.record_decisions(true);
+                let spots = replay_into(&mut v, text, COPIES, 6.0);
+                let decisions = v.take_decisions();
+                let hits = decisions.iter().filter(|d| d.call == fused).count();
+                if contest_splits {
+                    assert_eq!(hits, 0, "{scene}: {decisions:?}");
+                    assert!(
+                        spots.iter().any(|s| s.callsign == "K5XX"),
+                        "{scene}: {:?}",
+                        calls(&spots)
+                    );
+                } else {
+                    if signoff > 0 {
+                        assert!(hits > 0, "{scene}: {decisions:?}");
+                    }
+                    assert_absent(&spots, &scene, &["K5XX"]);
+                }
+            }
         }
     }
 }
