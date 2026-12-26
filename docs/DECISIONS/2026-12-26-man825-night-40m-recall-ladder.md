@@ -124,6 +124,11 @@ key-up target again (0 with the default); with `contest-splits` off and
 three sign-off self-ID copies, `ES73DE` and `K5XXCQ` reach the decision
 record as whole words and `K5XX` is not spotted.
 
+Default output is unchanged by construction: every switch defaults on and
+every existing test and golden passes with no expectation edited. The
+release `decode_fingerprints` comparison of main and this branch was not run
+in the implement phase (time budget); run it before the follow-up flip.
+
 ## Verdict rule
 
 
