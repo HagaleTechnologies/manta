@@ -21,6 +21,13 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-26 | MAN-820 | [MAN-820: a copy that lost its final dit to the debounce joins the clean copy it matches](2026-12-26-man820-final-element-reread.md) |
+| 2026-12-26 | MAN-788 | [MAN-788: an unresolved Codex P0/P1 finding keeps the gate red until someone resolves it on purpose](2026-12-26-man788-codex-gate-high-severity-findings.md) |
+| 2026-12-25 | MAN-818 | [MAN-818: the 12 kS/s KiwiSDR stream loses no call; the gate was a coin flip](2026-12-25-man818-kiwi-hop-phase-parity.md) |
+| 2026-12-25 | MAN-767 | [MAN-767: the container image builds again, and CI builds it on every change](2026-12-25-man767-image-build-in-ci.md) |
+| 2026-12-25 | MAN-764 | [MAN-764: a fresh speed estimate after a turn pause must be corroborated by the turn's own gaps](2026-12-25-man764-turn-recheck-gap-corroboration.md) |
+| 2026-12-25 | MAN-749 | [MAN-749: the detector's per-hop histories are stored hop-major, not channel-major](2026-12-25-man749-hop-major-detector-histories.md) |
+| 2026-12-25 | MAN-748 | [MAN-748: the floor bank caches each channel's effective floor at the decimated push](2026-12-25-man748-cached-effective-floor.md) |
 | 2026-12-24 | MAN-760 | [MAN-760: live reads fill full blocks, and an empty batch does not wake the decoder pool](2026-12-24-man760-live-reads-fill-full-blocks.md) |
 | 2026-12-24 | MAN-758 | [MAN-758: a KiwiSDR stream runs at 12 kS/s, not 96 kS/s](2026-12-24-man758-kiwi-stream-rate.md) |
 | 2026-12-24 | MAN-692 | [MAN-692: the daily digest reports each radio's gap seconds, reconnects and memory by UTC day](2026-12-24-man692-run-health-digest.md) |
