@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-24 | MAN-760 | [MAN-760: live reads fill full blocks, and an empty batch does not wake the decoder pool](2026-12-24-man760-live-reads-fill-full-blocks.md) |
 | 2026-12-24 | MAN-758 | [MAN-758: a KiwiSDR stream runs at 12 kS/s, not 96 kS/s](2026-12-24-man758-kiwi-stream-rate.md) |
 | 2026-12-24 | MAN-692 | [MAN-692: the daily digest reports each radio's gap seconds, reconnects and memory by UTC day](2026-12-24-man692-run-health-digest.md) |
 | 2026-12-23 | MAN-755 | [MAN-755: two diagnostic switches and a pre-registered verdict for the busy-band recall loss](2026-12-23-man755-busy-band-recall-ladder.md) |
