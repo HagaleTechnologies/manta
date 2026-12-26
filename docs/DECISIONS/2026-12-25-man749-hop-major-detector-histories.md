@@ -74,12 +74,17 @@ RTTY buffer by `end_block`, `judge` and `tone_pos`.
 - **AC2, RTTY:** `hop_major_buffer_keeps_every_output` hashes every
   observable output (per-hop return, block means, pair states, signal
   fields, hard spans) into a 64-bit FNV-1a digest pinned on unchanged
-  code (`0x14da8ace753a7126`); the hop-major buffer reproduces it.
+  code (`0xf50b15c7f6542a50`). The fixture uses exact complex points
+  rather than platform sine and cosine to generate phase advances.
+  Both RTTY pairs reach the marking threshold.
 - **AC3, co-modulation:** `hop_major_ring_keeps_every_output` pins the
-  same shape of digest on unchanged code (`0xf96eee42aa70e046`) over a
+  portable outputs to a digest from unchanged code (`0xa6101415c3905978`) over a
   scene with a syllable block, a speech-rate block, independent tones
-  and an all-hot stretch, hashing the live reads every 7th hop and the
-  full state at every evaluation; the hop-major ring reproduces it.
+  and an all-hot stretch. The test hashes the live reads every 7th hop
+  and the state at every evaluation. It compares the speech magnitudes
+  bit for bit with an envelope summed from a channel-major reference
+  using the same host DFT. Sine and cosine can round differently on
+  different platforms.
 - **Digests re-checked against the old layout:** both tests, spliced
   unchanged into the channel-major `fsk.rs` and `comod.rs` at
   `abb475ae`, pass there too

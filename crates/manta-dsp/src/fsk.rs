@@ -757,7 +757,7 @@ mod tests {
 
     /// MAN-749 (AC2): every observable output of `FskDetector` must be
     /// unchanged by the hop-major buffer. The scene carries xorshift noise,
-    /// two antiphase RTTY pairs (170 Hz and 425 Hz shifts), a CW-like
+    /// two antiphase RTTY pairs (nominal 170 Hz and 425 Hz shifts), a CW-like
     /// on/off pair, band-edge tones that exercise `tone_pos`'s clamp, and
     /// two all-hot blocks; the FNV-1a digest hashes the per-hop return and,
     /// at every block end, the means, every pair state, every signal field
@@ -765,22 +765,35 @@ mod tests {
     /// channel-major code; update it only for an intended output change.
     #[test]
     fn hop_major_buffer_keeps_every_output() {
-        const PINNED: u64 = 0x14da_8ace_753a_7126;
+        const PINNED: u64 = 0xf50b_15c7_f654_2a50;
         const SCENE_BLOCKS: usize = 14;
         const HOPS: usize = SCENE_BLOCKS * BLOCK_HOPS;
-        let mut det = FskDetector::new(N, 20);
+        let mut det = FskDetector::new(N, 3);
+        // Successive products of these points have equal real and imaginary
+        // parts, giving an exact half-channel phase step without libm sin/cos
+        // rounding in the fixture.
+        let phases = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+        ];
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut h = 0xcbf29ce484222325u64;
         for hop_index in 0..HOPS {
             let m = hop_index as u64;
             let mut snr = vec![0.0f32; N];
             let mut x = vec![Complex32::new(0.0, 0.0); N];
-            let place = |snr: &mut [f32], x: &mut [Complex32], j: usize, s: f32, off: f64| {
-                let k = (j + N - N / 2) % N;
-                snr[k] = s;
-                let ph = std::f64::consts::TAU * off / CHANNELS_PER_CYCLE * m as f64;
-                x[k] = Complex32::from_polar(1.0, ph as f32) * odd_channel_sign_correction(m, k);
-            };
+            let place =
+                |snr: &mut [f32], x: &mut [Complex32], j: usize, s: f32, phase: Complex32| {
+                    let k = (j + N - N / 2) % N;
+                    snr[k] = s;
+                    x[k] = phase * odd_channel_sign_correction(m, k);
+                };
             let all_hot = hop_index / BLOCK_HOPS == 9 || hop_index / BLOCK_HOPS == 10;
             for k in 0..N {
                 if all_hot {
@@ -789,27 +802,28 @@ mod tests {
                 } else {
                     snr[k] = (unit(&mut state) * 3.0 - 1.5) as f32;
                 }
-                let phase = unit(&mut state) * std::f64::consts::TAU;
-                x[k] = Complex32::from_polar(1.0, phase as f32);
+                x[k] = Complex32::new(if unit(&mut state) < 0.5 { -1.0 } else { 1.0 }, 0.0);
             }
             if !all_hot {
-                if (m / 8).is_multiple_of(2) {
-                    place(&mut snr, &mut x, 20, 30.0, 0.0);
+                let (re, im) = phases[hop_index % phases.len()];
+                let phase = Complex32::new(re, im);
+                let centre = Complex32::new(1.0, 0.0);
+                let (low, high) = if (m / 8).is_multiple_of(2) {
+                    (30.0, 0.0)
                 } else {
-                    place(&mut snr, &mut x, 22, 30.0, HIGH.1);
-                }
-                if (m / 8).is_multiple_of(2) {
-                    place(&mut snr, &mut x, 40, 30.0, 0.0);
-                } else {
-                    place(&mut snr, &mut x, 44, 30.0, 425.0 / CHANNEL_SPACING_HZ - 4.0);
-                }
+                    (0.0, 30.0)
+                };
+                place(&mut snr, &mut x, 20, low, centre);
+                place(&mut snr, &mut x, 22, high, phase.conj());
+                place(&mut snr, &mut x, 40, low, centre);
+                place(&mut snr, &mut x, 44, high, phase);
                 match (m / 8) % 4 {
-                    0 => place(&mut snr, &mut x, 50, 30.0, 0.0),
-                    1 => place(&mut snr, &mut x, 52, 30.0, 0.0),
+                    0 => place(&mut snr, &mut x, 50, 30.0, centre),
+                    1 => place(&mut snr, &mut x, 52, 30.0, centre),
                     _ => {}
                 }
-                place(&mut snr, &mut x, 0, 20.0, 0.0);
-                place(&mut snr, &mut x, 63, 20.0, 0.0);
+                place(&mut snr, &mut x, 0, 20.0, centre);
+                place(&mut snr, &mut x, 63, 20.0, centre);
             }
             fnv(&mut h, &[det.push_snr(m, &x, &snr) as u8]);
             if (hop_index + 1) % BLOCK_HOPS == 0 {
@@ -843,6 +857,9 @@ mod tests {
                     fnv(&mut h, &[u8::from(det.in_hard_span(k))]);
                 }
             }
+        }
+        for shift in [170.0, 425.0] {
+            assert!(det.signals().iter().any(|s| s.nominal_shift_hz == shift));
         }
         assert_eq!(h, PINNED, "fsk digest drifted: got {h:#018x}");
     }

@@ -139,6 +139,27 @@ struct SpeechRegion {
     envelope: Vec<f64>,
 }
 
+fn speech_envelope_magnitudes(env: &[f64]) -> (f64, f64) {
+    let mut low = 0.0f64;
+    let mut high = 0.0f64;
+    for f in 1u32..=30 {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (t, &e) in env.iter().enumerate() {
+            let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
+            re += e * th.cos();
+            im -= e * th.sin();
+        }
+        let mag = (re * re + im * im).sqrt();
+        if f <= 5 {
+            low += mag;
+        } else if f >= 8 {
+            high += mag;
+        }
+    }
+    (low, high)
+}
+
 /// The classifier. Channel positions are in frequency order internally
 /// (`j = (k + n/2) mod n`, `j = n/2` is the centre); the public API takes
 /// the channelizer's FFT-order `k`.
@@ -366,23 +387,7 @@ impl CoModDetector {
                         }
                     }
                 }
-                let mut low = 0.0f64;
-                let mut high = 0.0f64;
-                for f in 1u32..=30 {
-                    let mut re = 0.0f64;
-                    let mut im = 0.0f64;
-                    for (t, &e) in env.iter().enumerate() {
-                        let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
-                        re += e * th.cos();
-                        im -= e * th.sin();
-                    }
-                    let mag = (re * re + im * im).sqrt();
-                    if f <= 5 {
-                        low += mag;
-                    } else if f >= 8 {
-                        high += mag;
-                    }
-                }
+                let (low, high) = speech_envelope_magnitudes(&env);
                 let mean = env.iter().sum::<f64>() / w as f64;
                 for e in &mut env {
                     *e -= mean;
@@ -1339,12 +1344,13 @@ mod tests {
     /// reads (`comodulated_with_span`, `diag_best_rho`), including before
     /// the first evaluation and between evaluations; at every evaluation
     /// the full state (`count`, `mean`, `peak`, spans, hot runs, speech
-    /// regions, speech bands, span and speech-band membership). The pinned
-    /// digest was computed on the channel-major code; update it only for
-    /// an intended output change.
+    /// regions, speech bands, span and speech-band membership). Speech
+    /// magnitudes are compared bit for bit with a channel-major envelope
+    /// using the host's DFT, since libm sin/cos vary by platform. The pinned
+    /// digest for the other outputs was computed on the channel-major code.
     #[test]
     fn hop_major_ring_keeps_every_output() {
-        const PINNED: u64 = 0xf96e_ee42_aa70_e046;
+        const PINNED: u64 = 0xa610_1415_c390_5978;
         const SCENE_HOPS: usize = 375 * 6;
         let mut det = CoModDetector::new(N);
         let mut noise = Rng::new(31);
@@ -1356,13 +1362,17 @@ mod tests {
         let mut tones = independent_tones(15);
         let mut row_j = vec![0.0; N];
         let mut row_k = vec![0.0; N];
+        let mut channel_major = vec![[0.0f32; COMOD_WINDOW_HOPS]; N];
         let mut h = 0xcbf29ce484222325u64;
         for hop_index in 0..SCENE_HOPS {
             for v in row_j.iter_mut() {
                 *v = noise.noise(1.5);
             }
             block.add(&mut row_j);
-            let env = 0.6 + 0.4 * (std::f64::consts::TAU * 3.0 * hop_index as f64 / 375.0).cos();
+            // A smooth 3 Hz envelope with no platform-specific trig.
+            let phase = (hop_index % 125) as f64 / 125.0;
+            let x = (2.0 * phase - 1.0).abs();
+            let env = 0.2 + 0.8 * x * x * (3.0 - 2.0 * x);
             for (i, &l) in levels.iter().enumerate() {
                 row_j[120 + i] += l * env;
             }
@@ -1379,6 +1389,7 @@ mod tests {
             }
             for (j, &v) in row_j.iter().enumerate() {
                 row_k[k_of(j)] = v;
+                channel_major[j][hop_index % COMOD_WINDOW_HOPS] = v as f32;
             }
             let evaluated = det.push_hop(&row_k);
             fnv(&mut h, &[u8::from(evaluated)]);
@@ -1406,8 +1417,27 @@ mod tests {
                     fnv_usize(&mut h, r.first_k);
                     fnv_usize(&mut h, r.last_k);
                     fnv_usize(&mut h, r.hot);
-                    fnv_f64(&mut h, r.low);
-                    fnv_f64(&mut h, r.high);
+                    let first = det.j(r.first_k);
+                    let last = det.j(r.last_k);
+                    let mut env = vec![0.0; det.filled];
+                    for (j, row) in channel_major.iter().enumerate().take(last + 1).skip(first) {
+                        if det.mean[j] >= COMOD_HOT_DB {
+                            for (e, &v) in env.iter_mut().zip(row) {
+                                *e += f64::from(v);
+                            }
+                        }
+                    }
+                    let (low, high) = speech_envelope_magnitudes(&env);
+                    assert_eq!(
+                        r.low.to_bits(),
+                        low.to_bits(),
+                        "hop {hop_index}, channel {first}"
+                    );
+                    assert_eq!(
+                        r.high.to_bits(),
+                        high.to_bits(),
+                        "hop {hop_index}, channel {first}"
+                    );
                 }
                 for band in det.diag_speech_bands() {
                     fnv_usize(&mut h, band.0);
