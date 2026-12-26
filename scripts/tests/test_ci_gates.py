@@ -3,6 +3,7 @@ MAN-240: the Dependabot diff verifier's tests in the required `test` job.
 MAN-245: the Codex gate's verdict (a complete thread read, a check-run title naming what produced
 it) and the record of which source may report each required check.
 MAN-520: test-soapy runs only the tests the soapy feature can change.
+MAN-788: the Codex gate keeps an unresolved P0/P1 (or unreadable-badge) finding open.
 
 stdlib unittest only -- workflows are read as text with test_ci_trust_boundary.py's helpers.
 Run: python3 -m unittest scripts.tests.test_ci_gates -v
@@ -895,6 +896,153 @@ class CodexThreadListCompletenessTests(unittest.TestCase):
                 self.assertEqual(len(patches), 1, calls)
                 self.assertIn("conclusion=failure", patches[0])
                 self.assertEqual(arg_prefixed(patches[0], "output[title]="), [f"output[title]={wanted}"])
+
+
+# MAN-788 fixtures. The Codex login here is the bare form GraphQL returns; the stub is query-aware
+# (the fixture carries firstComment only when the query text asks for it, as GitHub does), so a
+# dropped `firstComment` alias cannot pass silently.
+CODEX_LOGIN = "chatgpt-codex-connector"
+FINDING_SHA = "b" * 40
+SEVERITY_GH = """case "$*" in
+  *"/pulls/"*"--jq .head.sha"*) echo "$HEAD_SHA" ;;
+  *"/compare/"*) cat "$COMPARE" ;;
+  *"addPullRequestReviewThreadReply"*) echo '{"data":{}}' ;;
+  *"resolveReviewThread"*) echo '{"data":{}}' ;;
+  *"reviewThreads(first: 100"*"firstComment: comments(first: 1)"*) cat "$FIXTURE_FC" ;;
+  *"reviewThreads(first: 100"*) cat "$FIXTURE_NOFC" ;;
+  *"node(id: "*) n=$(cat "$COUNT" 2>/dev/null || echo 0); echo $((n+1)) > "$COUNT"; if [ $((n % 2)) -eq 0 ]; then cat "$LIVE1"; else cat "$LIVE2"; fi ;;
+  "label create"*|*"/labels"*) ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac
+"""
+
+
+def badge_body(n):
+    return f"**<sub><sub>![P{n} Badge](https://img.shields.io/badge/P{n}-orange?style=flat)</sub></sub>  Title**\n\nbody"
+
+
+def codex_thread(i, body, *, path="src/lib.rs", resolved=False, author=CODEX_LOGIN, replies=()):
+    cs = [{"author": {"login": author}, "createdAt": "2026-10-16T09:00:00Z",
+           "originalCommit": {"oid": FINDING_SHA}}]
+    cs += [{"author": {"login": a}, "createdAt": "2026-10-16T09:30:00Z", "originalCommit": {"oid": FINDING_SHA}}
+           for a in replies]
+    return {"id": f"PRRT_{i}", "isResolved": resolved, "path": path, "_body": body,
+            "comments": {"totalCount": len(cs), "nodes": cs}}
+
+
+def threads_page(threads, with_first_comment):
+    nodes = []
+    for t in threads:
+        node = {k: v for k, v in t.items() if k != "_body"}
+        if with_first_comment:
+            node["firstComment"] = {"nodes": [{"body": t["_body"]}]}
+        nodes.append(node)
+    return {"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False},
+                                                                      "nodes": nodes}}}}}
+
+
+class CodexSeverityGateTests(unittest.TestCase):
+    """MAN-788: an unresolved Codex-started P0/P1 (or unreadable-badge) thread fails the verdict
+    round and is never auto-resolved, even on a genuine synchronize whose commit touched the
+    flagged file; P2 and lower keep today's touched-file auto-resolve."""
+
+    def setUp(self):
+        self.baseline = wf.run_body(gate_step("codex-review-response", sid="baseline"))
+        self.verdict = wf.run_body(gate_step("codex-review-response", sid="compute-verdict"))
+
+    def run_verdict(self, threads, *, genuine=True, baseline=None):
+        ids = [t["id"] for t in threads] if baseline is None else baseline
+        with tempfile.TemporaryDirectory() as tmp:
+            def w(name, obj):
+                p = os.path.join(tmp, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(obj, f)
+                return p
+            files = {"FIXTURE_FC": w("fc.json", threads_page(threads, True)),
+                     "FIXTURE_NOFC": w("nofc.json", threads_page(threads, False)),
+                     "COMPARE": w("cmp.json", {"merge_base_commit": {"sha": FINDING_SHA},
+                                               "files": [{"filename": t["path"]} for t in threads]}),
+                     "LIVE1": w("l1.json", {"data": {"node": {"isResolved": False, "comments": {"nodes": [
+                         {"author": {"login": CODEX_LOGIN}, "createdAt": "2026-10-16T09:00:00Z"}]}}}}),
+                     "LIVE2": w("l2.json", {"data": {"node": {"isResolved": False, "comments": {"nodes": [
+                         {"author": {"login": CODEX_LOGIN}}, {"author": {"login": "github-actions"}}]}}}}),
+                     "COUNT": os.path.join(tmp, "count")}
+            env = {"GH_TOKEN": "x", "RESOLVE_TOKEN": "y", "REPO": GATE_REPO, "PR": GATE_PR,
+                   "HEAD_SHA": HEAD_SHA, "RUN_STARTED": RUN_STARTED,
+                   "IS_GENUINE_SYNC": "true" if genuine else "false",
+                   "BASELINE": json.dumps(ids), "BASELINE_INITIATED": json.dumps(ids),
+                   "BASELINE_INCOMPLETE": "false", **files}
+            return run_step(self.verdict, env, SEVERITY_GH, tmp=tmp)
+
+    def assertBlocked(self, threads, **kw):
+        proc, _, calls = self.run_verdict(threads, **kw)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertFalse([c for c in calls if f"repos/{GATE_REPO}/issues/{GATE_PR}/labels" in c],
+                         "label applied")
+        self.assertFalse(any("addPullRequestReviewThreadReply" in a or "resolveReviewThread" in a
+                             for c in calls for a in c), "thread touched")
+        return proc
+
+    def assertPassesAndResolves(self, threads):
+        proc, _, calls = self.run_verdict(threads)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue([c for c in calls if f"repos/{GATE_REPO}/issues/{GATE_PR}/labels" in c])
+        self.assertEqual(sum("resolveReviewThread" in a for c in calls for a in c), 1)
+
+    def test_p1_on_a_touched_file_blocks_and_names_the_file(self):
+        proc = self.assertBlocked(
+            [codex_thread(1, badge_body(1), path="crates/manta-spot/src/validator.rs")])
+        self.assertIn("::error::Open P0/P1", proc.stdout)
+        self.assertIn("crates/manta-spot/src/validator.rs", proc.stdout)
+        self.assertIn("PRRT_1", proc.stdout)
+
+    def test_unreadable_badge_blocks(self):
+        for body in ("no badge here", None, "![p1 badge](x)"):
+            with self.subTest(body=body):
+                self.assertBlocked([codex_thread(1, body)])
+
+    def test_p2_p3_and_p10_keep_auto_resolving(self):
+        for n in (2, 3, 10):
+            with self.subTest(n=n):
+                self.assertPassesAndResolves([codex_thread(1, badge_body(n))])
+
+    def test_p0_blocks(self):
+        self.assertBlocked([codex_thread(1, badge_body(0))])
+
+    def test_p1_with_a_maintainer_reply_still_blocks(self):
+        self.assertBlocked([codex_thread(1, badge_body(1), replies=["thagale"])])
+
+    def test_p1_beside_p2_names_only_the_p1(self):
+        proc = self.assertBlocked([codex_thread(1, badge_body(1), path="a.rs"),
+                                   codex_thread(2, badge_body(2), path="b.rs")])
+        self.assertIn("a.rs", proc.stdout)
+        self.assertNotIn("b.rs", proc.stdout)
+
+    def test_a_resolved_p1_and_a_human_thread_do_not_block(self):
+        proc, _, _ = self.run_verdict([codex_thread(1, badge_body(1), resolved=True),
+                                       codex_thread(2, "please look", author="thagale")])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_rerun_prints_the_severity_line_not_the_rerun_line(self):
+        proc = self.assertBlocked([codex_thread(1, badge_body(1))], genuine=False)
+        self.assertIn("Open P0/P1", proc.stdout)
+        self.assertNotIn("This is a rerun", proc.stdout)
+
+    def test_newline_in_a_path_stays_on_one_error_line(self):
+        proc = self.assertBlocked([codex_thread(1, badge_body(1), path="a.rs\n::add-mask::secret")])
+        lines = proc.stdout.splitlines()
+        self.assertFalse([l for l in lines if l.startswith("::add-mask::")], proc.stdout)
+        self.assertEqual(len([l for l in lines if l.startswith("::error::")]), 1, proc.stdout)
+
+    def test_query_asks_for_the_first_comment(self):
+        self.assertIn("firstComment: comments(first: 1) { nodes { body } }", self.verdict)
+
+    def test_severity_machinery_lives_only_in_compute_verdict(self):
+        for needle in ("def severity:", "def high_severity_safe:", "high_severity_open:",
+                       "| select(high_severity_safe | not)"):
+            self.assertIn(needle, self.verdict)
+        for needle in ("firstComment", "severity", "high_severity"):
+            self.assertNotIn(needle, self.baseline)
 
 
 LABEL_GH = """case "$*" in

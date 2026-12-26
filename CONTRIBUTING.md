@@ -154,6 +154,12 @@ applies across human and automated reviews:
 - An unfinished round-one fix is still owed inline. Filing a ticket also
   does not replace a human reviewer's sign-off on requested changes.
 
+The Codex gate holds the same bar: when a fix lands for a P1 finding,
+its review thread must be resolved before (or immediately after) the
+fix push and before Codex re-answers, or the gate fails that head and
+another push is needed (see the
+[MAN-788 decision](docs/DECISIONS/2026-12-26-man788-codex-gate-high-severity-findings.md)).
+
 ## Changelog and releases
 
 Add notable changes to the existing `Unreleased` section of
