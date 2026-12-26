@@ -41,6 +41,7 @@ fn track(
                 .filter(|(at, _)| *at == i)
                 .flat_map(|(_, a)| a.iter().map(|&(g, m)| (Glyph::Char(g), m)))
                 .collect(),
+            restored: None,
         });
     }
     out

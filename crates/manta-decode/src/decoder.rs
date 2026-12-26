@@ -103,6 +103,13 @@ pub struct DecodeConfig {
     /// but no fresh `SpeedTracker` is armed, so the next marks are read
     /// with the learned timing, as before MAN-612.
     pub turn_recheck: bool,
+    /// MAN-820: when `true` (the default), the `Legacy` engine offers the
+    /// reading a character would have with the short key-down the debounce
+    /// absorbed right after it (SPEC §3.3) kept as its last element, as
+    /// `CharDecoded::restored`. Winners, confidences, timing and every run
+    /// are unchanged. Rust-only (no TOML key), like `legacy_alternatives`;
+    /// off, every `restored` is `None`.
+    pub restore_final_element: bool,
     /// MAN-208: the `[decode.refine]` table -- the deterministic,
     /// budget-bounded delayed-refinement scheduler's tunables. Carried on
     /// `DecodeConfig` so every consumer of a decoded `[decode]` table (the
@@ -215,6 +222,7 @@ impl DecodeConfig {
             legacy_alternatives,
             emit_key_transitions,
             turn_recheck,
+            restore_final_element,
             refine,
             speed_bank,
         } = self;
@@ -240,6 +248,7 @@ impl DecodeConfig {
             && *legacy_alternatives == other.legacy_alternatives
             && *emit_key_transitions == other.emit_key_transitions
             && *turn_recheck == other.turn_recheck
+            && *restore_final_element == other.restore_final_element
             && *refine == other.refine
             && *speed_bank == other.speed_bank
     }
@@ -266,6 +275,7 @@ impl Default for DecodeConfig {
             legacy_alternatives: false,
             emit_key_transitions: false,
             turn_recheck: true,
+            restore_final_element: true,
             refine: RefineConfig::default(),
             speed_bank: SpeedBankConfig::default(),
         }
@@ -365,6 +375,11 @@ pub struct TrackDecoder {
     /// drained through gap classification + beam retroactively.
     pending: Vec<Run>,
     cur_marks: Vec<f32>,
+    /// MAN-820: the hops of the short key-down the debounce absorbed into
+    /// the space closing the pending character, set right before the
+    /// `emit_char` that space triggers and taken at its entry, so it never
+    /// reaches a later character.
+    final_element: Option<u32>,
     word_flushed: bool,
     /// Characters (garbles included) committed since the last word
     /// boundary; tells `check_flush` its flush closes a one-character word.
@@ -516,6 +531,7 @@ impl TrackDecoder {
             gaps,
             pending: Vec::new(),
             cur_marks: Vec::new(),
+            final_element: None,
             word_flushed: false,
             word_chars: 0,
             word_decoded: 0,
@@ -993,6 +1009,7 @@ impl TrackDecoder {
                 glyph,
                 confidence: c.confidence * q,
                 alternatives: c.alternatives,
+                restored: None,
             }),
             None => events.push(DecoderEvent::WordBoundary {
                 track_id: self.track_id,
@@ -1542,6 +1559,7 @@ impl TrackDecoder {
             let unit = self.gap_unit_ms();
             let ends_char = !self.cur_marks.is_empty();
             let (scale, flush_dits) = if dur_ms / unit >= self.gaps.char_gap_dits() {
+                self.final_element = self.absorbed_final_element(run.start_ts, Some(run.hops));
                 self.emit_char(run.start_ts, events);
                 if self.word_tail_is_incomplete_call() {
                     (
@@ -1914,6 +1932,9 @@ impl TrackDecoder {
                 // Both are folded in below, after the final character's
                 // decode is known, at the dit length measured here.
                 let mu_dit_ms = self.gap_unit_ms();
+                // MAN-820: read the absorbed final element before `finish`
+                // closes the open space.
+                let final_element = self.absorbed_final_element(ts, None);
                 // Drain any held mark into cur_marks (live: it's a real
                 // keyed event and should count for speed tracking); the
                 // drained space itself is not separately gap-classified —
@@ -1925,6 +1946,7 @@ impl TrackDecoder {
                 }
                 let one_char_word = self.word_chars == 0;
                 let garbles = self.garble_count;
+                self.final_element = final_element;
                 self.emit_char(ts, events);
                 // A word of two or more decoded characters ends here, so this
                 // gap can confirm such a rebuild (MAN-264) -- checked once the
@@ -2034,7 +2056,72 @@ impl TrackDecoder {
         }
     }
 
+    /// MAN-820: the hops of the short key-down the demod absorbed into the
+    /// space starting at `space_start_ts`, when it can be the pending
+    /// character's lost final element: `Legacy` engine with
+    /// `restore_final_element` on, a pending character, a mark of at least
+    /// `debounce_hops - 2` hops (at least 1), a lead under a character gap
+    /// (the mark sits one element gap after the last mark) and, for a closed
+    /// space of `space_hops`, at least a character gap after the mark (the
+    /// mark ends the character). `None` otherwise.
+    fn absorbed_final_element(&self, space_start_ts: u64, space_hops: Option<u32>) -> Option<u32> {
+        if self.cfg.engine != Engine::Legacy
+            || !self.cfg.restore_final_element
+            || self.cur_marks.is_empty()
+        {
+            return None;
+        }
+        let absorbed = self.demod.absorbed_mark(space_start_ts)?;
+        let restore_min_hops = self.demod.debounce_hops().saturating_sub(2).max(1);
+        if absorbed.mark_hops < restore_min_hops {
+            return None;
+        }
+        let unit = self.gap_unit_ms();
+        let char_gap_dits = self.gaps.char_gap_dits();
+        let dits = |hops: u32| hops as f32 * HOP_MS as f32 / unit;
+        if dits(absorbed.lead_hops) >= char_gap_dits {
+            return None;
+        }
+        if let Some(space_hops) = space_hops {
+            let rest = space_hops.saturating_sub(absorbed.lead_hops + absorbed.mark_hops);
+            if dits(rest) < char_gap_dits {
+                return None;
+            }
+        }
+        Some(absorbed.mark_hops)
+    }
+
+    /// MAN-820: the glyph `marks` read as with an absorbed final mark of
+    /// `mark_hops` appended, when it is an ASCII letter or digit other than
+    /// `winner`. Decoded with the same timing and `q` as the winner; trains
+    /// nothing.
+    fn restored_glyph(
+        &self,
+        marks: &[f32],
+        mark_hops: u32,
+        q: f32,
+        winner: Glyph,
+    ) -> Option<Glyph> {
+        let mut extended = Vec::with_capacity(marks.len() + 1);
+        extended.extend_from_slice(marks);
+        extended.push(mark_hops as f32 * HOP_MS as f32);
+        let restored = decode_char(
+            &extended,
+            self.tracker.mu_dit_ms(),
+            self.tracker.mu_dah_ms(),
+            q,
+            &self.cfg.beam,
+        )?
+        .glyph;
+        match restored {
+            Glyph::Char(c) if c.is_ascii_alphanumeric() && restored != winner => Some(restored),
+            _ => None,
+        }
+    }
+
     fn emit_char(&mut self, sample_ts: u64, events: &mut Vec<DecoderEvent>) {
+        // MAN-820: taken first, so a stash never outlives this character.
+        let final_element = self.final_element.take();
         if self.cur_marks.is_empty() {
             return;
         }
@@ -2142,6 +2229,8 @@ impl TrackDecoder {
                     self.word_decoded = self.word_decoded.saturating_add(1);
                     self.push_word_tail(cd.glyph);
                     self.observe_marks(cd.glyph, &marks);
+                    let restored = final_element
+                        .and_then(|hops| self.restored_glyph(&marks, hops, q, cd.glyph));
                     events.push(DecoderEvent::CharDecoded {
                         track_id: self.track_id,
                         sample_ts,
@@ -2151,6 +2240,7 @@ impl TrackDecoder {
                             .iter()
                             .map(|r| (r.glyph, r.confidence))
                             .collect(),
+                        restored,
                     });
                 }
                 None => {
@@ -2171,12 +2261,13 @@ impl TrackDecoder {
                 self.word_decoded = self.word_decoded.saturating_add(1);
                 self.push_word_tail(cd.glyph);
                 self.observe_marks(cd.glyph, &marks);
-                events.push(DecoderEvent::char_decoded(
-                    self.track_id,
-                    sample_ts,
-                    cd.glyph,
-                    cd.confidence,
-                ));
+                let mut event =
+                    DecoderEvent::char_decoded(self.track_id, sample_ts, cd.glyph, cd.confidence);
+                if let DecoderEvent::CharDecoded { restored, .. } = &mut event {
+                    *restored = final_element
+                        .and_then(|hops| self.restored_glyph(&marks, hops, q, cd.glyph));
+                }
+                events.push(event);
             }
             None => {
                 self.garble_count += 1;
@@ -2639,7 +2730,7 @@ mod tests {
         assert!(base.same_settings(&DecodeConfig::default()));
 
         type Edit = fn(&mut DecodeConfig);
-        let edits: [(&str, Edit); 18] = [
+        let edits: [(&str, Edit); 19] = [
             ("prior_enabled", |c| c.prior_enabled = true),
             ("prior_weight", |c| c.prior_weight += 1.0),
             ("reading_margin", |c| c.reading_margin += 1.0),
@@ -2656,6 +2747,7 @@ mod tests {
             ("legacy_alternatives", |c| c.legacy_alternatives = true),
             ("emit_key_transitions", |c| c.emit_key_transitions = true),
             ("turn_recheck", |c| c.turn_recheck = false),
+            ("restore_final_element", |c| c.restore_final_element = false),
             ("refine", |c| {
                 c.refine = RefineConfig {
                     enabled: !c.refine.enabled,
@@ -2764,6 +2856,179 @@ mod tests {
         }
         push(0.0, 8 * dit_hops); // tail so the last word flushes by timeout
         env
+    }
+
+    /// MAN-820: `PARIS PARIS` keyed ideally at `dit` hops per dit (so the
+    /// tracker is ready), a 7-dit word gap, then `tail`'s `(level, hops)`
+    /// segments.
+    fn final_element_envelope(dit: u32, tail: &[(f32, u32)]) -> Vec<f32> {
+        let mut env = rect_envelope("PARIS PARIS", dit);
+        while env.last() == Some(&0.0) {
+            env.pop();
+        }
+        env.extend(std::iter::repeat_n(0.0, 7 * dit as usize));
+        for &(level, hops) in tail {
+            env.extend(std::iter::repeat_n(level, hops as usize));
+        }
+        env
+    }
+
+    /// MAN-820: `C` (`-.-.`) whose final dit is a `last`-hop mark one
+    /// element gap after its last dah, then `after` key-up hops and the
+    /// segments in `then`.
+    fn c_with_final_mark(dit: u32, last: u32, after: u32, then: &[(f32, u32)]) -> Vec<(f32, u32)> {
+        let mut tail = vec![
+            (1.0, 3 * dit),
+            (0.0, dit),
+            (1.0, dit),
+            (0.0, dit),
+            (1.0, 3 * dit),
+            (0.0, dit),
+            (1.0, last),
+            (0.0, after),
+        ];
+        tail.extend_from_slice(then);
+        tail
+    }
+
+    fn final_element_events(env: &[f32], restore: bool) -> Vec<DecoderEvent> {
+        let mut dec = TrackDecoder::new(
+            1,
+            DecodeConfig {
+                restore_final_element: restore,
+                ..Default::default()
+            },
+        );
+        let mut events = Vec::new();
+        for (i, &a) in env.iter().enumerate() {
+            events.extend(dec.push_envelope(a, i as u64 * 256));
+        }
+        events.extend(dec.finish());
+        events
+    }
+
+    /// `(glyph, restored)` of every decoded character.
+    fn glyphs_and_restored(events: &[DecoderEvent]) -> Vec<(Glyph, Option<Glyph>)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                DecoderEvent::CharDecoded {
+                    glyph, restored, ..
+                } => Some((*glyph, *restored)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const FINAL_DIT_HOPS: u32 = 14;
+
+    /// MAN-820 AC1: a `C` whose final dit lasted 4 hops reads `K` (the
+    /// debounce absorbs the mark) and offers `C` as its restored glyph, on
+    /// the closed-gap path (a following character) and on the 7-dit flush
+    /// path (word-final); every other character offers nothing.
+    #[test]
+    fn final_element_absorbed_by_the_debounce_is_offered_as_restored() {
+        let d = FINAL_DIT_HOPS;
+        // Closed gap: `C` then `E` in the same word.
+        let closed = final_element_envelope(
+            d,
+            &c_with_final_mark(d, 4, 3 * d, &[(1.0, d), (0.0, 9 * d)]),
+        );
+        let events = final_element_events(&closed, true);
+        assert_eq!(events_to_text(&events), "PARIS PARIS KE");
+        let chars = glyphs_and_restored(&events);
+        let (k, restored) = chars[chars.len() - 2];
+        assert_eq!(k, Glyph::Char('K'));
+        assert_eq!(restored, Some(Glyph::Char('C')));
+        assert_eq!(chars.iter().filter(|(_, r)| r.is_some()).count(), 1);
+        // 7-dit flush: `C` ends the word and the track goes quiet.
+        let flushed = final_element_envelope(d, &c_with_final_mark(d, 4, 9 * d, &[]));
+        let events = final_element_events(&flushed, true);
+        assert_eq!(events_to_text(&events), "PARIS PARIS K");
+        let chars = glyphs_and_restored(&events);
+        assert_eq!(
+            chars.last().copied(),
+            Some((Glyph::Char('K'), Some(Glyph::Char('C'))))
+        );
+        assert_eq!(chars.iter().filter(|(_, r)| r.is_some()).count(), 1);
+    }
+
+    /// MAN-820 AC1: a final dit the debounce keeps (5 hops) is already the
+    /// character's last element, so nothing is restored.
+    #[test]
+    fn a_kept_final_element_offers_no_restoration() {
+        let d = FINAL_DIT_HOPS;
+        let env = final_element_envelope(d, &c_with_final_mark(d, 5, 9 * d, &[]));
+        let events = final_element_events(&env, true);
+        assert_eq!(events_to_text(&events), "PARIS PARIS C");
+        assert!(glyphs_and_restored(&events)
+            .iter()
+            .all(|(_, r)| r.is_none()));
+    }
+
+    /// MAN-820 AC1: a 2-hop mark is under the restore minimum
+    /// (`debounce_hops - 2` = 3 hops) and offers nothing.
+    #[test]
+    fn a_mark_under_the_restore_minimum_offers_nothing() {
+        let d = FINAL_DIT_HOPS;
+        let env = final_element_envelope(d, &c_with_final_mark(d, 2, 9 * d, &[]));
+        let events = final_element_events(&env, true);
+        assert_eq!(events_to_text(&events), "PARIS PARIS K");
+        assert!(glyphs_and_restored(&events)
+            .iter()
+            .all(|(_, r)| r.is_none()));
+    }
+
+    /// MAN-820 AC1: a short mark followed by less than a character gap is
+    /// inside a character, not its final element.
+    #[test]
+    fn a_short_mark_inside_a_character_is_not_a_final_element() {
+        let d = FINAL_DIT_HOPS;
+        // `-` , element gap, a 4-hop blip, element gap, then `.-.`: the
+        // blip's space continues for only one element gap.
+        let tail = [
+            (1.0, 3 * d),
+            (0.0, d),
+            (1.0, 4),
+            (0.0, d),
+            (1.0, d),
+            (0.0, d),
+            (1.0, 3 * d),
+            (0.0, d),
+            (1.0, d),
+            (0.0, 9 * d),
+        ];
+        let env = final_element_envelope(d, &tail);
+        let events = final_element_events(&env, true);
+        assert!(
+            glyphs_and_restored(&events)
+                .iter()
+                .all(|(_, r)| r.is_none()),
+            "{:?}",
+            glyphs_and_restored(&events)
+        );
+    }
+
+    /// MAN-820 AC1: with the switch off, every `restored` is `None` and the
+    /// stream equals the switch-on stream with `restored` cleared (winners,
+    /// confidences and timestamps are unchanged).
+    #[test]
+    fn restore_off_leaves_the_event_stream_unchanged() {
+        let d = FINAL_DIT_HOPS;
+        let env = final_element_envelope(
+            d,
+            &c_with_final_mark(d, 4, 3 * d, &[(1.0, d), (0.0, 9 * d)]),
+        );
+        let off = final_element_events(&env, false);
+        assert!(glyphs_and_restored(&off).iter().all(|(_, r)| r.is_none()));
+        let mut on = final_element_events(&env, true);
+        assert!(glyphs_and_restored(&on).iter().any(|(_, r)| r.is_some()));
+        for e in &mut on {
+            if let DecoderEvent::CharDecoded { restored, .. } = e {
+                *restored = None;
+            }
+        }
+        assert_eq!(on, off);
     }
 
     /// MAN-544: `n` repetitions of `text` at `from` hops per dit, a

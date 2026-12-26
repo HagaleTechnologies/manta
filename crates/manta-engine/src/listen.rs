@@ -2239,6 +2239,7 @@ mod tests {
                     glyph: manta_decode::tree::Glyph::Char('W'),
                     confidence,
                     alternatives: vec![(manta_decode::tree::Glyph::Char('M'), 0.4)],
+                    restored: None,
                 },
                 other => other,
             })

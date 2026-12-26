@@ -354,6 +354,8 @@ impl DecodeConfigToml {
             // MAN-755: Rust-only diagnostic switch, on unless `manta decode
             // --without turn-recheck` clears it; no TOML key.
             turn_recheck: true,
+            // MAN-820: Rust-only, on by default; no TOML key.
+            restore_final_element: true,
             refine: self.refine.into_refine_config(),
             // MAN-544: not a TOML option; a config file keeps the runtime
             // default, never a literal off value.

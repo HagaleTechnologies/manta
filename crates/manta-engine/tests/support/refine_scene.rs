@@ -133,6 +133,7 @@ pub fn causal_events(
                 glyph: Glyph::Char(c),
                 confidence: 0.95,
                 alternatives,
+                restored: None,
             });
             *ts += 100;
         }

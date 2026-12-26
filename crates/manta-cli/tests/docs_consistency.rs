@@ -4012,6 +4012,7 @@ fn cli_json_doc_lists_every_field_both_ways() {
             glyph: Glyph::Prosign(Prosign::Ar),
             confidence: 0.9,
             alternatives: vec![(Glyph::Char('D'), 0.41)],
+            restored: None,
         },
         DecoderEvent::ReadingsHeld {
             track_id: 1,

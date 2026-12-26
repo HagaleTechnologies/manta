@@ -93,6 +93,21 @@ enum Phase {
     Running,
 }
 
+/// MAN-820: the first key-down shorter than the debounce window that
+/// [`Demod`] merged into a confirmed space (SPEC §3.3). The demodulator's
+/// runs are unchanged by it: the legacy decoder reads this record only to
+/// offer the character before the space with that mark appended as its
+/// restored final element (`CharDecoded::restored`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AbsorbedMark {
+    /// The confirmed space's start, the start of the merged run.
+    pub(crate) space_start_ts: u64,
+    /// Space hops before the absorbed mark (the confirmed `held` run).
+    pub(crate) lead_hops: u32,
+    /// The absorbed mark's hops, under the debounce window.
+    pub(crate) mark_hops: u32,
+}
+
 /// Per-track demodulator: raw envelope samples in, keyed mark/space runs
 /// out. SPEC §3.
 pub struct Demod {
@@ -125,6 +140,9 @@ pub struct Demod {
     key_transitions: Option<Vec<(u64, bool, bool)>>,
     /// MAN-608: whether `step` has decided any hop yet.
     decided: bool,
+    /// MAN-820: the first sub-debounce mark merged into the most recent
+    /// confirmed space that absorbed one (see [`AbsorbedMark`]).
+    absorbed: Option<AbsorbedMark>,
 }
 
 impl Demod {
@@ -160,7 +178,20 @@ impl Demod {
             fade_sum: 0.0,
             key_transitions: None,
             decided: false,
+            absorbed: None,
         }
+    }
+
+    /// MAN-820: the first sub-debounce mark merged into the space that
+    /// started at `space_start_ts`, if that space absorbed one. Never
+    /// changes a run the demodulator emits.
+    pub(crate) fn absorbed_mark(&self, space_start_ts: u64) -> Option<AbsorbedMark> {
+        self.absorbed.filter(|a| a.space_start_ts == space_start_ts)
+    }
+
+    /// The debounce window in hops (SPEC §3.3, `ms_to_hops(debounce_ms)`).
+    pub(crate) fn debounce_hops(&self) -> u32 {
+        self.debounce_hops
     }
 
     /// MAN-608: start recording raw key decisions for
@@ -355,6 +386,7 @@ impl Demod {
         self.held = None;
         self.fade_run = 0;
         self.fade_sum = 0.0;
+        self.absorbed = None;
     }
 
     /// EOF flush: closes the open run and emits everything held. SPEC §3.4.
@@ -484,6 +516,19 @@ impl Demod {
                 if open.hops < self.debounce_hops {
                     match self.held.take() {
                         Some(h) => {
+                            // MAN-820: remember the first short key-down a
+                            // confirmed space absorbs. The merge below is
+                            // unchanged.
+                            let recorded = self
+                                .absorbed
+                                .is_some_and(|a| a.space_start_ts == h.start_ts);
+                            if !h.mark && !recorded {
+                                self.absorbed = Some(AbsorbedMark {
+                                    space_start_ts: h.start_ts,
+                                    lead_hops: h.hops,
+                                    mark_hops: open.hops,
+                                });
+                            }
                             // Merge held + short + continuing into held's polarity.
                             self.open = Some(Run {
                                 mark: h.mark,
@@ -1002,5 +1047,50 @@ mod tests {
         }
         assert!(d.e_hi.is_finite(), "e_hi {}", d.e_hi);
         assert!(marks > 0, "no marks emitted");
+    }
+
+    /// MAN-820: a confirmed space that absorbs a short key-down records the
+    /// first one (its lead and length) under the space's start, the runs
+    /// stay the debounce's, a later absorbed mark in the same space does not
+    /// replace the record, and a continuity break clears it.
+    #[test]
+    fn a_space_records_the_first_short_mark_it_absorbs() {
+        let mut d = Demod::new(DemodConfig::default());
+        assert_eq!(d.debounce_hops(), 5);
+        let mut ts = 0u64;
+        let mut runs = Vec::new();
+        let mut feed = |d: &mut Demod, runs: &mut Vec<Run>, level: f32, hops: u32| -> u64 {
+            let start = ts;
+            for _ in 0..hops {
+                runs.extend(d.push(level, ts));
+                ts += 256;
+            }
+            start
+        };
+        for _ in 0..20 {
+            feed(&mut d, &mut runs, 1.0, 30);
+            feed(&mut d, &mut runs, 0.01, 30);
+        }
+        feed(&mut d, &mut runs, 1.0, 30);
+        let space = feed(&mut d, &mut runs, 0.01, 10);
+        feed(&mut d, &mut runs, 1.0, 4);
+        feed(&mut d, &mut runs, 0.01, 12);
+        feed(&mut d, &mut runs, 1.0, 3);
+        feed(&mut d, &mut runs, 0.01, 30);
+        let absorbed = d.absorbed_mark(space).expect("the 4-hop mark is recorded");
+        assert_eq!(absorbed.lead_hops, 10);
+        assert_eq!(absorbed.mark_hops, 4);
+        assert_eq!(d.absorbed_mark(space + 256), None);
+        runs.clear();
+        feed(&mut d, &mut runs, 1.0, 30);
+        feed(&mut d, &mut runs, 0.01, 30);
+        let merged = runs
+            .iter()
+            .find(|r| r.start_ts == space)
+            .expect("the merged space is emitted");
+        assert!(!merged.mark);
+        assert_eq!(merged.hops, 10 + 4 + 12 + 3 + 30);
+        d.break_continuity();
+        assert_eq!(d.absorbed_mark(space), None);
     }
 }

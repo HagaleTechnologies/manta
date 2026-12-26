@@ -22,6 +22,22 @@ the git history and `docs/DECISIONS/`.
 
 ## [Unreleased]
 
+### Decoder output
+
+- MAN-820: a weak call whose copy lost the final dit of a character to the
+  12 ms debounce, so that it read as a different valid call (`DL3ABK` for
+  `DL3ABC`), is now re-read as the call another copy of it already read,
+  and spotted. Whether such a dit survives the debounce depends on where
+  the 2.67 ms hop grid falls on it, so the call used to be spotted or
+  withheld by stream phase alone. The legacy decoder now offers the reading
+  with the absorbed mark restored, internally and never in `--json`, and
+  the restored reading only joins a call that already has a counted copy:
+  it never spots on its own. A copy re-read this way gets a `refined`
+  observation record with `final-element` as the last word of its trace
+  context. On the research's two-copy synthetic scene the call is spotted
+  at 4 of 4 hop phases instead of 1. See
+  [docs/DECISIONS/2026-12-26-man820-final-element-reread.md](docs/DECISIONS/2026-12-26-man820-final-element-reread.md).
+
 ## [0.2.0] - 2026-12-25
 
 ### Decoder output

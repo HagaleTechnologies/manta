@@ -84,6 +84,7 @@ fn track_items(events: &[DecoderEvent], track: u32) -> Vec<Item> {
                 glyph,
                 confidence,
                 alternatives,
+                ..
             } if *track_id == track => {
                 if let Some(c) = text_char(glyph) {
                     out.push(Item {

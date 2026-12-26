@@ -1213,6 +1213,9 @@ lowest value the fade re-anchor can drive `E_hi` to.
   merged into its neighbors (the two adjacent runs and the short run become
   one run of the neighbors' polarity). 12 ms ≈ half a dit at 50 WPM — nothing
   legitimate is that short.
+  The legacy decoder records the first sub-debounce mark a confirmed space
+  absorbs and offers it as the character's restored final element
+  (`CharDecoded::restored`, MAN-820); the element stream below is unchanged.
 
 ### 3.4 Element stream
 
