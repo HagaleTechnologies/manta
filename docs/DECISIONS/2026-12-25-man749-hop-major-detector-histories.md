@@ -49,11 +49,15 @@ RTTY buffer by `end_block`, `judge` and `tone_pos`.
   `manta-cli/` was edited.
 - **D4. Co-modulation no-regression rule (D6 of the plan).** Phase 3
   stays only if the all-hot `comod` bench is no more than 5% slower than
-  base and the quiet bench is faster. The plan phase measured the
-  `proto3` design this commit implements at -1% and -3% all hot and
-  -65% and -67% quiet (below). The container the commit was built in has
-  no idle host for interleaved bench rounds, so the rule is judged on
-  those figures; the maintainer's M3 re-measures it.
+  base and the quiet bench is faster. Three interleaved rounds on the
+  branch's own code (Measurements, below) put the all-hot median at
+  +3.6% and the quiet median at -63%. By the plan's test, the median of
+  the rounds, the rule holds and Phase 3 stays. The single all-hot
+  rounds ran +5.8%, +2.3% and -6.0%, a spread wider than the 5% limit,
+  so this loaded shared host cannot rule out an all-hot regression of a
+  few percent. The plan phase's single run of the same design measured
+  -1% and -3% all hot. The maintainer's M3 settles the all-hot cost on
+  the Pi 4.
 - **D5. No `CHANGELOG.md` entry and no SPEC edit.** The decode output
   does not change (below), as MAN-748's D7 and MAN-526's D10 decided.
   The Decisions Index workflow adds this file's row after merge.
@@ -76,6 +80,11 @@ RTTY buffer by `end_block`, `judge` and `tone_pos`.
   scene with a syllable block, a speech-rate block, independent tones
   and an all-hot stretch, hashing the live reads every 7th hop and the
   full state at every evaluation; the hop-major ring reproduces it.
+- **Digests re-checked against the old layout:** both tests, spliced
+  unchanged into the channel-major `fsk.rs` and `comod.rs` at
+  `abb475ae`, pass there too
+  (`cargo test -p manta-dsp --lib --locked -- hop_major`: 2 passed), so
+  each pinned digest describes the old code's output.
 - **AC4, whole decoder:** `decode_fingerprints` on this branch (46
   runs: 23 vectors, two engines) produced the same sorted `FINGERPRINT`
   output as `origin/main` `abb475ae`: SHA-256
@@ -86,7 +95,37 @@ RTTY buffer by `end_block`, `judge` and `tone_pos`.
 
 ## Measurements
 
-The plan phase's bench table (shared 32-thread x86 host, load 17-36,
+AC6, the co-modulation no-regression rule, measured on 2026-12-26 on a
+shared 32-thread x86 host (`nproc` 32, load average 15 to 29 from other
+tenants during the runs; x86 figures, not Pi 4). Base is `abb475ae`,
+the branch's merge base, so both builds share one `Cargo.lock`; the
+branch is `6651dfc4`. Each build was compiled in its own worktree and
+`CARGO_TARGET_DIR` with
+`cargo bench -p manta-dsp --locked --bench comod --no-run`, then each
+bench executable ran one scene at a time with `--bench <scene> --noplot`
+(criterion, `sample_size(10)`, n = 2048, 60 s of hops per iteration),
+alternating builds scene by scene. Round 1 and round 3 ran base first,
+round 2 ran the branch first. Each cell is criterion's point estimate
+for that round; the summary column is the median of the three rounds.
+
+| `comod` scene, n = 2048 | build | round 1 | round 2 | round 3 | median | change |
+| -- | -- | -- | -- | -- | -- | -- |
+| `192khz_60s_all_hot` | base | 5.483 s | 5.553 s | 5.336 s | 5.483 s | |
+| | branch | 5.802 s | 5.682 s | 5.017 s | 5.682 s | +3.6% |
+| `192khz_60s_quiet` | base | 360.9 ms | 359.9 ms | 348.1 ms | 359.9 ms | |
+| | branch | 131.4 ms | 132.1 ms | 137.2 ms | 132.1 ms | -63% |
+| `192khz_60s_10blocks_300tones` | base | 1.695 s | 1.748 s | 1.872 s | 1.748 s | |
+| | branch | 1.513 s | 1.395 s | 1.920 s | 1.513 s | -13% |
+
+The all-hot rounds swing from +5.8% to -6.0% with the host's load.
+Round 1 alone was over the 5% limit; the median of the three rounds,
+the figure AC6 judges, is +3.6% and under it. The spread is wider than
+the limit, so these rounds show no large regression but cannot exclude
+a small one. In round 3, criterion's per-sample median sat within 0.7%
+of its point estimate on every all-hot and quiet run (base all hot
+5.301 s median against 5.336 s, branch 5.015 s against 5.017 s).
+
+The plan phase's earlier bench table (same kind of host, load 17-36,
 criterion, one round per build, base and candidate interleaved;
 x86 figures, not Pi 4):
 
