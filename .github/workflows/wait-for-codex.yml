@@ -812,6 +812,7 @@ jobs:
                       id
                       isResolved
                       path
+                      firstComment: comments(first: 1) { nodes { body } }
                       comments(first: 50) { totalCount nodes { author { login } createdAt originalCommit { oid } } }
                     }
                   }
@@ -832,6 +833,13 @@ jobs:
               def codex_initiated: (.comments.nodes[0].author.login | is_codex_bot);
               def restated_by_codex:
                 [.comments.nodes[] | select((.author.login | is_codex_bot) and .createdAt >= $since)] | length > 0;
+              # MAN-788 (credenza a622cc0): the n of the first P<n> Badge in the thread first
+              # comment. null when the body is missing or carries no readable badge.
+              def severity: ((.firstComment.nodes[0].body // "") | capture("P(?<n>[0-9]+) Badge") | .n | tonumber) // null;
+              # MAN-788: true for P0, P1 and an unreadable badge -- findings that stay open
+              # until a person resolves them. The safe in the name is the fail-safe reading
+              # (treat unreadable as high), not safe to resolve.
+              def high_severity_safe: severity as $s | ($s == null or $s <= 1);
               # MAN-245: true when GitHub has threads past this page, or an unresolved thread has
               # comments past the 50 read -- identical to the baseline step copy.
               def thread_list_incomplete: (.pageInfo.hasNextPage != false) or ([.nodes[] | select(.isResolved == false) | select((.comments.totalCount | type) != "number" or .comments.totalCount > (.comments.nodes | length))] | length > 0);
@@ -850,10 +858,20 @@ jobs:
                     | select(restated_by_codex)
                   ] | length),
                   unresolved_baseline_count: ([$codex_unresolved[] | select(. as $id | $baselineInitiated | index($id))] | length),
+                  # MAN-788: open Codex findings whose severity is P0, P1 or unreadable. They fail
+                  # the round below and never reach `resolvable`.
+                  high_severity_open: [
+                    $nodes[]
+                    | select(.isResolved == false)
+                    | select(codex_initiated)
+                    | select(high_severity_safe)
+                    | {id, path}
+                  ],
                   resolvable: [
                     $nodes[]
                     | select(.isResolved == false)
                     | select(.id as $id | $baseline | index($id))
+                    | select(high_severity_safe | not)
                     | select([.comments.nodes[].author.login] | all(ignorable_author))
                     | select([.comments.nodes[] | select(.createdAt >= $since)] | length == 0)
                     | {id, path, findingSha: (.comments.nodes[0].originalCommit.oid // "")}
@@ -877,6 +895,13 @@ jobs:
           fi
           if [ "$restated_count" -gt 0 ]; then
             echo "::error::Codex restated $restated_count still-live concern(s) in an existing thread on this revision — resolve or ticket them, then push a remediation commit to trigger a fresh re-review."
+            exit 1
+          fi
+          # MAN-788: an open P0/P1 (or unreadable-severity) Codex finding fails the round, baseline or
+          # not, file touched or not. No label is applied and the thread never reaches `resolvable`.
+          high_severity_open=$(echo "$result" | jq '.high_severity_open | length')
+          if [ "$high_severity_open" -gt 0 ]; then
+            echo "$result" | jq -r '.high_severity_open[] | "::error::Open P0/P1 (or unreadable-severity) Codex finding in \((.path // "an unknown file") | gsub("[\r\n]"; " ")) (thread \(.id)) — resolve it on purpose, then push a remediation commit to trigger a fresh re-review."'
             exit 1
           fi
           if [ "$IS_GENUINE_SYNC" != "true" ] && [ "$unresolved_baseline_count" -gt 0 ]; then
