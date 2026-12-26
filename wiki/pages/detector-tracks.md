@@ -124,6 +124,17 @@ Order statistics rather than a mean floor is the load-bearing choice: CW is burs
   [MAN-526](../../docs/DECISIONS/2026-11-08-man526-linear-channel-power.md)
   and [MAN-748](../../docs/DECISIONS/2026-12-25-man748-cached-effective-floor.md)
   decision records.
+- MAN-749: the detector's three per-hop histories are hop-major
+  (`ring[slot * n + channel]`): the rise windows in `PowerLooks`, the
+  RTTY buffer in `FskDetector`, the co-modulation ring in
+  `CoModDetector`. One hop's writes are consecutive. A new reader of a
+  channel's history must gather it in slot order; the FSK detector keeps
+  gathered copies in `rows` at each block end, and the co-modulation
+  diagnostics gather through `row(j)`. Any per-channel sum must add the
+  slots in ascending order from the old starting value (`-0.0` where the
+  old code used `.iter().sum()`, `0.0` for the explicit loops,
+  `NEG_INFINITY` for the peak), or the decode output moves. See the
+  [decision record](../../docs/DECISIONS/2026-12-25-man749-hop-major-detector-histories.md).
 
 - MAN-524: ownership, spawn admission and merge read track centres through
   a per-pass `CenterIndex` (`track/neighbours.rs`), never cached. A test

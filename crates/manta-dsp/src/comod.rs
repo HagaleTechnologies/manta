@@ -139,14 +139,36 @@ struct SpeechRegion {
     envelope: Vec<f64>,
 }
 
+fn speech_envelope_magnitudes(env: &[f64]) -> (f64, f64) {
+    let mut low = 0.0f64;
+    let mut high = 0.0f64;
+    for f in 1u32..=30 {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (t, &e) in env.iter().enumerate() {
+            let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
+            re += e * th.cos();
+            im -= e * th.sin();
+        }
+        let mag = (re * re + im * im).sqrt();
+        if f <= 5 {
+            low += mag;
+        } else if f >= 8 {
+            high += mag;
+        }
+    }
+    (low, high)
+}
+
 /// The classifier. Channel positions are in frequency order internally
 /// (`j = (k + n/2) mod n`, `j = n/2` is the centre); the public API takes
 /// the channelizer's FFT-order `k`.
 #[derive(Debug, Clone)]
 pub struct CoModDetector {
     n: usize,
-    /// `n * COMOD_WINDOW_HOPS`, channel-major: channel `j`'s ring is
-    /// `ring[j * W .. (j + 1) * W]`, written at `pos`.
+    /// `COMOD_WINDOW_HOPS * n`, hop-major (MAN-749): slot `t` of channel
+    /// `j` is `ring[t * n + j]`; this hop's slot is `pos`. One hop's
+    /// writes are consecutive instead of landing `4 * n` bytes apart.
     ring: Vec<f32>,
     pos: usize,
     filled: usize,
@@ -162,6 +184,10 @@ pub struct CoModDetector {
     /// MAN-372: per frequency-order channel: marked while
     /// `hop < speech_until` (a speech band covers it).
     speech_until: Vec<u64>,
+    /// Scratch for the hot channels' centred rows, kept between
+    /// evaluations to avoid reallocating the old code's per-evaluation
+    /// `centred` (up to `n * COMOD_WINDOW_HOPS * 8` bytes).
+    centred: Vec<f64>,
 }
 
 impl CoModDetector {
@@ -179,6 +205,7 @@ impl CoModDetector {
             count: vec![0; n],
             span_until: vec![0; n],
             speech_until: vec![0; n],
+            centred: Vec::new(),
         }
     }
 
@@ -187,9 +214,16 @@ impl CoModDetector {
     pub fn push_hop(&mut self, snr_db_fft_order: &[f64]) -> bool {
         let n = self.n;
         debug_assert_eq!(snr_db_fft_order.len(), n);
-        for (k, &s) in snr_db_fft_order.iter().enumerate().take(n) {
-            let j = (k + n / 2) % n;
-            self.ring[j * COMOD_WINDOW_HOPS + self.pos] = s as f32;
+        // j = (k + n/2) % n maps k < n - half to slot[half + k] and
+        // k >= n - half to slot[k - (n - half)]: two contiguous runs into
+        // this hop's slot row.
+        let half = n / 2;
+        let slot = &mut self.ring[self.pos * n..(self.pos + 1) * n];
+        for (kk, &s) in snr_db_fft_order[..n - half].iter().enumerate() {
+            slot[half + kk] = s as f32;
+        }
+        for (kk, &s) in snr_db_fft_order[n - half..n].iter().enumerate() {
+            slot[kk] = s as f32;
         }
         self.pos = (self.pos + 1) % COMOD_WINDOW_HOPS;
         self.filled = (self.filled + 1).min(COMOD_WINDOW_HOPS);
@@ -333,38 +367,27 @@ impl CoModDetector {
             ranges.push(r);
         }
         let w = self.filled;
-        ranges
+        let kept: Vec<(usize, usize, Vec<usize>)> = ranges
             .into_iter()
             .filter(|&(a, b)| hot[a..=b].iter().filter(|&&h| h).count() >= 2)
-            .map(|(a, b)| {
-                let mut count = 0;
+            .map(|(a, b)| (a, b, (a..=b).filter(|&j| hot[j]).collect()))
+            .collect();
+        kept.into_iter()
+            .map(|(a, b, hot_js)| {
                 let mut env = vec![0.0f64; w];
-                for (j, &h) in hot.iter().enumerate().take(b + 1).skip(a) {
-                    if !h {
-                        continue;
-                    }
-                    count += 1;
-                    for (t, &v) in self.row(j).iter().enumerate() {
-                        env[t] += v as f64;
-                    }
-                }
-                let mut low = 0.0f64;
-                let mut high = 0.0f64;
-                for f in 1u32..=30 {
-                    let mut re = 0.0f64;
-                    let mut im = 0.0f64;
-                    for (t, &e) in env.iter().enumerate() {
-                        let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
-                        re += e * th.cos();
-                        im -= e * th.sin();
-                    }
-                    let mag = (re * re + im * im).sqrt();
-                    if f <= 5 {
-                        low += mag;
-                    } else if f >= 8 {
-                        high += mag;
+                // MAN-749: one pass over the hop-major ring, 8 slots at a
+                // time. Each env[t] still adds its hot channels in
+                // ascending j, and each channel's slots still arrive in
+                // ascending t from 0.0, so the sums keep their bits.
+                for t0 in (0..w).step_by(8) {
+                    let t1 = (t0 + 8).min(w);
+                    for &j in &hot_js {
+                        for (t, e) in env[t0..t1].iter_mut().enumerate() {
+                            *e += self.ring[(t0 + t) * n + j] as f64;
+                        }
                     }
                 }
+                let (low, high) = speech_envelope_magnitudes(&env);
                 let mean = env.iter().sum::<f64>() / w as f64;
                 for e in &mut env {
                     *e -= mean;
@@ -378,7 +401,7 @@ impl CoModDetector {
                 SpeechRegion {
                     first: a,
                     last: b,
-                    hot: count,
+                    hot: hot_js.len(),
                     low,
                     high,
                     envelope: env,
@@ -424,7 +447,7 @@ impl CoModDetector {
             }
             let dot: f64 = a
                 .iter()
-                .zip(b)
+                .zip(&b)
                 .map(|(x, y)| (*x as f64 - ma) * (*y as f64 - mb))
                 .sum();
             best = best.max(dot / (na * nb));
@@ -460,7 +483,7 @@ impl CoModDetector {
                 let mb = b.iter().map(|&v| v as f64).sum::<f64>() / len;
                 let mut dot = 0.0f64;
                 let mut ss = 0.0f64;
-                for (&x, &y) in a.iter().zip(b) {
+                for (&x, &y) in a.iter().zip(&b) {
                     let cb = y as f64 - mb;
                     dot += (x as f64 - ma) * cb;
                     ss += cb * cb;
@@ -494,44 +517,64 @@ impl CoModDetector {
         (k + self.n / 2) % self.n
     }
 
-    /// The filled part of channel `j`'s ring (time order does not matter:
-    /// every channel shares the same slot order).
-    fn row(&self, j: usize) -> &[f32] {
-        &self.ring[j * COMOD_WINDOW_HOPS..j * COMOD_WINDOW_HOPS + self.filled]
+    /// Channel `j`'s filled ring slots, gathered from the hop-major ring
+    /// into slot order (time order does not matter: every channel shares
+    /// the same slot order). The only readers left are the live
+    /// diagnostics `diag_best_rho` and `comodulated_with_span`, which may
+    /// run between evaluations.
+    fn row(&self, j: usize) -> Vec<f32> {
+        let n = self.n;
+        (0..self.filled).map(|t| self.ring[t * n + j]).collect()
     }
 
     fn evaluate(&mut self) {
         let n = self.n;
         let len = self.filled as f64;
-        for j in 0..n {
-            let row = &self.ring[j * COMOD_WINDOW_HOPS..j * COMOD_WINDOW_HOPS + self.filled];
-            let mut sum = 0.0f64;
-            let mut peak = f64::NEG_INFINITY;
-            for &v in row {
-                sum += v as f64;
-                peak = peak.max(v as f64);
+        // MAN-749: slot-outer mean and peak. Each channel's slots are
+        // added in ascending slot order from `0.0`, and the peak folds
+        // from `NEG_INFINITY`, exactly what the channel-major per-row
+        // loops did.
+        self.mean.fill(0.0);
+        self.peak.fill(f64::NEG_INFINITY);
+        for t in 0..self.filled {
+            let row = &self.ring[t * n..(t + 1) * n];
+            for (j, &v) in row.iter().enumerate() {
+                self.mean[j] += v as f64;
+                self.peak[j] = self.peak[j].max(v as f64);
             }
-            self.mean[j] = sum / len;
-            self.peak[j] = peak;
         }
-        // Centred rows and norms for hot channels only.
+        for mean in self.mean.iter_mut() {
+            *mean /= len;
+        }
+        // Centred rows and norms for hot channels only, gathered in
+        // blocks of 16 hot channels so each ring row's cache line is read
+        // once per block. The scratch is kept between evaluations.
         let hot: Vec<usize> = (0..n).filter(|&j| self.mean[j] >= COMOD_HOT_DB).collect();
         let mut slot = vec![usize::MAX; n];
-        let mut centred: Vec<f64> = Vec::with_capacity(hot.len() * self.filled);
-        let mut norm: Vec<f64> = Vec::with_capacity(hot.len());
+        let w = self.filled;
+        let mut centred = std::mem::take(&mut self.centred);
+        centred.resize(hot.len() * w, 0.0);
+        let mut ss = vec![0.0f64; hot.len()];
+        let mut norm = vec![0.0f64; hot.len()];
         for (i, &j) in hot.iter().enumerate() {
             slot[j] = i;
-            let m = self.mean[j];
-            let mut ss = 0.0f64;
-            for &v in self.row(j) {
-                let c = v as f64 - m;
-                centred.push(c);
-                ss += c * c;
+        }
+        for i0 in (0..hot.len()).step_by(16) {
+            let i1 = (i0 + 16).min(hot.len());
+            for t in 0..w {
+                let row = &self.ring[t * n..(t + 1) * n];
+                for i in i0..i1 {
+                    let j = hot[i];
+                    let c = row[j] as f64 - self.mean[j];
+                    centred[i * w + t] = c;
+                    ss[i] += c * c;
+                }
             }
-            norm.push(ss.sqrt());
+        }
+        for (i, s) in ss.iter().enumerate() {
+            norm[i] = s.sqrt();
         }
         self.count.iter_mut().for_each(|c| *c = 0);
-        let w = self.filled;
         for &ja in &hot {
             let ia = slot[ja];
             if norm[ia] <= 0.0 {
@@ -555,6 +598,7 @@ impl CoModDetector {
                 }
             }
         }
+        self.centred = centred;
         // Spans: runs of high-count channels, tolerating 1-channel gaps.
         let mut run: Option<(usize, usize)> = None;
         let mut runs = Vec::new();
@@ -1273,5 +1317,138 @@ mod tests {
         // included -- is identical across runs.
         assert!(a.iter().any(|(_, _, r, _)| !r.is_empty()));
         assert_eq!(a, run());
+    }
+
+    /// 64-bit FNV-1a, written out so the digest never depends on a std
+    /// hasher.
+    fn fnv(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn fnv_f64(h: &mut u64, v: f64) {
+        fnv(h, &v.to_bits().to_be_bytes());
+    }
+
+    fn fnv_usize(h: &mut u64, v: usize) {
+        fnv(h, &(v as u64).to_be_bytes());
+    }
+
+    /// MAN-749 (AC3): every observable output of `CoModDetector` must be
+    /// unchanged by the hop-major ring. The scene carries a syllable-keyed
+    /// block, a smooth speech-rate block, independent Morse tones and an
+    /// all-hot stretch, over 375 * 6 hops. The FNV-1a digest hashes the
+    /// per-hop return; every 7th hop and at every evaluation the live
+    /// reads (`comodulated_with_span`, `diag_best_rho`), including before
+    /// the first evaluation and between evaluations; at every evaluation
+    /// the full state (`count`, `mean`, `peak`, spans, hot runs, speech
+    /// regions, speech bands, span and speech-band membership). Speech
+    /// magnitudes are compared bit for bit with a channel-major envelope
+    /// using the host's DFT, since libm sin/cos vary by platform. The pinned
+    /// digest for the other outputs was computed on the channel-major code.
+    #[test]
+    fn hop_major_ring_keeps_every_output() {
+        const PINNED: u64 = 0xa610_1415_c390_5978;
+        const SCENE_HOPS: usize = 375 * 6;
+        let mut det = CoModDetector::new(N);
+        let mut noise = Rng::new(31);
+        let mut block = Block::new(20, 30, 14);
+        // A smooth speech-rate block over channels 120..149, as
+        // `speech_block_marks_a_speech_band` builds its voice.
+        let mut rng = Rng::new(7 ^ 0xb10c);
+        let levels: Vec<f64> = (0..30).map(|_| 30.0 + 10.0 * rng.unit()).collect();
+        let mut tones = independent_tones(15);
+        let mut row_j = vec![0.0; N];
+        let mut row_k = vec![0.0; N];
+        let mut channel_major = vec![[0.0f32; COMOD_WINDOW_HOPS]; N];
+        let mut h = 0xcbf29ce484222325u64;
+        for hop_index in 0..SCENE_HOPS {
+            for v in row_j.iter_mut() {
+                *v = noise.noise(1.5);
+            }
+            block.add(&mut row_j);
+            // A smooth 3 Hz envelope with no platform-specific trig.
+            let phase = (hop_index % 125) as f64 / 125.0;
+            let x = (2.0 * phase - 1.0).abs();
+            let env = 0.2 + 0.8 * x * x * (3.0 - 2.0 * x);
+            for (i, &l) in levels.iter().enumerate() {
+                row_j[120 + i] += l * env;
+            }
+            for t in tones.iter_mut() {
+                t.add(&mut row_j);
+            }
+            if (1500..1875).contains(&hop_index) {
+                for (j, v) in row_j.iter_mut().enumerate() {
+                    *v += 8.0;
+                    if (hop_index / (8 + j % 5)) % 2 == j % 2 {
+                        *v += 16.0;
+                    }
+                }
+            }
+            for (j, &v) in row_j.iter().enumerate() {
+                row_k[k_of(j)] = v;
+                channel_major[j][hop_index % COMOD_WINDOW_HOPS] = v as f32;
+            }
+            let evaluated = det.push_hop(&row_k);
+            fnv(&mut h, &[u8::from(evaluated)]);
+            if hop_index % 7 == 0 || evaluated {
+                for k in (0..N).step_by(5) {
+                    fnv(&mut h, &[u8::from(det.comodulated_with_span(k))]);
+                    fnv_f64(&mut h, det.diag_best_rho(k));
+                }
+            }
+            if evaluated {
+                for j in 0..N {
+                    fnv_f64(&mut h, det.mean[j]);
+                    fnv_f64(&mut h, det.peak[j]);
+                    fnv(&mut h, &det.count[j].to_be_bytes());
+                }
+                for span in det.spans() {
+                    fnv_usize(&mut h, span.0);
+                    fnv_usize(&mut h, span.1);
+                }
+                for run in det.diag_hot_runs() {
+                    fnv_usize(&mut h, run.0);
+                    fnv_usize(&mut h, run.1);
+                }
+                for r in det.diag_speech_regions() {
+                    fnv_usize(&mut h, r.first_k);
+                    fnv_usize(&mut h, r.last_k);
+                    fnv_usize(&mut h, r.hot);
+                    let first = det.j(r.first_k);
+                    let last = det.j(r.last_k);
+                    let mut env = vec![0.0; det.filled];
+                    for (j, row) in channel_major.iter().enumerate().take(last + 1).skip(first) {
+                        if det.mean[j] >= COMOD_HOT_DB {
+                            for (e, &v) in env.iter_mut().zip(row) {
+                                *e += f64::from(v);
+                            }
+                        }
+                    }
+                    let (low, high) = speech_envelope_magnitudes(&env);
+                    assert_eq!(
+                        r.low.to_bits(),
+                        low.to_bits(),
+                        "hop {hop_index}, channel {first}"
+                    );
+                    assert_eq!(
+                        r.high.to_bits(),
+                        high.to_bits(),
+                        "hop {hop_index}, channel {first}"
+                    );
+                }
+                for band in det.diag_speech_bands() {
+                    fnv_usize(&mut h, band.0);
+                    fnv_usize(&mut h, band.1);
+                }
+                for k in 0..N {
+                    fnv(&mut h, &[u8::from(det.in_span(k))]);
+                    fnv(&mut h, &[u8::from(det.in_speech_band(k))]);
+                }
+            }
+        }
+        assert_eq!(h, PINNED, "comod digest drifted: got {h:#018x}");
     }
 }

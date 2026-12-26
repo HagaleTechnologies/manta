@@ -36,6 +36,36 @@ fn block() -> Vec<(HopOutput, Vec<f64>)> {
         .collect()
 }
 
+/// MAN-749: one block where every channel carries a keying of its own
+/// period over noise, so every mean is hot and every lag is judged -- the
+/// gather's worst case, which had no bench.
+fn all_hot_block() -> Vec<(HopOutput, Vec<f64>)> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut noise = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    (0..BLOCK_HOPS as u64)
+        .map(|m| {
+            let x: Vec<Complex32> = (0..N)
+                .map(|k| {
+                    let base = if (m / ((8 + k % 5) as u64)) % 2 == (k % 2) as u64 {
+                        30.0
+                    } else {
+                        3.0
+                    };
+                    Complex32::new(base + noise(), noise())
+                })
+                .collect();
+            let power: Vec<f32> = x.iter().map(|c| c.norm_sqr()).collect();
+            let db = power.iter().map(|&p| power_db(p)).collect();
+            (HopOutput { m, x, power }, db)
+        })
+        .collect()
+}
+
 fn bench_fsk(c: &mut Criterion) {
     let hops = block();
     let mut floor = FloorBank::new(N);
@@ -49,6 +79,20 @@ fn bench_fsk(c: &mut Criterion) {
             let mut det = FskDetector::new(N, 20);
             for (h, db) in hops.iter().cycle().take(BLOCK_HOPS * SECONDS) {
                 black_box(det.push_hop(h, db, &floor));
+            }
+            black_box(det.signals().len())
+        })
+    });
+    let hot = all_hot_block();
+    let mut hot_floor = FloorBank::new(N);
+    for (h, db) in hot.iter().cycle().take(BLOCK_HOPS * 20) {
+        hot_floor.update(db, &h.power);
+    }
+    group.bench_function("192khz_60s_all_hot", |b| {
+        b.iter(|| {
+            let mut det = FskDetector::new(N, 20);
+            for (h, db) in hot.iter().cycle().take(BLOCK_HOPS * SECONDS) {
+                black_box(det.push_hop(h, db, &hot_floor));
             }
             black_box(det.signals().len())
         })
