@@ -252,6 +252,11 @@ struct Word {
     /// MAN-200: each character's alternatives, parallel to `confidences`.
     /// Kept at every observation detail level, unlike `alternatives`.
     char_alternatives: Vec<Vec<(char, f32)>>,
+    /// MAN-820: each character's restored glyph (`CharDecoded::restored`),
+    /// parallel to `confidences`. Read only by
+    /// `Validator::try_final_element_reread`; it feeds neither refinement
+    /// triggers nor the fusion lattice.
+    restored: Vec<Option<char>>,
     /// Assigned from `TrackState::next_word_seq` when this word is pushed
     /// to `TrackState::words` -- a per-track, strictly-increasing "age"
     /// used to tell a genuinely new supporting word apart from an older
@@ -484,6 +489,10 @@ fn split_at(word: Word, ranges: Vec<std::ops::Range<usize>>, disjoint: bool) -> 
                 .char_alternatives
                 .get(r.clone())
                 .map_or_else(Vec::new, <[_]>::to_vec),
+            restored: word
+                .restored
+                .get(r.clone())
+                .map_or_else(Vec::new, <[_]>::to_vec),
             alternatives: word
                 .alternatives
                 .get(r.clone())
@@ -530,6 +539,7 @@ fn merge_exact_parts(parts: Vec<Word>) -> Word {
         joined.text.push_str(&part.text);
         joined.confidences.extend(part.confidences);
         joined.char_alternatives.extend(part.char_alternatives);
+        joined.restored.extend(part.restored);
         joined.alternatives.extend(part.alternatives);
         for f in [part.freq_lo_hz, part.freq_hi_hz].into_iter().flatten() {
             joined.note_freq(f);
@@ -611,6 +621,7 @@ fn join_tail(
         merged.text.push_str(&p.text);
         merged.confidences.extend(p.confidences);
         merged.char_alternatives.extend(p.char_alternatives);
+        merged.restored.extend(p.restored);
         merged.alternatives.extend(p.alternatives);
         for f in [p.freq_lo_hz, p.freq_hi_hz].into_iter().flatten() {
             merged.note_freq(f);
@@ -681,6 +692,7 @@ fn join_slash(
         merged.text.push_str(&p.text);
         merged.confidences.extend(p.confidences);
         merged.char_alternatives.extend(p.char_alternatives);
+        merged.restored.extend(p.restored);
         merged.alternatives.extend(p.alternatives);
         for f in [p.freq_lo_hz, p.freq_hi_hz].into_iter().flatten() {
             merged.note_freq(f);
@@ -1176,9 +1188,17 @@ pub struct RefinedWord {
     pub word_confidence: f32,
     /// Which alternate configuration produced this reading (e.g.
     /// `"engine:legacy"`, `"wpm-seed"`), for the scheduler's own
-    /// bookkeeping.
+    /// bookkeeping. MAN-820's final-element re-read
+    /// (`Validator::try_final_element_reread`) uses
+    /// [`FINAL_ELEMENT_HYPOTHESIS`]. The label ends the `refined`
+    /// observation's trace context.
     pub hypothesis: &'static str,
 }
+
+/// MAN-820: the [`RefinedWord::hypothesis`] of a copy re-read with the
+/// restored glyph the decoder offered for a final element its debounce
+/// absorbed (`CharDecoded::restored`).
+pub const FINAL_ELEMENT_HYPOTHESIS: &str = "final-element";
 
 /// MAN-515: what [`Validator::apply_refinement_with_outcome`] did with one
 /// refined reading, for the scheduler's outcome counters.
@@ -2137,19 +2157,24 @@ impl Validator {
             return (Vec::new(), outcome);
         }
         (
-            self.apply_refinement_inner(track_id, word_seq, refined, decision_sample_ts),
+            self.apply_refinement_inner(track_id, word_seq, refined, decision_sample_ts, None),
             outcome,
         )
     }
 
     /// The MAN-208 refinement path behind [`Validator::apply_refinement`],
-    /// after the MAN-515 guard has let the reading through.
+    /// after the MAN-515 guard has let the reading through. The refined
+    /// call's repetition support is counted in the window that ends at
+    /// `support_ts`, or at the validator clock (advanced to
+    /// `decision_sample_ts`) when it is `None`, as MAN-208 counts it.
+    /// MAN-820's final-element re-read passes the copy's own end.
     fn apply_refinement_inner(
         &mut self,
         track_id: u32,
         word_seq: u64,
         refined: RefinedWord,
         decision_sample_ts: u64,
+        support_ts: Option<u64>,
     ) -> Vec<Spot> {
         self.advance_clock(decision_sample_ts);
         let id = ObservationId { track_id, word_seq };
@@ -2245,6 +2270,7 @@ impl Validator {
                 word.text = refined.call.clone();
                 word.confidences = refined.confidences.clone();
                 word.char_alternatives = Vec::new();
+                word.restored = Vec::new();
                 word.refine_hint = false;
                 // MAN-490: the glyph position described the old reading.
                 word.damage_at = None;
@@ -2262,7 +2288,7 @@ impl Validator {
         };
         let snapshot = self
             .gate
-            .support_snapshot(freq_hz, &candidate, self.now_ts)
+            .support_snapshot(freq_hz, &candidate, support_ts.unwrap_or(self.now_ts))
             .unwrap_or_default();
         let reps = snapshot.counted.len() as u32;
         // The emission timestamp is the newest supporting occurrence's RF
@@ -2991,6 +3017,7 @@ impl Validator {
                 confidence,
                 sample_ts,
                 alternatives,
+                restored,
             } => {
                 self.advance_clock(*sample_ts);
                 let keep_text = self.observations.detail() == crate::observation::Detail::Text;
@@ -3035,6 +3062,10 @@ impl Validator {
                                 })
                                 .collect(),
                         );
+                        track.current.restored.push(restored.and_then(|g| match g {
+                            Glyph::Char(r) => Some(r.to_ascii_uppercase()),
+                            Glyph::Prosign(_) => None,
+                        }));
                         if keep_text {
                             track.current.alternatives.push(alternatives.clone());
                         }
@@ -3907,6 +3938,95 @@ impl Validator {
         }
     }
 
+    /// MAN-820: re-read a copy withheld for repetition with the restored
+    /// glyph of its first character that has one (`Word::restored`), when
+    /// that reading `Y` differs from `candidate`, is not blocklisted, is
+    /// allowlisted or plausible and allocated, and already has at least one
+    /// counted copy in the repetition gate's window ending at this copy's
+    /// own end `sample_ts`, enough that this copy can bring it to its
+    /// repetition requirement. The re-read goes through the MAN-208 refinement
+    /// path (`apply_refinement_inner`), which moves this copy's support to
+    /// `Y`, re-evaluates `Y` and records a `refined` revision labelled
+    /// [`FINAL_ELEMENT_HYPOTHESIS`]. A restored reading never spots on its
+    /// own. The re-read clears the word's restored glyphs, so a word is
+    /// re-read at most once. Returns the spot, if the re-read made one.
+    fn try_final_element_reread(
+        &mut self,
+        track_id: u32,
+        word_seq: u64,
+        candidate: &str,
+        freq_hz: f64,
+        sample_ts: u64,
+    ) -> Option<Spot> {
+        let (reread, confidences, span) = {
+            let word = self
+                .tracks
+                .get(&track_id)?
+                .words
+                .iter()
+                .find(|w| w.seq == word_seq)?;
+            let chars: Vec<char> = word.text.chars().collect();
+            if word.text != candidate || word.restored.len() != chars.len() {
+                return None;
+            }
+            let (pos, glyph) = word
+                .restored
+                .iter()
+                .enumerate()
+                .find_map(|(i, r)| r.map(|g| (i, g)))?;
+            let mut reread = chars;
+            reread[pos] = glyph;
+            (
+                reread.into_iter().collect::<String>(),
+                word.confidences.clone(),
+                (word.start_ts.min(word.end_ts), word.end_ts),
+            )
+        };
+        if reread == candidate || self.blocklist.contains(&reread) {
+            return None;
+        }
+        if !self.allowlist.contains(&reread)
+            && (!grammar::is_plausible(&reread) || !self.cty.is_allocated(&reread))
+        {
+            return None;
+        }
+        let counted = self
+            .gate
+            .support_snapshot(freq_hz, &reread, sample_ts)
+            .map_or(0, |snapshot| snapshot.counted.len()) as u32;
+        // This copy joins at most one repetition: a re-read that could not
+        // reach the restored call's repetition bar would only move support
+        // off the decoded reading.
+        let required = self
+            .level
+            .required_reps(self.patterns.admission_tier(&reread));
+        if counted == 0 || counted + 1 < required {
+            return None;
+        }
+        let refined = RefinedWord {
+            call: reread,
+            word_confidence: confidence::geo_mean(&confidences),
+            confidences,
+            span,
+            hypothesis: FINAL_ELEMENT_HYPOTHESIS,
+        };
+        let spot = self
+            .apply_refinement_inner(track_id, word_seq, refined, sample_ts, Some(sample_ts))
+            .into_iter()
+            .next();
+        // A withheld re-read is not a MAN-208 refinement candidate: a replay
+        // reads only primary glyphs and would move the copy back to the
+        // decoded reading.
+        if let Some(word) = self
+            .tracks
+            .get_mut(&track_id)
+            .and_then(|t| t.words.iter_mut().find(|w| w.seq == word_seq))
+        {
+            word.refine_hint = false;
+        }
+        spot
+    }
+
     fn evaluate_candidate(
         &mut self,
         track_id: u32,
@@ -4277,6 +4397,19 @@ impl Validator {
                 // MAN-208: a candidate below its repetition requirement is
                 // the refinement scheduler's ambiguity signal.
                 self.note_refine_hint(track_id, resolved_word_seq, None);
+            }
+            if fused.is_none() {
+                // MAN-820: a copy that lost a final element to the
+                // debounce joins the call another copy already read.
+                if let Some(spot) = self.try_final_element_reread(
+                    track_id,
+                    resolved_word_seq,
+                    &candidate,
+                    freq_hz,
+                    sample_ts,
+                ) {
+                    return Some(spot);
+                }
             }
             return self.try_fused(&fused_site, fused);
         }
@@ -5836,6 +5969,7 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
                         } else {
                             Vec::new()
                         },
+                        restored: None,
                     });
                     ts += 100;
                 }
@@ -5968,6 +6102,7 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
             glyph: Glyph::Char(c),
             confidence: 0.9,
             alternatives: alts,
+            restored: None,
         };
         v.ingest(&ch(10, 'x', vec![(Glyph::Char('y'), 0.3)]));
         v.ingest(&ch(20, 'Q', vec![(Glyph::Prosign(Prosign::Ar), 0.3)]));
@@ -9630,6 +9765,7 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
                     } else {
                         Vec::new()
                     },
+                    restored: None,
                 });
                 ts += 100;
             }
@@ -10010,6 +10146,342 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         assert_eq!(spot_twice(&mut v, 1, 14_020_000.0, 0, "QQ9ZZZ").len(), 1);
         assert_eq!(spot_twice(&mut v, 2, 14_020_200.0, 60, "QQ9ZZY").len(), 1);
         assert_eq!(spot_twice(&mut v, 3, 14_020_000.0, 400, "QQ9ZZX").len(), 1);
+    }
+
+    // ---- MAN-820: a copy that lost its final dit to the debounce ----
+
+    /// Allocates `DL`, so `DL3ABC` and `DL3ABK` are both valid calls.
+    const CTY_GERMANY: &str =
+        "Fed. Rep. of Germany:  14:  28:  EU:  51.0:  10.0:  -1.0:  DL:\n    DL;\n";
+
+    /// 72 s at 96 kS/s: the research's two-copy spacing.
+    const COPY_GAP: u64 = 72 * 96_000;
+
+    /// `words` on `track_id` from `start_ts`, as `transmission_events`
+    /// keys them, the last character of word `restore.0` carrying the
+    /// decoder's restored glyph `restore.1`.
+    fn copy_with_restored(
+        track_id: u32,
+        words: &[&str],
+        start_ts: u64,
+        restore: Option<(usize, char)>,
+    ) -> Vec<DecoderEvent> {
+        let mut events = Vec::new();
+        let mut ts = start_ts;
+        for (i, word) in words.iter().enumerate() {
+            let (mut w, next) = word_events(track_id, word, ts);
+            if let Some((_, glyph)) = restore.filter(|(at, _)| *at == i) {
+                let last = w.len() - 2;
+                if let DecoderEvent::CharDecoded { restored, .. } = &mut w[last] {
+                    *restored = Some(Glyph::Char(glyph));
+                }
+            }
+            events.append(&mut w);
+            ts = next;
+        }
+        events
+    }
+
+    /// The end (word boundary) of word `index` in a copy built by
+    /// `copy_with_restored`.
+    fn copy_word_end(words: &[&str], start_ts: u64, index: usize) -> u64 {
+        let mut ts = start_ts;
+        for word in &words[..index] {
+            ts += 100 * word.chars().count() as u64 + 100;
+        }
+        ts + 100 * words[index].chars().count() as u64
+    }
+
+    fn final_element_validator(blocklist: &str) -> Validator {
+        let mut v = Validator::new(FS, CTY_GERMANY, None)
+            .with_blocklist(Blocklist::parse(blocklist))
+            .with_observations(ObservationPolicy::text());
+        v.record_decisions(true);
+        seed_meta(&mut v, 1);
+        seed_meta(&mut v, 2);
+        v
+    }
+
+    fn close_track(v: &mut Validator, track_id: u32) -> Vec<Spot> {
+        v.ingest(&DecoderEvent::TrackClosed {
+            track_id,
+            closure: ClosureKind::SignalEnded,
+        })
+    }
+
+    /// The `refined` observation records, with their trace context.
+    fn refined_records(v: &Validator) -> Vec<(String, Vec<String>)> {
+        v.observations()
+            .iter()
+            .filter(|o| o.draft.cause == Cause::Refined)
+            .map(|o| {
+                (
+                    o.draft
+                        .decision()
+                        .map(|d| d.call.clone())
+                        .unwrap_or_default(),
+                    o.draft
+                        .trace
+                        .as_ref()
+                        .map(|t| t.context.clone())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// Copy 1 reads `CQ DE DL3ABC K` on track 1; copy 2, `COPY_GAP` later
+    /// on track 2, reads `CQ DE DL3ABK K` and its last `K` restores to `C`.
+    /// Returns every spot.
+    fn clean_then_damaged(v: &mut Validator, restore: Option<(usize, char)>) -> Vec<Spot> {
+        let mut spots = run(
+            &copy_with_restored(1, &["CQ", "DE", "DL3ABC", "K"], 1_000_000, None),
+            v,
+        );
+        spots.extend(close_track(v, 1));
+        spots.extend(run(
+            &copy_with_restored(
+                2,
+                &["CQ", "DE", "DL3ABK", "K"],
+                1_000_000 + COPY_GAP,
+                restore,
+            ),
+            v,
+        ));
+        spots
+    }
+
+    /// MAN-820 AC3: the damaged copy is withheld for repetition as
+    /// `DL3ABK`, re-read as `DL3ABC` (the call copy 1 read), and spotted at
+    /// its own word end with two repetitions; the re-read is a `refined`
+    /// revision whose trace context ends with `final-element`.
+    #[test]
+    fn a_copy_missing_its_final_dit_joins_the_clean_copy() {
+        let mut v = final_element_validator("");
+        let spots = clean_then_damaged(&mut v, Some((2, 'C')));
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "DL3ABC");
+        assert_eq!(spots[0].track_id, 2);
+        assert_eq!(
+            spots[0].sample_ts,
+            copy_word_end(&["CQ", "DE", "DL3ABK", "K"], 1_000_000 + COPY_GAP, 2)
+        );
+        let log = v.take_decisions();
+        let spotted: Vec<_> = log
+            .iter()
+            .filter(|d| d.verdict == Verdict::Spotted)
+            .collect();
+        assert_eq!(spotted.len(), 1, "{log:?}");
+        assert_eq!(spotted[0].call, "DL3ABC");
+        assert_eq!(spotted[0].reps, Some(2));
+        let damaged = decisions_for(&log, "DL3ABK");
+        assert_eq!(damaged.len(), 1, "{log:?}");
+        assert_eq!(damaged[0].reason, Some(Reason::Repetition));
+        assert_eq!(damaged[0].reps, Some(1));
+        let refined = refined_records(&v);
+        assert_eq!(refined.len(), 1, "{refined:?}");
+        assert_eq!(refined[0].0, "DL3ABC");
+        assert_eq!(
+            refined[0].1.last().map(String::as_str),
+            Some(FINAL_ELEMENT_HYPOTHESIS)
+        );
+        assert_eq!(FINAL_ELEMENT_HYPOTHESIS, "final-element");
+    }
+
+    /// MAN-820 AC4 (a) and (e): with no earlier `DL3ABC` copy the restored
+    /// reading has nothing to join, and with no restored glyph the
+    /// validator behaves as before: no spot, no `refined` record, and the
+    /// damaged copy stays `DL3ABK`.
+    #[test]
+    fn the_final_element_reread_needs_a_counted_copy_of_the_restored_call() {
+        let words = ["CQ", "DE", "DL3ABK", "K"];
+        // (a): only the damaged copy, twice-removed from any DL3ABC.
+        let mut v = final_element_validator("");
+        let spots = run(
+            &copy_with_restored(2, &words, 1_000_000, Some((2, 'C'))),
+            &mut v,
+        );
+        assert!(spots.is_empty(), "{spots:?}");
+        assert!(refined_records(&v).is_empty());
+        assert_eq!(
+            word_named(&v, 2, "DL3ABK").1 .1,
+            copy_word_end(&words, 1_000_000, 2)
+        );
+        // (e): the clean copy exists, but no restored glyph was offered.
+        let mut plain = final_element_validator("");
+        let spots = clean_then_damaged(&mut plain, None);
+        assert!(spots.is_empty(), "{spots:?}");
+        assert!(refined_records(&plain).is_empty());
+        word_named(&plain, 2, "DL3ABK");
+    }
+
+    /// MAN-820 AC4 (b): a `DL3ABC` read in the same message as the damaged
+    /// copy is not a second copy of it.
+    #[test]
+    fn a_doubled_call_in_one_message_is_not_a_second_copy() {
+        let mut v = final_element_validator("");
+        let spots = run(
+            &copy_with_restored(
+                2,
+                &["CQ", "DE", "DL3ABC", "DL3ABK", "K"],
+                1_000_000,
+                Some((3, 'C')),
+            ),
+            &mut v,
+        );
+        assert!(spots.is_empty(), "{spots:?}");
+        assert!(v
+            .take_decisions()
+            .iter()
+            .all(|d| d.verdict != Verdict::Spotted));
+    }
+
+    /// MAN-820 review: a re-read the validator withholds (here as a
+    /// duplicate of the spot copy 1b made) is not queued for a MAN-208
+    /// replay, which reads only primary glyphs and would move the copy
+    /// back to its decoded reading.
+    #[test]
+    fn a_withheld_reread_is_not_queued_for_replay() {
+        let mut v = final_element_validator("");
+        let words = ["CQ", "DE", "DL3ABC", "K"];
+        let mut spots = run(&copy_with_restored(1, &words, 1_000_000, None), &mut v);
+        spots.extend(run(
+            &copy_with_restored(1, &words, 1_000_000 + COPY_GAP / 2, None),
+            &mut v,
+        ));
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        spots.extend(close_track(&mut v, 1));
+        spots.extend(run(
+            &copy_with_restored(
+                2,
+                &["CQ", "DE", "DL3ABK", "K"],
+                1_000_000 + COPY_GAP,
+                Some((2, 'C')),
+            ),
+            &mut v,
+        ));
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        let refined = refined_records(&v);
+        assert_eq!(refined.len(), 1, "{refined:?}");
+        assert_eq!(refined[0].0, "DL3ABC");
+        let (seq, _) = word_named(&v, 2, "DL3ABC");
+        assert!(v
+            .refine_candidates(v.now_ts, u64::MAX)
+            .iter()
+            .all(|c| !(c.track_id == 2 && c.word_seq == seq)));
+    }
+
+    /// MAN-820 AC4 (c): a damaged reading that already has enough copies
+    /// is spotted as read; nothing is re-read.
+    #[test]
+    fn a_call_with_enough_copies_is_not_reread() {
+        let mut v = final_element_validator("");
+        let mut spots = run(
+            &copy_with_restored(1, &["CQ", "DE", "DL3ABC", "K"], 1_000_000, None),
+            &mut v,
+        );
+        spots.extend(run(
+            &copy_with_restored(
+                1,
+                &["CQ", "DE", "DL3ABK", "K"],
+                1_000_000 + COPY_GAP / 2,
+                None,
+            ),
+            &mut v,
+        ));
+        spots.extend(close_track(&mut v, 1));
+        spots.extend(run(
+            &copy_with_restored(
+                2,
+                &["CQ", "DE", "DL3ABK", "K"],
+                1_000_000 + COPY_GAP,
+                Some((2, 'C')),
+            ),
+            &mut v,
+        ));
+        let calls: Vec<&str> = spots.iter().map(|s| s.callsign.as_str()).collect();
+        assert_eq!(calls, ["DL3ABK"], "{spots:?}");
+        assert!(refined_records(&v).is_empty());
+    }
+
+    /// MAN-820 AC4 (d): a restored reading that could never be spotted
+    /// (blocklisted, implausible or unallocated) is not re-read.
+    #[test]
+    fn an_unspottable_restored_call_is_not_reread() {
+        // Blocklisted.
+        let mut v = final_element_validator("DL3ABC\n");
+        let spots = clean_then_damaged(&mut v, Some((2, 'C')));
+        assert!(spots.is_empty(), "{spots:?}");
+        assert!(refined_records(&v).is_empty());
+        // Not grammar-plausible (`DLEABK`: the digit restored to a letter)
+        // and not allocated (`FL3ABK`): refused before the gate is read.
+        let mut v = final_element_validator("");
+        run(
+            &copy_with_restored(1, &["CQ", "DE", "DLEABK", "FL3ABK", "K"], 1_000_000, None),
+            &mut v,
+        );
+        close_track(&mut v, 1);
+        seed_meta(&mut v, 3);
+        let mut w = Word {
+            text: "DL3ABK".into(),
+            confidences: vec![0.95; 6],
+            restored: vec![None, None, Some('E'), None, None, None],
+            ..Word::default()
+        };
+        w.seq = 99;
+        v.tracks.get_mut(&3).unwrap().words.push_back(w);
+        assert!(v
+            .try_final_element_reread(3, 99, "DL3ABK", 14_000_000.0, 1_000)
+            .is_none());
+        let mut unallocated = Word {
+            text: "DL3ABK".into(),
+            confidences: vec![0.95; 6],
+            restored: vec![Some('F'), None, None, None, None, None],
+            ..Word::default()
+        };
+        unallocated.seq = 100;
+        v.tracks.get_mut(&3).unwrap().words.push_back(unallocated);
+        assert!(v
+            .try_final_element_reread(3, 100, "DL3ABK", 14_000_000.0, 1_000)
+            .is_none());
+        assert!(refined_records(&v).is_empty());
+    }
+
+    /// MAN-820 AC5: the restored call's copies are counted in the window
+    /// ending at the damaged copy's own end, not at the validator clock.
+    /// Copy 1 ends 89 s before copy 2's call does, and copy 2's call is
+    /// evaluated only when its closing `K` arrives 3 s later.
+    #[test]
+    fn the_final_element_reread_counts_at_the_copys_end_time() {
+        let mut v = final_element_validator("");
+        let first = ["CQ", "DE", "DL3ABC"];
+        let mut spots = run(&copy_with_restored(1, &first, 1_000_000, None), &mut v);
+        spots.extend(close_track(&mut v, 1));
+        let first_end = copy_word_end(&first, 1_000_000, 2);
+        let damaged = ["CQ", "DE", "DL3ABK"];
+        let damaged_end = first_end + 89 * 96_000;
+        let damaged_start = damaged_end - (copy_word_end(&damaged, 0, 2));
+        spots.extend(run(
+            &copy_with_restored(2, &damaged, damaged_start, Some((2, 'C'))),
+            &mut v,
+        ));
+        spots.extend(run(
+            &transmission_events(2, &["K"], damaged_end + 3 * 96_000),
+            &mut v,
+        ));
+        assert!(
+            v.now_ts >= damaged_end + 3 * 96_000,
+            "the clock ran past copy 2"
+        );
+        assert!(
+            v.gate
+                .support_snapshot(14_000_000.0, "DL3ABC", v.now_ts)
+                .is_none_or(|s| s.counted.iter().all(|o| o.track_id != 1)),
+            "copy 1 is outside the window measured at the clock"
+        );
+        let calls: Vec<&str> = spots.iter().map(|s| s.callsign.as_str()).collect();
+        assert_eq!(calls, ["DL3ABC"], "{spots:?}");
+        assert_eq!(spots[0].sample_ts, damaged_end);
     }
 }
 

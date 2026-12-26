@@ -54,6 +54,7 @@ fn char_with_alts(
         glyph: Glyph::Char(c),
         confidence: if c == '?' { 0.0 } else { confidence },
         alternatives: alts.iter().map(|&(g, a)| (Glyph::Char(g), a)).collect(),
+        restored: None,
     }
 }
 

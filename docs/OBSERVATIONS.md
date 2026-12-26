@@ -156,3 +156,11 @@ RF time from decision availability. The repetition gate moves the occurrence's
 support rather than adding a repetition. See
 [the measurement limits](DECISIONS/2026-11-05-man208-delayed-refinement.md) before
 comparing this delayed output with causal output.
+
+MAN-820 also writes `cause: "refined"` records, at the decision itself:
+`decidedSampleTs` equals the copy's end. When a copy withheld for repetition
+lost a final element to the debounce and the call read with that element
+restored already has a counted copy, the copy is re-read as that call. The
+record's last `context` word is `final-element`, and like MAN-208 it moves the
+occurrence's support instead of adding a repetition. See
+[the decision](DECISIONS/2026-12-26-man820-final-element-reread.md).

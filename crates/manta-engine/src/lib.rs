@@ -1711,6 +1711,7 @@ mod tests {
                 glyph: manta_decode::tree::Glyph::Char('W'),
                 confidence: 1.0,
                 alternatives: Vec::new(),
+                restored: None,
             },
         ];
         assert_eq!(primary_track_id(&events), Some(2));

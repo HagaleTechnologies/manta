@@ -11006,6 +11006,7 @@ mod tests {
                 glyph: manta_decode::tree::Glyph::Char('W'),
                 confidence: 1.0,
                 alternatives: Vec::new(),
+                restored: None,
             },
         ];
         sort_like_process_hops(&mut events);
@@ -11070,6 +11071,7 @@ mod tests {
                 glyph: manta_decode::tree::Glyph::Char('W'),
                 confidence: 1.0,
                 alternatives: Vec::new(),
+                restored: None,
             },
             DecoderEvent::TrackPromoted {
                 track_id: 2,
@@ -11123,6 +11125,7 @@ mod tests {
                 glyph: manta_decode::tree::Glyph::Char('W'),
                 confidence: 1.0,
                 alternatives: Vec::new(),
+                restored: None,
             },
         ];
         sort_like_process_hops(&mut events);

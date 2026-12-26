@@ -33,6 +33,12 @@ pub enum DecoderEvent {
         /// on; then up to `beam.width - 1` beam runner-ups.
         #[serde(default)]
         alternatives: Vec<(Glyph, f32)>,
+        /// MAN-820: the glyph this character reads as when the short
+        /// key-down the debounce absorbed right after it is kept as its last
+        /// element. Legacy engine only; internal to the pipeline, never
+        /// serialized (a deserialized event reads `None`).
+        #[serde(skip)]
+        restored: Option<Glyph>,
     },
     WordBoundary {
         track_id: u32,
@@ -256,6 +262,7 @@ impl DecoderEvent {
             glyph,
             confidence,
             alternatives: Vec::new(),
+            restored: None,
         }
     }
     pub fn word_boundary(track_id: u32, sample_ts: u64) -> Self {
@@ -354,6 +361,35 @@ mod tests {
         }
     }
 
+    /// MAN-820: `restored` is internal to the pipeline. It never reaches the
+    /// JSON form, and an event read back from JSON has none.
+    #[test]
+    fn restored_is_never_serialized() {
+        let event = DecoderEvent::CharDecoded {
+            track_id: 2,
+            sample_ts: 512,
+            glyph: Glyph::Char('K'),
+            confidence: 0.3,
+            alternatives: Vec::new(),
+            restored: Some(Glyph::Char('C')),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"event":"CharDecoded","trackId":2,"sampleTs":512,"glyph":"K","confidence":0.3,"alternatives":[]}"#
+        );
+        assert!(!json.contains("restored"));
+        let back: DecoderEvent = serde_json::from_str(&json).unwrap();
+        let DecoderEvent::CharDecoded {
+            glyph, restored, ..
+        } = back
+        else {
+            panic!("not a CharDecoded: {back:?}");
+        };
+        assert_eq!(glyph, Glyph::Char('K'));
+        assert_eq!(restored, None);
+    }
+
     /// MAN-139: every variant's keys are camelCase, the shared concepts use
     /// the JSON stream's names, and every event round-trips.
     #[test]
@@ -366,6 +402,7 @@ mod tests {
                     glyph: Glyph::Prosign(Prosign::Ar),
                     confidence: 0.5,
                     alternatives: vec![(Glyph::Char('D'), 0.41)],
+                    restored: None,
                 },
                 Some(
                     r#"{"event":"CharDecoded","trackId":3,"sampleTs":720000,"glyph":"<AR>","confidence":0.5,"alternatives":[["D",0.41]]}"#,

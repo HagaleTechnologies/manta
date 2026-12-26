@@ -440,6 +440,7 @@ fn alternatives_reach_the_text_trace() {
             glyph: Glyph::Char(c),
             confidence: 0.9,
             alternatives,
+            restored: None,
         });
         ts += 100;
     }
