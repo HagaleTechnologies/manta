@@ -543,6 +543,7 @@ mod tests {
         cfg.trailer_split = false;
         cfg.exact_pairs = false;
         cfg.contest_splits = false;
+        cfg.distinct_tracks = false;
         let profiles = vec![
             profile("v10dw", own.clone(), &cfg),
             profile("v11dw", own, &cfg),
@@ -563,6 +564,7 @@ mod tests {
             assert!(!member.trailer_split, "member {k}");
             assert!(!member.exact_pairs, "member {k}");
             assert!(!member.contest_splits, "member {k}");
+            assert!(!member.distinct_tracks, "member {k}");
             assert!(!member.decode.prefix_gap, "member {k}");
             assert!(!member.decode.turn_gap_check, "member {k}");
         }

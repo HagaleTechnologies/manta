@@ -371,8 +371,8 @@ fn decode_without_records_its_values_and_is_absent_by_default() {
         );
     }
 
-    // MAN-825: all ten values, listed in reverse, come back in
-    // declaration order as the report's last key.
+    // MAN-825: all values, listed in reverse, come back in declaration
+    // order as the report's last key (MAN-765 appended `distinct-tracks`).
     let all = [
         "turn-recheck",
         "split-copies",
@@ -384,6 +384,7 @@ fn decode_without_records_its_values_and_is_absent_by_default() {
         "adjacent-cap",
         "turn-gap-check",
         "final-element",
+        "distinct-tracks",
     ];
     let reversed: Vec<&str> = all.iter().rev().copied().collect();
     let stdout = decode(&["--without", &reversed.join(",")]);
