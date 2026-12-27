@@ -135,6 +135,14 @@ Order statistics rather than a mean floor is the load-bearing choice: CW is burs
   old code used `.iter().sum()`, `0.0` for the explicit loops,
   `NEG_INFINITY` for the peak), or the decode output moves. See the
   [decision record](../../docs/DECISIONS/2026-12-25-man749-hop-major-detector-histories.md).
+- MAN-751: `ChannelFloor` keeps a quartile cursor (`q_bin`, the bin the
+  last read's rank fell in, and `below`, the ring entries under it) and a
+  sorted copy of that bin's exact values (`members`, at most 32). `push`
+  keeps both current, so a read moves a bin or two instead of rescanning
+  the ring. Any new write to a ring or histogram must keep them true, or
+  the floor's bits move. Debug builds check every read against
+  `quantile_db_scan`, the old scan. See the
+  [decision record](../../docs/DECISIONS/2026-12-27-man751-quartile-cursor.md).
 
 - MAN-524: ownership, spawn admission and merge read track centres through
   a per-pass `CenterIndex` (`track/neighbours.rs`), never cached. A test
