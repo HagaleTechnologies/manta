@@ -147,6 +147,9 @@ fn speech_dft_table() -> &'static [(f64, f64)] {
         for f in 1u32..=30 {
             for t in 0..COMOD_WINDOW_HOPS {
                 let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
+                // Keep both calls together, as the old loop had them: an
+                // optimized build merges the pair into one `sincos` call
+                // (glibc `sincos`, Apple `__sincos_stret`). Split, macOS may drift.
                 table.push((th.cos(), th.sin()));
             }
         }
@@ -747,8 +750,16 @@ mod tests {
             for t in 0..COMOD_WINDOW_HOPS {
                 let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
                 let (cos, sin) = table[(f as usize - 1) * COMOD_WINDOW_HOPS + t];
-                assert_eq!(cos.to_bits(), th.cos().to_bits(), "f={f} t={t} cos");
-                assert_eq!(sin.to_bits(), th.sin().to_bits(), "f={f} t={t} sin");
+                // One assert, so the reference pair is computed in one block,
+                // as in the table builder and the old loop. With two asserts an
+                // optimized build called `cos` and `sin` separately here while
+                // the table's pair became one `sincos` call (`__sincos_stret`
+                // on macOS), and Apple's need not match its separate calls.
+                assert_eq!(
+                    (cos.to_bits(), sin.to_bits()),
+                    (th.cos().to_bits(), th.sin().to_bits()),
+                    "f={f} t={t} (cos, sin)"
+                );
             }
         }
     }
