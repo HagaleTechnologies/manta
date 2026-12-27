@@ -1395,6 +1395,9 @@ the live path on restore). A buffered space that outran the §4.2 flush
 threshold inside a word replays through the flush bookkeeping.
 `DecodeConfig::turn_recheck` (default on, Rust-only; `manta decode
 --without turn-recheck`) turns the recheck off for measurement (MAN-755).
+`DecodeConfig::turn_gap_check` (default on, Rust-only; `manta decode
+--without turn-gap-check`) drops the gap corroboration, so adoption rests on
+the ratio test alone, for measurement (MAN-825).
 
 #### 4.1a WPM reporting: symmetric mark/gap dit-period estimate
 
@@ -1546,6 +1549,8 @@ word's last three glyphs; a garble, prosign, word boundary, flush or input
 loss clears it. Learning still sees one observation per closed gap with its
 final class. Decision record:
 docs/DECISIONS/2026-12-18-man653-word-boundaries.md.
+`DecodeConfig::prefix_gap` (default on, Rust-only; `manta decode --without
+prefix-gap`) skips the raise for measurement (MAN-825).
 
 **Corroborated short breaks** — **[DEVIATION]** (MAN-653). After
 classification, two character gaps between letters that are each at least
@@ -1557,6 +1562,8 @@ excepted) are held in order, for at most ten glyphs or three seconds of
 hops; an input loss, turn pause, regime change, garble, prosign
 or end of track releases it as classified. Classification and learning are
 unchanged. The held-readings prior and HSMM bypass it.
+`DecodeConfig::short_breaks` (default on, Rust-only; `manta decode
+--without short-breaks`) turns the stage off for measurement (MAN-825).
 
 A trailing space reaching `7·μ_dit` without a new mark forces character +
 word flush immediately (don't wait for the next mark to close a word —

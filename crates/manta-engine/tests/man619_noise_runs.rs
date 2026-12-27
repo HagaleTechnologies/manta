@@ -208,6 +208,32 @@ fn one_channel_adjacent_keying_stays_below_five() {
     one_channel_census(&report).assert_quiet_target("default rail");
 }
 
+/// MAN-825 AC5: `manta decode --without adjacent-cap` clears
+/// `decode.adjacent_cap`, and the one-channel leak MAN-627 closed (90
+/// characters before it) decodes on the key-up target's track again; the
+/// default keeps the target quiet.
+#[test]
+fn adjacent_cap_off_lets_the_neighbour_leak_back() {
+    let samples = one_channel_scene();
+    let on = one_channel_census(&decode(&samples, None));
+    let cfg = PipelineConfig {
+        decode: DecodeConfig {
+            adjacent_cap: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let off = one_channel_census(&decode_samples(&samples, FS, CENTER, &cfg).unwrap());
+    eprintln!("default: {}", on.describe());
+    eprintln!("adjacent-cap off: {}", off.describe());
+    assert_eq!(on.window_chars, 0, "default: {}", on.describe());
+    assert!(
+        off.window_chars > 0,
+        "the leak should come back with the cap off: {}",
+        off.describe()
+    );
+}
+
 /// MAN-627 AC2: the same scene with the slow-decay rail (MAN-619's
 /// candidate measured 163 characters here) also stays below five.
 #[test]

@@ -371,6 +371,30 @@ fn decode_without_records_its_values_and_is_absent_by_default() {
         );
     }
 
+    // MAN-825: all ten values, listed in reverse, come back in
+    // declaration order as the report's last key.
+    let all = [
+        "turn-recheck",
+        "split-copies",
+        "trailer-split",
+        "prefix-gap",
+        "short-breaks",
+        "exact-pairs",
+        "contest-splits",
+        "adjacent-cap",
+        "turn-gap-check",
+        "final-element",
+    ];
+    let reversed: Vec<&str> = all.iter().rev().copied().collect();
+    let stdout = decode(&["--without", &reversed.join(",")]);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["without"], serde_json::json!(all));
+    let tail = format!(r#","without":{}}}"#, serde_json::json!(all));
+    assert!(
+        stdout.trim_end().ends_with(&tail),
+        "`without` is not the last key: {stdout}"
+    );
+
     let out = manta()
         .arg("decode")
         .arg(&wav)
@@ -379,8 +403,10 @@ fn decode_without_records_its_values_and_is_absent_by_default() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // clap may wrap the list; compare it with whitespace collapsed.
+    let flat = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        stderr.contains("possible values: turn-recheck, split-copies"),
+        flat.contains(&format!("possible values: {}", all.join(", "))),
         "stderr: {stderr}"
     );
 }

@@ -1063,6 +1063,15 @@ pub struct Validator {
     /// MAN-755: pieces split from one fused word get disjoint sample spans
     /// (MAN-614). On by default; `with_split_copies`.
     split_copies: bool,
+    /// MAN-825: MAN-638's K/E trailer split and its US 1x1 admission tier.
+    /// On by default; `with_trailer_split`.
+    trailer_split: bool,
+    /// MAN-825: MAN-640's exact-pair recovery after a standalone DE
+    /// (resegment only). On by default; `with_exact_pairs`.
+    exact_pairs: bool,
+    /// MAN-825: MAN-644's sign-off and CQ-trailer splits (resegment only).
+    /// On by default; `with_contest_splits`.
+    contest_splits: bool,
     /// MAN-712: read prefix-shaped contest names after CQ. Off by default.
     contest_names: bool,
     /// MAN-609: how separate copies are counted (`[spot]
@@ -1321,6 +1330,9 @@ impl Validator {
             lattice: None,
             resegment: false,
             split_copies: true,
+            trailer_split: true,
+            exact_pairs: true,
+            contest_splits: true,
             contest_names: false,
             repetition_count: RepetitionCount::Strict,
             station_memory: None,
@@ -1368,6 +1380,48 @@ impl Validator {
     pub fn with_split_copies(mut self, on: bool) -> Self {
         self.split_copies = on;
         self
+    }
+
+    /// MAN-825 diagnostic switch for MAN-638, Rust-only (no `[spot]` key;
+    /// `manta decode --without trailer-split` clears it). On (the default),
+    /// a `K` or `E` fused onto a three-character K, N or W call (`W2TK`) is
+    /// split off, and an unlisted US 1x1 call takes the `Listed` admission
+    /// tier. Off, the fused word stays whole and every call takes the
+    /// pattern list's own tier, as before MAN-638.
+    pub fn with_trailer_split(mut self, on: bool) -> Self {
+        self.trailer_split = on;
+        self
+    }
+
+    /// MAN-825 diagnostic switch for MAN-640, Rust-only (`manta decode
+    /// --without exact-pairs` clears it). On (the default), with
+    /// `resegment` on, two identical calls after a standalone DE are
+    /// confirmed across misplaced word boundaries. Off, every piece goes
+    /// straight to the repetition path, as before MAN-640.
+    pub fn with_exact_pairs(mut self, on: bool) -> Self {
+        self.exact_pairs = on;
+        self
+    }
+
+    /// MAN-825 diagnostic switch for MAN-644's two splits, Rust-only
+    /// (`manta decode --without contest-splits` clears it). On (the
+    /// default), with `resegment` on, a fused sign-off run ending in DE
+    /// (`ES73DE`) and a CQ fused onto a call (`K5XXCQ`) are split. Off,
+    /// both stay whole.
+    pub fn with_contest_splits(mut self, on: bool) -> Self {
+        self.contest_splits = on;
+        self
+    }
+
+    /// MAN-638's admission tier ([`pattern::Table::admission_tier`]), or
+    /// the list's own tier when `with_trailer_split(false)` turned MAN-638
+    /// off (MAN-825).
+    fn admission_tier(&self, call: &str) -> crate::PatternTier {
+        if self.trailer_split {
+            self.patterns.admission_tier(call)
+        } else {
+            self.patterns.tier(call)
+        }
     }
 
     /// Enable MAN-712 prefix-shaped contest names after CQ.
@@ -2382,7 +2436,7 @@ impl Validator {
             && self.known_call_confirms(
                 &candidate, spot_type, freq_hz, snr_db, track_id, word_seq, span,
             );
-        let tier = self.patterns.admission_tier(&candidate);
+        let tier = self.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&refined.confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
@@ -2543,7 +2597,7 @@ impl Validator {
             // uses the admission tier.
             decision.required_reps = self
                 .level
-                .required_reps(self.patterns.admission_tier(&decision.call));
+                .required_reps(self.admission_tier(&decision.call));
             decision.pattern_tier = Some(self.patterns.tier(&decision.call));
         }
         let for_log = if keep {
@@ -2891,7 +2945,7 @@ impl Validator {
             } else {
                 vec![word]
             };
-            let pieces = if self.resegment {
+            let pieces = if self.resegment && self.contest_splits {
                 // MAN-644: a fused sign-off run (`ES73DE`) or a `CQ` fused
                 // onto a call (`K5XXCQ`) splits after `split_word`.
                 initial
@@ -2900,18 +2954,32 @@ impl Validator {
                     .flat_map(|p| split_signoff_word(p, &keep_whole, disjoint))
                     .flat_map(|p| split_cq_trailer_word(p, &ok_call, &keep_whole, disjoint))
                     .collect()
+            } else if self.resegment {
+                // MAN-825: `--without contest-splits` skips MAN-644's two.
+                initial
+                    .into_iter()
+                    .flat_map(|p| split_word(p, &ok_call, &known, disjoint))
+                    .collect()
             } else {
                 initial
             };
-            pieces
-                .into_iter()
-                .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole, disjoint))
-                .collect()
+            if self.trailer_split {
+                pieces
+                    .into_iter()
+                    .flat_map(|p| split_trailer_word(p, &ok_call, &keep_whole, disjoint))
+                    .collect()
+            } else {
+                // MAN-825: `--without trailer-split` keeps MAN-638's
+                // fused trailer whole.
+                pieces
+            }
         };
         let split_frame = pieces.len() > 1;
         let mut spots = Vec::new();
         for piece in pieces {
-            if !self.resegment {
+            // MAN-825: `--without exact-pairs` sends every piece down the
+            // path it took before MAN-640.
+            if !self.resegment || !self.exact_pairs {
                 spots.extend(self.push_prepared_word(track_id, piece));
                 continue;
             }
@@ -3997,9 +4065,7 @@ impl Validator {
         // This copy joins at most one repetition: a re-read that could not
         // reach the restored call's repetition bar would only move support
         // off the decoded reading.
-        let required = self
-            .level
-            .required_reps(self.patterns.admission_tier(&reread));
+        let required = self.level.required_reps(self.admission_tier(&reread));
         if counted == 0 || counted + 1 < required {
             return None;
         }
@@ -4326,7 +4392,7 @@ impl Validator {
                 resolved_word_seq,
                 (start_ts, sample_ts),
             );
-        let tier = self.patterns.admission_tier(&candidate);
+        let tier = self.admission_tier(&candidate);
         let mut confidence = confidence::c_call(&char_confidences, reps);
         if let Some(scp) = &self.scp {
             confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
@@ -4569,9 +4635,7 @@ impl Validator {
         let lattice::Verdict::Confirmed(fused) = lattice.evaluate(key, site.sample_ts, 1) else {
             return None;
         };
-        let required = self
-            .level
-            .required_reps(self.patterns.admission_tier(&fused.call));
+        let required = self.level.required_reps(self.admission_tier(&fused.call));
         if fused.reps < required {
             return None;
         }
@@ -5078,7 +5142,7 @@ impl Validator {
                     });
                     return None;
                 }
-                let tier = self.patterns.admission_tier(&pb.candidate);
+                let tier = self.admission_tier(&pb.candidate);
                 let mut confidence = confidence::c_call(&pb.char_confidences, reps);
                 if let Some(scp) = &self.scp {
                     confidence =
@@ -5544,6 +5608,116 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
             .support_snapshot(14_000_000.0, "IO0B", v.now_ts)
             .expect("IO0B entry");
         assert_eq!(moved.counted.len(), 1, "{moved:?}");
+    }
+
+    // ---- MAN-825: `--without` switches for MAN-638, MAN-640, MAN-644 ----
+
+    /// MAN-825 AC1: the three validator switches are on by default.
+    #[test]
+    fn without_switches_are_on_by_default() {
+        let v = Validator::new(FS, CTY_FIXTURE, None);
+        assert!(v.split_copies);
+        assert!(v.trailer_split);
+        assert!(v.exact_pairs);
+        assert!(v.contest_splits);
+    }
+
+    /// `CQ DE W2TK` three times on track 1 through a resegmenting,
+    /// recording validator, then the track closes.
+    fn fused_trailer_decisions(trailer_split: bool) -> Vec<Decision> {
+        let mut v = recording(CTY_FIXTURE)
+            .with_resegment(true)
+            .with_trailer_split(trailer_split);
+        for rep in 0..3u64 {
+            run(
+                &transmission_events(1, &["CQ", "DE", "W2TK"], rep * 100_000),
+                &mut v,
+            );
+        }
+        v.ingest(&DecoderEvent::TrackClosed {
+            track_id: 1,
+            closure: ClosureKind::SignalEnded,
+        });
+        v.take_decisions()
+    }
+
+    /// MAN-825 AC6 (a): `with_trailer_split(false)` keeps a `K` fused onto
+    /// a US 1x1 call whole, as before MAN-638; on, the call is split off.
+    #[test]
+    fn trailer_split_off_keeps_a_fused_trailer_whole() {
+        let on = fused_trailer_decisions(true);
+        assert!(!decisions_for(&on, "W2T").is_empty(), "{on:?}");
+        assert!(decisions_for(&on, "W2TK").is_empty(), "{on:?}");
+        let off = fused_trailer_decisions(false);
+        assert!(!decisions_for(&off, "W2TK").is_empty(), "{off:?}");
+        assert!(decisions_for(&off, "W2T").is_empty(), "{off:?}");
+    }
+
+    /// MAN-825 AC6 (b): with the trailer split off, an unlisted US 1x1
+    /// call takes the list's own `Unlisted` tier (5 repetitions at
+    /// `normal`) instead of MAN-638's `Listed` (3).
+    #[test]
+    fn trailer_split_off_keeps_the_unlisted_tier_for_one_by_one_calls() {
+        let on = Validator::new(FS, CTY_FIXTURE, None);
+        let off = Validator::new(FS, CTY_FIXTURE, None).with_trailer_split(false);
+        assert_eq!(on.admission_tier("W2T"), crate::PatternTier::Listed);
+        assert_eq!(off.admission_tier("W2T"), crate::PatternTier::Unlisted);
+        assert_eq!(on.level.required_reps(on.admission_tier("W2T")), 3);
+        assert_eq!(off.level.required_reps(off.admission_tier("W2T")), 5);
+        // Every other call keeps the same tier either way.
+        for call in ["K5ARH", "W4KTNL", "N8A"] {
+            assert_eq!(off.admission_tier(call), on.patterns.tier(call), "{call}");
+        }
+    }
+
+    /// MAN-825 AC6 (c), the proxy's N7NE trace: a strong CQing station
+    /// with an unlisted 1x2 call ending in `E` spots as its 1x1 head with
+    /// MAN-638's split (its accepted risk D4), and as itself with the
+    /// split off. `N7NE` is not on the bundled MASTER.SCP.
+    #[test]
+    fn unlisted_one_by_two_call_ending_in_e_spots_its_head_unless_trailer_split_is_off() {
+        let scp = Arc::new(scp::Set::bundled());
+        assert!(!scp.contains("N7NE"), "pick another unlisted <1x1>E call");
+        for trailer_split in [true, false] {
+            let mut v =
+                Validator::from_tables(FS, Arc::new(cty::Table::bundled()), Some(Arc::clone(&scp)))
+                    .with_resegment(true)
+                    .with_trailer_split(trailer_split);
+            seed_meta(&mut v, 1);
+            let mut spots = Vec::new();
+            for rep in 0..5u64 {
+                spots.extend(run(
+                    &transmission_events(
+                        1,
+                        &["CQ", "CQ", "DE", "N7NE", "N7NE", "K"],
+                        rep * 100_000,
+                    ),
+                    &mut v,
+                ));
+            }
+            spots.extend(v.ingest(&DecoderEvent::SpeedUpdate {
+                track_id: 1,
+                wpm: 20.0,
+            }));
+            spots.extend(v.ingest(&DecoderEvent::TrackClosed {
+                track_id: 1,
+                closure: ClosureKind::SignalEnded,
+            }));
+            let calls: Vec<&str> = spots.iter().map(|s| s.callsign.as_str()).collect();
+            let (want, never) = if trailer_split {
+                ("N7N", "N7NE")
+            } else {
+                ("N7NE", "N7N")
+            };
+            assert!(
+                calls.contains(&want),
+                "trailer_split={trailer_split}: {calls:?}"
+            );
+            assert!(
+                !calls.contains(&never),
+                "trailer_split={trailer_split}: {calls:?}"
+            );
+        }
     }
 
     // ---- MAN-644: prefixed calls and the slash join ----

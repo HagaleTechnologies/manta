@@ -124,9 +124,11 @@ fn load_profile(name: &str, path: &std::path::Path) -> Result<(MemberProfile, Op
 }
 
 /// Builds `cfg.ensemble` from the table and its profiles (plan P3). Run it
-/// after the main config's prior, `emit_key_transitions` and
-/// `turn_recheck` are final: a member copies `emit_key_transitions` and
-/// `turn_recheck` (MAN-755), and holds the main config's prior
+/// after the main config's prior, `emit_key_transitions` and the
+/// `--without` switches are final: a member copies `emit_key_transitions`
+/// and the decode switches `turn_recheck` (MAN-755), `prefix_gap`,
+/// `short_breaks`, `adjacent_cap`, `turn_gap_check` and
+/// `restore_final_element` (MAN-825), and holds the main config's prior
 /// `Arc` when both have the prior on with the same weight, so equal
 /// settings share a decoder group. Any other enabled prior is built from
 /// the same reference lists and calls-heard file, once per distinct
@@ -148,6 +150,14 @@ pub(crate) fn attach(
         decode.emit_key_transitions = cfg.decode.emit_key_transitions;
         // MAN-755: `--without turn-recheck` reaches every member too.
         decode.turn_recheck = cfg.decode.turn_recheck;
+        // MAN-825: and so does every other decode switch. The validator
+        // switches reach members through `PipelineConfig::member_config`,
+        // which clones the main config.
+        decode.prefix_gap = cfg.decode.prefix_gap;
+        decode.short_breaks = cfg.decode.short_breaks;
+        decode.adjacent_cap = cfg.decode.adjacent_cap;
+        decode.turn_gap_check = cfg.decode.turn_gap_check;
+        decode.restore_final_element = cfg.decode.restore_final_element;
         decode.prior = None;
         if decode.prior_enabled {
             if cfg.decode.prior_enabled && cfg.decode.prior_weight == decode.prior_weight {
@@ -514,6 +524,51 @@ mod tests {
         let members = &cfg.ensemble.as_ref().unwrap().members;
         assert!(members[0].decode.emit_key_transitions);
         assert_eq!(manta_engine::ensemble::decoder_groups(&cfg), vec![0, 0]);
+    }
+
+    /// MAN-825 AC10: every decode switch `--without` clears reaches each
+    /// member's `DecodeConfig`, and member pipelines inherit the validator
+    /// switches from the main `PipelineConfig`.
+    #[test]
+    fn members_copy_the_without_switches() {
+        let (mut cfg, spot) = main_config(false);
+        let own = cfg.decode.clone();
+        cfg.decode.turn_recheck = false;
+        cfg.decode.prefix_gap = false;
+        cfg.decode.short_breaks = false;
+        cfg.decode.adjacent_cap = false;
+        cfg.decode.turn_gap_check = false;
+        cfg.decode.restore_final_element = false;
+        cfg.split_copies = false;
+        cfg.trailer_split = false;
+        cfg.exact_pairs = false;
+        cfg.contest_splits = false;
+        let profiles = vec![
+            profile("v10dw", own.clone(), &cfg),
+            profile("v11dw", own, &cfg),
+        ];
+        attach(&mut cfg, &file(&["v10dw", "v11dw"]), profiles, &spot, None).unwrap();
+        let members = &cfg.ensemble.as_ref().unwrap().members;
+        for m in members {
+            assert!(!m.decode.turn_recheck);
+            assert!(!m.decode.prefix_gap);
+            assert!(!m.decode.short_breaks);
+            assert!(!m.decode.adjacent_cap);
+            assert!(!m.decode.turn_gap_check);
+            assert!(!m.decode.restore_final_element);
+        }
+        for k in 0..cfg.member_count() {
+            let member = cfg.member_config(k);
+            assert!(!member.split_copies, "member {k}");
+            assert!(!member.trailer_split, "member {k}");
+            assert!(!member.exact_pairs, "member {k}");
+            assert!(!member.contest_splits, "member {k}");
+            assert!(!member.decode.prefix_gap, "member {k}");
+            assert!(!member.decode.turn_gap_check, "member {k}");
+        }
+        // The members decode as the main config does, so they share its
+        // decoder group.
+        assert_eq!(manta_engine::ensemble::decoder_groups(&cfg), vec![0, 0, 0]);
     }
 
     #[test]

@@ -484,6 +484,87 @@ Replace `/opt/manta/bin/manta` with the main build's path, and
 other candidates. The reports then carry `without`, so a mixed ladder is
 caught by `compare`.
 
+## Night 40 m recall ladder (MAN-825)
+
+Find which decoder change since the live build costs the night 40 m
+matches, on one main build. The verdict rule, its thresholds and the
+default change each outcome ships are in
+[the MAN-825 record](../DECISIONS/2026-12-26-man825-night-40m-recall-ladder.md);
+paste the results into its `Outstanding` section. Use the real
+`v10dw.toml`, the frozen corpus and a `{"slices": [...]}` manifest for its
+`c` slices in the entry format of `bench/nightly-sets.json` (written here
+as `bench/frozen-sets.json`).
+
+Step 1 reproduces the loss on c01 and c05 with the live build, the release
+build and main; step 3 decodes the same two slices with main once per
+`--without` value:
+
+```sh
+manta --version   # record each build ID in the MAN-825 record
+for slice in c01_rp40m_n03 c05_rp40m_n07; do
+  wav="corpus/frozen/$slice.wav"   # that slice's frozen-corpus recording
+  for arm in main turn-recheck split-copies trailer-split prefix-gap \
+      short-breaks exact-pairs contest-splits adjacent-cap turn-gap-check \
+      final-element; do
+    case "$arm" in
+      main) without=() ;;
+      *) without=(--without "$arm") ;;
+    esac
+    mkdir -p "ladder825/v10dw/$arm"
+    manta decode "$wav" --config v10dw.toml --json "${without[@]}" \
+      > "ladder825/v10dw/$arm/$slice.json"
+  done
+done
+python3 scripts/progress-trend.py compare --sets bench/frozen-sets.json \
+  --slices c01_rp40m_n03,c05_rp40m_n07 \
+  --arm main=ladder825/v10dw/main \
+  --arm trailer-split=ladder825/v10dw/trailer-split \
+  --arm turn-gap-check=ladder825/v10dw/turn-gap-check
+```
+
+Add one `--arm NAME=DIR` pair per value (all ten), and `live` and `rel`
+arms decoded the same way with the `cd0e8c27` and `beae970e` binaries for
+step 1. When several values recover, decode the combination with one comma
+list (`--without trailer-split,turn-gap-check`) into its own arm.
+
+Step 4 confirms a candidate on the other three night slices: decode
+`c02_rp40m_n04`, `c16_rsp40m_n0332` and `c17_rsp40m_n0700` with `main` and
+with the candidate's `--without` value, then run `compare` with
+`--slices c02_rp40m_n04,c16_rsp40m_n0332,c17_rsp40m_n0700` and the two arms.
+
+Step 5 gates the candidate on the full frozen corpus with the ticket's A/B
+tool against `cd0e8c27`. That tool runs a binary, so use a wrapper that
+appends the value to `decode` only, as in the MAN-755 section:
+
+```sh
+#!/bin/sh
+# manta-without-ts: manta with MAN-638's trailer split off.
+if [ "$1" = decode ]; then
+  exec /opt/manta/bin/manta "$@" --without trailer-split
+fi
+exec /opt/manta/bin/manta "$@"
+```
+
+Step 6, the history ladder, runs only when no switch recovers. Build each
+rung, decode c01 and c05 with it, and `compare` each rung with the one
+before:
+
+```sh
+for rung in cd0e8c27 0ca17f4 197fded 2556eeb 6aeed9d 727f754 5370585 \
+    fdde908 beae970e; do
+  git worktree add "../manta-$rung" "$rung"
+  cargo build --release --locked --manifest-path "../manta-$rung/Cargo.toml" -p manta-cli
+  for slice in c01_rp40m_n03 c05_rp40m_n07; do
+    mkdir -p "ladder825/v10dw/rung-$rung"
+    "../manta-$rung/target/release/manta" decode "corpus/frozen/$slice.wav" \
+      --config v10dw.toml --json > "ladder825/v10dw/rung-$rung/$slice.json"
+  done
+done
+```
+
+If a worktree fails with "unable to read sha1 file", the clone lacks old
+blobs: run `git fetch --refetch origin main` first.
+
 ## Where each injected station is lost (MAN-742)
 
 `manta decode FILE --weak-report KEY.jsonl` prints, after the normal decode,

@@ -38,6 +38,18 @@ the git history and `docs/DECISIONS/`.
   at 4 of 4 hop phases instead of 1. See
   [docs/DECISIONS/2026-12-26-man820-final-element-reread.md](docs/DECISIONS/2026-12-26-man820-final-element-reread.md).
 
+### Added
+
+- MAN-825: `manta decode --without` takes eight more values, one per
+  default-on decoder output change since the live build: `trailer-split`
+  (MAN-638), `prefix-gap` and `short-breaks` (MAN-653), `exact-pairs`
+  (MAN-640), `contest-splits` (MAN-644), `adjacent-cap` (MAN-627),
+  `turn-gap-check` (MAN-764) and `final-element` (MAN-820). Each decodes as
+  if that change were absent, so one main build can find which change costs
+  the night 40 m matches; ensemble members follow the switches. Default
+  decodes are unchanged. See
+  [the decision record](docs/DECISIONS/2026-12-26-man825-night-40m-recall-ladder.md).
+
 ## [0.2.0] - 2026-12-25
 
 ### Decoder output

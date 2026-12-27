@@ -223,13 +223,45 @@ enum Command {
         /// fusion lattice treat neighbouring pieces as the same samples
         /// (affects words that [spot] resegment or a trailer split cuts).
         ///
+        /// trailer-split: a K or E fused onto a three-character K, N or W call
+        /// (W2TK) is no longer split off, and such three-character calls need
+        /// five repetitions again instead of three.
+        ///
+        /// prefix-gap: a long gap after a callsign prefix (NZ0, then T) ends the
+        /// word again, instead of being read as a gap inside the call.
+        ///
+        /// short-breaks: two similar long character gaps around one word break
+        /// are no longer turned into word breaks; text is delivered as the gap
+        /// classifier read it.
+        ///
+        /// exact-pairs: two identical calls after a standalone DE are no longer
+        /// confirmed across misplaced word boundaries ([spot] resegment only).
+        ///
+        /// contest-splits: a fused sign-off run ending in DE (ES73DE) and a CQ
+        /// fused onto a call (K5XXCQ) are no longer split ([spot] resegment
+        /// only).
+        ///
+        /// adjacent-cap: a track's decoder input is no longer capped at its
+        /// noise floor while a much stronger track one channel away explains
+        /// its energy (legacy engine).
+        ///
+        /// turn-gap-check: after a pause of 1.2 s or more, a fresh speed
+        /// estimate is adopted on the speed-ratio test alone, without checking
+        /// it against the resumed turn's own gaps. No effect together with
+        /// turn-recheck.
+        ///
+        /// final-element: a copy that lost a character's final dit to the
+        /// debounce is no longer re-read as the call another copy already read.
+        ///
         /// Repeat the flag or separate values with commas. The JSON report
         /// lists them under `without`. Without this flag the decode is
         /// unchanged.
         // MAN-755: a decode-only diagnostic, like --key-transitions; no
         // config key or environment variable by design (plan D5).
-        // turn-recheck is MAN-612's change, split-copies MAN-614's; ticket
-        // numbers stay out of --help (help_text_is_free_of_internal_process_jargon).
+        // turn-recheck is MAN-612's change, split-copies MAN-614's; MAN-825
+        // added one value per later default-on output change (the `Without`
+        // variants name each ticket); ticket numbers stay out of --help
+        // (help_text_is_free_of_internal_process_jargon).
         #[arg(long, value_enum, value_delimiter = ',', value_name = "CHANGE")]
         without: Vec<Without>,
         /// Write why each callsign candidate was or was not spotted to PATH as
@@ -1084,6 +1116,22 @@ enum Without {
     TurnRecheck,
     // MAN-614's disjoint spans for pieces split from one fused word.
     SplitCopies,
+    // MAN-825: MAN-638's K/E trailer split and its US 1x1 admission tier.
+    TrailerSplit,
+    // MAN-825: MAN-653's callsign-prefix gap (with MAN-738's cap).
+    PrefixGap,
+    // MAN-825: MAN-653's short-break stage.
+    ShortBreaks,
+    // MAN-825: MAN-640's exact pairs after a standalone DE.
+    ExactPairs,
+    // MAN-825: MAN-644's sign-off and CQ-trailer splits.
+    ContestSplits,
+    // MAN-825: MAN-627's adjacent-channel cap.
+    AdjacentCap,
+    // MAN-825: MAN-764's gap check on a fresh turn estimate.
+    TurnGapCheck,
+    // MAN-825: MAN-820's final-element re-read.
+    FinalElement,
 }
 
 impl Without {
@@ -1092,8 +1140,32 @@ impl Without {
         match self {
             Without::TurnRecheck => "turn-recheck",
             Without::SplitCopies => "split-copies",
+            Without::TrailerSplit => "trailer-split",
+            Without::PrefixGap => "prefix-gap",
+            Without::ShortBreaks => "short-breaks",
+            Without::ExactPairs => "exact-pairs",
+            Without::ContestSplits => "contest-splits",
+            Without::AdjacentCap => "adjacent-cap",
+            Without::TurnGapCheck => "turn-gap-check",
+            Without::FinalElement => "final-element",
         }
     }
+}
+
+/// MAN-755/MAN-825: set every `--without` switch on `cfg`: each value in
+/// `without` clears its own field, and every other switch is set on.
+fn apply_without(cfg: &mut PipelineConfig, without: &[Without]) {
+    let on = |w: Without| !without.contains(&w);
+    cfg.decode.turn_recheck = on(Without::TurnRecheck);
+    cfg.split_copies = on(Without::SplitCopies);
+    cfg.trailer_split = on(Without::TrailerSplit);
+    cfg.decode.prefix_gap = on(Without::PrefixGap);
+    cfg.decode.short_breaks = on(Without::ShortBreaks);
+    cfg.exact_pairs = on(Without::ExactPairs);
+    cfg.contest_splits = on(Without::ContestSplits);
+    cfg.decode.adjacent_cap = on(Without::AdjacentCap);
+    cfg.decode.turn_gap_check = on(Without::TurnGapCheck);
+    cfg.decode.restore_final_element = on(Without::FinalElement);
 }
 
 // MAN-116: `manta bench sensitivity`; see bench.rs and
@@ -3533,8 +3605,7 @@ fn run_command() -> Result<std::process::ExitCode> {
             let mut without = without;
             without.sort_unstable();
             without.dedup();
-            cfg.decode.turn_recheck = !without.contains(&Without::TurnRecheck);
-            cfg.split_copies = !without.contains(&Without::SplitCopies);
+            apply_without(&mut cfg, &without);
             attach_language_prior(&mut cfg, &spot, None)?;
             // MAN-729 (P3): members follow the final prior and key
             // transitions, so equal settings share a decoder group.

@@ -3727,9 +3727,11 @@ impl TrackManager {
             && self.decode_cfg.noise.spectral_beta > 0.0;
         // MAN-627: the adjacent-leakage limiter runs on the legacy engine's
         // raw-channel feed only; the complex frontends and other engines
-        // keep their own paths.
-        let adjacent_limit =
-            matches!(self.decode_cfg.engine, Engine::Legacy) && refine_bw_hz <= 0.0;
+        // keep their own paths. MAN-825: `--without adjacent-cap` clears
+        // `decode.adjacent_cap` and turns the limiter off.
+        let adjacent_limit = self.decode_cfg.adjacent_cap
+            && matches!(self.decode_cfg.engine, Engine::Legacy)
+            && refine_bw_hz <= 0.0;
 
         // Drive existing tracks; collect closures to apply after the loop
         // (avoids mutating `self.tracks` while iterating it).
