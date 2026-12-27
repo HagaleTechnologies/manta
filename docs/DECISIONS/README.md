@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-26 | MAN-825 | [MAN-825: eight more diagnostic switches and a pre-registered verdict for the night 40 m recall loss](2026-12-26-man825-night-40m-recall-ladder.md) |
 | 2026-12-26 | MAN-820 | [MAN-820: a copy that lost its final dit to the debounce joins the clean copy it matches](2026-12-26-man820-final-element-reread.md) |
 | 2026-12-26 | MAN-788 | [MAN-788: an unresolved Codex P0/P1 finding keeps the gate red until someone resolves it on purpose](2026-12-26-man788-codex-gate-high-severity-findings.md) |
 | 2026-12-25 | MAN-818 | [MAN-818: the 12 kS/s KiwiSDR stream loses no call; the gate was a coin flip](2026-12-25-man818-kiwi-hop-phase-parity.md) |
