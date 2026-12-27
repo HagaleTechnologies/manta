@@ -1698,4 +1698,246 @@ mod tests {
         // ceil(0.25*250) = 63rd smallest = index 62.
         assert!((ch.floor_db() - (-90.0 + 0.013 * 62.0)).abs() < 1e-12);
     }
+
+    /// MAN-751: the pre-MAN-751 `ChannelFloor`, kept verbatim (less
+    /// `usable_len`, which the differential test does not call) as the
+    /// reference the quartile cursor must match bit for bit. It is
+    /// independent of production code, so it also catches a bookkeeping
+    /// bug in `push` that the in-place debug oracle would share.
+    ///
+    /// One channel's order-statistic floor estimator: a 250-entry ring backed
+    /// by a 280-bin histogram that locates the quantile's bin without sorting;
+    /// the quantile itself is the exact ring value of that rank. SPEC §2.1.
+    struct ScanFloor {
+        ring: [u16; RING_LEN],
+        /// MAN-633: the exact dB value of each ring entry, so the floor is a
+        /// measured power rather than a bin centre. A bin centre sits on a
+        /// fixed absolute grid, so scaling the input moved the floor by a
+        /// different amount than the input and flipped threshold detections.
+        vals: [f64; RING_LEN],
+        hist: [u8; HIST_BINS],
+        ring_pos: usize,
+        filled: usize,
+        /// MAN-115: bottom-bin entries pushed before the block's first
+        /// non-silent push (a source opening with digital silence) still in
+        /// the ring. The ring is FIFO, so they are always its oldest entries.
+        lead_silent: u16,
+    }
+
+    impl ScanFloor {
+        fn new() -> Self {
+            ScanFloor {
+                ring: [0; RING_LEN],
+                vals: [0.0; RING_LEN],
+                hist: [0; HIST_BINS],
+                ring_pos: 0,
+                filled: 0,
+                lead_silent: 0,
+            }
+        }
+
+        fn push(&mut self, power_db: f64) {
+            let bin = bin_index(power_db);
+            if self.filled == RING_LEN {
+                let evict_bin = self.ring[self.ring_pos] as usize;
+                self.hist[evict_bin] = self.hist[evict_bin].saturating_sub(1);
+                // While any leading silence is left it is the oldest entry.
+                if evict_bin == 0 {
+                    self.lead_silent = self.lead_silent.saturating_sub(1);
+                }
+            } else {
+                self.filled += 1;
+            }
+            self.ring[self.ring_pos] = bin as u16;
+            self.vals[self.ring_pos] = power_db;
+            self.hist[bin] = self.hist[bin].saturating_add(1);
+            self.ring_pos = (self.ring_pos + 1) % RING_LEN;
+        }
+
+        /// SPEC §2.1: 25th percentile. A cumulative histogram scan finds the
+        /// bin holding the target rank; the result is the exact ring value of
+        /// that rank (MAN-633). The bottom bin, which also holds digital
+        /// silence and anything below its range, still reads as its centre.
+        /// Startup (ring partially filled): quantile is taken over whatever's
+        /// present, less `skip` bottom-bin entries.
+        fn quantile_db(&self, q: f64, skip: usize) -> f64 {
+            let n = self.filled - skip;
+            if n == 0 {
+                return HIST_MIN_DB;
+            }
+            let target = ((q * n as f64).ceil() as usize).max(1);
+            let mut cum = 0usize;
+            for (b, &c) in self.hist.iter().enumerate() {
+                cum += if b == 0 {
+                    c as usize - skip
+                } else {
+                    c as usize
+                };
+                if cum >= target {
+                    if b == 0 {
+                        return HIST_MIN_DB + 0.5 * BIN_WIDTH_DB;
+                    }
+                    // The target is the (target - before)-th smallest entry
+                    // of bin b, where `before` entries sit in lower bins.
+                    let rank = target - (cum - c as usize);
+                    return self.nth_in_bin(b as u16, rank);
+                }
+            }
+            HIST_MIN_DB + (HIST_BINS as f64 - 0.5) * BIN_WIDTH_DB
+        }
+
+        /// The `rank`-th smallest (1-based) exact value among the ring's
+        /// entries in `bin`. The histogram guarantees at least `rank` exist.
+        fn nth_in_bin(&self, bin: u16, rank: usize) -> f64 {
+            let mut buf = [0.0f64; RING_LEN];
+            let mut m = 0;
+            for (&b, &v) in self.ring[..self.filled]
+                .iter()
+                .zip(&self.vals[..self.filled])
+            {
+                if b == bin {
+                    buf[m] = v;
+                    m += 1;
+                }
+            }
+            let in_bin = &mut buf[..m];
+            let (_, nth, _) = in_bin.select_nth_unstable_by(rank - 1, f64::total_cmp);
+            *nth
+        }
+
+        fn floor_db(&self) -> f64 {
+            self.quantile_db(FLOOR_QUANTILE, 0)
+        }
+
+        /// MAN-115: the lower quartile without the leading silence, or the raw
+        /// one when the ring holds nothing else. Never below `floor_db`.
+        fn usable_floor_db(&self) -> f64 {
+            let skip = self.lead_silent as usize;
+            if skip == self.filled {
+                self.floor_db()
+            } else {
+                self.quantile_db(FLOOR_QUANTILE, skip)
+            }
+        }
+    }
+
+    /// MAN-751: ten input streams of `len` pushes for the quartile cursor's
+    /// differential test, each from a xorshift state seeded with `seed | 1`.
+    fn cursor_scenarios(seed: u64, len: usize) -> Vec<(&'static str, Vec<f64>)> {
+        /// Chi-squared (2 DOF) power in dB around `mean_db`.
+        fn noise(st: &mut u64, mean_db: f64) -> f64 {
+            mean_db + 10.0 * exp1(st).log10()
+        }
+        let mut st = seed | 1;
+        let mut stream = |f: &dyn Fn(&mut u64, usize) -> f64| -> Vec<f64> {
+            (0..len).map(|i| f(&mut st, i)).collect()
+        };
+        let extremes = [f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 12.0, -139.6];
+        vec![
+            ("stationary", stream(&|s, _| noise(s, -97.3))),
+            (
+                "keyed",
+                stream(&|s, i| {
+                    let key = if (i / 7).is_multiple_of(3) { 40.0 } else { 0.0 };
+                    noise(s, -97.3) + key
+                }),
+            ),
+            (
+                "steps",
+                stream(&|s, i| noise(s, -97.3 + 6.0 * ((i / 300) % 3) as f64)),
+            ),
+            // 50 distinct values in ten 0.5 dB bins, about 25 ring entries
+            // per bin, so repeated values pass through the cache.
+            (
+                "ties",
+                stream(&|s, _| {
+                    let x = xorshift64(s);
+                    -90.0 + 0.1 * (x % 5) as f64 + 0.5 * ((x / 5) % 10) as f64
+                }),
+            ),
+            // One bin holds the whole ring, beyond `MEMBER_CAP`.
+            ("constant", stream(&|_, _| -80.25)),
+            (
+                "silence_mixed",
+                stream(&|s, _| {
+                    if xorshift64(s).is_multiple_of(3) {
+                        -200.0
+                    } else {
+                        noise(s, -130.0)
+                    }
+                }),
+            ),
+            (
+                "bin_edges",
+                stream(&|s, _| -100.0 + 0.5 * (xorshift64(s) % 9) as f64),
+            ),
+            (
+                "extremes",
+                stream(&|s, _| match (xorshift64(s) % 7) as usize {
+                    j if j < extremes.len() => extremes[j],
+                    _ => noise(s, -60.0),
+                }),
+            ),
+            ("drift", stream(&|s, i| noise(s, -110.0 + 0.02 * i as f64))),
+            // Every unraised value shares bin 90, so the cache fills to its
+            // cap during the fill, is invalidated by the next insert, and
+            // reads then take the fallback scan.
+            (
+                "crowded_bin",
+                stream(&|s, _| {
+                    let x = xorshift64(s);
+                    let raise = if (x >> 32).is_multiple_of(4) {
+                        20.0
+                    } else {
+                        0.0
+                    };
+                    -95.0 + 0.49 * (x % 1000) as f64 / 1000.0 + raise
+                }),
+            ),
+        ]
+    }
+
+    /// MAN-751 (AC1): after every push the quartile cursor reads the same
+    /// bits as the pre-MAN-751 scan, for the raw floor and, while leading
+    /// silence remains, for the usable floor.
+    #[test]
+    fn quartile_cursor_matches_the_scan_bit_for_bit() {
+        let mut reads = 0usize;
+        for seed in 1..=40u64 {
+            for (name, vals) in cursor_scenarios(seed * 0x9e37_79b9, 1200) {
+                let lead = (seed % 4) as usize * 40; // 0, 40, 80 or 120 leading silent pushes
+                let mut new = ChannelFloor::new();
+                let mut old = ScanFloor::new();
+                let mut st = seed;
+                for (i, v) in std::iter::repeat_n(-200.0, lead).chain(vals).enumerate() {
+                    new.push(v);
+                    old.push(v);
+                    if i < lead {
+                        new.lead_silent += 1;
+                        old.lead_silent += 1;
+                    }
+                    // Read on two pushes in three, so the cursor also catches up
+                    // across several pushes.
+                    if !xorshift64(&mut st).is_multiple_of(3) {
+                        let (a, b) = (new.floor_db(), old.floor_db());
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{name} seed {seed} push {i} floor"
+                        );
+                        if new.lead_silent != 0 {
+                            let (a, b) = (new.usable_floor_db(), old.usable_floor_db());
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "{name} seed {seed} push {i} usable"
+                            );
+                        }
+                        reads += 1;
+                    }
+                }
+            }
+        }
+        assert!(reads > 300_000, "{reads} reads");
+    }
 }
