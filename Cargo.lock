@@ -1113,6 +1113,7 @@ dependencies = [
  "coppa-audio",
  "cpal",
  "hound",
+ "libc",
  "manta-dsp",
  "num-complex",
  "rtrb 0.4.1",

@@ -228,9 +228,10 @@ track ids; see `manta-engine::multi` and
 HPSDR entries by configured host and port. `manta-cli::hpsdr_group` owns one
 startup/reconnect generation per radio, probes shared HL2 capacity before
 control I/O, and supplies one source per DDC to those existing front ends.
-Endpoint aliases are rejected before control I/O. Retirement stops the old
-pump and keepalives before a replacement starts; stale readers cannot retire
-or publish into a newer generation. Each DDC queue retains at most two seconds
+Endpoint aliases are rejected before control I/O. Retirement joins the old
+receive worker, which also sends the keepalives, before a replacement starts;
+stale readers cannot retire or publish into a newer generation. Each DDC queue
+retains at most two seconds
 of native IQ. Eviction reports an exact per-receiver discontinuity and queue
 counter. Decimation resets filter history and converts gaps with carried
 remainders. Acquisition timing is captured at the radio's start command;
