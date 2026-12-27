@@ -294,7 +294,12 @@ impl ChannelFloor {
 }
 
 fn median(vals: &[f64]) -> f64 {
-    let mut v = vals.to_vec();
+    // MAN-751: a stack copy, sorted by the same stable sort and comparator
+    // as before, so the same bits come out without a heap allocation.
+    // Both callers pass one block, at most `BLOCK_CHANNELS` long.
+    let mut buf = [0.0f64; BLOCK_CHANNELS];
+    let v = &mut buf[..vals.len()];
+    v.copy_from_slice(vals);
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = v.len();
     if n == 0 {
@@ -447,14 +452,15 @@ impl FloorBank {
                     self.seed_pushes[b] += 1;
                 }
             }
+            // MAN-751: one pass per channel: push, then read. Each channel's
+            // reads depend only on its own ring and its block's seed count,
+            // which the loop above has already settled.
             for (k, (ch, &p)) in self.channels.iter_mut().zip(power_db).enumerate() {
                 ch.push(p);
                 // A block with no seed push yet is still in leading silence.
                 if bin_index(p) == 0 && self.seed_pushes[k / BLOCK_CHANNELS] == 0 {
                     ch.lead_silent += 1;
                 }
-            }
-            for (k, ch) in self.channels.iter_mut().enumerate() {
                 self.floor_db[k] = ch.floor_db();
                 self.usable_floor_db[k] = if ch.lead_silent == 0 {
                     self.floor_db[k]
