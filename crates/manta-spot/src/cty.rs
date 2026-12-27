@@ -204,7 +204,8 @@ impl Table {
 
 /// The callsign length an exact-call alias must match against: the whole
 /// call, or -- if `call` carries a valid portable designator (`/P`,
-/// `/QRP`, `/MM`, `/AM`, `/M`, `/<digit>`; see `grammar::is_valid_portable`
+/// `/QRP`, `/MM`, `/AM`, `/M`, `/<digit>`, or MAN-824's `/<digit><region>`,
+/// as in `W1AW/4FL`; see `grammar::is_valid_portable`
 /// for the exact set) -- just the base, so `4U1UN/P` still matches an
 /// `=4U1UN`-only alias. An invalid/unrecognized suffix after `/` (garbage,
 /// or a second callsign glued on) is NOT stripped -- the full string must

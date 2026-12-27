@@ -6369,6 +6369,24 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         assert_eq!(released[0].callsign, "W1AW/P");
     }
 
+    /// MAN-824: a call-area-plus-region portable is looked up by its base
+    /// call, same as `W1AW/P`, and the released spot keeps the full call.
+    #[test]
+    fn a_call_area_region_call_is_looked_up_by_its_base_call() {
+        let lookup = Arc::new(ScriptedLookup::default());
+        let mut v2 = recording(CTY_FIXTURE);
+        v2.set_callsign_lookup(lookup.clone());
+        let words = ["DE", "W1AW/4FL", "K"];
+        let mut spots = run(&transmission_events(1, &words, 0), &mut v2);
+        spots.extend(run(&transmission_events(1, &words, 100_000), &mut v2));
+        assert!(spots.is_empty());
+        assert_eq!(lookup.asked(), ["W1AW"]);
+        lookup.settle("W1AW", Existence::Exists);
+        let released = v2.poll_lookups();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].callsign, "W1AW/4FL");
+    }
+
     #[test]
     fn spots_held_for_one_call_are_released_together_in_order() {
         let lookup = Arc::new(ScriptedLookup::default());

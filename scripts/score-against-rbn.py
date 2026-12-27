@@ -87,8 +87,28 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 
 
+# grammar.rs's REGIONS (MAN-824): the US states and DC, and the Canadian
+# provinces and territories a special-event call may sign after its
+# call-area digit. US territories and the legacy Canadian codes (PQ, NF, LB,
+# YK) are excluded, same as grammar.rs.
+_REGIONS = (
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS",
+    "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY",
+    "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
+    "WI", "WY", "DC",
+    "AB", "BC", "MB", "NB", "NL", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT",
+)
+
+
 def _is_valid_portable(p):
-    return p in ("P", "QRP", "MM", "AM", "M") or (len(p) == 1 and p.isdigit())
+    return (
+        p in ("P", "QRP", "MM", "AM", "M")
+        or (len(p) == 1 and p.isdigit())
+        # MAN-824: a call-area digit plus a US state, DC or Canadian
+        # province/territory code, as in W1AW/4FL (grammar.rs's
+        # is_area_region). The digit need not agree with the region.
+        or (len(p) == 3 and "0" <= p[0] <= "9" and p[1:] in _REGIONS)
+    )
 
 
 def _is_valid_base(base):
