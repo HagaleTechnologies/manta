@@ -61,6 +61,13 @@ the git history and `docs/DECISIONS/`.
   the night 40 m matches; ensemble members follow the switches. Default
   decodes are unchanged. See
   [the decision record](docs/DECISIONS/2026-12-26-man825-night-40m-recall-ladder.md).
+- MAN-765: `manta decode --without distinct-tracks` decodes as if MAN-621
+  were absent: with `[spot] station_memory_unlisted_copies` set, an
+  unlisted call's earlier self-IDs on other tracks count once per separate
+  transmission instead of once per track. It measures the 0.1.0 known
+  issue on one main build; ensemble members follow it. Default decodes are
+  unchanged. See
+  [the decision record](docs/DECISIONS/2026-12-27-man765-distinct-track-verdict.md).
 
 ## [0.2.0] - 2026-12-25
 

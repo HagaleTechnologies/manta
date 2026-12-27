@@ -1082,6 +1082,12 @@ pub struct Validator {
     /// `[spot] station_memory_unlisted_copies`: distinct tracks an unlisted
     /// call needs before station memory spots it; 0 keeps the arm SCP-only.
     station_memory_unlisted_copies: u32,
+    /// MAN-765 diagnostic switch for MAN-621's distinct-track count,
+    /// Rust-only (no `[spot]` key; `manta decode --without distinct-tracks`
+    /// clears it). On (the default), an unlisted call's earlier self-IDs on
+    /// other tracks count once per track. Off, once per separate
+    /// transmission, as before MAN-621.
+    distinct_tracks: bool,
     /// `[spot] bust_suppression`: recent spots, `None` when off.
     bust: Option<BustLedger>,
     /// `[spot] misread_hold` (MAN-673): this node's canonical spots over the
@@ -1337,6 +1343,7 @@ impl Validator {
             repetition_count: RepetitionCount::Strict,
             station_memory: None,
             station_memory_unlisted_copies: 0,
+            distinct_tracks: true,
             bust: None,
             misread: None,
             active_calls: None,
@@ -1448,6 +1455,17 @@ impl Validator {
     /// 0 (the default) keeps station memory SCP-only.
     pub fn with_station_memory_unlisted_copies(mut self, copies: u32) -> Self {
         self.station_memory_unlisted_copies = copies;
+        self
+    }
+
+    /// MAN-765 diagnostic switch for MAN-621, Rust-only (`manta decode
+    /// --without distinct-tracks` clears it). On (the default), an
+    /// unlisted call needs `station_memory_unlisted_copies` different
+    /// tracks. Off, earlier self-IDs on other tracks count once per
+    /// separate transmission, as before MAN-621. Calls on MASTER.SCP and
+    /// copies of 2 or less are the same either way.
+    pub fn with_distinct_tracks(mut self, on: bool) -> Self {
+        self.distinct_tracks = on;
         self
     }
 
@@ -1622,7 +1640,14 @@ impl Validator {
         let Some(memory) = self.station_memory.as_mut() else {
             return false;
         };
-        let prior = memory.prior_occurrences(call, freq_hz, track_id, span);
+        // MAN-765: `distinct_tracks` off counts once per separate
+        // transmission on another track (the pre-MAN-621 count), not once
+        // per track.
+        let prior = if self.distinct_tracks {
+            memory.prior_occurrences(call, freq_hz, track_id, span)
+        } else {
+            memory.prior_transmissions(call, freq_hz, track_id, span)
+        };
         memory.record(call, freq_hz, track_id, span);
         if self.scp.as_ref().is_some_and(|s| s.contains(call)) {
             prior >= 1
@@ -5620,6 +5645,7 @@ United States:    5:  8: NA:  40.0:  75.0:  5.0:  K:
         assert!(v.trailer_split);
         assert!(v.exact_pairs);
         assert!(v.contest_splits);
+        assert!(v.distinct_tracks);
     }
 
     /// `CQ DE W2TK` three times on track 1 through a resegmenting,
@@ -10166,6 +10192,147 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         assert!(log
             .iter()
             .all(|d| d.confirmation != Some(Confirmation::StationMemory)));
+    }
+
+    /// MAN-765: replay `(track, seconds)` self-IDs of `call`, track `t` at
+    /// `14_054_500.0 + 10.0 * t` Hz, returning each self-ID's spots.
+    fn replay_self_ids(v: &mut Validator, schedule: &[(u32, u64)], call: &str) -> Vec<Vec<Spot>> {
+        schedule
+            .iter()
+            .map(|&(track, at_s)| {
+                let freq = 14_054_500.0 + 10.0 * f64::from(track);
+                self_id(v, track, freq, at_s, call)
+            })
+            .collect()
+    }
+
+    /// MAN-765 AC3: with `distinct_tracks` off, MAN-621's own schedule
+    /// spots again, and the decision is confirmed by station memory.
+    #[test]
+    fn distinct_tracks_off_counts_one_tracks_repeats_as_separate_copies() {
+        let mut v = memory_validator(false)
+            .with_station_memory(600)
+            .with_station_memory_unlisted_copies(3)
+            .with_distinct_tracks(false);
+        assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+        assert!(self_id(&mut v, 1, 14_054_500.0, 180, "QQ9ZZZ").is_empty());
+        let spots = self_id(&mut v, 2, 14_054_540.0, 300, "QQ9ZZZ");
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "QQ9ZZZ");
+        let spotted: Vec<_> = v
+            .take_decisions()
+            .into_iter()
+            .filter(|d| d.verdict == Verdict::Spotted)
+            .collect();
+        assert_eq!(spotted.len(), 1, "{spotted:?}");
+        assert_eq!(spotted[0].track_id, 2);
+        assert_eq!(spotted[0].confirmation, Some(Confirmation::StationMemory));
+    }
+
+    /// MAN-765 AC4: a station heard over and over on the same two tracks
+    /// spots only with the switch off, and then exactly once.
+    #[test]
+    fn a_call_on_two_alternating_tracks_spots_only_without_distinct_tracks() {
+        // Track 1 at 0 s, track 2 at 120 s and 240 s, track 1 at 360 s.
+        let schedule = [(1u32, 0u64), (2, 120), (2, 240), (1, 360)];
+        let mut on = memory_validator(false)
+            .with_station_memory(600)
+            .with_station_memory_unlisted_copies(3);
+        let on_spots = replay_self_ids(&mut on, &schedule, "QQ9ZZZ");
+        assert!(
+            on_spots.iter().all(|spots| spots.is_empty()),
+            "{on_spots:?}"
+        );
+
+        let mut off = memory_validator(false)
+            .with_station_memory(600)
+            .with_station_memory_unlisted_copies(3)
+            .with_distinct_tracks(false);
+        let off_spots = replay_self_ids(&mut off, &schedule, "QQ9ZZZ");
+        assert!(off_spots[..3].iter().all(|s| s.is_empty()), "{off_spots:?}");
+        assert_eq!(off_spots[3].len(), 1, "{off_spots:?}");
+        assert_eq!(off_spots[3][0].callsign, "QQ9ZZZ");
+        assert_eq!(off_spots[3][0].track_id, 1);
+        let spotted: Vec<_> = off
+            .take_decisions()
+            .into_iter()
+            .filter(|d| d.verdict == Verdict::Spotted)
+            .collect();
+        assert_eq!(spotted.len(), 1, "{spotted:?}");
+        assert_eq!(spotted[0].confirmation, Some(Confirmation::StationMemory));
+
+        // Tracks 1 and 2 alternating every 120 s to 600 s: one spot, on
+        // the fourth self-ID; dedupe withholds the later two.
+        let alternating: Vec<(u32, u64)> =
+            (0..6u64).map(|i| (1 + (i % 2) as u32, 120 * i)).collect();
+        let mut off = memory_validator(false)
+            .with_station_memory(600)
+            .with_station_memory_unlisted_copies(3)
+            .with_distinct_tracks(false);
+        let spots = replay_self_ids(&mut off, &alternating, "QQ9ZZZ");
+        assert!(spots[..3].iter().all(|s| s.is_empty()), "{spots:?}");
+        assert_eq!(spots[3].len(), 1, "{spots:?}");
+        assert_eq!(spots[3][0].callsign, "QQ9ZZZ");
+        assert_eq!(spots[3][0].track_id, 2);
+        assert!(spots[4].is_empty(), "{spots:?}");
+        assert!(spots[5].is_empty(), "{spots:?}");
+        let spotted: Vec<_> = off
+            .take_decisions()
+            .into_iter()
+            .filter(|d| d.verdict == Verdict::Spotted)
+            .collect();
+        assert_eq!(spotted.len(), 1, "{spotted:?}");
+    }
+
+    /// MAN-765 AC5: every case where the two counts agree spots the same
+    /// with the switch on and off.
+    #[test]
+    fn distinct_tracks_switch_leaves_listed_calls_and_two_copies_alone() {
+        for on in [true, false] {
+            // copies = 2, one other track: spot at track 2.
+            let mut v = memory_validator(false)
+                .with_station_memory(600)
+                .with_station_memory_unlisted_copies(2)
+                .with_distinct_tracks(on);
+            assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+            let spots = self_id(&mut v, 2, 14_054_520.0, 120, "QQ9ZZZ");
+            assert_eq!(spots.len(), 1, "on={on}: {spots:?}");
+            assert_eq!(spots[0].track_id, 2);
+
+            // copies = 3, three tracks: spot at track 3.
+            let mut v = memory_validator(false)
+                .with_station_memory(600)
+                .with_station_memory_unlisted_copies(3)
+                .with_distinct_tracks(on);
+            assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+            assert!(self_id(&mut v, 2, 14_054_520.0, 120, "QQ9ZZZ").is_empty());
+            let spots = self_id(&mut v, 3, 14_054_540.0, 240, "QQ9ZZZ");
+            assert_eq!(spots.len(), 1, "on={on}: {spots:?}");
+            assert_eq!(spots[0].track_id, 3);
+
+            // copies = 3, five self-IDs on one track: no spot either way.
+            let mut v = memory_validator(false)
+                .with_station_memory(600)
+                .with_station_memory_unlisted_copies(3)
+                .with_distinct_tracks(on);
+            for at_s in [0, 120, 240, 360, 480] {
+                assert!(
+                    self_id(&mut v, 1, 14_054_500.0, at_s, "QQ9ZZZ").is_empty(),
+                    "on={on}, at {at_s} s"
+                );
+            }
+
+            // A listed call (copies stays 0): the two tracks case.
+            let mut v = memory_validator(true)
+                .with_station_memory(600)
+                .with_distinct_tracks(on);
+            assert!(self_id(&mut v, 1, 14_054_500.0, 0, "QQ9ZZZ").is_empty());
+            assert!(self_id(&mut v, 1, 14_054_500.0, 180, "QQ9ZZZ").is_empty());
+            let spots = self_id(&mut v, 2, 14_054_540.0, 300, "QQ9ZZZ");
+            assert_eq!(spots.len(), 1, "on={on}: {spots:?}");
+            assert_eq!(spots[0].track_id, 2);
+            assert_eq!(spots[0].emission_state, EmissionState::Confirmed);
+        }
     }
 
     /// Two copies on one track within the gate window: an ordinary spot.

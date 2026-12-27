@@ -253,6 +253,11 @@ enum Command {
         /// final-element: a copy that lost a character's final dit to the
         /// debounce is no longer re-read as the call another copy already read.
         ///
+        /// distinct-tracks: with [spot] station_memory_unlisted_copies set, an
+        /// unlisted call's earlier self-IDs on other tracks count once per
+        /// separate transmission again, not once per track, so two copies on
+        /// one track and one on another make three.
+        ///
         /// Repeat the flag or separate values with commas. The JSON report
         /// lists them under `without`. Without this flag the decode is
         /// unchanged.
@@ -260,8 +265,8 @@ enum Command {
         // config key or environment variable by design (plan D5).
         // turn-recheck is MAN-612's change, split-copies MAN-614's; MAN-825
         // added one value per later default-on output change (the `Without`
-        // variants name each ticket); ticket numbers stay out of --help
-        // (help_text_is_free_of_internal_process_jargon).
+        // variants name each ticket); MAN-765 added distinct-tracks; ticket
+        // numbers stay out of --help (help_text_is_free_of_internal_process_jargon).
         #[arg(long, value_enum, value_delimiter = ',', value_name = "CHANGE")]
         without: Vec<Without>,
         /// Write why each callsign candidate was or was not spotted to PATH as
@@ -1132,6 +1137,8 @@ enum Without {
     TurnGapCheck,
     // MAN-825: MAN-820's final-element re-read.
     FinalElement,
+    // MAN-765: MAN-621's distinct tracks for unlisted station memory.
+    DistinctTracks,
 }
 
 impl Without {
@@ -1148,6 +1155,7 @@ impl Without {
             Without::AdjacentCap => "adjacent-cap",
             Without::TurnGapCheck => "turn-gap-check",
             Without::FinalElement => "final-element",
+            Without::DistinctTracks => "distinct-tracks",
         }
     }
 }
@@ -1166,6 +1174,8 @@ fn apply_without(cfg: &mut PipelineConfig, without: &[Without]) {
     cfg.decode.adjacent_cap = on(Without::AdjacentCap);
     cfg.decode.turn_gap_check = on(Without::TurnGapCheck);
     cfg.decode.restore_final_element = on(Without::FinalElement);
+    // MAN-765: MAN-621's distinct-track count for unlisted station memory.
+    cfg.distinct_tracks = on(Without::DistinctTracks);
 }
 
 // MAN-116: `manta bench sensitivity`; see bench.rs and
