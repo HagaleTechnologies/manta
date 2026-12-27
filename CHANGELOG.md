@@ -24,6 +24,18 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-824: a special-event call that signs a call area plus a state, such
+  as `W1AW/4FL`, is now spotted. The grammar's portable-suffix set gains
+  one form: a call-area digit plus one of the 50 US state codes, `DC` or
+  the 13 Canadian province/territory codes (`VE3ABC/3ON`, `W1AW/0NU`),
+  where such calls were withheld as grammar and never spotted. The hour's
+  busts keep their withholding: `W1AW/45`, `W1AW/4E`, `W1AW/4F`, `W1AW/4U`,
+  `W1AW/I`, `W1AL/4FD` and lowercase `/4fl` are still rejected, as are the
+  legacy Canadian codes (`/4PQ`) and US territories (`/4VI`). On a track
+  that read the full suffix, a truncated `W1AW/4` on the same track loses
+  the variant arbitration; where every copy read the truncated form first,
+  the full call is not a candidate and nothing spots (known residual). See
+  [docs/DECISIONS/2026-12-27-man824-call-area-region-suffix.md](docs/DECISIONS/2026-12-27-man824-call-area-region-suffix.md).
 - MAN-820: a weak call whose copy lost the final dit of a character to the
   12 ms debounce, so that it read as a different valid call (`DL3ABK` for
   `DL3ABC`), is now re-read as the call another copy of it already read,

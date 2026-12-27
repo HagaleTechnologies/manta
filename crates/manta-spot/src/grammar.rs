@@ -3,7 +3,9 @@
 //! real allocation gate, see `cty.rs`). Deliberately permissive: 3-7
 //! alphanumeric characters with at least one digit, at least one letter,
 //! ending in a letter, plus an optional portable designator (`/P`, `/QRP`,
-//! `/MM`, `/AM`, `/M`, or `/<digit>`), or instead an optional DXCC prefix
+//! `/MM`, `/AM`, `/M`, `/<digit>`, or MAN-824's `/<digit><region>` -- a
+//! call-area digit plus a US state, DC or Canadian province/territory code,
+//! as in `W1AW/4FL`), or instead an optional DXCC prefix
 //! before the home call (`9H/W5AU`, `KH6/W1ABC`, `F/G3XYZ`; MAN-644): 1-4
 //! letters and digits with at least one letter, strictly shorter than the
 //! home call, not itself call-shaped and not an exchange keyword, so two
@@ -107,6 +109,33 @@ pub fn home_call(call: &str) -> &str {
 pub(crate) fn is_valid_portable(p: &str) -> bool {
     matches!(p, "P" | "QRP" | "MM" | "AM" | "M")
         || (p.len() == 1 && p.chars().next().unwrap().is_ascii_digit())
+        || is_area_region(p)
+}
+
+/// MAN-824: the two-letter region codes a special-event call may sign after
+/// its call-area digit (`W1AW/4FL`): the 50 US states and DC, and the 13
+/// Canadian provinces and territories. US territories are excluded (they
+/// have their own prefixes, so they do not sign `/<digit><region>`), as are
+/// the legacy Canadian codes (`PQ`, `NF`, `LB`, `YK`), lowercase, and any
+/// other length, so RBN's hour of `W1AW/4E`, `/4F`, `/4U` and `/I` busts
+/// stays rejected.
+const REGIONS: [&str; 64] = [
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS",
+    "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY",
+    "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
+    "WI", "WY", "DC", //
+    "AB", "BC", "MB", "NB", "NL", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT",
+];
+
+/// MAN-824: a call-area digit plus a `REGIONS` code (`4FL`, `3ON`), the
+/// special-event form `W1AW/4FL`. The digit need not agree with the region:
+/// no ticket mapping exists and Canadian areas do not map one-to-one to a
+/// call area.
+fn is_area_region(p: &str) -> bool {
+    match p.as_bytes() {
+        [d, a, b] => d.is_ascii_digit() && REGIONS.iter().any(|r| r.as_bytes() == [*a, *b]),
+        _ => false,
+    }
 }
 
 /// A blanket per-character repeat-count limit was tried here (2026-09-09)
@@ -166,6 +195,56 @@ mod tests {
             "K5ARH/3",
         ] {
             assert!(is_plausible(call), "{call} should be plausible");
+        }
+    }
+
+    /// MAN-824: a call-area digit plus a US state, DC or Canadian
+    /// province/territory code is a valid portable suffix, so special-event
+    /// calls such as `W1AW/4FL` are plausible. The base call stays the
+    /// licensee's call and the call is not a DXCC-prefixed one.
+    #[test]
+    fn accepts_call_area_region_suffixes() {
+        for call in [
+            "W1AW/4FL",
+            "W1AW/4TN",
+            "K5ARH/6CA",
+            "W1AW/3DC",
+            "W1AW/5AR",
+            "VE3ABC/3ON",
+            "W1AW/7BC",
+            "W1AW/0NU",
+        ] {
+            assert!(is_plausible(call), "{call} should be plausible");
+            assert_eq!(home_call(call), call.split_once('/').unwrap().0, "{call}");
+            assert!(!is_prefixed(call), "{call} should not be prefix-form");
+        }
+    }
+
+    /// MAN-824: a busted region suffix is still no portable, so the call
+    /// stays withheld as grammar: two digits (`/45`), one letter (`/4E`,
+    /// `/4F`, `/4U`), no digit (`/I`), a code that is not in the table
+    /// (`W1AL/4FD`, `/FL`), the wrong length (`/44`, `/4FLX`), lowercase
+    /// (`/4fl`), a legacy Canadian code (`/4PQ`), a US territory (`/4VI`),
+    /// and `W1/4FL`, which now takes the portable branch and fails
+    /// `is_valid_base("W1")`.
+    #[test]
+    fn rejects_busted_region_suffixes() {
+        for call in [
+            "W1AW/45",
+            "W1AW/4E",
+            "W1AW/4F",
+            "W1AW/4U",
+            "W1AW/I",
+            "W1AL/4FD",
+            "W1AW/FL",
+            "W1AW/44",
+            "W1AW/4FLX",
+            "W1AW/4fl",
+            "W1AW/4PQ",
+            "W1AW/4VI",
+            "W1/4FL",
+        ] {
+            assert!(!is_plausible(call), "{call} should be rejected");
         }
     }
 

@@ -702,6 +702,15 @@ class BustRateTests(unittest.TestCase):
         self.assertFalse(scorer._is_plausible_callsign(scorer.normalize_spotter(scorer.REPORT_NODE)))
         self.assertNotIn(scorer.REPORT_NODE, {s["spotter"] for s in day["spots"]})
 
+    def test_a_call_area_region_call_is_plausible(self):
+        """MAN-824: the Python port accepts a call-area digit plus a US state,
+        DC or Canadian province code, and keeps the hour's busts rejected."""
+        self.assertTrue(scorer._is_plausible_callsign("W1AW/4FL"))
+        self.assertTrue(scorer._is_plausible_callsign("W1AW/4TN"))
+        self.assertFalse(scorer._is_plausible_callsign("W1AW/45"))
+        self.assertFalse(scorer._is_plausible_callsign("W1AW/4F"))
+        self.assertFalse(scorer._is_plausible_callsign("W1AW/I"))
+
     def test_only_canonical_cw_cq_spots_are_counted(self):
         day = scorer.load_rbn_day(self.day)
         px2v_counted = ("PX2V", 7050500.0, 2700, "cq", None, None)
