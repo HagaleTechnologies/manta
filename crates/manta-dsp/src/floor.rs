@@ -36,6 +36,11 @@ const SEED_OFFSET_DB: f64 = 3.8;
 /// alpha = 1 - e^(-2.667/40).
 pub(crate) const GATE_EMA_ALPHA: f64 = 0.0645;
 
+/// MAN-751: the most entries of one bin the quartile cursor keeps sorted.
+/// Stationary noise puts about 6 to 8 of a 250-entry ring in the quartile's
+/// 0.5 dB bin; a fuller bin falls back to the scan.
+const MEMBER_CAP: usize = 32;
+
 fn bin_index(power_db: f64) -> usize {
     (((power_db - HIST_MIN_DB) / BIN_WIDTH_DB).floor() as isize).clamp(0, HIST_BINS as isize - 1)
         as usize
@@ -44,6 +49,11 @@ fn bin_index(power_db: f64) -> usize {
 /// One channel's order-statistic floor estimator: a 250-entry ring backed
 /// by a 280-bin histogram that locates the quantile's bin without sorting;
 /// the quantile itself is the exact ring value of that rank. SPEC §2.1.
+///
+/// MAN-751: a read keeps the cursor (`q_bin`, `below`) where it found the
+/// rank, `push` keeps `below` current, and `members` holds `q_bin`'s exact
+/// values in `f64::total_cmp` order, so a read moves the cursor a bin or
+/// two at most and indexes the cache instead of scanning the ring.
 struct ChannelFloor {
     ring: [u16; RING_LEN],
     /// MAN-633: the exact dB value of each ring entry, so the floor is a
@@ -58,6 +68,16 @@ struct ChannelFloor {
     /// non-silent push (a source opening with digital silence) still in
     /// the ring. The ring is FIFO, so they are always its oldest entries.
     lead_silent: u16,
+    /// MAN-751: the bin the last read's rank fell in (bin 0 before the
+    /// first read, where the old walk started).
+    q_bin: u16,
+    /// MAN-751: ring entries in bins below `q_bin`, kept current by `push`.
+    below: u16,
+    /// MAN-751: `members[..members_len]` are `q_bin`'s entries sorted by
+    /// `f64::total_cmp` while `members_valid`.
+    members_valid: bool,
+    members_len: u8,
+    members: [f64; MEMBER_CAP],
 }
 
 impl ChannelFloor {
@@ -69,6 +89,11 @@ impl ChannelFloor {
             ring_pos: 0,
             filled: 0,
             lead_silent: 0,
+            q_bin: 0,
+            below: 0,
+            members_valid: false,
+            members_len: 0,
+            members: [0.0; MEMBER_CAP],
         }
     }
 
@@ -76,18 +101,55 @@ impl ChannelFloor {
         let bin = bin_index(power_db);
         if self.filled == RING_LEN {
             let evict_bin = self.ring[self.ring_pos] as usize;
+            let evict_val = self.vals[self.ring_pos];
             self.hist[evict_bin] = self.hist[evict_bin].saturating_sub(1);
             // While any leading silence is left it is the oldest entry.
             if evict_bin == 0 {
                 self.lead_silent = self.lead_silent.saturating_sub(1);
             }
+            self.cursor_leave(evict_bin, evict_val);
         } else {
             self.filled += 1;
         }
         self.ring[self.ring_pos] = bin as u16;
         self.vals[self.ring_pos] = power_db;
         self.hist[bin] = self.hist[bin].saturating_add(1);
+        self.cursor_enter(bin, power_db);
         self.ring_pos = (self.ring_pos + 1) % RING_LEN;
+    }
+
+    /// MAN-751: an entry left the ring.
+    #[inline]
+    fn cursor_leave(&mut self, bin: usize, v: f64) {
+        let q = self.q_bin as usize;
+        if bin < q {
+            self.below -= 1;
+        } else if bin == q && self.members_valid {
+            let m = self.members_len as usize;
+            let i = self.members[..m].partition_point(|x| x.total_cmp(&v).is_lt());
+            debug_assert_eq!(self.members[i].to_bits(), v.to_bits());
+            self.members.copy_within(i + 1..m, i);
+            self.members_len -= 1;
+        }
+    }
+
+    /// MAN-751: an entry joined the ring.
+    #[inline]
+    fn cursor_enter(&mut self, bin: usize, v: f64) {
+        let q = self.q_bin as usize;
+        if bin < q {
+            self.below += 1;
+        } else if bin == q && self.members_valid {
+            let m = self.members_len as usize;
+            if m == MEMBER_CAP {
+                self.members_valid = false;
+            } else {
+                let i = self.members[..m].partition_point(|x| x.total_cmp(&v).is_lt());
+                self.members.copy_within(i..m, i + 1);
+                self.members[i] = v;
+                self.members_len += 1;
+            }
+        }
     }
 
     /// SPEC §2.1: 25th percentile. A cumulative histogram scan finds the
@@ -96,7 +158,76 @@ impl ChannelFloor {
     /// silence and anything below its range, still reads as its centre.
     /// Startup (ring partially filled): quantile is taken over whatever's
     /// present, less `skip` bottom-bin entries.
-    fn quantile_db(&self, q: f64, skip: usize) -> f64 {
+    ///
+    /// MAN-751: leaving out `skip` bottom-bin entries makes the target the
+    /// `(target + skip)`-th smallest of the whole ring, so one cursor
+    /// serves both reads. It starts from the bin the last read found.
+    fn quantile_db(&mut self, q: f64, skip: usize) -> f64 {
+        let n = self.filled - skip;
+        if n == 0 {
+            return HIST_MIN_DB;
+        }
+        let target = ((q * n as f64).ceil() as usize).max(1);
+        let r = target + skip;
+        let start = self.q_bin as usize;
+        let (mut b, mut below) = (start, self.below as usize);
+        while r <= below {
+            b -= 1;
+            below -= self.hist[b] as usize;
+        }
+        while r > below + self.hist[b] as usize {
+            below += self.hist[b] as usize;
+            b += 1;
+        }
+        if b != start {
+            self.members_valid = false;
+        }
+        self.q_bin = b as u16;
+        self.below = below as u16;
+        let out = if b == 0 {
+            HIST_MIN_DB + 0.5 * BIN_WIDTH_DB
+        } else {
+            let rank = r - below;
+            if !self.members_valid && (self.hist[b] as usize) <= MEMBER_CAP {
+                self.rebuild_members();
+            }
+            if self.members_valid {
+                self.members[rank - 1]
+            } else {
+                self.nth_in_bin(b as u16, rank)
+            }
+        };
+        debug_assert_eq!(
+            out.to_bits(),
+            self.quantile_db_scan(q, skip).to_bits(),
+            "MAN-751: cursor read diverged from the scan"
+        );
+        out
+    }
+
+    /// MAN-751: `q_bin`'s entries, sorted, from one pass over the ring.
+    fn rebuild_members(&mut self) {
+        let bin = self.q_bin;
+        let mut m = 0;
+        for (&b, &v) in self.ring[..self.filled]
+            .iter()
+            .zip(&self.vals[..self.filled])
+        {
+            if b == bin {
+                self.members[m] = v;
+                m += 1;
+            }
+        }
+        self.members[..m].sort_unstable_by(f64::total_cmp);
+        self.members_len = m as u8;
+        self.members_valid = true;
+    }
+
+    /// The pre-MAN-751 read: walk the histogram from bin 0, then select
+    /// among the bin's entries. Debug builds check every cursor read
+    /// against it (MAN-751 D5: compiled in every profile, because
+    /// `debug_assert_eq!` type-checks its arguments in release too).
+    fn quantile_db_scan(&self, q: f64, skip: usize) -> f64 {
         let n = self.filled - skip;
         if n == 0 {
             return HIST_MIN_DB;
@@ -141,13 +272,13 @@ impl ChannelFloor {
         *nth
     }
 
-    fn floor_db(&self) -> f64 {
+    fn floor_db(&mut self) -> f64 {
         self.quantile_db(FLOOR_QUANTILE, 0)
     }
 
     /// MAN-115: the lower quartile without the leading silence, or the raw
     /// one when the ring holds nothing else. Never below `floor_db`.
-    fn usable_floor_db(&self) -> f64 {
+    fn usable_floor_db(&mut self) -> f64 {
         let skip = self.lead_silent as usize;
         if skip == self.filled {
             self.floor_db()
@@ -323,7 +454,7 @@ impl FloorBank {
                     ch.lead_silent += 1;
                 }
             }
-            for (k, ch) in self.channels.iter().enumerate() {
+            for (k, ch) in self.channels.iter_mut().enumerate() {
                 self.floor_db[k] = ch.floor_db();
                 self.usable_floor_db[k] = if ch.lead_silent == 0 {
                     self.floor_db[k]
