@@ -96,13 +96,23 @@ pub fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// MAN-316: parses a downloaded `cty.dat` and returns it only if it looks
-/// like a complete AD1C file; `Err` is the reason, worded to follow
-/// "download rejected: " in the operator's log. `bundled` is the built-in
-/// copy, the size a download is measured against.
+/// Maximum downloaded bytes and alias tokens relative to the built-in copy.
+pub const CTY_SIZE_MULTIPLE: usize = 8;
+
+/// Parses a downloaded `cty.dat`: strip BOM, check byte size, validate all
+/// fields and aliases, then apply the existing completeness checks. `Err`
+/// follows "download rejected: " in the operator log.
 pub fn accept_cty(text: &str, bundled: &cty::Table) -> Result<cty::Table, String> {
     let text = strip_bom(text);
-    let table = cty::Table::parse(text);
+    if text.len() > CTY_SIZE_MULTIPLE * crate::CTY_DAT.len() {
+        return Err(format!(
+            "it is {} bytes, over {CTY_SIZE_MULTIPLE} times the built-in copy's {}",
+            text.len(),
+            crate::CTY_DAT.len()
+        ));
+    }
+    let table = cty::Table::parse_checked(text, CTY_SIZE_MULTIPLE * bundled.len())
+        .map_err(|why| implausible_reason(&why, bundled.len()))?;
     if table.is_empty() {
         return Err("it lists no prefixes".into());
     }
@@ -125,6 +135,20 @@ pub fn accept_cty(text: &str, bundled: &cty::Table) -> Result<cty::Table, String
         ));
     }
     Ok(table)
+}
+
+fn implausible_reason(why: &cty::Implausible<'_>, bundled_prefixes: usize) -> String {
+    use cty::Implausible;
+    match why {
+        Implausible::TooManyAliases { limit } => format!("it lists over {limit} aliases, {CTY_SIZE_MULTIPLE} times the built-in copy's {bundled_prefixes} prefixes"),
+        Implausible::FieldTooLong { entity, field, bytes, limit } => format!("entity \"{}\" has a {bytes}-byte {field}, over {limit}", quoted_line(entity)),
+        Implausible::Continent { entity, value } => format!("entity \"{}\" has continent \"{}\", not AF, AN, AS, EU, NA, OC or SA", quoted_line(entity), quoted_line(value)),
+        Implausible::CqZone { entity, value } => format!("entity \"{}\" has CQ zone \"{}\", not 1 to 40", quoted_line(entity), quoted_line(value)),
+        Implausible::Latitude { entity, value } => format!("entity \"{}\" has latitude \"{}\", not -90 to 90", quoted_line(entity), quoted_line(value)),
+        Implausible::Longitude { entity, value } => format!("entity \"{}\" has longitude \"{}\", not -180 to 180", quoted_line(entity), quoted_line(value)),
+        Implausible::AliasTooLong { entity, alias, bytes, limit } => format!("entity \"{}\" has a {bytes}-byte alias \"{}\", over {limit}", quoted_line(entity), quoted_line(alias)),
+        Implausible::AliasZone { entity, alias, value } => format!("entity \"{}\" has alias \"{}\" with CQ zone \"{}\", not 1 to 40", quoted_line(entity), quoted_line(alias), quoted_line(value)),
+    }
 }
 
 /// Longest line text a rejection quotes, in characters; a longer line (a
@@ -242,6 +266,124 @@ mod tests {
 <address>Apache/2.4.62 (Debian) Server at www.country-files.com Port 80</address>
 </body></html>
 ";
+
+    fn bad_geography(cq: &str, continent: &str, lat: &str, lon: &str, aliases: &str) -> String {
+        format!(
+            "{}Bad Geography: {cq}: 27: {continent}: {lat}: {lon}: 0.0: QQ9:\n {aliases};\n",
+            crate::CTY_DAT
+        )
+    }
+
+    #[test]
+    fn accept_cty_rejects_each_implausible_field() {
+        let bundled = cty::Table::bundled();
+        for (value, field, expected) in [
+            (
+                "ZZ",
+                "continent",
+                "continent \"ZZ\", not AF, AN, AS, EU, NA, OC or SA",
+            ),
+            (
+                "EUR",
+                "continent",
+                "continent \"EUR\", not AF, AN, AS, EU, NA, OC or SA",
+            ),
+            (
+                "",
+                "continent",
+                "continent \"\", not AF, AN, AS, EU, NA, OC or SA",
+            ),
+            (
+                "\u{1b}[",
+                "continent",
+                "continent \"?[\", not AF, AN, AS, EU, NA, OC or SA",
+            ),
+            ("0", "CQ zone", "CQ zone \"0\", not 1 to 40"),
+            ("41", "CQ zone", "CQ zone \"41\", not 1 to 40"),
+            ("9999", "CQ zone", "CQ zone \"9999\", not 1 to 40"),
+            ("x", "CQ zone", "CQ zone \"x\", not 1 to 40"),
+            ("-5", "CQ zone", "CQ zone \"-5\", not 1 to 40"),
+            ("90.1", "latitude", "latitude \"90.1\", not -90 to 90"),
+            ("-90.1", "latitude", "latitude \"-90.1\", not -90 to 90"),
+            ("nan", "latitude", "latitude \"nan\", not -90 to 90"),
+            ("inf", "latitude", "latitude \"inf\", not -90 to 90"),
+            ("1e308", "latitude", "latitude \"1e308\", not -90 to 90"),
+            ("180.1", "longitude", "longitude \"180.1\", not -180 to 180"),
+            (
+                "-180.1",
+                "longitude",
+                "longitude \"-180.1\", not -180 to 180",
+            ),
+            ("NaN", "longitude", "longitude \"NaN\", not -180 to 180"),
+            ("-inf", "longitude", "longitude \"-inf\", not -180 to 180"),
+        ] {
+            let (cq, continent, lat, lon) = match field {
+                "continent" => ("14", value, "50.0", "-5.0"),
+                "CQ zone" => (value, "EU", "50.0", "-5.0"),
+                "latitude" => ("14", "EU", value, "-5.0"),
+                _ => ("14", "EU", "50.0", value),
+            };
+            let result =
+                accept_cty(&bad_geography(cq, continent, lat, lon, "QQ9"), &bundled).unwrap_err();
+            assert_eq!(result, format!("entity \"Bad Geography\" has {expected}"));
+        }
+        for zone in ["0", "41", "x"] {
+            let alias = format!("QQ9({zone})");
+            assert_eq!(accept_cty(&bad_geography("14", "EU", "50.0", "-5.0", &alias), &bundled).unwrap_err(),
+                format!("entity \"Bad Geography\" has alias \"{alias}\" with CQ zone \"{zone}\", not 1 to 40"));
+        }
+        let alias = format!("QQ7{}", "A".repeat(30));
+        assert_eq!(
+            accept_cty(&bad_geography("14", "EU", "50.0", "-5.0", &alias), &bundled).unwrap_err(),
+            format!("entity \"Bad Geography\" has a 33-byte alias \"{alias}\", over 32")
+        );
+        let long_name = "N".repeat(65);
+        let body = format!(
+            "{}{}: 14: 27: EU: 50.0: -5.0: 0.0: QQ9:\n QQ9;\n",
+            crate::CTY_DAT,
+            long_name
+        );
+        assert_eq!(
+            accept_cty(&body, &bundled).unwrap_err(),
+            format!("entity \"{}…\" has a 65-byte name, over 64", "N".repeat(60))
+        );
+        assert_eq!(
+            accept_cty(
+                &bad_geography("14", "EU", "40.00000000000000", "-5.0", "QQ9"),
+                &bundled
+            )
+            .unwrap_err(),
+            "entity \"Bad Geography\" has a 17-byte latitude, over 16"
+        );
+    }
+
+    #[test]
+    fn accept_cty_takes_every_boundary_value() {
+        let body = format!("{}{}: 1: 27: AN: -90.0: 180.0: 0.0: QQ9:\n QQ9(40),QQ8(1),QQ7{};\nEdge North: 40: 27: na: 90: -180: 0.00000000000000: QQ6:\n QQ6;\n",
+            crate::CTY_DAT, "N".repeat(64), "A".repeat(29));
+        let table = accept_cty(&body, &cty::Table::bundled()).unwrap();
+        let south = table.lookup("QQ9ZZZ").unwrap();
+        assert_eq!(
+            (
+                south.continent.as_str(),
+                south.cq_zone,
+                south.lat,
+                south.lon
+            ),
+            ("AN", 40, -90.0, -180.0)
+        );
+        assert_eq!(table.lookup("QQ8ZZZ").unwrap().cq_zone, 1);
+        let north = table.lookup("QQ6ZZZ").unwrap();
+        assert_eq!(
+            (
+                north.continent.as_str(),
+                north.cq_zone,
+                north.lat,
+                north.lon
+            ),
+            ("NA", 40, 90.0, 180.0)
+        );
+    }
 
     #[test]
     fn live_store_bumps_generation_and_load_returns_the_new_value() {

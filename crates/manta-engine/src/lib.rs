@@ -227,6 +227,11 @@ pub struct PipelineConfig {
     /// --without contest-splits` clears it. See
     /// `manta_spot::Validator::with_contest_splits`.
     pub contest_splits: bool,
+    /// MAN-765 diagnostic switch for MAN-621's distinct-track count of
+    /// unlisted station-memory confirmations, Rust-only. Default true;
+    /// `manta decode --without distinct-tracks` clears it. See
+    /// `manta_spot::Validator::with_distinct_tracks`.
+    pub distinct_tracks: bool,
     /// MAN-609: how separate copies are counted (`[spot]
     /// repetition_count`, default strict).
     pub repetition_count: manta_spot::RepetitionCount,
@@ -306,6 +311,7 @@ impl PipelineConfig {
                 .with_contest_splits(self.contest_splits)
                 .with_station_memory(self.station_memory_s)
                 .with_station_memory_unlisted_copies(self.station_memory_unlisted_copies)
+                .with_distinct_tracks(self.distinct_tracks)
                 .with_bust_suppression(self.bust_suppression)
                 .with_signoff_self_id_copies(self.signoff_self_id_copies)
                 .with_known_call_copies(self.known_call_copies)
@@ -343,6 +349,7 @@ impl Default for PipelineConfig {
             trailer_split: true,
             exact_pairs: true,
             contest_splits: true,
+            distinct_tracks: true,
             repetition_count: manta_spot::RepetitionCount::Strict,
             station_memory_s: 0,
             station_memory_unlisted_copies: 0,
@@ -402,9 +409,10 @@ pub struct DecodeReport {
     /// --without`), each once, in the flag's declaration order (MAN-825:
     /// `turn-recheck`, `split-copies`, `trailer-split`, `prefix-gap`,
     /// `short-breaks`, `exact-pairs`, `contest-splits`, `adjacent-cap`,
-    /// `turn-gap-check`, `final-element`). `without` in JSON, omitted when
-    /// empty, so a default report keeps its shape. The engine leaves it
-    /// empty; the CLI fills it from the flag before printing.
+    /// `turn-gap-check`, `final-element`, `distinct-tracks` (MAN-765)).
+    /// `without` in JSON, omitted when empty, so a default report keeps its
+    /// shape. The engine leaves it empty; the CLI fills it from the flag
+    /// before printing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<&'static str>,
     /// Input sample rate, for turning `rtty` sample timestamps into
@@ -1628,12 +1636,68 @@ mod tests {
         assert!(cfg.trailer_split);
         assert!(cfg.exact_pairs);
         assert!(cfg.contest_splits);
+        assert!(cfg.distinct_tracks);
         assert!(cfg.decode.turn_recheck);
         assert!(cfg.decode.restore_final_element);
         assert!(cfg.decode.prefix_gap);
         assert!(cfg.decode.short_breaks);
         assert!(cfg.decode.turn_gap_check);
         assert!(cfg.decode.adjacent_cap);
+    }
+
+    /// MAN-765 AC6: `PipelineConfig.distinct_tracks` reaches the validator
+    /// production decodes use. `DE K9QZX K` on track 1 at 0 s and 180 s,
+    /// then on track 2 (+40 Hz) at 300 s; `K9QZX` is not on the bundled
+    /// MASTER.SCP, so only the unlisted station-memory arm can spot it.
+    #[test]
+    fn pipeline_distinct_tracks_reaches_the_validator() {
+        use manta_decode::tree::Glyph;
+        const FS: f64 = 96_000.0;
+        let spots = |distinct_tracks: bool| -> Vec<Spot> {
+            let mut v = PipelineConfig {
+                station_memory_s: 600,
+                station_memory_unlisted_copies: 3,
+                distinct_tracks,
+                ..Default::default()
+            }
+            .validator(FS)
+            .unwrap();
+            let mut spots = Vec::new();
+            for (track, freq, at_s) in [
+                (1u32, 14_054_500.0, 0u64),
+                (1, 14_054_500.0, 180),
+                (2, 14_054_540.0, 300),
+            ] {
+                let start = at_s * FS as u64;
+                v.ingest(&DecoderEvent::TrackMeta {
+                    track_id: track,
+                    sample_ts: start,
+                    snr_2500_db: 20.0,
+                    freq_hz: freq,
+                    last_char_ts: start,
+                });
+                let mut ts = start + 1;
+                for word in ["DE", "K9QZX", "K"] {
+                    for c in word.chars() {
+                        spots.extend(v.ingest(&DecoderEvent::char_decoded(
+                            track,
+                            ts,
+                            Glyph::Char(c),
+                            0.95,
+                        )));
+                        ts += 100;
+                    }
+                    spots.extend(v.ingest(&DecoderEvent::word_boundary(track, ts)));
+                    ts += 100;
+                }
+            }
+            spots
+        };
+        assert!(spots(true).is_empty(), "the default withholds it");
+        let off = spots(false);
+        assert_eq!(off.len(), 1, "{off:?}");
+        assert_eq!(off[0].callsign, "K9QZX");
+        assert_eq!(off[0].track_id, 2);
     }
 
     #[test]

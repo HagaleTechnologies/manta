@@ -24,6 +24,18 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-824: a special-event call that signs a call area plus a state, such
+  as `W1AW/4FL`, is now spotted. The grammar's portable-suffix set gains
+  one form: a call-area digit plus one of the 50 US state codes, `DC` or
+  the 13 Canadian province/territory codes (`VE3ABC/3ON`, `W1AW/0NU`),
+  where such calls were withheld as grammar and never spotted. The hour's
+  busts keep their withholding: `W1AW/45`, `W1AW/4E`, `W1AW/4F`, `W1AW/4U`,
+  `W1AW/I`, `W1AL/4FD` and lowercase `/4fl` are still rejected, as are the
+  legacy Canadian codes (`/4PQ`) and US territories (`/4VI`). On a track
+  that read the full suffix, a truncated `W1AW/4` on the same track loses
+  the variant arbitration; where every copy read the truncated form first,
+  the full call is not a candidate and nothing spots (known residual). See
+  [docs/DECISIONS/2026-12-27-man824-call-area-region-suffix.md](docs/DECISIONS/2026-12-27-man824-call-area-region-suffix.md).
 - MAN-820: a weak call whose copy lost the final dit of a character to the
   12 ms debounce, so that it read as a different valid call (`DL3ABK` for
   `DL3ABC`), is now re-read as the call another copy of it already read,
@@ -49,6 +61,17 @@ the git history and `docs/DECISIONS/`.
   the night 40 m matches; ensemble members follow the switches. Default
   decodes are unchanged. See
   [the decision record](docs/DECISIONS/2026-12-26-man825-night-40m-recall-ladder.md).
+- MAN-765: `manta decode --without distinct-tracks` decodes as if MAN-621
+  were absent: with `[spot] station_memory_unlisted_copies` set, an
+  unlisted call's earlier self-IDs on other tracks count once per separate
+  transmission instead of once per track. It measures the 0.1.0 known
+  issue on one main build; ensemble members follow it. Default decodes are
+  unchanged. See
+  [the decision record](docs/DECISIONS/2026-12-27-man765-distinct-track-verdict.md).
+
+### Fixed
+
+- MAN-797: with `[spot].refresh_lists` on, a downloaded `cty.dat` can no longer exhaust memory or put arbitrary text into every JSON spot. A download is now rejected, and the list in use stays, if it is over 8 times the built-in copy's size, has over 8 times its prefix count in aliases, or has a header field that is too long or out of range. Out of range means a continent other than `AF`, `AN`, `AS`, `EU`, `NA`, `OC` or `SA`, a CQ zone outside 1 to 40, a latitude outside -90 to 90 or a longitude outside -180 to 180. The `warning: list refresh: cty download rejected:` line names the field. The parser also stores each entity's details once instead of once per alias, so an explicit `--cty` file no longer costs memory per alias either. Spots from a valid file are unchanged. See [the decision record](docs/DECISIONS/2026-12-28-man797-cty-download-plausibility.md).
 
 ## [0.2.0] - 2026-12-25
 

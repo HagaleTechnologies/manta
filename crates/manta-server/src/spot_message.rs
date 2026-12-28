@@ -62,7 +62,8 @@ pub const NO_DXCC_ENTITY: i64 = 0;
 /// True when `callsign` carries the maritime-mobile (`/MM`) or aeronautical-
 /// mobile (`/AM`) designator -- the two portable designators of
 /// `grammar::is_valid_portable`'s set that place a station outside every DXCC
-/// entity (at sea, or airborne). The others (`/P`, `/QRP`, `/M`, `/<digit>`)
+/// entity (at sea, or airborne). The others (`/P`, `/QRP`, `/M`, `/<digit>`,
+/// and MAN-824's `/<digit><region>` such as `/4FL`)
 /// mean "somewhere else", which cty.dat's base-prefix answer still describes
 /// at entity granularity.
 ///
@@ -857,7 +858,14 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
     #[test]
     fn the_other_portable_designators_keep_their_home_entity() {
         let cty = cty::Table::parse(CTY_FIXTURE);
-        for call in ["K5ARH/P", "K5ARH/QRP", "K5ARH/M", "K5ARH/3", "K5ARH"] {
+        for call in [
+            "K5ARH/P",
+            "K5ARH/QRP",
+            "K5ARH/M",
+            "K5ARH/3",
+            "K5ARH/4FL",
+            "K5ARH",
+        ] {
             let mut spot = sample_spot();
             spot.callsign = call.to_string();
             let msg = SpotMessage::from_spot(&spot, "W3XYZ", None, &cty, "manta-0.1.0", 0, 0, 0);

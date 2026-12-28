@@ -3152,10 +3152,10 @@ fn receiver_desc_names_the_tci_server() {
 }
 
 /// MAN-825 AC9: each `--without` value clears exactly its own switch and
-/// leaves the other nine on, and no value leaves its switch on.
+/// leaves the other ten on, and no value leaves its switch on.
 #[test]
 fn each_without_value_clears_only_its_switch() {
-    fn switches(cfg: &PipelineConfig) -> [(&'static str, bool); 10] {
+    fn switches(cfg: &PipelineConfig) -> [(&'static str, bool); 11] {
         [
             ("turn-recheck", cfg.decode.turn_recheck),
             ("split-copies", cfg.split_copies),
@@ -3167,10 +3167,11 @@ fn each_without_value_clears_only_its_switch() {
             ("adjacent-cap", cfg.decode.adjacent_cap),
             ("turn-gap-check", cfg.decode.turn_gap_check),
             ("final-element", cfg.decode.restore_final_element),
+            ("distinct-tracks", cfg.distinct_tracks),
         ]
     }
     let variants = <Without as clap::ValueEnum>::value_variants();
-    assert_eq!(variants.len(), 10);
+    assert_eq!(variants.len(), 11);
     let mut none = PipelineConfig::default();
     apply_without(&mut none, &[]);
     assert!(

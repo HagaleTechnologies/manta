@@ -188,7 +188,7 @@ callsign, mode and band.
 | `frequency` | integer | never | Spot frequency in Hz, rounded to the nearest Hz. It is an absolute RF frequency only when the source has an RF reference (MAN-34). FT8/FT4: the mode's dial frequency plus the decoder's audio offset. |
 | `band` | string | never | Amateur band label derived from the rounded `frequency`: `2200m`, `630m`, `160m`, `80m`, `60m`, `40m`, `30m`, `20m`, `17m`, `15m`, `12m`, `10m` or `6m`. `"unknown"` outside those allocations. Band edges are inclusive. |
 | `mode` | string | never | `"CW"`, `"RTTY"`, `"FT8"` or `"FT4"`: the mode the spot was decoded in. |
-| `dxCall` | string | never | The decoded callsign, as validated. It may carry a `/` designator such as `/P` or `/MM`. |
+| `dxCall` | string | never | The decoded callsign, as validated. It may carry a `/` designator such as `/P` or `/MM`, or a call area plus a state or province such as `/4FL` (MAN-824). |
 | `dxGrid` | string or null | unless an FT8/FT4 `CQ` carried a grid | The 4-character Maidenhead locator from an FT8/FT4 `CQ` message (`"FN31"`). Always `null` on CW spots. |
 | `dxLat` | number or null | when unresolved | Latitude in degrees, north positive, of the `cty.dat` entry the call resolves to (an entity reference point, not the station's position). `null` when the call does not resolve, or carries `/MM` or `/AM`. |
 | `dxLon` | number or null | when unresolved | Longitude in degrees, east positive (manta flips `cty.dat`'s west-positive sign). `null` in the same cases as `dxLat`. |

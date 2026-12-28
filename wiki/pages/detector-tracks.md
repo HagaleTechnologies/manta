@@ -144,6 +144,12 @@ Order statistics rather than a mean floor is the load-bearing choice: CW is burs
   `quantile_db_scan`, the old scan. See the
   [decision record](../../docs/DECISIONS/2026-12-27-man751-quartile-cursor.md).
 
+- MAN-750: the speech-band DFT shares one runtime coefficient table across
+  bands. Build each sine and cosine pair from the original, unreduced angle
+  expression on the decoding host. Keep the DFT accumulation order and starting
+  values, or marked speech bands can change. See the
+  [decision record](../../docs/DECISIONS/2026-12-27-man750-speech-dft-table.md).
+
 - MAN-524: ownership, spawn admission and merge read track centres through
   a per-pass `CenterIndex` (`track/neighbours.rs`), never cached. A test
   that moves `tm.tracks[..].center` must build `tm.center_index()` after

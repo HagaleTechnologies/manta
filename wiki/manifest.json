@@ -66,7 +66,11 @@
       "visibility": "public"
     },
     {
+<<<<<<< HEAD
       "hash": "sha256:d371b967dbad18794839c6a4206f4b16d2cfe4045b5e8e9dbfdfcff35054ee4c",
+=======
+      "hash": "sha256:2f865c8cb3a4a1e3bbdb6d2eb4308bef64a174b8cdaf8227eaa9b6b72c43ad79",
+>>>>>>> 6545ce06b21cc295a55d2e5351f45047f7a15410
       "id": "detector-tracks",
       "kind": "subsystem",
       "links": [

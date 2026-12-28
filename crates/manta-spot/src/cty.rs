@@ -3,8 +3,8 @@
 //! AD1C format: each entry is
 //! `Name: cq-zone: itu-zone: continent: lat: lon: utc-offset: primary-prefix:`
 //! followed by a comma-separated alias list terminated by `;` (the alias
-//! list may span multiple lines). Only the alias list matters here --
-//! country metadata isn't needed for a boolean allocation gate. Aliases may
+//! list may span multiple lines). The alias list drives allocation and the
+//! header supplies geography for resolved spots. Aliases may
 //! carry a leading `=` (exact-call override, e.g. `=W3LPL`) or a trailing
 //! `(zone)[itu]`-style annotation overriding that *specific alias*'s CQ/ITU
 //! zone away from the entity header's default (e.g. China's `B0(23)` spots
@@ -53,13 +53,13 @@ pub struct Entry {
     pub dxcc: Option<u16>,
 }
 
-/// One accumulated `(prefix, entry, is_exact)` row, tracked separately
-/// from the public `Entry` -- `is_exact` (whether this alias had a
+/// One deduplicated prefix row holding an index into `Table::entries`.
+/// `is_exact` (whether this alias had a
 /// leading `=`) governs matching behavior (see `Table::prefix_entry`),
 /// not entity metadata callers care about.
 struct Row {
     prefix: String,
-    entry: Entry,
+    entry: usize,
     is_exact: bool,
 }
 
@@ -70,7 +70,9 @@ pub struct Table {
     /// call with its parent -- the only case a well-formed `cty.dat`
     /// produces this for), the starred subentity's row wins regardless of
     /// file order (see module doc comment).
-    entries: Vec<Row>,
+    rows: Vec<Row>,
+    /// One metadata value per entity and effective CQ zone.
+    entries: Vec<Entry>,
 }
 
 impl std::fmt::Debug for Table {
@@ -88,11 +90,11 @@ impl Table {
     }
     /// Number of distinct prefixes in the table.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.rows.len()
     }
     /// Whether the table has no prefixes.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.rows.is_empty()
     }
 
     /// Parses a `cty.dat` file's full contents, joining each entity against
@@ -105,57 +107,68 @@ impl Table {
     /// a drifted or malformed table without touching the vendored file.
     pub fn parse_with_dxcc(cty_dat: &str, dxcc_tsv: &str) -> Self {
         let dxcc_table = parse_dxcc_table(dxcc_tsv);
-        let mut rows: Vec<(Row, bool /* is_starred */)> = Vec::new();
+        let mut entries = Vec::new();
+        let mut by_prefix = std::collections::BTreeMap::<String, (usize, bool)>::new();
+        let mut zones = std::collections::BTreeMap::<u16, usize>::new();
         for raw_entry in cty_dat.split(';') {
             let raw_entry = raw_entry.trim();
             if raw_entry.is_empty() {
                 continue;
             }
             let Some(alias_start) = raw_entry.rfind(':') else {
-                continue; // malformed entry, skip
+                continue;
             };
-            let header = &raw_entry[..alias_start];
-            let Some((mut entry, is_starred)) = parse_header(header) else {
-                continue; // malformed header, skip
+            let Some(fields) = header_fields(&raw_entry[..alias_start]) else {
+                continue;
             };
-            entry.dxcc = parse_header_primary_prefix(header).and_then(|pfx| {
-                dxcc_table
-                    .binary_search_by(|row: &(String, u16)| row.0.as_str().cmp(pfx.as_str()))
-                    .ok()
-                    .map(|i| dxcc_table[i].1)
-            });
+            let Some((mut base, is_starred)) = parse_header(&fields) else {
+                continue;
+            };
+            let primary = fields[7].trim_start_matches('*').to_uppercase();
+            base.dxcc = dxcc_table
+                .binary_search_by(|row| row.0.as_str().cmp(primary.as_str()))
+                .ok()
+                .map(|i| dxcc_table[i].1);
+            zones.clear();
             for alias in raw_entry[alias_start + 1..].split(',') {
-                if let Some((prefix, is_exact, zone_override)) = clean_alias(alias) {
-                    let mut entry = entry.clone();
-                    if let Some(zone) = zone_override {
-                        entry.cq_zone = zone;
+                let Some((prefix, is_exact, zone_override)) = clean_alias(alias) else {
+                    continue;
+                };
+                let zone = zone_override.unwrap_or(base.cq_zone);
+                let id = *zones.entry(zone).or_insert_with(|| {
+                    entries.push(Entry {
+                        cq_zone: zone,
+                        ..base.clone()
+                    });
+                    entries.len() - 1
+                });
+                match by_prefix.get_mut(prefix.as_str()) {
+                    Some(slot) => {
+                        if is_starred {
+                            *slot = (id, is_exact)
+                        }
                     }
-                    rows.push((
-                        Row {
-                            prefix,
-                            entry,
-                            is_exact,
-                        },
-                        is_starred,
-                    ));
+                    None => {
+                        by_prefix.insert(prefix, (id, is_exact));
+                    }
                 }
             }
         }
-        rows.sort_by(|a, b| a.0.prefix.cmp(&b.0.prefix));
+        let rows = by_prefix
+            .into_iter()
+            .map(|(prefix, (entry, is_exact))| Row {
+                prefix,
+                entry,
+                is_exact,
+            })
+            .collect();
+        Self { rows, entries }
+    }
 
-        let mut entries: Vec<Row> = Vec::with_capacity(rows.len());
-        for (row, is_starred) in rows {
-            match entries.last_mut() {
-                Some(last) if last.prefix == row.prefix => {
-                    if is_starred {
-                        *last = row; // starred subentity wins this alias
-                    }
-                    // else: first-seen (already in `entries`) stands.
-                }
-                _ => entries.push(row),
-            }
-        }
-        Self { entries }
+    /// Parses a download only after its fields and alias count pass the bounds.
+    pub fn parse_checked(cty_dat: &str, max_aliases: usize) -> Result<Self, Implausible<'_>> {
+        check(cty_dat, max_aliases)?;
+        Ok(Self::parse(cty_dat))
     }
 
     /// True if any prefix-length slice of `callsign` (from 1 character up
@@ -191,20 +204,21 @@ impl Table {
     fn prefix_entry(&self, call: &str, len: usize) -> Option<&Entry> {
         let slice = &call[..len];
         let idx = self
-            .entries
+            .rows
             .binary_search_by(|row| row.prefix.as_str().cmp(slice))
             .ok()?;
-        let row = &self.entries[idx];
+        let row = &self.rows[idx];
         if row.is_exact && len != call.len() && len != exact_match_base_len(call) {
             return None;
         }
-        Some(&row.entry)
+        Some(&self.entries[row.entry])
     }
 }
 
 /// The callsign length an exact-call alias must match against: the whole
 /// call, or -- if `call` carries a valid portable designator (`/P`,
-/// `/QRP`, `/MM`, `/AM`, `/M`, `/<digit>`; see `grammar::is_valid_portable`
+/// `/QRP`, `/MM`, `/AM`, `/M`, `/<digit>`, or MAN-824's `/<digit><region>`,
+/// as in `W1AW/4FL`; see `grammar::is_valid_portable`
 /// for the exact set) -- just the base, so `4U1UN/P` still matches an
 /// `=4U1UN`-only alias. An invalid/unrecognized suffix after `/` (garbage,
 /// or a second callsign glued on) is NOT stripped -- the full string must
@@ -216,17 +230,21 @@ fn exact_match_base_len(call: &str) -> usize {
     }
 }
 
-/// Parses the header portion of one `cty.dat` entry (everything before the
-/// alias list's leading colon), e.g.
-/// `"United States:    5:  8: NA:  40.0:  75.0:  5.0:  K"`. Returns the
-/// entity metadata plus whether the primary-prefix field marks this a
-/// starred subentity (a leading `*`, e.g. `*GM/s` for Shetland Islands).
-fn parse_header(header: &str) -> Option<(Entry, bool)> {
-    let fields: Vec<&str> = header.split(':').map(str::trim).collect();
-    // Name, cq-zone, itu-zone, continent, lat, lon, utc-offset, primary-prefix.
-    if fields.len() != 8 {
+/// Splits exactly eight header fields without allocating a field list.
+fn header_fields(header: &str) -> Option<[&str; 8]> {
+    let mut fields = [""; 8];
+    let mut it = header.splitn(9, ':');
+    for slot in &mut fields {
+        *slot = it.next()?.trim();
+    }
+    if it.next().is_some() {
         return None;
     }
+    Some(fields)
+}
+
+/// Parses metadata and the starred-subentity marker from header fields.
+fn parse_header(fields: &[&str; 8]) -> Option<(Entry, bool)> {
     let raw_lon: f64 = fields[5].parse().ok()?;
     let is_starred = fields[7].starts_with('*');
     Some((
@@ -234,23 +252,11 @@ fn parse_header(header: &str) -> Option<(Entry, bool)> {
             cq_zone: fields[1].parse().ok()?,
             continent: fields[3].to_uppercase(),
             lat: fields[4].parse().ok()?,
-            lon: -raw_lon, // west-positive (AD1C) -> east-positive; see module doc.
-            dxcc: None,    // filled in by the caller -- see `Table::parse_with_dxcc`.
+            lon: -raw_lon,
+            dxcc: None,
         },
         is_starred,
     ))
-}
-
-/// The header's primary-prefix field (field 8), `*` stripped, uppercased --
-/// the join key into `dxcc.tsv`. A starred subentity joins on its own
-/// prefix, which AD1C maps to its PARENT's DXCC number (Sicily -> Italy's
-/// 248), which is exactly the desired behavior.
-fn parse_header_primary_prefix(header: &str) -> Option<String> {
-    let fields: Vec<&str> = header.split(':').map(str::trim).collect();
-    if fields.len() != 8 {
-        return None;
-    }
-    Some(fields[7].trim_start_matches('*').to_uppercase())
 }
 
 /// Parses `dxcc.tsv` into a prefix-sorted lookup table. Comment (`#`) and
@@ -272,31 +278,243 @@ fn parse_dxcc_table(tsv: &str) -> Vec<(String, u16)> {
     v
 }
 
-/// Strips a leading `=` (exact-call marker) and any trailing
-/// `(zone)`/`[itu]`/`<coords>`/`{continent}` annotation, returning the
-/// cleaned prefix, whether it was an exact-call alias (leading `=`), and
-/// that alias's CQ-zone override if the `(zone)` annotation is present and
-/// parses as one. Returns `None` for the file's embedded `=VERSION`
-/// metadata marker.
-fn clean_alias(raw: &str) -> Option<(String, bool, Option<u16>)> {
+/// Borrowed alias parts shared by the checked and unchecked parsers.
+struct Alias<'a> {
+    prefix: &'a str,
+    is_exact: bool,
+    zone: Option<&'a str>,
+}
+
+fn split_alias(raw: &str) -> Option<Alias<'_>> {
     let raw = raw.trim();
     let is_exact = raw.starts_with('=');
     let raw = raw.trim_start_matches('=');
     let end = raw.find(['(', '[', '<', '{']).unwrap_or(raw.len());
-    let prefix = raw[..end].trim().to_uppercase();
-    if prefix.is_empty() || prefix.starts_with("VERSION") {
+    let prefix = raw[..end].trim();
+    if prefix.is_empty() {
         return None;
     }
-    let zone_override = raw[end..]
+    let zone = raw[end..]
         .strip_prefix('(')
-        .and_then(|rest| rest.split(')').next())
-        .and_then(|zone_str| zone_str.parse().ok());
-    Some((prefix, is_exact, zone_override))
+        .and_then(|rest| rest.split(')').next());
+    Some(Alias {
+        prefix,
+        is_exact,
+        zone,
+    })
+}
+
+/// Returns the normalized prefix and optional parsed zone. Ignores `=VERSION`.
+fn clean_alias(raw: &str) -> Option<(String, bool, Option<u16>)> {
+    let alias = split_alias(raw)?;
+    let prefix = alias.prefix.to_uppercase();
+    if prefix.starts_with("VERSION") {
+        return None;
+    }
+    Some((
+        prefix,
+        alias.is_exact,
+        alias.zone.and_then(|z| z.parse().ok()),
+    ))
+}
+
+/// The continent codes accepted for downloaded country files.
+pub const CONTINENTS: [&str; 7] = ["AF", "AN", "AS", "EU", "NA", "OC", "SA"];
+pub const MAX_NAME_BYTES: usize = 64;
+pub const MAX_FIELD_BYTES: usize = 16;
+pub const MAX_ALIAS_BYTES: usize = 32;
+const FIELD_NAMES: [&str; 8] = [
+    "name",
+    "CQ zone",
+    "ITU zone",
+    "continent",
+    "latitude",
+    "longitude",
+    "UTC offset",
+    "primary prefix",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Implausible<'a> {
+    TooManyAliases {
+        limit: usize,
+    },
+    FieldTooLong {
+        entity: &'a str,
+        field: &'static str,
+        bytes: usize,
+        limit: usize,
+    },
+    Continent {
+        entity: &'a str,
+        value: &'a str,
+    },
+    CqZone {
+        entity: &'a str,
+        value: &'a str,
+    },
+    Latitude {
+        entity: &'a str,
+        value: &'a str,
+    },
+    Longitude {
+        entity: &'a str,
+        value: &'a str,
+    },
+    AliasTooLong {
+        entity: &'a str,
+        alias: &'a str,
+        bytes: usize,
+        limit: usize,
+    },
+    AliasZone {
+        entity: &'a str,
+        alias: &'a str,
+        value: &'a str,
+    },
+}
+
+fn check(text: &str, max_aliases: usize) -> Result<(), Implausible<'_>> {
+    let mut count = 0;
+    for raw_entry in text.split(';') {
+        let raw_entry = raw_entry.trim();
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let Some(alias_start) = raw_entry.rfind(':') else {
+            continue;
+        };
+        let Some(f) = header_fields(&raw_entry[..alias_start]) else {
+            continue;
+        };
+        let entity = f[0];
+        for (i, value) in f.iter().enumerate() {
+            let limit = if i == 0 {
+                MAX_NAME_BYTES
+            } else {
+                MAX_FIELD_BYTES
+            };
+            if value.len() > limit {
+                return Err(Implausible::FieldTooLong {
+                    entity,
+                    field: FIELD_NAMES[i],
+                    bytes: value.len(),
+                    limit,
+                });
+            }
+        }
+        if !CONTINENTS.iter().any(|c| c.eq_ignore_ascii_case(f[3])) {
+            return Err(Implausible::Continent {
+                entity,
+                value: f[3],
+            });
+        }
+        if !matches!(f[1].parse::<u16>(), Ok(1..=40)) {
+            return Err(Implausible::CqZone {
+                entity,
+                value: f[1],
+            });
+        }
+        if !f[4]
+            .parse::<f64>()
+            .is_ok_and(|v| (-90.0..=90.0).contains(&v))
+        {
+            return Err(Implausible::Latitude {
+                entity,
+                value: f[4],
+            });
+        }
+        if !f[5]
+            .parse::<f64>()
+            .is_ok_and(|v| (-180.0..=180.0).contains(&v))
+        {
+            return Err(Implausible::Longitude {
+                entity,
+                value: f[5],
+            });
+        }
+        for token in raw_entry[alias_start + 1..].split(',') {
+            let Some(a) = split_alias(token) else {
+                continue;
+            };
+            if a.prefix.len() > MAX_ALIAS_BYTES {
+                return Err(Implausible::AliasTooLong {
+                    entity,
+                    alias: a.prefix,
+                    bytes: a.prefix.len(),
+                    limit: MAX_ALIAS_BYTES,
+                });
+            }
+            if let Some(value) = a.zone {
+                if !matches!(value.parse::<u16>(), Ok(1..=40)) {
+                    return Err(Implausible::AliasZone {
+                        entity,
+                        alias: token.trim(),
+                        value,
+                    });
+                }
+            }
+            count += 1;
+            if count > max_aliases {
+                return Err(Implausible::TooManyAliases { limit: max_aliases });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parse_checked_counts_every_alias_against_the_cap() {
+        assert_eq!(
+            Table::parse_checked(FIXTURE, 14).unwrap().len(),
+            Table::parse(FIXTURE).len()
+        );
+        assert_eq!(
+            Table::parse_checked(FIXTURE, 13).unwrap_err(),
+            Implausible::TooManyAliases { limit: 13 }
+        );
+    }
+
+    #[test]
+    fn parse_checked_takes_the_bundled_file_with_room_to_spare() {
+        let bundled = Table::bundled();
+        let checked = Table::parse_checked(crate::CTY_DAT, 2 * bundled.len()).unwrap();
+        assert_eq!(checked.len(), bundled.len());
+        for (call, _) in crate::reference::CTY_CANARIES {
+            assert_eq!(checked.lookup(call), bundled.lookup(call));
+        }
+    }
+
+    #[test]
+    fn operator_files_stay_unchecked() {
+        let file = "Nowhere: 99: 99: ZZ: 0.0: 0.0: 0.0: XQ9:\n XQ9;\n";
+        let table = Table::parse(file);
+        assert_eq!(table.lookup("XQ9AB").unwrap().continent, "ZZ");
+        assert_eq!(table.lookup("XQ9AB").unwrap().cq_zone, 99);
+        assert_eq!(
+            Table::parse_checked(file, 100).unwrap_err(),
+            Implausible::Continent {
+                entity: "Nowhere",
+                value: "ZZ"
+            }
+        );
+    }
+
+    #[test]
+    fn a_later_starred_subentity_wins_a_shared_alias() {
+        let file = "Scotland: 14: 27: EU: 1.0: 0.0: 0.0: GM:\n =GB1DAA;\nShetland: 14: 27: EU: 2.0: 0.0: 0.0: *GM/s:\n =GB1DAA;\nOrkney: 14: 27: EU: 3.0: 0.0: 0.0: *GM/o:\n =GB1DAA;\n";
+        assert_eq!(Table::parse(file).lookup("GB1DAA").unwrap().lat, 3.0);
+    }
+
+    #[test]
+    fn a_duplicate_plain_alias_keeps_the_first_entity() {
+        let file = "First: 14: 27: EU: 1.0: 0.0: 0.0: QQ9:\n QQ9;\nSecond: 14: 27: EU: 2.0: 0.0: 0.0: QQ8:\n QQ9;\n";
+        assert_eq!(Table::parse(file).lookup("QQ9AB").unwrap().lat, 1.0);
+    }
+
     #[test]
     fn a_cty_csv_file_parses_to_an_empty_table() {
         // AD1C's other download, mistaken for cty.dat: no `;`-terminated
@@ -561,9 +779,9 @@ China:            24: 44: AS:  35.0: -103.0: -8.0: BY:
     fn every_entity_in_the_vendored_cty_dat_resolves_an_adif_dxcc_number() {
         let table = Table::parse(crate::CTY_DAT);
         let missing: Vec<&str> = table
-            .entries
+            .rows
             .iter()
-            .filter(|r| r.entry.dxcc.is_none())
+            .filter(|r| table.entries[r.entry].dxcc.is_none())
             .map(|r| r.prefix.as_str())
             .collect();
         assert!(

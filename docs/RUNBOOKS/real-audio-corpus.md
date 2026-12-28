@@ -565,6 +565,93 @@ done
 If a worktree fails with "unable to read sha1 file", the clone lacks old
 blobs: run `git fetch --refetch origin main` first.
 
+## Distinct-track verdict (MAN-765)
+
+Decide, on one main build, whether MAN-621's distinct-track rule for
+unlisted station-memory confirmations stays or the pre-MAN-621 count
+becomes the default again. The verdict rule, its R and G notation and the
+default change each outcome ships are in
+[the MAN-765 record](../DECISIONS/2026-12-27-man765-distinct-track-verdict.md);
+paste the results into its `Outstanding` section.
+
+Step 0, the profile check: the rule can only change a spot under a
+profile that sets `station_memory_s > 0` and
+`station_memory_unlisted_copies >= 3`. Paste the keys into the record; if
+neither real profile is affected, record that and stop:
+
+```sh
+grep -E '^(station_memory_s|station_memory_unlisted_copies)' v10dw.toml v11dw.toml
+```
+
+Step 1, the ticket's slices, arms `main` (the first main build that
+carries the switch) and `main-dt` (the same binary with
+`--without distinct-tracks`), v10dw (use v11dw if v10dw is not affected):
+
+```sh
+manta --version   # record the build ID in the MAN-765 record
+for slice in h21_rp20m_d17 h23_rp20m_d20; do
+  wav="corpus/v2/$slice.wav"   # that slice's held-out v2 recording
+  for arm in main main-dt; do
+    case "$arm" in
+      main) without=() ;;
+      main-dt) without=(--without distinct-tracks) ;;
+    esac
+    mkdir -p "ladder765/v10dw/$arm"
+    manta decode "$wav" --config v10dw.toml --json "${without[@]}" \
+      > "ladder765/v10dw/$arm/$slice.json"
+  done
+done
+python3 scripts/progress-trend.py compare --sets bench/nightly-sets.json \
+  --slices h21_rp20m_d17,h23_rp20m_d20 \
+  --arm main=ladder765/v10dw/main --arm main-dt=ladder765/v10dw/main-dt
+```
+
+If R ≤ 0 and G ≥ 0 there, the ticket's scenario holds on main: paste
+`compare`'s output, including the per-call list, into the record and stop.
+Otherwise step 2, the full held-out v2 corpus, once per affected profile:
+
+```sh
+python3 -c 'import json; s = json.load(open("bench/nightly-sets.json")); \
+json.dump({"slices": s["heldout"]}, open("bench/heldout-v2-sets.json", "w"), indent=1)'
+for profile in v10dw v11dw; do
+  for id in $(python3 -c 'import json; \
+print(" ".join(e["id"] for e in json.load(open("bench/heldout-v2-sets.json"))["slices"]))'); do
+    wav="corpus/v2/$id.wav"
+    for arm in main main-dt; do
+      case "$arm" in
+        main) without=() ;;
+        main-dt) without=(--without distinct-tracks) ;;
+      esac
+      mkdir -p "ladder765/$profile/$arm"
+      manta decode "$wav" --config "$profile.toml" --json "${without[@]}" \
+        > "ladder765/$profile/$arm/$id.json"
+    done
+  done
+  python3 scripts/progress-trend.py compare --sets bench/heldout-v2-sets.json \
+    --arm main="ladder765/$profile/main" --arm main-dt="ladder765/$profile/main-dt"
+done
+```
+
+Skip a profile that step 0 found unaffected. Reuse `main` reports of the
+same build if the bench kept them; a report is reusable only when its
+build ID matches.
+
+A bench tool that takes a binary, not a flag, gets the `main-dt` arm
+through a wrapper that appends the value to `decode` only, as in the
+MAN-755 section:
+
+```sh
+#!/bin/sh
+# manta-without-dt: manta with MAN-621's distinct-track count off.
+if [ "$1" = decode ]; then
+  exec /opt/manta/bin/manta "$@" --without distinct-tracks
+fi
+exec /opt/manta/bin/manta "$@"
+```
+
+Replace `/opt/manta/bin/manta` with the main build's path. The reports
+then carry `without`, so a mixed ladder is caught by `compare`.
+
 ## Where each injected station is lost (MAN-742)
 
 `manta decode FILE --weak-report KEY.jsonl` prints, after the normal decode,

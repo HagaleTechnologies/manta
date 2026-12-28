@@ -10,7 +10,9 @@
 //!   self-ID of the same call on a *different* track within
 //!   [`MEMORY_MAX_HZ`] and the memory window. The validator gates the plain
 //!   arm on MASTER.SCP; `station_memory_unlisted_copies` opens a stricter
-//!   arm for unlisted calls (that many distinct tracks).
+//!   arm for unlisted calls (that many distinct tracks, or once per
+//!   separate transmission with MAN-765's `Validator::distinct_tracks`
+//!   off, `manta decode --without distinct-tracks`).
 //! * [`BustLedger`] (`bust_suppression`): Reverse Beacon Network's busted-
 //!   call idea within one receiver. A spot whose call is one edit from a
 //!   different call already spotted within [`BUST_MAX_HZ`] in the previous
@@ -113,6 +115,31 @@ impl StationMemory {
         }
     }
 
+    /// The call's earlier self-IDs on other tracks within
+    /// [`MEMORY_MAX_HZ`] of `freq_hz` that ended before `span` starts and
+    /// no more than the memory window before `span` ends. Empty for an
+    /// unknown call.
+    fn prior_entries(
+        &self,
+        call: &str,
+        freq_hz: f64,
+        track_id: u32,
+        span: (u64, u64),
+    ) -> Vec<&SelfId> {
+        let Some(list) = self.by_call.get(call) else {
+            return Vec::new();
+        };
+        let (start, end) = span;
+        list.iter()
+            .filter(|e| {
+                e.track_id != track_id
+                    && (e.freq_hz - freq_hz).abs() <= MEMORY_MAX_HZ
+                    && e.span.1 < start
+                    && end - e.span.1 <= self.window_samples
+            })
+            .collect()
+    }
+
     /// Independent earlier transmissions of `call` on distinct other tracks
     /// within [`MEMORY_MAX_HZ`] of `freq_hz` and the memory window. The count
     /// comes from a set of mutually disjoint spans with one span per track.
@@ -124,19 +151,7 @@ impl StationMemory {
         track_id: u32,
         span: (u64, u64),
     ) -> usize {
-        let Some(list) = self.by_call.get(call) else {
-            return 0;
-        };
-        let (start, end) = span;
-        let mut prior: Vec<&SelfId> = list
-            .iter()
-            .filter(|e| {
-                e.track_id != track_id
-                    && (e.freq_hz - freq_hz).abs() <= MEMORY_MAX_HZ
-                    && e.span.1 < start
-                    && end - e.span.1 <= self.window_samples
-            })
-            .collect();
+        let mut prior = self.prior_entries(call, freq_hz, track_id, span);
         let tracks: BTreeSet<u32> = prior.iter().map(|e| e.track_id).collect();
         if tracks.len() <= 1 {
             return tracks.len();
@@ -147,6 +162,24 @@ impl StationMemory {
         }
         prior.sort_unstable_by_key(|e| (e.span.1, e.span.0, e.track_id));
         count_distinct_disjoint(&prior, upper_bound)
+    }
+
+    /// Earlier separate transmissions of `call` on other tracks within
+    /// [`MEMORY_MAX_HZ`] of `freq_hz` and the memory window, counted once
+    /// per transmission however many tracks copied it: mutually disjoint
+    /// spans, several allowed per track. This is the count before MAN-621
+    /// (which made `prior_occurrences` need one span per track); the
+    /// validator uses it with `Validator::with_distinct_tracks(false)`
+    /// (MAN-765).
+    pub fn prior_transmissions(
+        &self,
+        call: &str,
+        freq_hz: f64,
+        track_id: u32,
+        span: (u64, u64),
+    ) -> usize {
+        let prior = self.prior_entries(call, freq_hz, track_id, span);
+        disjoint_count(prior.iter().map(|e| e.span).collect())
     }
 
     /// Forget self-IDs that ended more than the window before `now_ts`.
@@ -631,6 +664,48 @@ mod tests {
 
         m.record("KJ9X", 14_054_520.0, 3, at(90));
         assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 4, at(180)), 3);
+    }
+
+    /// MAN-765: `prior_transmissions` counts separate transmissions, not
+    /// tracks (the pre-MAN-621 count); `prior_occurrences` is unchanged.
+    #[test]
+    fn prior_transmissions_counts_separate_transmissions_not_tracks() {
+        // One other track heard twice: one track, two transmissions.
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        m.record("KJ9X", 14_054_500.0, 1, at(240));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_540.0, 2, at(300)), 1);
+        assert_eq!(m.prior_transmissions("KJ9X", 14_054_540.0, 2, at(300)), 2);
+        // The query's own track never counts.
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_540.0, 1, at(300)), 0);
+        assert_eq!(m.prior_transmissions("KJ9X", 14_054_540.0, 1, at(300)), 0);
+
+        // An overlapping pair on two tracks then a repeat: two either way.
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, (10_000, 12_000));
+        m.record("KJ9X", 14_054_500.0, 2, (10_500, 12_100));
+        m.record("KJ9X", 14_054_500.0, 1, (50_000, 52_000));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 3, at(100)), 2);
+        assert_eq!(m.prior_transmissions("KJ9X", 14_054_500.0, 3, at(100)), 2);
+
+        // Three overlapping tracks plus two same-track repeats.
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, (10_000, 12_000));
+        m.record("KJ9X", 14_054_510.0, 2, (10_200, 12_050));
+        m.record("KJ9X", 14_054_520.0, 3, (10_400, 12_100));
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        m.record("KJ9X", 14_054_500.0, 1, at(120));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 4, at(180)), 2);
+        assert_eq!(m.prior_transmissions("KJ9X", 14_054_500.0, 4, at(180)), 3);
+        m.record("KJ9X", 14_054_520.0, 3, at(90));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_500.0, 4, at(180)), 3);
+        assert_eq!(m.prior_transmissions("KJ9X", 14_054_500.0, 4, at(180)), 4);
+
+        // More than 100 Hz away: neither count sees it.
+        let mut m = StationMemory::new(FS, 600);
+        m.record("KJ9X", 14_054_500.0, 1, at(60));
+        assert_eq!(m.prior_occurrences("KJ9X", 14_054_601.0, 2, at(300)), 0);
+        assert_eq!(m.prior_transmissions("KJ9X", 14_054_601.0, 2, at(300)), 0);
     }
 
     #[test]

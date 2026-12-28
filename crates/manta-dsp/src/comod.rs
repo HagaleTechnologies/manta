@@ -139,16 +139,37 @@ struct SpeechRegion {
     envelope: Vec<f64>,
 }
 
+/// One process-wide row per test frequency, built with the decoding host's libm.
+fn speech_dft_table() -> &'static [(f64, f64)] {
+    static TABLE: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = Vec::with_capacity(30 * COMOD_WINDOW_HOPS);
+        for f in 1u32..=30 {
+            for t in 0..COMOD_WINDOW_HOPS {
+                let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
+                // Keep both calls together, as the old loop had them: an
+                // optimized build merges the pair into one `sincos` call
+                // (glibc `sincos`, Apple `__sincos_stret`). Split, macOS may drift.
+                table.push((th.cos(), th.sin()));
+            }
+        }
+        table
+    })
+}
+
 fn speech_envelope_magnitudes(env: &[f64]) -> (f64, f64) {
+    debug_assert!(env.len() <= COMOD_WINDOW_HOPS);
+    let table = speech_dft_table();
     let mut low = 0.0f64;
     let mut high = 0.0f64;
     for f in 1u32..=30 {
         let mut re = 0.0f64;
         let mut im = 0.0f64;
-        for (t, &e) in env.iter().enumerate() {
-            let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
-            re += e * th.cos();
-            im -= e * th.sin();
+        let start = (f as usize - 1) * COMOD_WINDOW_HOPS;
+        let row = &table[start..start + COMOD_WINDOW_HOPS];
+        for (&e, &(cos, sin)) in env.iter().zip(row) {
+            re += e * cos;
+            im -= e * sin;
         }
         let mag = (re * re + im * im).sqrt();
         if f <= 5 {
@@ -698,6 +719,69 @@ mod tests {
     use super::*;
 
     const N: usize = 256;
+
+    // Pre-MAN-750 calculation, kept independent of the cached coefficient path.
+    fn direct_speech_envelope_magnitudes(env: &[f64]) -> (f64, f64) {
+        let mut low = 0.0f64;
+        let mut high = 0.0f64;
+        for f in 1u32..=30 {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (t, &e) in env.iter().enumerate() {
+                let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
+                re += e * th.cos();
+                im -= e * th.sin();
+            }
+            let mag = (re * re + im * im).sqrt();
+            if f <= 5 {
+                low += mag;
+            } else if f >= 8 {
+                high += mag;
+            }
+        }
+        (low, high)
+    }
+
+    #[test]
+    fn speech_dft_table_matches_direct_trig() {
+        let table = speech_dft_table();
+        assert_eq!(table.len(), 30 * COMOD_WINDOW_HOPS);
+        for f in 1u32..=30 {
+            for t in 0..COMOD_WINDOW_HOPS {
+                let th = std::f64::consts::TAU * f64::from(f) * t as f64 / COMOD_HOPS_PER_S;
+                let (cos, sin) = table[(f as usize - 1) * COMOD_WINDOW_HOPS + t];
+                // One assert, so the reference pair is computed in one block,
+                // as in the table builder and the old loop. With two asserts an
+                // optimized build called `cos` and `sin` separately here while
+                // the table's pair became one `sincos` call (`__sincos_stret`
+                // on macOS), and Apple's need not match its separate calls.
+                assert_eq!(
+                    (cos.to_bits(), sin.to_bits()),
+                    (th.cos().to_bits(), th.sin().to_bits()),
+                    "f={f} t={t} (cos, sin)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn speech_envelope_magnitudes_match_direct_dft() {
+        let mut rng = Rng::new(750);
+        let mut cases = [vec![0.0; COMOD_WINDOW_HOPS], vec![], vec![]];
+        for t in 0..COMOD_WINDOW_HOPS {
+            let phase = (t % 125) as f64 / 125.0;
+            cases[1].push(if phase < 0.5 { 12.0 } else { 2.0 });
+            cases[2].push(rng.noise(20.0) + if t % 23 < 7 { 9.0 } else { 0.0 });
+        }
+        for env in &cases {
+            for len in 0..=COMOD_WINDOW_HOPS {
+                let expected = direct_speech_envelope_magnitudes(&env[..len]);
+                let actual = speech_envelope_magnitudes(&env[..len]);
+                assert_eq!(actual.0.to_bits(), expected.0.to_bits(), "len={len} low");
+                assert_eq!(actual.1.to_bits(), expected.1.to_bits(), "len={len} high");
+            }
+        }
+    }
 
     /// xorshift64*: a tiny deterministic RNG for synthetic rows.
     struct Rng(u64);
@@ -1427,7 +1511,7 @@ mod tests {
                             }
                         }
                     }
-                    let (low, high) = speech_envelope_magnitudes(&env);
+                    let (low, high) = direct_speech_envelope_magnitudes(&env);
                     assert_eq!(
                         r.low.to_bits(),
                         low.to_bits(),

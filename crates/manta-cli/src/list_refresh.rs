@@ -1537,6 +1537,40 @@ mod tests {
     }
 
     #[test]
+    fn refresh_once_keeps_the_table_when_a_cty_download_is_implausible() {
+        let now = at(1_800_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf());
+        let lists = Arc::new(bundled_lists());
+        let ticket_body = format!(
+            "Hostile: 5: 8: {}: 40.0: 75.0: 5.0: QQ9:\n{}QQ9;\n",
+            "N".repeat(1 << 20),
+            "AA,".repeat(2_440_000)
+        );
+        for body in [
+            format!(
+                "{}Bad Geography: 14: 27: ZZ: 50.0: -5.0: 0.0: QQ9:\n QQ9;\n",
+                manta_spot::CTY_DAT
+            ),
+            ticket_body,
+        ] {
+            let (base, _server) = serve(vec![ok(body.as_bytes(), None)]);
+            let url = HttpUrl::parse(&format!("{base}/cty.dat")).unwrap();
+            let mut refresher =
+                refresher_for(ListKind::Cty, url, Some(cache.clone()), lists.clone(), now);
+            assert_eq!(
+                refresher.refresh_once(ListKind::Cty, now),
+                ListRefreshOutcome::Failed
+            );
+            assert_eq!(lists.cty.generation(), 0);
+            assert!(!lists.cty.load().is_allocated("QQ9ZZZ"));
+            assert_eq!(cache.load_state(ListKind::Cty).unwrap(), None);
+            assert_eq!(refresher.runs[0].in_use, InUse::bundled(ListKind::Cty));
+            assert_eq!(refresher.next_wake(), Some(now + RETRY_AFTER_FAILURE));
+        }
+    }
+
+    #[test]
     fn refresh_once_keeps_the_table_on_failure() {
         let now = at(1_800_000_000);
         // A closed port.
