@@ -162,7 +162,7 @@ impl Publisher {
             CycleOutcome::Incomplete => FtxCycleOutcome::Incomplete,
             CycleOutcome::Dropped => FtxCycleOutcome::Dropped,
         };
-        metrics.record_ftx_cycle(name, mode, outcome);
+        metrics.record_ftx_cycles(name, mode, outcome, result.count);
         if result.outcome == CycleOutcome::Decoded {
             metrics.set_ftx_decode_seconds(name, mode, result.decode_s);
             metrics.record_ftx_decodes(mode, result.messages.len() as u64);
@@ -240,7 +240,7 @@ impl FtxSink for Publisher {
                 .watermarks
                 .get_mut(&key)
                 .expect("registered replay window");
-            *at = Some(result.slot_start_ms);
+            *at = Some(result.last_slot_start_ms());
             st.pending
                 .insert((result.slot_start_ms, result.input, result.window), result);
             self.flush(&mut st);
@@ -377,6 +377,7 @@ mod tests {
             input,
             window: FT8,
             slot_start_ms: start,
+            count: 1,
             outcome: CycleOutcome::Decoded,
             messages: vec![FtxMessage {
                 text: text.into(),
@@ -387,6 +388,43 @@ mod tests {
             decode_s: 0.1,
             error: None,
         }
+    }
+    fn incomplete(input: usize, start: i64, count: u64) -> SlotResult {
+        SlotResult {
+            input,
+            window: FT8,
+            slot_start_ms: start,
+            count,
+            outcome: CycleOutcome::Incomplete,
+            messages: Vec::new(),
+            decode_s: 0.0,
+            error: None,
+        }
+    }
+    #[test]
+    fn an_incomplete_run_counts_every_slot_it_covers() {
+        let (p, _, m) = publisher(0.0);
+        p.slot(incomplete(0, 0, 4));
+        assert!(m.render_prometheus_text().contains(
+            "manta_ftx_cycles_total{input=\"file\",mode=\"FT8\",outcome=\"incomplete\"} 4"
+        ));
+    }
+    #[test]
+    fn an_incomplete_run_moves_the_replay_watermark_to_its_last_slot() {
+        let (p, b, m) = publisher(0.0);
+        p.register(0, &[FT8], true);
+        p.register(1, &[FT8], true);
+        let mut rx = b.subscribe_json();
+        p.slot(result(1, 30_000, "CQ K1ABC FN31"));
+        p.slot(result(1, 45_000, "K1ABC W1AW -12"));
+        assert!(spots(&mut rx).is_empty());
+        p.slot(incomplete(0, 0, 4));
+        let got = spots(&mut rx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].callsign, "K1ABC");
+        assert!(m.render_prometheus_text().contains(
+            "manta_ftx_cycles_total{input=\"file\",mode=\"FT8\",outcome=\"incomplete\"} 4"
+        ));
     }
     fn publisher(ppm: f64) -> (Publisher, Arc<SpotBus>, Arc<Metrics>) {
         let p = Publisher::new(vec![("file".into(), ppm), ("other".into(), 0.0)]);

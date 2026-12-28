@@ -2625,12 +2625,16 @@ impl Metrics {
         ftx.spots.entry(mode).or_insert(0);
     }
 
-    /// MAN-323: one slot of a registered window. An unregistered window is
-    /// ignored, so no series appears that startup did not announce.
+    /// One slot of a registered window.
     pub fn record_ftx_cycle(&self, input: &str, mode: FtxMode, outcome: FtxCycleOutcome) {
+        self.record_ftx_cycles(input, mode, outcome, 1);
+    }
+
+    /// A run of `n` slots; an unregistered window is ignored.
+    pub fn record_ftx_cycles(&self, input: &str, mode: FtxMode, outcome: FtxCycleOutcome, n: u64) {
         let mut ftx = self.ftx.lock().expect("ftx lock poisoned");
         if let Some(w) = ftx.window(input, mode) {
-            w.cycles[outcome.index()] += 1;
+            w.cycles[outcome.index()] = w.cycles[outcome.index()].saturating_add(n);
         }
     }
 
@@ -6641,6 +6645,31 @@ mod tests {
         assert!(!text.contains("mode=\"FT4\""), "{text}");
     }
 
+    #[test]
+    fn ftx_cycle_counts_add_a_run_and_saturate() {
+        let m = Metrics::new();
+        m.register_ftx_window("file", FtxMode::Ft8);
+        m.record_ftx_cycles(
+            "file",
+            FtxMode::Ft8,
+            FtxCycleOutcome::Incomplete,
+            10_000_000,
+        );
+        assert!(m.render_prometheus_text().contains(
+            "manta_ftx_cycles_total{input=\"file\",mode=\"FT8\",outcome=\"incomplete\"} 10000000"
+        ));
+        m.record_ftx_cycles("file", FtxMode::Ft8, FtxCycleOutcome::Incomplete, u64::MAX);
+        assert!(m.render_prometheus_text().contains("manta_ftx_cycles_total{input=\"file\",mode=\"FT8\",outcome=\"incomplete\"} 18446744073709551615"));
+        m.record_ftx_cycles(
+            "unregistered",
+            FtxMode::Ft8,
+            FtxCycleOutcome::Incomplete,
+            10,
+        );
+        assert!(!m
+            .render_prometheus_text()
+            .contains("input=\"unregistered\""));
+    }
     #[test]
     fn ftx_counters_render() {
         let m = Metrics::new();
