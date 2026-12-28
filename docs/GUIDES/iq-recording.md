@@ -250,8 +250,19 @@ differently, so their outputs are not compared with each other.
 
 Under `run --config` with a `[server]` table, spot timestamps start at
 the recorded start time, not the file's modification time, so a copied
-pair keeps its timestamps. `--replay-epoch` still overrides it. The spot
-ids' session nonce covers the samples and the metadata's header, gaps
+pair keeps its timestamps. With no explicit replay epoch, `manta run`
+refuses a recording whose whole Unix seconds exceed the cutoff at
+2100-01-01T00:00:00Z, even without a `[server]` table. When the recording
+supplies a replay epoch, its start must also be at or after
+1970-01-01T00:00:00Z. The error names the declared start time. Use
+`--replay-epoch` to override the date range for a recording whose metadata
+is otherwise valid.
+
+```text
+error: far.cf32 records a start time of 9999-12-31T23:59:59Z (Unix 253402300799), outside 1970-01-01T00:00:00Z through 2100-01-01T00:00:00Z, which can't be used as a replay epoch -- pass --replay-epoch explicitly instead
+```
+
+The spot ids' session nonce covers the samples and the metadata's header, gaps
 and sample count, not the file's name, how the capture ended (`reason`)
 or how the metadata lines are formatted.
 

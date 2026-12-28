@@ -278,21 +278,15 @@ pub(crate) fn check_hpsdr_freq_hz(name: &str, hz: f64) -> std::result::Result<f6
     Ok(hz)
 }
 
-/// Upper bound for `--replay-epoch`: 2100-01-01T00:00:00Z in Unix seconds.
-/// No real recording needs an epoch beyond this; the bound exists purely
-/// to keep `secs` far away from the range where `SpotBus::unix_ts_for`'s
-/// `epoch + elapsed` (`SystemTime` arithmetic) could overflow and panic on
-/// the first spot delivered to any client (round-9 review finding) --
-/// generous, not tight, since the actual overflow point depends on the
-/// platform's `SystemTime` representation and isn't worth pinning exactly.
-const MAX_REPLAY_EPOCH_SECS: i64 = 4_102_444_800;
+/// Upper bound for every replay epoch, including recording headers:
+/// 2100-01-01T00:00:00Z. This keeps spot dates on a plausible calendar;
+/// `SpotBus::unix_ts_for` saturates on overflow (MAN-791).
+pub(crate) const MAX_REPLAY_EPOCH_SECS: i64 = 4_102_444_800;
 
 /// Clap value parser for `--replay-epoch`: Unix seconds, bounded to a
-/// plausible calendar range (non-negative, before `MAX_REPLAY_EPOCH_SECS`)
-/// -- a `SystemTime` before `UNIX_EPOCH` isn't representable via the
-/// `UNIX_EPOCH + Duration` construction this flag feeds, and an
-/// unrealistically large value risks overflowing later `SystemTime`
-/// arithmetic instead of failing cleanly here. Deliberately a plain
+/// plausible calendar range (non-negative, through `MAX_REPLAY_EPOCH_SECS`).
+/// The lower bound permits `UNIX_EPOCH + Duration` construction; the upper
+/// bound keeps replayed spots on a plausible calendar. Deliberately a plain
 /// integer, not RFC3339 or similar -- avoids pulling in a date/time-
 /// parsing dependency for one CLI flag; any real timestamp source (a
 /// recording tool's own metadata, `date +%s`) can produce Unix seconds
