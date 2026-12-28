@@ -324,7 +324,7 @@ impl ChunkController {
                 *history.entry(band).or_default() += samples as f64 / header.sample_rate_hz;
             }
         }
-        if inputs.len() < 2 {
+        if inputs.is_empty() {
             return Ok(());
         }
         let mut candidates = inputs
@@ -680,6 +680,85 @@ mod tests {
             sources.push((source, control));
         }
         (controller, sources)
+    }
+    #[test]
+    fn one_input_rotates_on_utc_hour_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = ChunkController::new(
+            RecordingConfig {
+                dir: dir.path().into(),
+                max_bands: 1,
+                chunk_minutes: 60,
+                history_days: 7,
+                contest_bands: vec![],
+            },
+            vec!["rx1".into()],
+        );
+        let hz = 14_050_000.0;
+        let start = UNIX_EPOCH + Duration::from_secs(1_798_497_420);
+        let (mut source, control) = manta_input::start_chunked_recording(
+            Box::new(Script {
+                centres: vec![hz; 5],
+                pos: 0,
+            }),
+            start,
+            None,
+            controller.namer(),
+        );
+        controller.register("rx1".into(), hz, control);
+        let mut buf = [num_complex::Complex32::default(); 2];
+        for (at, cause, hhmm) in [
+            (start, "startup", "2237"),
+            (
+                UNIX_EPOCH + Duration::from_secs(1_798_498_800),
+                "boundary",
+                "2300",
+            ),
+            (
+                UNIX_EPOCH + Duration::from_secs(1_798_502_400),
+                "boundary",
+                "0000",
+            ),
+        ] {
+            controller.plan(at, cause, &BTreeMap::new()).unwrap();
+            assert_eq!(source.read(&mut buf).unwrap(), 1);
+            let folder = dir.path().join(stamp(at).0);
+            let selection: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(folder.join(format!("selection_{hhmm}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(selection["candidates"][0]["input"], "rx1");
+            assert_eq!(selection["candidates"][0]["reason"], "all");
+        }
+        finish_all(controller.close_all());
+        for (day, hhmm) in [
+            ("20261228", "2237"),
+            ("20261228", "2300"),
+            ("20261229", "0000"),
+        ] {
+            let path = dir.path().join(day).join(format!("rx1_{hhmm}.cf32"));
+            let summary = manta_input::read_recording_summary(&path).unwrap();
+            assert!(summary.sample_count > 0);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                summary.sample_count * 8
+            );
+            assert_eq!(summary.header.input.as_deref(), Some("rx1"));
+            assert_eq!(summary.header.center_freq_hz, hz);
+            assert_eq!(
+                summary.header.chunk.unwrap().started_by,
+                if hhmm == "2237" {
+                    "startup"
+                } else {
+                    "boundary"
+                }
+            );
+        }
+        let first = dir.path().join("20261228/rx1_2237.cf32");
+        let original = std::fs::read(&first).unwrap();
+        let second = chunk_path(dir.path(), "rx1", start).unwrap();
+        assert!(second.ends_with("rx1_2237-2.cf32"));
+        assert_eq!(std::fs::read(first).unwrap(), original);
     }
     #[test]
     fn a_boundary_records_four_of_eight_and_writes_the_selection_file() {

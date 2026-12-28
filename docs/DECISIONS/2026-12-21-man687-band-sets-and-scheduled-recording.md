@@ -60,3 +60,11 @@ The implementation is exercised by loopback protocol-1 radio fixtures, config te
 ## Overlap
 
 MAN-685 changes protocol-1 receive threading. The receiver's retune state stays in `Inner` and the settle discard stays in `Inner::enqueue`, so the branch merged second must rebase and verify both behaviors together.
+
+## MAN-781 addendum (2026-12-28)
+
+The input-count requirement in D1 and D10 is lifted. A one-input run with a
+band set or scheduled recording now uses the scheduled runner. One input with
+neither table keeps its existing execution path. A lone HPSDR receiver must
+explicitly use protocol 1 for live retuning. Scheduled single-input runs use
+the named-input log shape from MAN-13 D13.

@@ -81,6 +81,55 @@ const SERVER_TOML: &str = "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"
                            telnet_port = 0\njson_port = 0\nmetrics_port = 0\n";
 
 #[test]
+fn config_check_accepts_single_receiver_schedules_in_both_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("captures")).unwrap();
+    for (form, name) in [("[input]", "rx1"), ("[[input]]", "hpsdr")] {
+        let name_line = if name == "rx1" { "name='rx1'\n" } else { "" };
+        let base = format!("{form}\n{name_line}type='hpsdr'\nhost='127.0.0.1'\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n");
+        let sets = format!("[[band_set]]\nname='day'\nat_utc='13:00'\nreceivers={{ {name}=14050000 }}\n[[band_set]]\nname='night'\nat_utc='23:00'\nreceivers={{ {name}=7050000 }}\n");
+        let recording = "[recording]\ndir='captures'\nmax_bands=1\nchunk_minutes=60\n";
+        for (suffix, band, capture) in [
+            (sets.clone(), true, false),
+            (recording.to_string(), false, true),
+            (format!("{sets}{recording}"), true, true),
+        ] {
+            let path = write_cfg(dir.path(), "manta.toml", &format!("{base}{suffix}"));
+            let checked = check_file(&path);
+            let out = succeeds(&checked);
+            assert!(checked.stderr.is_empty(), "{}", stderr(&checked));
+            if band {
+                assert!(
+                    out.contains("band_set day:") && out.contains("band_set night:"),
+                    "{out}"
+                );
+            }
+            if capture {
+                assert!(
+                    out.contains("recording: dir=") && out.contains("max_bands=1 chunk_minutes=60"),
+                    "{out}"
+                );
+            }
+        }
+        if form == "[[input]]" {
+            let path = write_cfg(
+                dir.path(),
+                "manta.toml",
+                &format!("{base}{sets}{recording}"),
+            );
+            let out = manta()
+                .args(["config", "check", "--config"])
+                .arg(&path)
+                .env("MANTA_INPUT_FREQ_CORRECTION_PPM", "2.5")
+                .output()
+                .unwrap();
+            let printed = succeeds(&out);
+            assert!(printed.contains("freq_correction_ppm=2.5"), "{printed}");
+        }
+    }
+}
+
+#[test]
 fn config_check_summarizes_band_sets_and_recording() {
     let dir = tempfile::tempdir().unwrap();
     let body = format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n[[band_set]]\nname='night'\nat_utc='21:00'\nreceivers={{rx1=3525000,rx2=1825000}}\n[recording]\ndir='{}'\nmax_bands=1\ncontest_bands=['40m']\n", dir.path().display());

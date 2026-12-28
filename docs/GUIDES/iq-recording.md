@@ -197,7 +197,33 @@ recording still appear after the warning.
 
 ## Scheduled recording with `[recording]`
 
-For a multi-input daemon, `[recording]` selects up to `max_bands` live inputs
+For one receiver, create the capture directory and use a scheduled recording:
+
+```sh
+mkdir -p captures
+```
+
+```toml
+[input]
+name = "rx1"
+type = "hpsdr"
+host = "192.168.1.40"
+protocol = "1"
+freq_hz = 14050000.0
+rate_hz = 48000.0
+
+[recording]
+dir = "captures"
+max_bands = 1
+chunk_minutes = 60
+```
+
+The relative directory is beside the config. The first chunk starts at the
+startup minute; later chunks start on UTC boundaries, including date rollover.
+The sole receiver has selection reason `all`. A collision gets a numeric
+suffix without overwriting the prior pair. Recordings remain until removed.
+
+For any live-input daemon, `[recording]` selects up to `max_bands` live inputs
 at each UTC chunk boundary. `contest_bands` rank first, followed by spots
 heard during the previous chunk, least recorded time over `history_days`, and
 config order. Contest bands count against the cap. `chunk_minutes` defaults

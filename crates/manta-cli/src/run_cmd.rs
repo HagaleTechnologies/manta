@@ -475,6 +475,8 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     #[cfg(unix)]
     let vars: Vec<_> = std::env::vars_os().collect();
     let source_flag = cli.source.is_some();
+    let selected_source = cli.source_selector();
+    let dial_override = cli.dial_freq_hz.is_some();
     let Prepared {
         config_path,
         loaded,
@@ -482,6 +484,39 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         pipeline: cfg,
         lists_in_use,
     } = prepare_live(cli, config, engine, false, None)?;
+    let scheduled_single = loaded.inputs.len() == 1
+        && (loaded.recording.is_some()
+            || loaded
+                .band_sets
+                .as_ref()
+                .is_some_and(|sets| !sets.is_empty()));
+    if scheduled_single && selected_source.is_none() {
+        if loaded.recording.is_some() {
+            if record_iq.is_some() {
+                bail!("--record-iq cannot be combined with [recording]");
+            }
+            if record_required {
+                bail!("--record-required cannot be combined with [recording]");
+            }
+        }
+        if loaded
+            .band_sets
+            .as_ref()
+            .is_some_and(|sets| !sets.is_empty())
+        {
+            if record_iq.is_some() {
+                bail!(
+                    "--record-iq fixes the input centre and cannot be combined with [[band_set]]"
+                );
+            }
+            if record_required {
+                bail!("--record-required fixes the input centre and cannot be combined with [[band_set]]");
+            }
+            if dial_override {
+                bail!("--dial-freq-hz fixes the input centre and cannot be combined with [[band_set]]");
+            }
+        }
+    }
     // MAN-309: headerless IQ is described on the command line.
     apply_raw_iq(&mut resolved, iq_format, sample_rate_hz)?;
     // MAN-309: one recording per input; `--record-iq` names one.
@@ -559,6 +594,28 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             "[ensemble] applies to manta decode and manta config check in this build; \
              manta run does not build the ensemble yet, so remove [ensemble] to run"
         );
+    }
+    if scheduled_single {
+        if let Some(flag) = selected_source {
+            logging::note(&format!("note: {flag} selects a standalone source; ignoring configured band sets and scheduled recording"));
+        } else {
+            let named = &loaded.inputs[0];
+            resolved.inputs.push(crate::resolve::ResolvedInput {
+                cw_policy: resolved.cw_policy.clone(),
+                conditioning: resolved.conditioning.clone(),
+                name: named.name.clone(),
+                entry: named.entry.clone(),
+                digital_modes: named.input.shared.digital_modes.clone(),
+                spec: resolved.spec.clone(),
+                freq_correction_ppm: resolved.freq_correction_ppm,
+                dial_freq_hz: resolved.dial_freq_hz,
+                capture_rate_hz: resolved.capture_rate_hz,
+                record_iq: named.input.shared.record_iq.clone(),
+                record_required: named.input.shared.record_required,
+                spectrum: named.input.shared.spectrum.clone(),
+                spawn_band_hz: named.spawn_band_hz,
+            });
+        }
     }
     // MAN-268: an unedited manta.example.toml must not start a
     // daemon that spots, or logs in to a collector, as N0CALL.
@@ -645,12 +702,23 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
                 .inputs
                 .iter()
                 .zip(config::live_retunable(&loaded.inputs))
-                .map(
-                    |(input, live_retunable)| match (&input.spec, live_retunable) {
+                .map(|(input, live_retunable)| {
+                    match (
+                        &input.spec,
+                        live_retunable
+                            && !dial_override
+                            && loaded
+                                .inputs
+                                .iter()
+                                .find(|n| n.name == input.name)
+                                .is_some_and(|n| {
+                                    config::fixed_center_key_present(&loaded.raw, n).is_none()
+                                }),
+                    ) {
                         (LiveSourceSpec::Hpsdr(opts), true) => opts.freq,
                         _ => None,
-                    },
-                )
+                    }
+                })
                 .collect(),
             recording: loaded.recording.clone(),
             replay_epoch: resolved.replay_epoch,

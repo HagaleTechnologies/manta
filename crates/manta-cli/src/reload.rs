@@ -309,6 +309,9 @@ fn restart_only_changes_live(
     for (index, can) in live.iter().enumerate() {
         if *can {
             paths.retain(|p| p != &format!("input[{index}].freq_hz"));
+            if live.len() == 1 {
+                paths.retain(|p| p != "input.freq_hz");
+            }
         }
     }
     paths
@@ -641,6 +644,41 @@ rate_hz=96000.0
             std::time::SystemTime::now(),
         )));
         (fixture, fake)
+    }
+    #[test]
+    fn scheduled_single_input_reload_applies_base_frequency() {
+        let base = "[input]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n";
+        let rec = "[recording]\ndir='.'\nmax_bands=1\n";
+        let mut fixture = start(&format!("{base}{rec}"), CliOverrides::none());
+        let fake = Arc::new(FakeTune(Mutex::new(Vec::new())));
+        fixture.ctx.retuner = Some(Arc::new(crate::band_sets::Retuner::new(
+            crate::band_sets::BandSets::default(),
+            vec![(
+                "rx1".into(),
+                14_050_000.0,
+                Some(fake.clone() as Arc<dyn crate::band_sets::Tune>),
+            )],
+            std::time::SystemTime::now(),
+        )));
+        write(
+            &fixture.path("manta.toml"),
+            &format!("{}{rec}", base.replace("14050000.0", "7050000.0")),
+        );
+        let report = applied(&fixture.ctx);
+        assert!(!report.restart_needed.contains(&"input.freq_hz".into()));
+        assert_eq!(
+            report.retunes,
+            vec![("rx1".into(), 14_050_000.0, 7_050_000.0)]
+        );
+
+        let ordinary = start(base, CliOverrides::none());
+        let set = "[[band_set]]\nname='day'\nat_utc='13:00'\nreceivers={rx1=14050000}\n";
+        write(&ordinary.path("manta.toml"), &format!("{base}{set}"));
+        let report = applied(&ordinary.ctx);
+        assert!(report
+            .restart_needed
+            .iter()
+            .any(|p| p.starts_with("band_set")));
     }
     #[test]
     fn reload_retunes_a_changed_freq_hz_on_a_live_retunable_input() {

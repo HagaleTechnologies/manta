@@ -377,6 +377,148 @@ fn chunk_pair_exists(chunk: &Path) -> bool {
 static HEAVY: Mutex<()> = Mutex::new(());
 
 #[test]
+fn single_hpsdr_switches_to_night_without_restarting() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let radio = Radio::start();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manta.toml");
+    let soonest = SystemTime::now() + Duration::from_secs(25);
+    let next = UNIX_EPOCH
+        + Duration::from_secs(
+            soonest
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .div_ceil(60)
+                * 60,
+        );
+    let day = utc_hhmm(next + Duration::from_secs(30 * 60));
+    let night = utc_hhmm(next);
+    std::fs::write(&path, format!("[input]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nport={}\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n[[band_set]]\nname='day'\nat_utc='{day}'\nreceivers={{rx1=14050000}}\n[[band_set]]\nname='night'\nat_utc='{night}'\nreceivers={{rx1=7050000}}\n", radio.port)).unwrap();
+    let daemon = Daemon::start(&path);
+    daemon.ready();
+    wait(
+        Duration::from_secs(10),
+        || {
+            daemon
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("ready: decoding source=rx1")
+        },
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    assert!(
+        SystemTime::now() < next,
+        "daemon was not ready before switch"
+    );
+    wait(
+        next.duration_since(SystemTime::now()).unwrap_or_default(),
+        || {
+            radio
+                .trace()
+                .words
+                .get(&0)
+                .is_some_and(|w| w == &[14_050_000])
+        },
+        || format!("{:?}", radio.trace()),
+    );
+    wait(
+        Duration::from_secs(10) + next.duration_since(SystemTime::now()).unwrap_or_default(),
+        || {
+            radio
+                .trace()
+                .words
+                .get(&0)
+                .is_some_and(|w| w.contains(&7_050_000))
+        },
+        || format!("{:?}; {}", radio.trace(), daemon.stderr.lock().unwrap()),
+    );
+    let trace = radio.trace();
+    assert_eq!((trace.peers, trace.starts, trace.stops), (1, 1, 0));
+    assert_eq!(trace.words.get(&0).unwrap(), &vec![14_050_000, 7_050_000]);
+    wait(
+        Duration::from_secs(10),
+        || {
+            daemon
+                .stderr
+                .lock()
+                .unwrap()
+                .contains(&format!("band set \"night\" takes effect at {night} UTC"))
+        },
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+}
+
+#[test]
+fn single_hpsdr_records_across_a_chunk_boundary() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let radio = Radio::start();
+    let dir = tempfile::tempdir().unwrap();
+    let captures = dir.path().join("captures");
+    std::fs::create_dir(&captures).unwrap();
+    let path = dir.path().join("manta.toml");
+    std::fs::write(&path, format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nport={}\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n[recording]\ndir='captures'\nmax_bands=1\nchunk_minutes=1\n", radio.port)).unwrap();
+    let start = SystemTime::now() + Duration::from_secs(25);
+    let next = UNIX_EPOCH
+        + Duration::from_secs(
+            start
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .div_ceil(60)
+                * 60,
+        );
+    let mut daemon = Daemon::start(&path);
+    daemon.ready();
+    wait(
+        Duration::from_secs(10),
+        || {
+            daemon
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("ready: decoding source=rx1")
+        },
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    wait(
+        Duration::from_secs(10),
+        || daemon.stderr.lock().unwrap().contains("input rx1:"),
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    wait(
+        Duration::from_secs(15) + next.duration_since(SystemTime::now()).unwrap_or_default(),
+        || selection_files(&captures).len() >= 2,
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    thread::sleep(Duration::from_secs(2));
+    daemon.signal(libc::SIGINT);
+    wait(
+        Duration::from_secs(15),
+        || daemon.child.try_wait().unwrap().is_some(),
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    let mut pairs = Vec::new();
+    for day in std::fs::read_dir(&captures).unwrap().flatten() {
+        for file in std::fs::read_dir(day.path()).unwrap().flatten() {
+            if file.path().extension().is_some_and(|e| e == "cf32") {
+                pairs.push(file.path());
+            }
+        }
+    }
+    assert!(pairs.len() >= 2, "{pairs:?}");
+    for pair in pairs {
+        let summary = read_recording_summary(&pair).unwrap();
+        assert!(summary.sample_count > 0);
+        assert_eq!(
+            std::fs::metadata(&pair).unwrap().len(),
+            summary.sample_count * 8
+        );
+    }
+}
+
+#[test]
 fn a_night_band_set_takes_over_at_its_minute_without_a_restart() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let radio = Radio::start();
