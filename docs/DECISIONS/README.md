@@ -24,6 +24,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | 2026-12-28 | MAN-797 | [MAN-797: bound downloaded country files before parsing](2026-12-28-man797-cty-download-plausibility.md) |
 | 2026-12-28 | MAN-794 | [MAN-794: a long stream gap costs constant work](2026-12-28-man794-long-gaps-cost-constant-work.md) |
 | 2026-12-28 | MAN-791 | [MAN-791: a spot time no clock can hold no longer locks up the spot history, and a recording dated after 2100 is refused as a replay epoch](2026-12-28-man791-total-spot-time-conversion.md) |
+| 2026-12-28 | MAN-776 | [MAN-776: Check requested SoapySDR rates before opening a receiver](2026-12-28-man776-soapy-rate-validation.md) |
 | 2026-12-27 | MAN-824 | [MAN-824: a special-event call that signs a call area plus a state, such as W1AW/4FL, is spotted](2026-12-27-man824-call-area-region-suffix.md) |
 | 2026-12-27 | MAN-765 | [MAN-765: a diagnostic switch for the distinct-track rule and a pre-registered keep-or-restore verdict](2026-12-27-man765-distinct-track-verdict.md) |
 | 2026-12-27 | MAN-751 | [MAN-751: each channel's noise-floor quartile is kept current by a cursor instead of a rescan](2026-12-27-man751-quartile-cursor.md) |
