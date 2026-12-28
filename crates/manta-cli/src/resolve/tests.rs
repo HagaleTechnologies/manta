@@ -468,6 +468,60 @@ fn a_cli_source_flag_replaces_the_input_list_with_a_note() {
 }
 
 #[test]
+fn soapy_flag_rate_is_checked_on_both_resolution_paths() {
+    let soapy = crate::source_spec::SoapyOpts {
+        driver: Some("driver=none".into()),
+        freq: Some(7_030_000.0),
+        rate: Some(1_024_000.0),
+        gain: None,
+    };
+    for body in ["", THREE_KA9Q] {
+        let cli = CliOverrides {
+            soapy: soapy.clone(),
+            ..cli_overrides()
+        };
+        let err = resolve(cli, &loaded_from(body)).err().unwrap().to_string();
+        assert!(err.contains("--soapy-rate-hz 1024000"), "{err}");
+    }
+    let good = CliOverrides {
+        soapy: crate::source_spec::SoapyOpts {
+            rate: Some(1_536_000.0),
+            ..soapy
+        },
+        capture_rate_hz: Some(192_000.0),
+        ..cli_overrides()
+    };
+    let result = resolve(good, &loaded_from(THREE_KA9Q)).unwrap();
+    assert_eq!(result.capture_rate_hz, Some(192_000.0));
+}
+
+#[test]
+fn soapy_capture_rate_uses_the_resolved_override() {
+    let body = "[input]\ntype='soapy'\ndriver='driver=none'\nfreq_hz=7030000\nrate_hz=1536000\ncapture_rate_hz=192000\n";
+    // Featureless builds cannot materialize a Soapy source, but the numeric
+    // checks on typed config still apply in both builds.
+    if crate::source_spec::SoapyOpts::from_file("driver=none", 7_030_000.0, 1_536_000.0, None)
+        .is_ok()
+    {
+        let loaded = loaded_from(body);
+        let cli = CliOverrides {
+            capture_rate_hz: Some(200_000.0),
+            ..cli_overrides()
+        };
+        let err = resolve(cli, &loaded).err().unwrap().to_string();
+        assert!(err.contains("--capture-rate-hz 200000"), "{err}");
+        let cli = CliOverrides {
+            capture_rate_hz: Some(384_000.0),
+            ..cli_overrides()
+        };
+        assert_eq!(
+            resolve(cli, &loaded).unwrap().capture_rate_hz,
+            Some(384_000.0)
+        );
+    }
+}
+
+#[test]
 fn per_receiver_cli_flags_are_refused_with_two_or_more_inputs() {
     let loaded = loaded_from(THREE_KA9Q);
     for (cli, flag, key) in [

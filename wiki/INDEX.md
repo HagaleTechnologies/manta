@@ -1,5 +1,6 @@
 # manta wiki index
 
+- [Why does manta reject some SoapySDR sample rates before opening the receiver?](../docs/DECISIONS/2026-12-28-man776-soapy-rate-validation.md) — MAN-776: requested native rates must be channelizer table rates; capture rates may divide by a power of two, while the actual device rate remains checked after open.
 - [Why is a downloaded cty.dat refused as implausible, and what are the limits?](../docs/DECISIONS/2026-12-28-man797-cty-download-plausibility.md) — MAN-797: at most 8× the built-in copy's bytes and aliases, seven continent codes, CQ zones 1–40, latitude ±90, longitude ±180, short fields; checked before any table is built; --cty files and pins stay unchecked but no longer cost memory per alias.
 - [Why is a weak call that lost its final dit still spotted?](../docs/DECISIONS/2026-12-26-man820-final-element-reread.md) — MAN-820: the debounce stays at 5 hops; an absorbed final element becomes a restored reading that can only join a call another copy already read.
 - [Why was W1AW/4FL never spotted, and what signs it now?](../docs/DECISIONS/2026-12-27-man824-call-area-region-suffix.md) — MAN-824: a call-area digit plus a US state, DC or Canadian province code is a portable suffix; territories, legacy Canadian codes and the hour's busts stay rejected, and a track that read the truncated `W1AW/4` first still spots nothing.

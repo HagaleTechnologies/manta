@@ -230,6 +230,120 @@ fn guide_configs_load() {
 }
 
 #[test]
+fn raspberry_pi_soapy_rate_examples_load() {
+    check_raspberry_pi_soapy_rates(&doc("docs/GUIDES/raspberry-pi.md"));
+}
+
+#[test]
+#[should_panic(expected = "input.rate_hz 1024000 Hz is unsupported")]
+fn raspberry_pi_soapy_rate_check_catches_reordered_flags() {
+    let guide = doc("docs/GUIDES/raspberry-pi.md");
+    let extra_command = concat!(
+        "manta doctor --duration 5 --soapy-driver driver=rtlsdr \\\n",
+        "  --soapy-freq-hz 7030000 --soapy-rate-hz=1024000",
+    );
+    let guide = guide.replacen(
+        "\n```\n\n`manta doctor` must",
+        &format!("\n{extra_command}\n```\n\n`manta doctor` must"),
+        1,
+    );
+    check_raspberry_pi_soapy_rates(&guide);
+}
+
+fn check_raspberry_pi_soapy_rates(guide: &str) {
+    let block = guide
+        .split("For a USB SDR on the SoapySDR archive")
+        .nth(1)
+        .unwrap()
+        .split("The SoapySDR archive opens")
+        .next()
+        .unwrap();
+    assert!(block.contains("not hardware-verified"));
+    assert!(block.contains("93.75 Hz times a power of two"));
+    let mut config: toml::Table = toml_blocks(block)
+        .into_iter()
+        .find(|s| s.contains("type = \"soapy\""))
+        .unwrap()
+        .parse()
+        .unwrap();
+    config
+        .get_mut("server")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("station_callsign".into(), "W5AU".into());
+    let input = config.get("input").unwrap();
+    assert_eq!(input.get("rate_hz").unwrap().as_float(), Some(1_536_000.0));
+    assert_eq!(
+        input.get("capture_rate_hz").unwrap().as_float(),
+        Some(192_000.0)
+    );
+    let out = check_config(&config);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let soapy_build = built_with_soapy();
+    if soapy_build {
+        assert!(out.status.success(), "{err}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("valid"));
+    } else {
+        assert!(
+            err.contains("needs a manta built with --features soapy"),
+            "{err}"
+        );
+    }
+    let joined_block = block.replace("\\\n", "");
+    let mut found_documented_pair = false;
+    for command in fenced_lines(&joined_block) {
+        let args: Vec<&str> = command.split_whitespace().collect();
+        if !args.starts_with(&["manta", "doctor"]) {
+            continue;
+        }
+        let value = |flag: &str| {
+            args.iter().enumerate().find_map(|(index, arg)| {
+                if *arg == flag {
+                    Some(
+                        *args
+                            .get(index + 1)
+                            .unwrap_or_else(|| panic!("missing value for {flag} in {command}")),
+                    )
+                } else {
+                    arg.strip_prefix(flag)?.strip_prefix('=')
+                }
+            })
+        };
+        let Some(rate) = value("--soapy-rate-hz").or_else(|| value("--soapy-rate")) else {
+            continue;
+        };
+        let capture = value("--capture-rate-hz");
+        found_documented_pair |= (rate, capture) == ("1536000", Some("192000"));
+
+        let mut cmd_config = config.clone();
+        let input = cmd_config.get_mut("input").unwrap().as_table_mut().unwrap();
+        input.insert("rate_hz".into(), rate.parse::<f64>().unwrap().into());
+        input.remove("capture_rate_hz");
+        if let Some(capture) = capture {
+            input.insert(
+                "capture_rate_hz".into(),
+                capture.parse::<f64>().unwrap().into(),
+            );
+        }
+        let out = check_config(&cmd_config);
+        let err = String::from_utf8_lossy(&out.stderr);
+        if soapy_build {
+            assert!(out.status.success(), "{command}\n{err}");
+        } else {
+            assert!(
+                err.contains("needs a manta built with --features soapy"),
+                "{command}\n{err}"
+            );
+        }
+    }
+    assert!(
+        found_documented_pair,
+        "missing the documented RTL-SDR rate pair"
+    );
+}
+
+#[test]
 fn guide_uplinks_stay_in_dry_run() {
     for guide in GUIDES {
         for block in toml_blocks(&doc(guide)) {

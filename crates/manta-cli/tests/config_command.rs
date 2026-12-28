@@ -77,6 +77,50 @@ fn succeeds(o: &Output) -> String {
     stdout(o)
 }
 
+#[test]
+fn check_rejects_off_table_soapy_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "rate.toml",
+        "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1024000\n",
+    );
+    let out = check_file(&path);
+    assert!(out.stdout.is_empty());
+    let err = fails(&out);
+    for part in [
+        "input.rate_hz 1024000",
+        "768000 Hz below",
+        "1536000 Hz above",
+        "capture_rate_hz",
+    ] {
+        assert!(err.contains(part), "{err}");
+    }
+}
+
+#[test]
+fn check_accepts_soapy_rate_with_capture_decimation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "rate.toml", "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1536000\ncapture_rate_hz=192000\n");
+    let out = check_file(&path);
+    if cfg!(feature = "soapy") {
+        assert!(succeeds(&out).contains("valid"));
+    } else {
+        assert!(fails(&out).contains("needs a manta built with --features soapy"));
+    }
+}
+
+#[test]
+fn check_rejects_incompatible_soapy_capture_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "rate.toml", "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1536000\ncapture_rate_hz=200000\n");
+    let err = fails(&check_file(&path));
+    assert!(
+        err.contains("input.capture_rate_hz 200000 Hz must equal 1536000 Hz"),
+        "{err}"
+    );
+}
+
 const SERVER_TOML: &str = "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\n\
                            telnet_port = 0\njson_port = 0\nmetrics_port = 0\n";
 

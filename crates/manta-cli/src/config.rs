@@ -2910,7 +2910,12 @@ fn validate_input(
         InputKind::Soapy => SourceFromFile::Soapy {
             driver: req(t.driver.clone(), "driver", name)?,
             freq_hz: finite_positive("freq_hz", req_freq(t.freq_hz)?)?,
-            rate_hz: finite_positive("rate_hz", req(t.rate_hz, "rate_hz", name)?)?,
+            rate_hz: crate::cli_parse::check_soapy_rate_hz(
+                "input.rate_hz",
+                req(t.rate_hz, "rate_hz", name)?,
+                "input.capture_rate_hz",
+                shared.capture_rate_hz,
+            )?,
             gain_db: match t.gain_db {
                 Some(g) if !g.is_finite() => {
                     return Err(format!("input.gain_db must be finite, got {g}"));
@@ -3597,6 +3602,32 @@ mod tests {
             Ok(_) => panic!("expected an error for {body:?}"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    #[test]
+    fn soapy_rate_is_checked_for_each_config_entry() {
+        let base = "[[input]]\nname='first'\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1536000\n[[input]]\nname='second'\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=14030000\nrate_hz=1024000\n";
+        let err = err_of(base);
+        assert!(err.contains("second"), "{err}");
+        assert!(err.contains("input.rate_hz 1024000"), "{err}");
+        let env = load_env(
+            Some(
+                "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1536000\n",
+            ),
+            &[("MANTA_INPUT_RATE_HZ", "1024000")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(env.contains("input.rate_hz 1024000"), "{env}");
+    }
+
+    #[test]
+    fn soapy_capture_pair_loads() {
+        let body = "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1536000\ncapture_rate_hz=192000\n";
+        assert!(load_file(body).is_ok());
+        let planned =
+            "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nrate_hz=1536000\nbands=['40m']\n";
+        assert!(load_file(planned).is_ok());
     }
 
     const TWO_HPSDR: &str = "[[input]]\nname = 'rx1'\ntype = 'hpsdr'\nhost = '127.0.0.1'\nfreq_hz = 14025000.0\nrate_hz = 96000.0\n[[input]]\nname = 'rx2'\ntype = 'hpsdr'\nhost = '127.0.0.1'\nfreq_hz = 7025000.0\nrate_hz = 96000.0\n";
