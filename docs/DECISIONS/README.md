@@ -24,6 +24,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | 2026-12-28 | MAN-797 | [MAN-797: bound downloaded country files before parsing](2026-12-28-man797-cty-download-plausibility.md) |
 | 2026-12-27 | MAN-824 | [MAN-824: a special-event call that signs a call area plus a state, such as W1AW/4FL, is spotted](2026-12-27-man824-call-area-region-suffix.md) |
 | 2026-12-27 | MAN-765 | [MAN-765: a diagnostic switch for the distinct-track rule and a pre-registered keep-or-restore verdict](2026-12-27-man765-distinct-track-verdict.md) |
+| 2026-12-27 | MAN-751 | [MAN-751: each channel's noise-floor quartile is kept current by a cursor instead of a rescan](2026-12-27-man751-quartile-cursor.md) |
 | 2026-12-27 | MAN-750 | [MAN-750: reuse speech-band DFT coefficients](2026-12-27-man750-speech-dft-table.md) |
 | 2026-12-26 | MAN-825 | [MAN-825: eight more diagnostic switches and a pre-registered verdict for the night 40 m recall loss](2026-12-26-man825-night-40m-recall-ladder.md) |
 | 2026-12-26 | MAN-820 | [MAN-820: a copy that lost its final dit to the debounce joins the clean copy it matches](2026-12-26-man820-final-element-reread.md) |
