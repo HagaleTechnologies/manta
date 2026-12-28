@@ -69,6 +69,10 @@ the git history and `docs/DECISIONS/`.
   unchanged. See
   [the decision record](docs/DECISIONS/2026-12-27-man765-distinct-track-verdict.md).
 
+### Fixed
+
+- MAN-797: with `[spot].refresh_lists` on, a downloaded `cty.dat` can no longer exhaust memory or put arbitrary text into every JSON spot. A download is now rejected, and the list in use stays, if it is over 8 times the built-in copy's size, has over 8 times its prefix count in aliases, or has a header field that is too long or out of range. Out of range means a continent other than `AF`, `AN`, `AS`, `EU`, `NA`, `OC` or `SA`, a CQ zone outside 1 to 40, a latitude outside -90 to 90 or a longitude outside -180 to 180. The `warning: list refresh: cty download rejected:` line names the field. The parser also stores each entity's details once instead of once per alias, so an explicit `--cty` file no longer costs memory per alias either. Spots from a valid file are unchanged. See [the decision record](docs/DECISIONS/2026-12-28-man797-cty-download-plausibility.md).
+
 ## [0.2.0] - 2026-12-25
 
 ### Decoder output

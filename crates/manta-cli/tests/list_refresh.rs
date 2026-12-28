@@ -4,6 +4,8 @@
 //!
 //!   Scenario: A week-old cty.dat is refreshed without a restart
 //!   Scenario: An unreachable SCP server keeps the last good copy
+//!   MAN-797 Scenario: An unknown continent is refused and the built-in copy stays
+//!   MAN-797 Scenario: An 8 MiB country file is refused and the daemon stays alive
 //!   Scenario: A fresh install without network runs on the bundled lists
 //!   Scenario: An https list URL is fetched with certificate checks (MAN-536)
 //!   MAN-542 Scenario: The pattern list refreshes with the others
@@ -828,6 +830,65 @@ fn scenario_2_an_unreachable_scp_server_keeps_the_last_good_copy() {
     // A failure is not persisted: the cache's state is untouched.
     assert_eq!(std::fs::read(&state_path).unwrap(), seeded_state);
     daemon.assert_still_running("after the scp failure");
+}
+
+fn assert_man797_rejected(body: Vec<u8>, reason: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let bundled_sha = sha256_hex(bundled_cty());
+    let server = ListServer::start(body, bundled_scp().to_vec());
+    let cty_url = server.url("/cty.dat");
+    let scp_url = server.url("/MASTER.SCP");
+    let mut daemon = Live::start(dir.path(), &refresh_spot_toml(&cache, &cty_url, &scp_url));
+    daemon.log.wait_for(
+        &[
+            &format!("warning: list refresh: cty download rejected: {reason}"),
+            &format!("; still using sha256 {bundled_sha} (built in); next try in 1 hour"),
+        ],
+        WAIT,
+    );
+    let failed = refresh_total("cty", "failed");
+    let info = list_info("cty", &bundled_sha, "bundled");
+    let metrics = daemon.wait_for_metrics("one rejected cty download", |b| {
+        metric_value(b, &failed) == Some(1.0) && metric_value(b, &info) == Some(1.0)
+    });
+    assert_eq!(
+        metric_value(&metrics, &refresh_total("cty", "updated")),
+        Some(0.0)
+    );
+    assert!(!cache.join("cty/state.json").exists());
+    daemon.assert_still_running("after the rejected cty download");
+}
+
+#[test]
+fn man797_scenario_2_a_cty_download_with_an_unknown_continent_is_refused_and_the_built_in_copy_stays(
+) {
+    let body = format!(
+        "{}Bad Geography: 14: 27: ZZ: 50.0: -5.0: 0.0: QQ9:\n QQ9;\n",
+        manta_spot::CTY_DAT
+    );
+    assert_man797_rejected(
+        body.into_bytes(),
+        "entity \"Bad Geography\" has continent \"ZZ\", not AF, AN, AS, EU, NA, OC or SA",
+    );
+}
+
+#[test]
+fn man797_scenario_1_an_8_mib_cty_body_is_refused_and_the_daemon_keeps_running() {
+    let body = format!(
+        "Hostile: 5: 8: {}: 40.0: 75.0: 5.0: QQ9:\n{}QQ9;\n",
+        "N".repeat(1 << 20),
+        "AA,".repeat(2_440_000)
+    );
+    assert_eq!(body.len(), 8_368_620);
+    assert_man797_rejected(
+        body.as_bytes().to_vec(),
+        &format!(
+            "it is {} bytes, over 8 times the built-in copy's {}",
+            body.len(),
+            bundled_cty().len()
+        ),
+    );
 }
 
 #[test]
