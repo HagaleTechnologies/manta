@@ -21,6 +21,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-28 | MAN-797 | [MAN-797: bound downloaded country files before parsing](2026-12-28-man797-cty-download-plausibility.md) |
 | 2026-12-27 | MAN-824 | [MAN-824: a special-event call that signs a call area plus a state, such as W1AW/4FL, is spotted](2026-12-27-man824-call-area-region-suffix.md) |
 | 2026-12-27 | MAN-765 | [MAN-765: a diagnostic switch for the distinct-track rule and a pre-registered keep-or-restore verdict](2026-12-27-man765-distinct-track-verdict.md) |
 | 2026-12-27 | MAN-750 | [MAN-750: reuse speech-band DFT coefficients](2026-12-27-man750-speech-dft-table.md) |
