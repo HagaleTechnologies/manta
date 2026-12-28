@@ -800,6 +800,12 @@ struct BandSetToml {
     receivers: BTreeMap<String, f64>,
 }
 
+pub(crate) const DEFAULT_MIN_FREE_GB: u64 = 25;
+pub(crate) const MAX_MIN_FREE_GB: u64 = 1_000_000;
+fn default_min_free_gb() -> u64 {
+    DEFAULT_MIN_FREE_GB
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RecordingConfig {
     pub dir: PathBuf,
@@ -807,6 +813,7 @@ pub(crate) struct RecordingConfig {
     pub chunk_minutes: u32,
     pub history_days: u32,
     pub contest_bands: Vec<String>,
+    pub min_free_gb: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -820,6 +827,8 @@ struct RecordingToml {
     history_days: u32,
     #[serde(default)]
     contest_bands: Vec<String>,
+    #[serde(default = "default_min_free_gb")]
+    min_free_gb: u64,
 }
 
 fn default_chunk_minutes() -> u32 {
@@ -980,6 +989,9 @@ fn take_recording(
     if !(1..=31).contains(&raw.history_days) {
         bail!("{origin}: [recording] history_days must be 1 to 31");
     }
+    if raw.min_free_gb > MAX_MIN_FREE_GB {
+        bail!("{origin}: [recording] min_free_gb must be 0 to 1000000");
+    }
     let valid = manta_server::band::allocations()
         .iter()
         .map(|b| b.0)
@@ -1013,6 +1025,7 @@ fn take_recording(
         chunk_minutes: raw.chunk_minutes,
         history_days: raw.history_days,
         contest_bands: raw.contest_bands,
+        min_free_gb: raw.min_free_gb,
     }))
 }
 
@@ -3722,6 +3735,28 @@ mod tests {
         assert_eq!(rec.chunk_minutes, 60);
         assert_eq!(rec.history_days, 7);
         assert_eq!(rec.contest_bands, ["40m"]);
+    }
+
+    #[test]
+    fn recording_min_free_gb_defaults_to_25_and_is_range_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!(
+            "{TWO_HPSDR}[recording]\ndir='{}'\nmax_bands=1\n",
+            dir.path().display()
+        );
+        assert_eq!(load_file(&base).unwrap().recording.unwrap().min_free_gb, 25);
+        for value in [0, 20] {
+            assert_eq!(
+                load_file(&format!("{base}min_free_gb={value}\n"))
+                    .unwrap()
+                    .recording
+                    .unwrap()
+                    .min_free_gb,
+                value
+            );
+        }
+        assert!(err_of(&format!("{base}min_free_gb=1000001\n"))
+            .contains("[recording] min_free_gb must be 0 to 1000000"));
     }
 
     #[test]

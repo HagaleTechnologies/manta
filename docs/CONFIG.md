@@ -115,7 +115,8 @@ with a `[server]` table) re-reads the file and applies `[spot]` `allowlist`,
 `blocklist_path` and `notch_path`, and each `[[rbn_uplink]]` block's `dry_run`.
 It also applies `[[band_set]]` edits and `freq_hz` edits for live-retunable
 protocol-1 inputs. `[recording].max_bands` and `contest_bands` apply at the
-next chunk. Every other key, `cty_path`, `scp_path` and the list-refresh keys included,
+next chunk, and `min_free_gb` at the next free-space check. Every other key,
+`cty_path`, `scp_path` and the list-refresh keys included,
 needs a restart; a reload logs the changed keys it did not apply. A
 `refresh_lists` download replaces `cty.dat`, `MASTER.SCP` or, with
 `pattern_url` set, the callsign-pattern list on its own schedule, not on
@@ -819,6 +820,7 @@ is `<dir>/<YYYYMMDD>/<input>_<HHMM>.cf32` with a `.meta.jsonl` sidecar.
 Names that exist gain `-2`, `-3` and so on. A `selection_HHMM.json` file
 lists every candidate and the reason for each choice. Chunk headers add
 `input`, `band` and `chunk`; a retune rolls the file at the new centre.
+The `min_free_gb` floor pauses scheduled recording before the volume fills.
 `record_iq`, `--record-iq` and `--record-required` cannot be combined with
 `[recording]`. A source selector bypasses the configured recording schedule.
 
@@ -829,6 +831,7 @@ lists every candidate and the reason for each choice. Chunk headers add
 | `contest_bands` | `[]` | `run`; reloads on SIGHUP at next chunk | Band names chosen first, within the cap. |
 | `chunk_minutes` | `60` | `run` | UTC-aligned chunk length; must divide 60. |
 | `history_days` | `7` | `run` | 1 to 31 trailing days of recorded-time history. |
+| `min_free_gb` | `25` | `run`; reloads on SIGHUP | 0 to 1000000 whole gigabytes (10^9 bytes) to keep free on the volume that holds `dir`. Below it no chunk starts and open chunks close cleanly; recording resumes at the first chunk boundary with this much free. `0` turns the check off. |
 
 ## [spot]
 

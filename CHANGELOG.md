@@ -52,6 +52,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-771: scheduled recording now pauses below `[recording] min_free_gb` (default 25 GB), narrowing the old free-disk-space cap; `0` restores it.
 - MAN-825: `manta decode --without` takes eight more values, one per
   default-on decoder output change since the live build: `trailer-split`
   (MAN-638), `prefix-gap` and `short-breaks` (MAN-653), `exact-pairs`

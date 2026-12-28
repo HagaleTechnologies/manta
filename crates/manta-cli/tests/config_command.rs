@@ -146,6 +146,34 @@ fn config_check_summarizes_band_sets_and_recording() {
 }
 
 #[test]
+fn config_check_states_the_min_free_gb_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[recording]\ndir='{}'\nmax_bands=1\n", dir.path().display());
+    for (setting, expected) in [
+        (
+            "",
+            "min_free_gb=25 (default; set min_free_gb = 0 to disable)",
+        ),
+        ("min_free_gb=0\n", "min_free_gb=0 (disabled)"),
+        ("min_free_gb=20\n", "min_free_gb=20"),
+    ] {
+        let path = write_cfg(dir.path(), "floor.toml", &format!("{base}{setting}"));
+        let output = check_file(&path);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(expected), "{stdout}");
+        if setting.contains("20") {
+            assert!(!stdout.contains("(default"));
+        }
+    }
+}
+
+#[test]
 fn config_check_output_is_unchanged_without_band_sets_or_recording() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_cfg(dir.path(), "manta.toml", "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n");

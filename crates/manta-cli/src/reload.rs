@@ -266,7 +266,11 @@ pub(crate) fn reload_once(ctx: &ReloadContext) -> Result<ReloadOutcome> {
     if let Some(controller) = &ctx.chunks {
         controller.update_centres(&retunes);
         if let Some(config) = &prepared.loaded.recording {
-            controller.update(config.max_bands, config.contest_bands.clone());
+            controller.update(
+                config.max_bands,
+                config.contest_bands.clone(),
+                config.min_free_gb,
+            );
         }
     }
     drop(draining);
@@ -304,7 +308,11 @@ fn restart_only_changes_live(
         paths.retain(|p| !p.starts_with("band_set"));
     }
     if chunks {
-        paths.retain(|p| p != "recording.max_bands" && !p.starts_with("recording.contest_bands"));
+        paths.retain(|p| {
+            p != "recording.max_bands"
+                && p != "recording.min_free_gb"
+                && !p.starts_with("recording.contest_bands")
+        });
     }
     for (index, can) in live.iter().enumerate() {
         if *can {
@@ -761,6 +769,7 @@ rate_hz=96000.0
             chunk_minutes: 60,
             history_days: 7,
             contest_bands: vec!["40m".into()],
+            min_free_gb: 0,
         };
         let controller = Arc::new(crate::chunk_recording::ChunkController::new(
             config,
@@ -776,6 +785,37 @@ rate_hz=96000.0
         assert!(report.restart_needed.is_empty());
         assert_eq!(controller.policy().max_bands, 2);
         assert_eq!(controller.policy().contest_bands, ["20m"]);
+    }
+    #[test]
+    fn reload_applies_min_free_gb_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (original_fixture, _) = hpsdr_fixture();
+        let hpsdr = std::fs::read_to_string(original_fixture.path("manta.toml")).unwrap();
+        let old = format!(
+            "{hpsdr}\n[recording]\ndir='{}'\nmax_bands=1\nmin_free_gb=25\n",
+            dir.path().display()
+        );
+        let mut fixture = start(&old, CliOverrides::none());
+        let config = crate::config::RecordingConfig {
+            dir: dir.path().into(),
+            max_bands: 1,
+            chunk_minutes: 60,
+            history_days: 7,
+            contest_bands: vec![],
+            min_free_gb: 25,
+        };
+        let controller = Arc::new(crate::chunk_recording::ChunkController::new(
+            config,
+            vec!["rx1".into(), "rx2".into()],
+        ));
+        fixture.ctx.chunks = Some(controller.clone());
+        write(
+            &fixture.path("manta.toml"),
+            &old.replace("min_free_gb=25", "min_free_gb=10"),
+        );
+        let report = applied(&fixture.ctx);
+        assert!(report.restart_needed.is_empty());
+        assert_eq!(controller.policy().min_free_gb, 10);
     }
     #[test]
     fn a_reordered_reload_checks_band_sets_against_the_running_inputs() {

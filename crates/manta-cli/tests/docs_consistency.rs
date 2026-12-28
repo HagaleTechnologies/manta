@@ -4891,3 +4891,16 @@ fn cli_json_doc_lists_every_beacons_field_both_ways() {
         assert_cli_json_rows(&format!("`## {heading}`"), section(&md, heading), &keys);
     }
 }
+
+#[test]
+fn iq_recording_guide_states_the_min_free_gb_floor() {
+    let floor = scaffold_settings()
+        .into_iter()
+        .find(|(section, key, _)| section == "recording" && key == "min_free_gb")
+        .unwrap()
+        .2;
+    let floor = toml_value(&floor).as_integer().unwrap();
+    let guide = squash_whitespace(&doc("docs/GUIDES/iq-recording.md"));
+    assert!(guide.contains(&format!("`min_free_gb` defaults to `{floor}`")));
+    assert!(!guide.contains("No length cap applies; the free disk space does."));
+}

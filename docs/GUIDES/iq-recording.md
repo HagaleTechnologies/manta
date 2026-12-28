@@ -132,8 +132,9 @@ $ echo $?
 
 The payload is 8 bytes per complex sample: 1.38 GB per hour at 48 kS/s,
 2.76 GB at 96 kS/s and 5.53 GB at 192 kS/s. The metadata is a few hundred
-bytes plus one short line per input gap. No length cap applies; the free
-disk space does.
+bytes plus one short line per input gap. `record_iq` has no length cap; the
+free disk space is its limit. Scheduled `[recording]` stops earlier at its
+`min_free_gb` floor.
 
 ### If storage cannot keep up
 
@@ -237,7 +238,23 @@ max_bands = 4
 contest_bands = ["40m"]
 chunk_minutes = 60
 history_days = 7
+min_free_gb = 20
 ```
+
+`min_free_gb` defaults to `25` whole decimal GB. Free space is checked at each
+chunk boundary and every 30 s while recording. Below the floor, no new chunk
+starts, open chunks close with replayable metadata, and one warning names the
+directory, free space and floor. Each skipped `selection_HHMM.json` gains a
+`paused` field. Recording resumes at the first chunk boundary with enough
+space, with one `recording resumed` line. Decoding and spots continue.
+
+Size the floor for `max_bands` times GB per hour per input times
+`chunk_minutes / 60`, plus room for other writers. The 25 GB default covers
+one hour of four inputs at 192 kS/s or eight at 96 kS/s. The 30 s check
+interval permits about 0.37 GB of additional data for 16 inputs at 96 kS/s,
+plus about 17 MiB per input of queued data at close. Set `min_free_gb = 0`
+to disable the check. If the free-space read fails, recording keeps its
+current state and logs one warning until the next successful read.
 
 The directory must already exist. manta creates a `YYYYMMDD` folder and
 writes `<input>_<HHMM>.cf32` with its `.meta.jsonl` sidecar. A name that

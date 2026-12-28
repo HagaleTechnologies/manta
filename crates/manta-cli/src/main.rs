@@ -83,6 +83,7 @@ mod devices;
 mod doctor_checks;
 mod ensemble;
 mod fmt;
+mod free_space;
 mod ftx_run;
 mod funnel_cmd;
 mod grade_cmd;
