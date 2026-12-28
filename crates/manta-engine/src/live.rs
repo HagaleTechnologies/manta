@@ -414,6 +414,68 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+
+        pub struct Tracking;
+
+        fn note(size: usize) {
+            let _ = BYTES.try_with(|bytes| {
+                if let Some(total) = bytes.get() {
+                    bytes.set(Some(total.saturating_add(size)));
+                }
+            });
+        }
+
+        // SAFETY: allocation calls keep System's arguments and contract.
+        // The counter touches only a const-initialized thread-local cell.
+        unsafe impl GlobalAlloc for Tracking {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                note(new_size);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        /// Count bytes requested on this thread, including reallocations.
+        /// Frees cannot hide allocations made during the measured call.
+        pub fn allocated_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+            BYTES.set(Some(0));
+            let result = f();
+            (result, BYTES.replace(None).unwrap_or(0))
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: heap::Tracking = heap::Tracking;
+
+    /// Bound the wall time and calling-thread allocations of a test tick.
+    fn bounded<R>(f: impl FnOnce() -> R) -> R {
+        let now = std::time::Instant::now();
+        let (r, bytes) = heap::allocated_during(f);
+        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        assert!(bytes <= 65_536, "{bytes}");
+        r
+    }
+
     /// Records every published record; `wants` toggles subscription.
     #[derive(Default)]
     pub(crate) struct RecordingSink {
@@ -480,14 +542,11 @@ pub(crate) mod tests {
             crate::DetectorConfig::default(),
             manta_decode::decoder::DecodeConfig::default(),
         );
-        let now = std::time::Instant::now();
-        tap.maybe_tick(&mut tm, 1 << 53);
-        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        bounded(|| tap.maybe_tick(&mut tm, 1 << 53));
         assert!(matches!(&sink.take()[..], [LiveRecord::Bands(b)] if b.sample_ts == 1 << 53));
         let mut ticker = BandTicker::new(0, FS, 1.0);
-        let now = std::time::Instant::now();
-        assert_eq!(ticker.tick(&mut tm, 1 << 53).unwrap().sample_ts, 1 << 53);
-        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        let sample = bounded(|| ticker.tick(&mut tm, 1 << 53));
+        assert_eq!(sample.unwrap().sample_ts, 1 << 53);
         assert!(ticker.tick(&mut tm, 9_007_199_254_751_999).is_none());
         assert!(ticker.tick(&mut tm, 9_007_199_254_752_000).is_some());
         let v = validator();
@@ -508,13 +567,13 @@ pub(crate) mod tests {
             crate::DetectorConfig::default(),
             manta_decode::decoder::DecodeConfig::default(),
         );
-        tap.maybe_tick(&mut tm, u64::MAX - 5);
+        bounded(|| tap.maybe_tick(&mut tm, u64::MAX - 5));
         assert_eq!(sink.take().len(), 1);
-        tap.maybe_tick(&mut tm, u64::MAX);
+        bounded(|| tap.maybe_tick(&mut tm, u64::MAX));
         assert!(sink.take().is_empty());
         let mut ticker = BandTicker::new(0, FS, 1.0);
-        assert!(ticker.tick(&mut tm, u64::MAX - 5).is_some());
-        assert!(ticker.tick(&mut tm, u64::MAX).is_none());
+        assert!(bounded(|| ticker.tick(&mut tm, u64::MAX - 5)).is_some());
+        assert!(bounded(|| ticker.tick(&mut tm, u64::MAX)).is_none());
     }
 
     fn validator() -> Validator {

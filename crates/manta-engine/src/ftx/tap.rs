@@ -81,9 +81,11 @@ pub struct SlotResult {
 impl SlotResult {
     /// Last slot start covered by a counted run, saturating at the clock limit.
     pub fn last_slot_start_ms(&self) -> i64 {
-        let n = i64::try_from(self.count.saturating_sub(1)).unwrap_or(i64::MAX);
-        self.slot_start_ms
-            .saturating_add(n.saturating_mul(self.window.mode.slot_ms()))
+        // Exact in i128 (the product is below 2^78), then clamped: a run
+        // only moves forward, so only the upper bound can be exceeded.
+        let last = i128::from(self.slot_start_ms)
+            + i128::from(self.count.saturating_sub(1)) * i128::from(self.window.mode.slot_ms());
+        i64::try_from(last).unwrap_or(i64::MAX)
     }
 }
 
@@ -93,6 +95,10 @@ pub trait FtxSink: Send + Sync {
     fn slot(&self, result: SlotResult);
     /// The input's stream ended; it reports no more slots.
     fn input_ended(&self, input: usize);
+    /// The replay window's clock ran out. Its last result has reached
+    /// [`FtxSink::slot`], and the input can continue. Replay ordering sinks
+    /// can release the window's watermark here.
+    fn window_ended(&self, _input: usize, _window: FtxWindow) {}
 }
 
 /// Builds the decoder for a window's mode; [`super::new_decoder`] in
@@ -261,6 +267,10 @@ impl FtxTap {
                 },
             }
         }
+        if matches!(self.placement, Placement::Replay) && self.chains[chain].slicer.exhausted() {
+            self.sink
+                .window_ended(self.input, self.chains[chain].window);
+        }
     }
 }
 
@@ -326,7 +336,7 @@ impl IqSource for FtxTap {
                 // and filter history stay in step with the slicer's clock.
                 static ZEROS: [Complex32; 4096] = [Complex32::new(0.0, 0.0); 4096];
                 let mut left = m as usize;
-                while left > 0 {
+                while left > 0 && !chain.slicer.exhausted() {
                     let k = left.min(ZEROS.len());
                     self.audio.clear();
                     chain.demod.process(&ZEROS[..k], &mut self.audio);
@@ -334,11 +344,11 @@ impl IqSource for FtxTap {
                     left -= k;
                 }
             }
-            if n > 0 {
+            if n > 0 && !chain.slicer.exhausted() {
                 self.audio.clear();
                 chain.demod.process(&buf[..n], &mut self.audio);
                 chain.slicer.push(&self.audio, |s| slots.push(s));
-            } else if !stalled {
+            } else if n == 0 && !stalled {
                 chain.slicer.finish(|s| slots.push(s));
             }
             self.slots = slots;
@@ -550,6 +560,8 @@ mod tests {
     struct Recorder {
         slots: Mutex<Vec<SlotResult>>,
         ended: Mutex<Vec<usize>>,
+        /// `(input, window, results received before the call)`.
+        windows_ended: Mutex<Vec<(usize, FtxWindow, usize)>>,
     }
 
     impl FtxSink for Recorder {
@@ -558,6 +570,13 @@ mod tests {
         }
         fn input_ended(&self, input: usize) {
             self.ended.lock().unwrap().push(input);
+        }
+        fn window_ended(&self, input: usize, window: FtxWindow) {
+            let seen = self.slots.lock().unwrap().len();
+            self.windows_ended
+                .lock()
+                .unwrap()
+                .push((input, window, seen));
         }
     }
 
@@ -775,6 +794,16 @@ mod tests {
         assert_eq!(r.last_slot_start_ms(), 22_500);
         r.count = u64::MAX;
         assert_eq!(r.last_slot_start_ms(), i64::MAX);
+        // Clamp the final sum even when the start is before the epoch.
+        r.window = FT8_20M;
+        r.slot_start_ms = -15_000;
+        assert_eq!(r.last_slot_start_ms(), i64::MAX);
+        r.count = 1 << 63;
+        assert_eq!(r.last_slot_start_ms(), i64::MAX);
+        r.slot_start_ms = i64::MIN;
+        // Even an offset above i64::MAX can give a representable sum.
+        r.count = (1_u64 << 63).div_ceil(15_000) + 1;
+        assert_eq!(r.last_slot_start_ms(), 4_192);
     }
 
     #[test]
@@ -800,6 +829,9 @@ mod tests {
         }
         assert_eq!(tap.read(&mut buf).unwrap(), 0);
         assert_eq!(*sink.ended.lock().unwrap(), vec![0]);
+        // The window retires once, after its last result, so a publisher
+        // can stop waiting on its replay watermark.
+        assert_eq!(*sink.windows_ended.lock().unwrap(), vec![(0, FT8_20M, 2)]);
         let slots = sink.slots.lock().unwrap();
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0].count, 1);
