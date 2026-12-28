@@ -6,10 +6,8 @@ use std::path::PathBuf;
 fn epoch_for_replay_path_rejects_a_pre_unix_epoch_mtime() {
     // Regression (round-8 review): a Unix filesystem can represent an
     // mtime before 1970 (rare, but real). Left unvalidated, that
-    // SystemTime flows all the way to SpotBus::unix_ts_for, whose
-    // `.duration_since(UNIX_EPOCH).expect(...)` panics on the very
-    // first spot delivered to any client -- a crash discovered at
-    // spot-delivery time instead of a clean error at startup.
+    // SystemTime would stamp spots at 1970 instead of their real time,
+    // so it needs a clear error at startup.
     let f = write_temp_file(b"pre-epoch mtime fixture");
     let pre_epoch = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1);
     // Windows requires FILE_WRITE_ATTRIBUTES on the handle to call
@@ -154,7 +152,10 @@ fn a_native_recording_replays_at_its_recorded_start_not_its_mtime() {
     );
     // A pre-1970 recorded start is refused, as a pre-1970 mtime is.
     let old = native_pair(dir.path(), "old.cf32", -5, 7);
-    assert!(resolve_epoch(Some(&old), None).is_err());
+    assert!(
+        format!("{:#}", resolve_epoch(Some(&old), None).unwrap_err())
+            .contains("1969-12-31T23:59:55Z (Unix -5)")
+    );
 }
 
 #[test]
@@ -359,4 +360,42 @@ fn a_named_pipe_has_no_replay_identity() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("not a recording"), "{err}");
+}
+
+#[test]
+fn a_native_recording_that_starts_after_2100_is_refused_naming_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let bound = native_pair(dir.path(), "bound.cf32", 4_102_444_800, 0);
+    assert_eq!(
+        resolve_epoch(Some(&bound), None).unwrap(),
+        std::time::UNIX_EPOCH + std::time::Duration::new(4_102_444_800, 500)
+    );
+    for (name, secs, date) in [
+        ("one.cf32", 4_102_444_801, "2100-01-01T00:00:01Z"),
+        ("far.cf32", 253_402_300_799, "9999-12-31T23:59:59Z"),
+        ("max.cf32", i64::MAX, "292277026596-12-04T15:30:07Z"),
+    ] {
+        let rec = native_pair(dir.path(), name, secs, 0);
+        let err = format!("{:#}", resolve_epoch(Some(&rec), None).unwrap_err());
+        assert!(
+            err.contains(name)
+                && err.contains("records a start time of")
+                && err.contains(date)
+                && err.contains(&format!("Unix {secs}")),
+            "{err}"
+        );
+        if name == "far.cf32" {
+            assert_eq!(
+                resolve_epoch(Some(&rec), Some(1_751_635_200)).unwrap(),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_751_635_200)
+            );
+            assert_eq!(
+                format!(
+                    "{:#}",
+                    cw_replay_epoch(&rec, None, true, "file").unwrap_err()
+                ),
+                err
+            );
+        }
+    }
 }

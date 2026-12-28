@@ -2,7 +2,7 @@
 //! recording's (`resolve_epoch`, `session_nonce_for_replay_path`, the FNV-1a
 //! helpers). MAN-548 moved them out of `main.rs`.
 
-use crate::cli_parse::check_replay_epoch;
+use crate::cli_parse::{check_replay_epoch, MAX_REPLAY_EPOCH_SECS};
 use crate::fmt;
 use crate::source_spec::LiveSourceSpec;
 use anyhow::{bail, Context, Result};
@@ -29,14 +29,19 @@ fn epoch_for_replay_path(path: &std::path::Path) -> Result<std::time::SystemTime
     // MAN-309: a manta IQ recording knows when its sample zero was taken,
     // so a copy with a new mtime keeps its timestamps.
     if manta_input::is_native_recording(path) {
-        let start = manta_input::read_recording_summary(path)?
-            .header
+        let header = manta_input::read_recording_summary(path)?.header;
+        let secs = header.start_unix_seconds;
+        // Validation guarantees nanoseconds are below one second, so this
+        // seconds bound also preserves the old pre-1970 check.
+        let start = header
             .start_time()
-            .filter(|t| *t >= std::time::SystemTime::UNIX_EPOCH);
+            .filter(|_| (0..=MAX_REPLAY_EPOCH_SECS).contains(&secs));
         return start.with_context(|| {
+            let (date, time) = crate::grade_cmd::utc_date_time(secs);
             format!(
-                "{} records a start time before the Unix epoch (1970-01-01), which can't be \
-                 used as a replay epoch -- pass --replay-epoch explicitly instead",
+                "{} records a start time of {date}T{time}Z (Unix {secs}), outside \
+                 1970-01-01T00:00:00Z through 2100-01-01T00:00:00Z, which can't be used as a \
+                 replay epoch -- pass --replay-epoch explicitly instead",
                 path.display()
             )
         });
@@ -56,10 +61,8 @@ fn epoch_for_replay_path(path: &std::path::Path) -> Result<std::time::SystemTime
             )
         })?;
     // A Unix filesystem can represent a pre-1970 mtime. Left unvalidated,
-    // this SystemTime flows all the way to SpotBus::unix_ts_for, whose
-    // `.duration_since(UNIX_EPOCH).expect(...)` panics on the very first
-    // spot delivered to any client -- reject it here, at startup, with a
-    // clear error instead (round-8 review finding).
+    // this SystemTime would stamp spots at 1970-01-01, so reject it at
+    // startup with a clear error (round-8 review finding).
     if mtime < std::time::SystemTime::UNIX_EPOCH {
         bail!(
             "{} has a modification time before the Unix epoch (1970-01-01), which can't be used \
