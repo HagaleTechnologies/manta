@@ -22,6 +22,7 @@ regenerate it: `python3 scripts/decisions-index.py --write`. See
 | Date | Ticket | Title |
 |---|---|---|
 | 2026-12-28 | MAN-797 | [MAN-797: bound downloaded country files before parsing](2026-12-28-man797-cty-download-plausibility.md) |
+| 2026-12-28 | MAN-794 | [MAN-794: a long stream gap costs constant work](2026-12-28-man794-long-gaps-cost-constant-work.md) |
 | 2026-12-27 | MAN-824 | [MAN-824: a special-event call that signs a call area plus a state, such as W1AW/4FL, is spotted](2026-12-27-man824-call-area-region-suffix.md) |
 | 2026-12-27 | MAN-765 | [MAN-765: a diagnostic switch for the distinct-track rule and a pre-registered keep-or-restore verdict](2026-12-27-man765-distinct-track-verdict.md) |
 | 2026-12-27 | MAN-751 | [MAN-751: each channel's noise-floor quartile is kept current by a cursor instead of a rescan](2026-12-27-man751-quartile-cursor.md) |
