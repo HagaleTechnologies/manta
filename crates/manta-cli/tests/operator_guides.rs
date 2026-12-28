@@ -231,7 +231,26 @@ fn guide_configs_load() {
 
 #[test]
 fn raspberry_pi_soapy_rate_examples_load() {
+    check_raspberry_pi_soapy_rates(&doc("docs/GUIDES/raspberry-pi.md"));
+}
+
+#[test]
+#[should_panic(expected = "input.rate_hz 1024000 Hz is unsupported")]
+fn raspberry_pi_soapy_rate_check_catches_reordered_flags() {
     let guide = doc("docs/GUIDES/raspberry-pi.md");
+    let extra_command = concat!(
+        "manta doctor --duration 5 --soapy-driver driver=rtlsdr \\\n",
+        "  --soapy-freq-hz 7030000 --soapy-rate-hz=1024000",
+    );
+    let guide = guide.replacen(
+        "\n```\n\n`manta doctor` must",
+        &format!("\n{extra_command}\n```\n\n`manta doctor` must"),
+        1,
+    );
+    check_raspberry_pi_soapy_rates(&guide);
+}
+
+fn check_raspberry_pi_soapy_rates(guide: &str) {
     let block = guide
         .split("For a USB SDR on the SoapySDR archive")
         .nth(1)
@@ -261,7 +280,8 @@ fn raspberry_pi_soapy_rate_examples_load() {
     );
     let out = check_config(&config);
     let err = String::from_utf8_lossy(&out.stderr);
-    if built_with_soapy() {
+    let soapy_build = built_with_soapy();
+    if soapy_build {
         assert!(out.status.success(), "{err}");
         assert!(String::from_utf8_lossy(&out.stdout).contains("valid"));
     } else {
@@ -270,47 +290,57 @@ fn raspberry_pi_soapy_rate_examples_load() {
             "{err}"
         );
     }
-    let commands: Vec<&str> = block
-        .lines()
-        .filter(|line| line.starts_with("manta doctor --soapy-driver"))
-        .collect();
-    assert!(!commands.is_empty());
-    for command in commands {
+    let joined_block = block.replace("\\\n", "");
+    let mut found_documented_pair = false;
+    for command in fenced_lines(&joined_block) {
         let args: Vec<&str> = command.split_whitespace().collect();
-        let value = |flag: &str| -> &str {
-            args.windows(2)
-                .find(|pair| pair[0] == flag)
-                .map(|pair| pair[1])
-                .or_else(|| {
-                    args.iter()
-                        .find_map(|arg| arg.strip_prefix(&format!("{flag}=")))
-                })
-                .unwrap()
+        if !args.starts_with(&["manta", "doctor"]) {
+            continue;
+        }
+        let value = |flag: &str| {
+            args.iter().enumerate().find_map(|(index, arg)| {
+                if *arg == flag {
+                    Some(
+                        *args
+                            .get(index + 1)
+                            .unwrap_or_else(|| panic!("missing value for {flag} in {command}")),
+                    )
+                } else {
+                    arg.strip_prefix(flag)?.strip_prefix('=')
+                }
+            })
         };
-        assert_eq!(value("--soapy-rate-hz"), "1536000");
-        assert_eq!(value("--capture-rate-hz"), "192000");
+        let Some(rate) = value("--soapy-rate-hz").or_else(|| value("--soapy-rate")) else {
+            continue;
+        };
+        let capture = value("--capture-rate-hz");
+        found_documented_pair |= (rate, capture) == ("1536000", Some("192000"));
+
         let mut cmd_config = config.clone();
         let input = cmd_config.get_mut("input").unwrap().as_table_mut().unwrap();
-        input.insert(
-            "rate_hz".into(),
-            value("--soapy-rate-hz").parse::<f64>().unwrap().into(),
-        );
-        input.insert(
-            "capture_rate_hz".into(),
-            value("--capture-rate-hz").parse::<f64>().unwrap().into(),
-        );
-        let out = check_config(&cmd_config);
-        if built_with_soapy() {
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
+        input.insert("rate_hz".into(), rate.parse::<f64>().unwrap().into());
+        input.remove("capture_rate_hz");
+        if let Some(capture) = capture {
+            input.insert(
+                "capture_rate_hz".into(),
+                capture.parse::<f64>().unwrap().into(),
             );
+        }
+        let out = check_config(&cmd_config);
+        let err = String::from_utf8_lossy(&out.stderr);
+        if soapy_build {
+            assert!(out.status.success(), "{command}\n{err}");
         } else {
-            assert!(String::from_utf8_lossy(&out.stderr)
-                .contains("needs a manta built with --features soapy"));
+            assert!(
+                err.contains("needs a manta built with --features soapy"),
+                "{command}\n{err}"
+            );
         }
     }
+    assert!(
+        found_documented_pair,
+        "missing the documented RTL-SDR rate pair"
+    );
 }
 
 #[test]
