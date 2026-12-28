@@ -386,8 +386,8 @@ station_callsign = "N0CALL"
 
 
 # --- Daily band sets ---------------------------------------------------------
-# With two or more [[input]] entries, switch protocol-1 receivers at UTC times.
-# Repeat this table for each daily set. Unnamed receivers use input.freq_hz.
+# With one or more inputs, switch protocol-1 receivers at UTC times.
+# Repeat this table for each daily set. Receivers omitted from a set use input.freq_hz.
 #[[band_set]]
 #name = "night"                     # no default; unique set name
 #at_utc = "21:00"                   # no default; HH:MM UTC

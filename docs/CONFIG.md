@@ -762,14 +762,44 @@ per receiver. Each entry takes the keys above, plus `name`. A one-entry
 
 ## [[band_set]]
 
-Daily UTC band sets need at least two `[[input]]` entries. At each `at_utc`,
+Daily UTC band sets work with one `[input]`, one `[[input]]` entry, or several entries. At each `at_utc`,
 manta retunes the named protocol-1 receivers without restarting the radio.
 Before the first time of a day, the previous day's last set remains active.
-An unnamed receiver uses its own `freq_hz`. Eligible receivers use HPSDR
+A receiver omitted from a set uses its own `freq_hz`. Eligible receivers use HPSDR
 protocol 1, either in a group or explicitly with `protocol = "1"`.
 `record_iq`, `record_required`, `center_freq_hz`,
 `iq_calibrated_center_hz`, `bands`, `digital_modes` and `spectrum_udp`
 fix a centre for the run and exclude that input from a band set.
+For one input, a source selector such as `--source` replaces the configured
+receiver and bypasses its schedules. `--dial-freq-hz`, `--record-iq` and
+`--record-required` conflict with a band set. A scheduled single receiver uses
+the named-input log lines described in MAN-13 D13; without schedules, the
+single-input log lines stay unchanged.
+
+```toml
+[input]
+name = "rx1"
+type = "hpsdr"
+host = "192.168.1.40"
+protocol = "1"
+freq_hz = 14050000.0
+rate_hz = 48000.0
+
+[[band_set]]
+name = "day"
+at_utc = "13:00"
+receivers = { rx1 = 14050000 }
+
+[[band_set]]
+name = "night"
+at_utc = "23:00"
+receivers = { rx1 = 7050000 }
+
+[recording]
+dir = "captures"
+max_bands = 1
+chunk_minutes = 60
+```
 
 | Key | Default | Wired | Notes |
 |---|---|---|---|
@@ -779,7 +809,9 @@ fix a centre for the run and exclude that input from a band set.
 
 ## [recording]
 
-Scheduled IQ recording needs at least two live inputs. It selects up to
+Scheduled IQ recording accepts one or more live inputs. An omitted single-input
+name defaults to its source type, such as `hpsdr`. Create the destination
+directory before starting `manta run`. It selects up to
 `max_bands` inputs at each UTC-aligned chunk boundary. Contest bands rank
 first, then recent spot activity, then least recorded time in the trailing
 window, then config order. Contest bands count against the cap. The output
@@ -787,7 +819,8 @@ is `<dir>/<YYYYMMDD>/<input>_<HHMM>.cf32` with a `.meta.jsonl` sidecar.
 Names that exist gain `-2`, `-3` and so on. A `selection_HHMM.json` file
 lists every candidate and the reason for each choice. Chunk headers add
 `input`, `band` and `chunk`; a retune rolls the file at the new centre.
-`record_iq` cannot be combined with `[recording]`.
+`record_iq`, `--record-iq` and `--record-required` cannot be combined with
+`[recording]`. A source selector bypasses the configured recording schedule.
 
 | Key | Default | Wired | Notes |
 |---|---|---|---|

@@ -831,9 +831,6 @@ fn default_history_days() -> u32 {
 
 pub(crate) fn live_retunable(inputs: &[NamedInput]) -> Vec<bool> {
     let mut eligible = vec![false; inputs.len()];
-    if inputs.len() < 2 {
-        return eligible;
-    }
     for allocation in hpsdr_allocations(inputs) {
         if allocation.members.len() == 1
             && allocation.protocol != manta_input::hpsdr::HpsdrProtocol::One
@@ -854,6 +851,32 @@ pub(crate) fn live_retunable(inputs: &[NamedInput]) -> Vec<bool> {
     eligible
 }
 
+pub(crate) fn fixed_center_key_present(
+    doc: &toml::Table,
+    input: &NamedInput,
+) -> Option<&'static str> {
+    const FIXED: [&str; 7] = [
+        "record_iq",
+        "record_required",
+        "center_freq_hz",
+        "iq_calibrated_center_hz",
+        "bands",
+        "digital_modes",
+        "spectrum_udp",
+    ];
+    let entry_name = input.entry.as_deref().unwrap_or(&input.name);
+    let raw = doc.get("input").and_then(|v| match v {
+        toml::Value::Table(_) => Some(v),
+        toml::Value::Array(a) => a
+            .iter()
+            .find(|v| v.get("name").and_then(toml::Value::as_str) == Some(entry_name)),
+        _ => None,
+    });
+    FIXED
+        .into_iter()
+        .find(|key| raw.and_then(|v| v.get(*key)).is_some())
+}
+
 fn take_band_sets(
     doc: &toml::Table,
     inputs: &[NamedInput],
@@ -865,9 +888,6 @@ fn take_band_sets(
     let entries = value
         .as_array()
         .ok_or_else(|| anyhow!("{origin}: [[band_set]] must be an array of tables"))?;
-    if inputs.len() < 2 {
-        bail!("{origin}: [[band_set]] needs two or more [[input]] entries");
-    }
     let live = live_retunable(inputs);
     let mut sets: Vec<BandSet> = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
@@ -906,29 +926,12 @@ fn take_band_sets(
         for (name, hz) in &raw.receivers {
             let prefix = format!("{origin}: [[band_set]] {}", crate::fmt::quoted(&raw.name));
             let Some(index) = inputs.iter().position(|n| n.name == *name) else {
-                bail!("{prefix}: receivers.{name} names no [[input]]");
+                bail!("{prefix}: receivers.{name} does not match a configured input name");
             };
             if !hz.is_finite() || *hz < 1.0 || *hz > u32::MAX as f64 || hz.fract() != 0.0 {
                 bail!("{prefix}: receivers.{name} = {hz} must be a whole number of Hz from 1 to 4294967295");
             }
-            let fixed = [
-                "record_iq",
-                "record_required",
-                "center_freq_hz",
-                "iq_calibrated_center_hz",
-                "bands",
-                "digital_modes",
-                "spectrum_udp",
-            ];
-            let entry_name = inputs[index].entry.as_deref().unwrap_or(name);
-            let raw_input = doc.get("input").and_then(|v| v.as_array()).and_then(|a| {
-                a.iter()
-                    .find(|v| v.get("name").and_then(toml::Value::as_str) == Some(entry_name))
-            });
-            if let Some(key) = fixed
-                .iter()
-                .find(|key| raw_input.and_then(|v| v.get(**key)).is_some())
-            {
+            if let Some(key) = fixed_center_key_present(doc, &inputs[index]) {
                 bail!("{prefix}: input {} sets {key}, which keeps one centre frequency for the whole run; use [recording] to record inputs that retune", crate::fmt::quoted(name));
             }
             if !live[index] {
@@ -957,9 +960,6 @@ fn take_recording(
         .clone()
         .try_into()
         .map_err(|e| anyhow!("{origin}: [recording]: {e}"))?;
-    if inputs.len() < 2 {
-        bail!("{origin}: [recording] needs two or more [[input]] entries; record a single input with record_iq");
-    }
     let dir = if raw.dir.is_relative() {
         base_dir.unwrap_or(Path::new(".")).join(raw.dir)
     } else {
@@ -996,6 +996,9 @@ fn take_recording(
     for input in inputs {
         if input.input.shared.record_iq.is_some() {
             bail!("{origin}: [recording] cannot be combined with record_iq on input {}; [recording] chooses which inputs to record", crate::fmt::quoted(&input.name));
+        }
+        if input.input.shared.record_required {
+            bail!("{origin}: [recording] cannot be combined with record_required on input {}; [recording] chooses which inputs to record", crate::fmt::quoted(&input.name));
         }
         if matches!(input.input.source, Some(SourceFromFile::File { .. })) {
             bail!(
@@ -3599,6 +3602,66 @@ mod tests {
     const TWO_HPSDR: &str = "[[input]]\nname = 'rx1'\ntype = 'hpsdr'\nhost = '127.0.0.1'\nfreq_hz = 14025000.0\nrate_hz = 96000.0\n[[input]]\nname = 'rx2'\ntype = 'hpsdr'\nhost = '127.0.0.1'\nfreq_hz = 7025000.0\nrate_hz = 96000.0\n";
 
     #[test]
+    fn single_input_schedules_preserve_validation() {
+        let input = "[input]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n";
+        let set = "[[band_set]]\nname='night'\nat_utc='23:00'\nreceivers={rx1=7050000}\n";
+        assert!(load_file(&format!("{input}{set}")).is_ok());
+        for (key, value) in [
+            ("record_iq", "'capture.cf32'"),
+            ("record_required", "false"),
+            ("center_freq_hz", "14050000.0"),
+            ("iq_calibrated_center_hz", "14050000.0"),
+            ("digital_modes", "[]"),
+            ("spectrum_udp", "'127.0.0.1:13064'"),
+        ] {
+            let body = input.replace(
+                "rate_hz=48000.0",
+                &format!("rate_hz=48000.0\n{key}={value}"),
+            );
+            let err = err_of(&format!("{body}{set}"));
+            assert!(err.contains(key), "{err}");
+        }
+        let planned = input.replace("freq_hz=14050000.0\n", "bands=['14030']\n");
+        assert!(err_of(&format!("{planned}{set}")).contains("bands"));
+        let err = err_of(&format!(
+            "{input}[[band_set]]\nname='night'\nat_utc='23:00'\nreceivers={{rx9=7050000}}\n"
+        ));
+        assert!(
+            err.contains("receivers.rx9 does not match a configured input name"),
+            "{err}"
+        );
+        for altered in [
+            input.replace("protocol='1'", "protocol='2'"),
+            input.replace("protocol='1'\n", ""),
+        ] {
+            assert!(err_of(&format!("{altered}{set}")).contains("cannot be retuned while running"));
+        }
+        let kiwi = "[input]\nname='rx1'\ntype='kiwi'\nhost='127.0.0.1'\nfreq_hz=14050000.0\n";
+        assert!(err_of(&format!("{kiwi}{set}")).contains("cannot be retuned while running"));
+        assert!(err_of(&format!(
+            "{input}[recording]\ndir='missing-directory'\nmax_bands=1\n"
+        ))
+        .contains("not an existing directory"));
+        assert!(
+            err_of(&format!("{input}[recording]\ndir='.'\nmax_bands=0\n"))
+                .contains("max_bands must be 1 to 16")
+        );
+        let with_record = input.replace(
+            "rate_hz=48000.0",
+            "rate_hz=48000.0\nrecord_iq='session.cf32'",
+        );
+        assert!(
+            err_of(&format!("{with_record}[recording]\ndir='.'\nmax_bands=1\n"))
+                .contains("cannot be combined with record_iq")
+        );
+        let file = "[input]\nname='rx1'\ntype='file'\npath='capture.wav'\n";
+        assert!(
+            err_of(&format!("{file}[recording]\ndir='.'\nmax_bands=1\n"))
+                .contains("records live inputs")
+        );
+    }
+
+    #[test]
     fn band_set_accepts_a_day_and_night_set() {
         let cfg = format!("{TWO_HPSDR}[[band_set]]\nname = 'day'\nat_utc = '07:00'\nreceivers = {{rx1 = 14025000}}\n[[band_set]]\nname = 'night'\nat_utc = '21:00'\nreceivers = {{rx1 = 3525000, rx2 = 1825000}}\n");
         let loaded = load_file(&cfg).unwrap();
@@ -3613,7 +3676,7 @@ mod tests {
         for (extra, expected) in [
             ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={}\n", "receivers is empty"),
             ("[[band_set]]\nname='a'\nat_utc='25:00'\nreceivers={rx1=1}\n", "at_utc must be HH:MM UTC"),
-            ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx9=1}\n", "names no [[input]]"),
+            ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx9=1}\n", "does not match a configured input name"),
             ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx1=1.5}\n", "whole number of Hz"),
             ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx1=1}\n[[band_set]]\nname='a'\nat_utc='22:00'\nreceivers={rx1=1}\n", "already used"),
             ("[[band_set]]\nname='a'\nat_utc='21:00'\nreceivers={rx1=1}\n[[band_set]]\nname='b'\nat_utc='21:00'\nreceivers={rx1=1}\n", "also the at_utc"),
