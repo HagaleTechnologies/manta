@@ -299,6 +299,7 @@ station_callsign = "N0CALL"
 # Optional HPSDR capacity declaration, only on the first input for a radio.
 # Shared HL2 receivers are probed at startup; other gateware needs this fallback.
 #receivers = 4
+# For soapy, choose a receiver rate equal to 93.75 Hz times a power of two of at least 4.
 #rate_hz = 192000.0                  # required for soapy and hpsdr: sample rate, Hz; optional for tci (24000 to 384000; omit to keep the radio program's rate)
 
 # type = "sdrconnect", SDRconnect headless: host and freq_hz required.

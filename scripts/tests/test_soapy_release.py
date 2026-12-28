@@ -389,7 +389,7 @@ class ImageModeTests(unittest.TestCase):
             self.assertTrue(call.startswith(f"run --rm --platform {CHECK_PLATFORM} {CHECK_IMAGE} "), call)
         for name in MODULES:
             self.assertIn(f"{CHECK_IMAGE} check --soapy-driver driver={name} --soapy-freq-hz 14025000 "
-                          "--soapy-rate-hz 1024000", "\n".join(calls))
+                          "--soapy-rate-hz 1536000", "\n".join(calls))
 
     def test_a_missing_module_fails_naming_its_driver(self):
         modules = dict(MODULES, rtlsdr=(NO_MATCH, 1))

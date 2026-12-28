@@ -68,6 +68,61 @@ fn report(output: &Output, code: i32) -> Value {
         .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stdout)))
 }
 
+#[cfg(feature = "soapy")]
+#[test]
+fn off_table_soapy_flag_fails_before_device_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "--soapy-driver",
+        "driver=man776_nonexistent",
+        "--soapy-freq-hz",
+        "7030000",
+        "--soapy-rate-hz",
+        "1024000",
+    ];
+    let out = check(dir.path(), &args);
+    status(&out, 1);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--soapy-rate-hz 1024000"), "{err}");
+    assert!(
+        err.contains("768000 Hz below and 1536000 Hz above"),
+        "{err}"
+    );
+    assert!(!err.contains("cannot open source"), "{err}");
+    let good = check(
+        dir.path(),
+        &[
+            "--soapy-driver",
+            "driver=man776_nonexistent",
+            "--soapy-freq-hz",
+            "7030000",
+            "--soapy-rate-hz",
+            "1536000",
+            "--capture-rate-hz",
+            "192000",
+        ],
+    );
+    status(&good, 1);
+    let err = String::from_utf8_lossy(&good.stderr);
+    assert!(
+        err.contains("cannot open source") && err.contains("no match"),
+        "{err}"
+    );
+}
+
+#[test]
+fn off_table_iq_wav_keeps_channelizer_error() {
+    let dir = tempfile::tempdir().unwrap();
+    wav(dir.path(), "off.wav", 1_024_000, 2, 1_024_000, 0.0);
+    let out = check(
+        dir.path(),
+        &["--source", "off.wav", "--source-iq", "--duration", "1"],
+    );
+    status(&out, 1);
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("unsupported sample rate 1024000: fs/93.75 must be a power of two"));
+}
+
 #[test]
 fn positional_and_source_flag_report_identical_default_three_second_windows() {
     let dir = tempfile::tempdir().unwrap();

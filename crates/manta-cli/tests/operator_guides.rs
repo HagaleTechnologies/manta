@@ -230,6 +230,90 @@ fn guide_configs_load() {
 }
 
 #[test]
+fn raspberry_pi_soapy_rate_examples_load() {
+    let guide = doc("docs/GUIDES/raspberry-pi.md");
+    let block = guide
+        .split("For a USB SDR on the SoapySDR archive")
+        .nth(1)
+        .unwrap()
+        .split("The SoapySDR archive opens")
+        .next()
+        .unwrap();
+    assert!(block.contains("not hardware-verified"));
+    assert!(block.contains("93.75 Hz times a power of two"));
+    let mut config: toml::Table = toml_blocks(block)
+        .into_iter()
+        .find(|s| s.contains("type = \"soapy\""))
+        .unwrap()
+        .parse()
+        .unwrap();
+    config
+        .get_mut("server")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("station_callsign".into(), "W5AU".into());
+    let input = config.get("input").unwrap();
+    assert_eq!(input.get("rate_hz").unwrap().as_float(), Some(1_536_000.0));
+    assert_eq!(
+        input.get("capture_rate_hz").unwrap().as_float(),
+        Some(192_000.0)
+    );
+    let out = check_config(&config);
+    let err = String::from_utf8_lossy(&out.stderr);
+    if built_with_soapy() {
+        assert!(out.status.success(), "{err}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("valid"));
+    } else {
+        assert!(
+            err.contains("needs a manta built with --features soapy"),
+            "{err}"
+        );
+    }
+    let commands: Vec<&str> = block
+        .lines()
+        .filter(|line| line.starts_with("manta doctor --soapy-driver"))
+        .collect();
+    assert!(!commands.is_empty());
+    for command in commands {
+        let args: Vec<&str> = command.split_whitespace().collect();
+        let value = |flag: &str| -> &str {
+            args.windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1])
+                .or_else(|| {
+                    args.iter()
+                        .find_map(|arg| arg.strip_prefix(&format!("{flag}=")))
+                })
+                .unwrap()
+        };
+        assert_eq!(value("--soapy-rate-hz"), "1536000");
+        assert_eq!(value("--capture-rate-hz"), "192000");
+        let mut cmd_config = config.clone();
+        let input = cmd_config.get_mut("input").unwrap().as_table_mut().unwrap();
+        input.insert(
+            "rate_hz".into(),
+            value("--soapy-rate-hz").parse::<f64>().unwrap().into(),
+        );
+        input.insert(
+            "capture_rate_hz".into(),
+            value("--capture-rate-hz").parse::<f64>().unwrap().into(),
+        );
+        let out = check_config(&cmd_config);
+        if built_with_soapy() {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains("needs a manta built with --features soapy"));
+        }
+    }
+}
+
+#[test]
 fn guide_uplinks_stay_in_dry_run() {
     for guide in GUIDES {
         for block in toml_blocks(&doc(guide)) {

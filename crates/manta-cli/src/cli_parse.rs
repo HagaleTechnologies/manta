@@ -52,6 +52,95 @@ pub(crate) fn check_capture_rate_hz(name: &str, hz: f64) -> std::result::Result<
     Ok(hz)
 }
 
+/// Check the requested Soapy rate before opening a receiver. The actual rate
+/// read back from the driver is checked again by the decimator/channelizer.
+pub(crate) fn check_soapy_rate_hz(
+    native_name: &str,
+    native: f64,
+    capture_name: &str,
+    capture: Option<f64>,
+) -> std::result::Result<f64, String> {
+    use manta_dsp::channelizer::CHANNEL_SPACING_HZ;
+    if !native.is_finite() || native <= 0.0 {
+        return Err(if native_name.starts_with("input.") {
+            format!("{native_name} must be a finite, positive number, got {native}")
+        } else {
+            format!("{native_name} must be a finite, positive number of Hz, got {native}")
+        });
+    }
+    let mut below = None;
+    let mut above = None;
+    let mut on_table = false;
+    // A channel count must fit usize, as it does in Channelizer::new.
+    for exponent in 2..usize::BITS {
+        let rate = CHANNEL_SPACING_HZ * (2usize.pow(exponent) as f64);
+        if (native / CHANNEL_SPACING_HZ - 2usize.pow(exponent) as f64).abs() <= 1e-9 {
+            on_table = true;
+            break;
+        }
+        if rate < native {
+            below = Some(rate);
+        } else {
+            above = Some(rate);
+            break;
+        }
+    }
+    if !on_table {
+        let neighbors = match (below, above) {
+            (Some(lo), Some(hi)) => format!("{lo} Hz below and {hi} Hz above"),
+            (Some(lo), None) => format!("{lo} Hz below"),
+            (None, Some(hi)) => format!("{hi} Hz above"),
+            (None, None) => unreachable!(),
+        };
+        let capture_hint = if native_name.starts_with("--") {
+            "--capture-rate-hz"
+        } else {
+            "capture_rate_hz"
+        };
+        return Err(format!("{native_name} {native} Hz is unsupported. The channelizer needs 93.75 Hz times a power of two of at least 4. The nearest rates manta accepts are {neighbors}. Choose a rate your receiver also supports. Use {capture_hint} to decimate an accepted rate to a lower one."));
+    }
+    if let Some(target) = capture {
+        check_capture_rate_hz(capture_name, target)?;
+        if (target - native).abs() > 1e-6 {
+            let ratio = (native / target).round();
+            let factor = ratio as usize;
+            let output = native / factor.max(1) as f64;
+            let channels = output / CHANNEL_SPACING_HZ;
+            if target > native
+                || factor < 2
+                || !factor.is_power_of_two()
+                || (output - target).abs() > 1e-6
+                || channels < 4.0
+                || (channels - channels.round()).abs() > 1e-9
+                || !(channels.round() as usize).is_power_of_two()
+            {
+                return Err(format!("{capture_name} {target} Hz must equal {native} Hz or divide it by a power of two to a channelizer rate of at least 1000 Hz."));
+            }
+        }
+    }
+    Ok(native)
+}
+
+#[cfg(test)]
+#[test]
+fn soapy_rate_checks_native_and_capture() {
+    let check = |native, capture| {
+        check_soapy_rate_hz("input.rate_hz", native, "input.capture_rate_hz", capture)
+    };
+    assert_eq!(check(1_536_000.0, Some(192_000.0)), Ok(1_536_000.0));
+    assert_eq!(check(1_536_000.0, Some(1_536_000.0)), Ok(1_536_000.0));
+    for target in [200_000.0, 2_000_000.0, 384_001.0] {
+        assert!(check(1_536_000.0, Some(target))
+            .unwrap_err()
+            .contains("input.capture_rate_hz"));
+    }
+    assert!(check(1_024_000.0, Some(128_000.0))
+        .unwrap_err()
+        .contains("input.rate_hz"));
+    assert!(check(187.5, None).unwrap_err().contains("375 Hz above"));
+    assert!(check(f64::MAX, None).unwrap_err().contains("Hz below"));
+}
+
 /// Clap value parser for `--freq-correction-ppm`: fails at CLI-parse time
 /// (before opening any source) rather than deep in the pipeline, using the
 /// same validation `manta_spot::calibration_factor_from_ppm` applies
