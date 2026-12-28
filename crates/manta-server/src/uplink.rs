@@ -16,7 +16,7 @@
 //! call. That a collector accepts other spotters on one connection (C12)
 //! and the FT8/FT4 digital line (C13) are open MAN-90 claims.
 
-use crate::backoff::{next_backoff, AttemptOutcome as ConnectAttemptError, INITIAL_BACKOFF};
+use crate::backoff::{sleep_then_climb, AttemptOutcome as ConnectAttemptError, INITIAL_BACKOFF};
 use crate::bounded_io::{read_line_bounded, read_line_bounded_with_timeout, Utf8Tail};
 use crate::bus::SpotBus;
 use crate::config::{RbnUplinkConfig, UplinkSpotTypes};
@@ -228,19 +228,18 @@ pub async fn serve_with_live_dry_run(
                 // it failed before login completed) -- this target's own
                 // `connected` flag is otherwise untouched by this branch.
                 target.record_reconnect();
-                // `Disconnected` resets AND sleeps the reset value
-                // immediately (MAN-44 code review CR-2): sleeping the
-                // stale `backoff` first meant a healthy connection that
-                // dropped after login still waited whatever an earlier,
-                // unrelated outage had grown it to (up to `MAX_BACKOFF`)
-                // before its first fast retry. `NeverConnected` keeps the
-                // original ordering -- sleep the current rung, then grow
-                // it -- so the never-connected ladder stays 1s/2s/4s/...
-                let sleep_for = match outcome {
-                    ConnectAttemptError::Disconnected => INITIAL_BACKOFF,
-                    ConnectAttemptError::NeverConnected => backoff,
-                };
-                backoff = next_backoff(sleep_for, &outcome);
+                // A session that stayed logged in for `STABLE_UPTIME`
+                // resets AND sleeps the reset value immediately (MAN-44
+                // code review CR-2): sleeping the stale `backoff` first
+                // meant a healthy connection that dropped still waited
+                // whatever an earlier, unrelated outage had grown it to
+                // (up to `MAX_BACKOFF`) before its first fast retry. A
+                // shorter session -- a target that takes the login and
+                // hangs up -- keeps the never-connected ordering (sleep
+                // the current rung, then grow it) so it climbs
+                // 1s/2s/4s/... instead of being retried once a second
+                // forever (MAN-770).
+                let sleep_for = sleep_then_climb(&mut backoff, &outcome);
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_for) => {}
                     _ = shutdown.changed() => {
@@ -482,6 +481,11 @@ async fn connect_and_forward(
         return Err(ConnectAttemptError::NeverConnected);
     }
 
+    // MAN-770: stamped with no `.await` before `mark_connected()`, so a
+    // caller that sees this target connected knows the session's uptime is
+    // being measured. Only a session that stays up `STABLE_UPTIME` restarts
+    // `serve`'s ladder.
+    let up_since = tokio::time::Instant::now();
     target.mark_connected();
     let result = forward_loop(
         &mut reader,
@@ -497,7 +501,9 @@ async fn connect_and_forward(
     )
     .await;
     target.mark_disconnected();
-    result.map_err(|_| ConnectAttemptError::Disconnected)
+    result.map_err(|_| ConnectAttemptError::Disconnected {
+        up_for: up_since.elapsed(),
+    })
 }
 
 /// manta assumes the collector sends nothing meaningful back after login

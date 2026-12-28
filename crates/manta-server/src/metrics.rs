@@ -43,7 +43,9 @@ pub const RECONNECT_WINDOW: Duration = Duration::from_secs(300);
 /// loop. `backoff::MAX_BACKOFF` is 60s, so a target that is simply down
 /// produces ~5 reconnects per window -- comfortably over this -- while a
 /// single transient blip (whose backoff then resets to
-/// `backoff::INITIAL_BACKOFF`) does not trip it.
+/// `backoff::INITIAL_BACKOFF`) does not trip it. A target that takes the
+/// login and hangs up within `backoff::STABLE_UPTIME` climbs the same
+/// ladder as one that is down (MAN-770), so it reads as flapping too.
 pub const FLAPPING_RECONNECTS: u32 = 3;
 /// Hard cap on retained reconnect timestamps per target. A target
 /// flapping far faster than the window would otherwise grow this

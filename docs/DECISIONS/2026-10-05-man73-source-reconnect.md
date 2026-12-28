@@ -62,6 +62,12 @@ healthy connection drops — a known, accepted quirk, unchanged by this ticket).
 `ReconnectingSource` instead updates-then-sleeps, so a connection that was productive and then
 drops always waits exactly the 1s initial backoff, not whatever long backoff preceded it.
 
+**MAN-770 addendum (2026-12-28).** The 1s reset now applies only after a connection that stayed
+productive for at least 60s (`backoff::STABLE_UPTIME`). A shorter session climbs the ladder like a
+failed connect, in `ReconnectingSource` and in every other reconnect loop, so a server or receiver
+that hangs up just after login is no longer retried once a second forever. See
+[the MAN-770 decision record](2026-12-28-man770-reconnect-stable-uptime.md).
+
 ### Startup fail-fast, file replay excluded
 
 A source that fails to open at all on startup (bad host, missing device) still ends the process

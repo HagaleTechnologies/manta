@@ -74,7 +74,9 @@ a publicly listed receiver does not imply permission for a permanent service.
    for connection by non-Kiwi apps"), is not yours to use.
 4. Respect time limits. manta can't present a time-limit exemption password and
    doesn't recognise being refused or kicked. It reconnects after 1 s, backing off
-   to 60 s, forever, and the systemd service restarts it too. A receiver that keeps
+   to 60 s, forever, and the systemd service restarts it too. A receiver that kicks
+   manta within a minute of connecting keeps it on that growing backoff; only a
+   connection that held for a minute starts again at 1 s. A receiver that keeps
    the connection open without sending usable samples is reconnected after 30 s, on
    the same backoff. Never install the
    service against a public receiver without the owner's agreement, and stop
