@@ -596,7 +596,12 @@ fn a_recording_whose_header_starts_in_9999_is_refused_before_it_replays() {
     use manta_input::recording_format::MetadataRecord;
     let dir = tempfile::tempdir().unwrap();
     let far = dir.path().join("far.cf32");
-    std::fs::write(&far, [0u8; 8]).unwrap();
+    // Enough samples for a plain run to pass startup calibration.
+    let sample_count = 8 * 48_000;
+    std::fs::File::create(&far)
+        .unwrap()
+        .set_len(sample_count * 8)
+        .unwrap();
     let header = manta_input::RecordingHeader {
         schema: "manta-iq.v1".into(),
         sample_format: "cf32_le".into(),
@@ -614,7 +619,7 @@ fn a_recording_whose_header_starts_in_9999_is_refused_before_it_replays() {
     };
     let meta = MetadataRecord::Header(header).to_line()
         + &MetadataRecord::End {
-            sample_count: 1,
+            sample_count,
             reason: manta_input::EndReason::Eof,
         }
         .to_line();
@@ -653,4 +658,34 @@ fn a_recording_whose_header_starts_in_9999_is_refused_before_it_replays() {
         "{err}"
     );
     assert!(!recorded.exists());
+
+    let plain_config = dir.path().join("plain.toml");
+    std::fs::write(&plain_config, "").unwrap();
+    let plain_run = || {
+        let mut cmd = manta();
+        cmd.args(["run", "--config"])
+            .arg(&plain_config)
+            .arg("--source")
+            .arg(&far)
+            .args(["--source-iq", "--json"]);
+        cmd
+    };
+    let out = plain_run().output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && err.contains("records a start time of 9999-12-31T23:59:59Z (Unix 253402300799)"),
+        "{err}"
+    );
+    assert!(!err.contains("listening"), "{err}");
+
+    let out = plain_run()
+        .args(["--replay-epoch", "1751635200"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

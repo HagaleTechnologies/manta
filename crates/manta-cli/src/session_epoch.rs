@@ -6,7 +6,49 @@ use crate::cli_parse::{check_replay_epoch, MAX_REPLAY_EPOCH_SECS};
 use crate::fmt;
 use crate::source_spec::LiveSourceSpec;
 use anyhow::{bail, Context, Result};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+
+/// Check the declared seconds before recording validation can reject a
+/// timestamp that the platform clock cannot hold. The normal reader still
+/// validates the header, gaps and payload before replay.
+pub(crate) fn check_recorded_start(path: &Path, min_secs: i64) -> Result<()> {
+    use manta_input::recording_format::{MetadataRecord, MAX_METADATA_LINE_BYTES};
+
+    let meta = manta_input::metadata_path(path);
+    let file = match std::fs::File::open(&meta) {
+        Ok(file) => file,
+        // Let the normal reader distinguish partial and missing metadata.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("open {}", meta.display())),
+    };
+    let mut line = Vec::new();
+    BufReader::new(file)
+        .take(MAX_METADATA_LINE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .with_context(|| format!("read {}", meta.display()))?;
+    let line = line.strip_suffix(b"\n").unwrap_or(&line);
+    if line.len() > MAX_METADATA_LINE_BYTES {
+        return Ok(());
+    }
+    if let Ok(MetadataRecord::Header(header)) = serde_json::from_slice(line) {
+        require_replay_start_in_range(path, header.start_unix_seconds, min_secs)?;
+    }
+    Ok(())
+}
+
+fn require_replay_start_in_range(path: &Path, secs: i64, min_secs: i64) -> Result<()> {
+    if !(min_secs..=MAX_REPLAY_EPOCH_SECS).contains(&secs) {
+        let (date, time) = crate::grade_cmd::utc_date_time(secs);
+        bail!(
+            "{} records a start time of {date}T{time}Z (Unix {secs}), outside \
+             1970-01-01T00:00:00Z through 2100-01-01T00:00:00Z, which can't be used as a \
+             replay epoch -- pass --replay-epoch explicitly instead",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 /// Derives the replay session's wall-clock epoch (fed to `SpotBus`, and
 /// from there into every JSON `timestamp`/RBN Zulu field a client
@@ -29,22 +71,14 @@ fn epoch_for_replay_path(path: &std::path::Path) -> Result<std::time::SystemTime
     // MAN-309: a manta IQ recording knows when its sample zero was taken,
     // so a copy with a new mtime keeps its timestamps.
     if manta_input::is_native_recording(path) {
+        check_recorded_start(path, 0)?;
         let header = manta_input::read_recording_summary(path)?.header;
-        let secs = header.start_unix_seconds;
         // Validation guarantees nanoseconds are below one second, so this
         // seconds bound also preserves the old pre-1970 check.
-        let start = header
+        require_replay_start_in_range(path, header.start_unix_seconds, 0)?;
+        return header
             .start_time()
-            .filter(|_| (0..=MAX_REPLAY_EPOCH_SECS).contains(&secs));
-        return start.with_context(|| {
-            let (date, time) = crate::grade_cmd::utc_date_time(secs);
-            format!(
-                "{} records a start time of {date}T{time}Z (Unix {secs}), outside \
-                 1970-01-01T00:00:00Z through 2100-01-01T00:00:00Z, which can't be used as a \
-                 replay epoch -- pass --replay-epoch explicitly instead",
-                path.display()
-            )
-        });
+            .with_context(|| format!("{}: start time is not representable", path.display()));
     }
     let mtime = std::fs::metadata(path)
         .with_context(|| {

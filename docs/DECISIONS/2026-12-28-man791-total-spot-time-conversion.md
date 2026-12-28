@@ -11,7 +11,7 @@ The 2026-12-25 security scan's F1 (CWE-248 and CWE-1284 parts) and F68 found an 
 1. D1. `unix_ts_for` saturates at `i64::MAX` when elapsed time or wall-time addition cannot be represented. A time before 1970 reads as zero.
 2. D2. Telnet minutes windows use a sample range computed by binary search over the monotone conversion before taking the history lock. This preserves whole-second and subsecond boundaries.
 3. D3. Every bus mutex recovers a poisoned guard. A grade renderer runs before its sequence is committed, so a panic consumes no sequence number.
-4. D4. Native recording headers can supply a replay epoch only from 1970-01-01T00:00:00Z through 2100-01-01T00:00:00Z, inclusive. An explicit epoch still overrides the header, and `decode` does not read it. The error names the header's UTC and Unix start time.
+4. D4. Native recording headers can supply a replay epoch only from 1970-01-01T00:00:00Z through 2100-01-01T00:00:00Z, inclusive on whole seconds. Every `manta run` without an explicit epoch checks the upper bound, including plain replay. The check reads the declared seconds before platform clock validation, so the error can name the UTC and Unix start time. An explicit epoch overrides the calendar bound for otherwise valid recordings.
 5. D5. FT8/FT4 slot conversion uses checked wall-time addition and saturates its sample count on overflow.
 6. D6. Comments describing the old panic are updated to describe saturation and the calendar bound.
 7. D7. The sample-range helper stays within `manta-server`; the replay bound is shared within `manta-cli` only.

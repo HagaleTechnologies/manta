@@ -45,7 +45,9 @@ use crate::resolve::wrap_file_replay;
 use crate::resolve::CliOverrides;
 use crate::session_epoch::resolve_epoch;
 use crate::session_epoch::resolve_ftx_epoch;
-use crate::session_epoch::{is_live_stream_path, session_nonce_for_replay_path};
+use crate::session_epoch::{
+    check_recorded_start, is_live_stream_path, session_nonce_for_replay_path,
+};
 use crate::shutdown_runtime_after_drain;
 use crate::signal_spot_server_shutdown;
 use crate::source_health_sink;
@@ -568,6 +570,26 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     // only; `config check` keeps the broad placeholder scan. See
     // docs/DECISIONS/2026-10-10-man268-unattended-packaging.md.
     config_cmd::reject_example_callsigns(&loaded)?;
+    // MAN-791: every run checks the upper bound on native IQ recordings.
+    // Epoch consumers also check the lower bound when they resolve the epoch.
+    if resolved.replay_epoch.is_none() {
+        let single = resolved.inputs.is_empty().then_some(&resolved.spec);
+        for spec in single
+            .into_iter()
+            .chain(resolved.inputs.iter().map(|input| &input.spec))
+        {
+            if let LiveSourceSpec::File {
+                path,
+                source_iq: true,
+                ..
+            } = spec
+            {
+                if manta_input::is_native_recording(path) {
+                    check_recorded_start(path, i64::MIN)?;
+                }
+            }
+        }
+    }
     // MAN-13: several [[input]] entries decode on their own threads
     // into one validator and one spot output.
     if !resolved.inputs.is_empty() {

@@ -384,17 +384,17 @@ fn a_native_recording_that_starts_after_2100_is_refused_naming_its_start() {
                 && err.contains(&format!("Unix {secs}")),
             "{err}"
         );
+        assert_eq!(
+            format!(
+                "{:#}",
+                cw_replay_epoch(&rec, None, true, "file").unwrap_err()
+            ),
+            err
+        );
         if name == "far.cf32" {
             assert_eq!(
                 resolve_epoch(Some(&rec), Some(1_751_635_200)).unwrap(),
                 std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_751_635_200)
-            );
-            assert_eq!(
-                format!(
-                    "{:#}",
-                    cw_replay_epoch(&rec, None, true, "file").unwrap_err()
-                ),
-                err
             );
         }
     }
