@@ -1,4 +1,4 @@
-//! MAN-794: peak heap and record count while the FT8/FT4 slicer and tap cross long gaps.
+//! MAN-794: peak heap, time and record count while the FT8/FT4 slicer and tap cross long gaps.
 use anyhow::Result;
 use manta_engine::ftx::slicer::{CycleSlicer, SlotOutcome};
 use manta_engine::ftx::tap::{attach, CycleOutcome, FtxSink, Placement, SlotResult, TapSpec};
@@ -114,8 +114,11 @@ fn a_gap_near_u64_max_is_bounded_in_time_and_allocation() {
     assert!(s.exhausted());
 }
 
+/// `blocks` one-second blocks of zeros at 48 kS/s; `gaps` maps the number
+/// of blocks left after a read to the gap reported before that block.
 struct GapSource {
     blocks: usize,
+    gaps: Vec<(usize, u64)>,
     gap: Option<u64>,
 }
 impl IqSource for GapSource {
@@ -133,8 +136,8 @@ impl IqSource for GapSource {
             return Ok(0);
         }
         self.blocks -= 1;
-        if self.blocks == 34 {
-            self.gap = Some(10_000_000 * 15 * 48_000);
+        if let Some(&(_, g)) = self.gaps.iter().find(|(left, _)| *left == self.blocks) {
+            self.gap = Some(g);
         }
         buf[..48_000].fill(Complex32::new(0.0, 0.0));
         Ok(48_000)
@@ -144,12 +147,30 @@ impl IqSource for GapSource {
     }
 }
 #[derive(Default)]
-struct Recorder(Mutex<Vec<SlotResult>>);
+struct Recorder {
+    slots: Mutex<Vec<SlotResult>>,
+    inputs_ended: Mutex<usize>,
+    windows_ended: Mutex<Vec<FtxWindow>>,
+}
+impl Recorder {
+    /// The results since the last call, as `(start, outcome, count)`.
+    fn take(&self) -> Vec<(i64, CycleOutcome, u64)> {
+        std::mem::take(&mut *self.slots.lock().unwrap())
+            .into_iter()
+            .map(|r| (r.slot_start_ms, r.outcome, r.count))
+            .collect()
+    }
+}
 impl FtxSink for Recorder {
     fn slot(&self, result: SlotResult) {
-        self.0.lock().unwrap().push(result);
+        self.slots.lock().unwrap().push(result);
     }
-    fn input_ended(&self, _: usize) {}
+    fn input_ended(&self, _: usize) {
+        *self.inputs_ended.lock().unwrap() += 1;
+    }
+    fn window_ended(&self, _: usize, window: FtxWindow) {
+        self.windows_ended.lock().unwrap().push(window);
+    }
 }
 struct Fake;
 impl CycleDecode for Fake {
@@ -157,12 +178,11 @@ impl CycleDecode for Fake {
         Ok(Vec::new())
     }
 }
-#[test]
-fn the_tap_reports_a_ten_million_slot_gap_as_one_result() {
-    let sink = Arc::new(Recorder::default());
-    let mut tap = attach(
+fn gap_tap(sink: Arc<Recorder>, blocks: usize, gaps: Vec<(usize, u64)>) -> Box<dyn IqSource> {
+    attach(
         Box::new(GapSource {
-            blocks: 36,
+            blocks,
+            gaps,
             gap: None,
         }),
         TapSpec {
@@ -170,29 +190,82 @@ fn the_tap_reports_a_ten_million_slot_gap_as_one_result() {
             epoch: UNIX_EPOCH + Duration::from_millis(B),
             windows: vec![WINDOW],
             placement: Placement::Replay,
-            sink: sink.clone(),
+            sink,
             decoders: Arc::new(|_| Some(Box::new(Fake))),
         },
-    );
+    )
+}
+/// One `read`, with its wall time and peak heap.
+fn timed_read(tap: &mut Box<dyn IqSource>, buf: &mut [Complex32]) -> (usize, Duration, usize) {
+    let now = std::time::Instant::now();
+    let (n, peak) = heap::peak_during(|| tap.read(buf).unwrap());
+    (n, now.elapsed(), peak)
+}
+#[test]
+fn the_tap_reports_a_ten_million_slot_gap_as_one_result() {
+    use CycleOutcome::{Decoded, Incomplete};
+    let b = B as i64;
+    let sink = Arc::new(Recorder::default());
+    let mut tap = gap_tap(sink.clone(), 36, vec![(34, 10_000_000 * 15 * 48_000)]);
     let mut buf = vec![Complex32::new(0.0, 0.0); 48_000];
     tap.read(&mut buf).unwrap();
+    // The startup slot the filter delay opens, and nothing else.
+    assert_eq!(sink.take(), vec![(b - 15_000, Incomplete, 1)]);
     let (_, peak) = heap::peak_during(|| tap.read(&mut buf).unwrap());
     assert!(peak <= 65_536, "{peak}");
+    // Exactly one result for the whole gap, handed over on the gap's read.
+    assert_eq!(sink.take(), vec![(b, Incomplete, 10_000_000)]);
     while tap.read(&mut buf).unwrap() > 0 {}
-    let rows = sink.0.lock().unwrap();
-    assert_eq!(rows[0].slot_start_ms, B as i64 - 15_000);
-    assert_eq!(rows[0].count, 1);
-    let gap = rows.iter().find(|r| r.count == 10_000_000).unwrap();
-    assert_eq!(gap.outcome, CycleOutcome::Incomplete);
-    assert_eq!(gap.slot_start_ms, B as i64);
-    assert!(rows
-        .iter()
-        .any(|r| r.slot_start_ms == B as i64 + 150_000_000_000
-            && r.outcome == CycleOutcome::Incomplete
-            && r.count == 1));
-    assert!(rows
-        .iter()
-        .any(|r| r.slot_start_ms == B as i64 + 150_000_015_000
-            && r.outcome == CycleOutcome::Decoded
-            && r.count == 1));
+    assert_eq!(
+        sink.take(),
+        vec![
+            (b + 150_000_000_000, Incomplete, 1),
+            (b + 150_000_015_000, Decoded, 1),
+            (b + 150_000_030_000, Incomplete, 1),
+        ]
+    );
+    assert_eq!(*sink.inputs_ended.lock().unwrap(), 1);
+    assert!(sink.windows_ended.lock().unwrap().is_empty());
+}
+#[test]
+fn the_tap_crosses_gaps_near_u64_max_in_bounded_time_and_allocation() {
+    use CycleOutcome::Incomplete;
+    let b = B as i64;
+    let sink = Arc::new(Recorder::default());
+    // At 48 kS/s one `u64::MAX` gap is about 2^62 audio samples, which the
+    // window's clock can hold; a second one is not.
+    let mut tap = gap_tap(sink.clone(), 6, vec![(4, u64::MAX), (2, u64::MAX)]);
+    let mut buf = vec![Complex32::new(0.0, 0.0); 48_000];
+    tap.read(&mut buf).unwrap();
+    assert_eq!(sink.take(), vec![(b - 15_000, Incomplete, 1)]);
+    let mut per_read = Vec::new();
+    loop {
+        let (n, elapsed, peak) = timed_read(&mut tap, &mut buf);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert!(peak <= 65_536, "{peak}");
+        per_read.push((n, sink.take(), sink.windows_ended.lock().unwrap().len()));
+        if n == 0 {
+            break;
+        }
+    }
+    // The first gap: one counted run from the slot it broke. The second of
+    // audio already in that slot does not reach a further slot boundary.
+    let run = (u64::MAX / 4) / 180_000;
+    let resumed = b + (run as i64) * 15_000;
+    assert_eq!(
+        per_read,
+        vec![
+            (48_000, vec![(b, Incomplete, run)], 0),
+            (48_000, vec![], 0),
+            // The second gap passes the clock's range: the slot in
+            // progress is reported once and the window retires.
+            (48_000, vec![(resumed, Incomplete, 1)], 1),
+            // The input goes on without the window.
+            (48_000, vec![], 1),
+            (48_000, vec![], 1),
+            (0, vec![], 1),
+        ]
+    );
+    assert_eq!(*sink.windows_ended.lock().unwrap(), vec![WINDOW]);
+    assert_eq!(*sink.inputs_ended.lock().unwrap(), 1);
 }

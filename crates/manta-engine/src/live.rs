@@ -414,6 +414,88 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
+    /// MAN-794: live heap bytes on the calling thread, for the band-tick
+    /// bounds below. This is the crate's test binary's allocator (as in
+    /// manta-testkit's `minimize` tests): it forwards to `System` and counts
+    /// only while `peak_during` runs, on its own thread, so other tests
+    /// are not disturbed.
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ON: Cell<bool> = const { Cell::new(false) };
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+            static PEAK: Cell<isize> = const { Cell::new(0) };
+        }
+
+        pub struct Tracking;
+
+        fn note(delta: isize) {
+            if ON.with(Cell::get) {
+                let live = LIVE.with(|l| {
+                    l.set(l.get() + delta);
+                    l.get()
+                });
+                PEAK.with(|p| p.set(p.get().max(live)));
+            }
+        }
+
+        // SAFETY: every call forwards to `System` unchanged; `note` only
+        // updates const-initialized thread-locals, which do not allocate.
+        unsafe impl GlobalAlloc for Tracking {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc(layout) };
+                if !p.is_null() {
+                    note(layout.size() as isize);
+                }
+                p
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc_zeroed(layout) };
+                if !p.is_null() {
+                    note(layout.size() as isize);
+                }
+                p
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) };
+                note(-(layout.size() as isize));
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let p = unsafe { System.realloc(ptr, layout, new_size) };
+                if !p.is_null() {
+                    note(new_size as isize - layout.size() as isize);
+                }
+                p
+            }
+        }
+
+        /// Run `f`; return its result and the most bytes this thread held
+        /// live at once above where it started.
+        pub fn peak_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+            LIVE.with(|l| l.set(0));
+            PEAK.with(|p| p.set(0));
+            ON.with(|o| o.set(true));
+            let r = f();
+            ON.with(|o| o.set(false));
+            (r, PEAK.with(Cell::get).max(0) as usize)
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: heap::Tracking = heap::Tracking;
+
+    /// Run one tick call; assert it took under 1 s and at most 64 KiB of
+    /// peak heap, whatever the jump.
+    fn bounded<R>(f: impl FnOnce() -> R) -> R {
+        let now = std::time::Instant::now();
+        let (r, peak) = heap::peak_during(f);
+        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        assert!(peak <= 65_536, "{peak}");
+        r
+    }
+
     /// Records every published record; `wants` toggles subscription.
     #[derive(Default)]
     pub(crate) struct RecordingSink {
@@ -480,14 +562,11 @@ pub(crate) mod tests {
             crate::DetectorConfig::default(),
             manta_decode::decoder::DecodeConfig::default(),
         );
-        let now = std::time::Instant::now();
-        tap.maybe_tick(&mut tm, 1 << 53);
-        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        bounded(|| tap.maybe_tick(&mut tm, 1 << 53));
         assert!(matches!(&sink.take()[..], [LiveRecord::Bands(b)] if b.sample_ts == 1 << 53));
         let mut ticker = BandTicker::new(0, FS, 1.0);
-        let now = std::time::Instant::now();
-        assert_eq!(ticker.tick(&mut tm, 1 << 53).unwrap().sample_ts, 1 << 53);
-        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        let sample = bounded(|| ticker.tick(&mut tm, 1 << 53));
+        assert_eq!(sample.unwrap().sample_ts, 1 << 53);
         assert!(ticker.tick(&mut tm, 9_007_199_254_751_999).is_none());
         assert!(ticker.tick(&mut tm, 9_007_199_254_752_000).is_some());
         let v = validator();
@@ -508,13 +587,13 @@ pub(crate) mod tests {
             crate::DetectorConfig::default(),
             manta_decode::decoder::DecodeConfig::default(),
         );
-        tap.maybe_tick(&mut tm, u64::MAX - 5);
+        bounded(|| tap.maybe_tick(&mut tm, u64::MAX - 5));
         assert_eq!(sink.take().len(), 1);
-        tap.maybe_tick(&mut tm, u64::MAX);
+        bounded(|| tap.maybe_tick(&mut tm, u64::MAX));
         assert!(sink.take().is_empty());
         let mut ticker = BandTicker::new(0, FS, 1.0);
-        assert!(ticker.tick(&mut tm, u64::MAX - 5).is_some());
-        assert!(ticker.tick(&mut tm, u64::MAX).is_none());
+        assert!(bounded(|| ticker.tick(&mut tm, u64::MAX - 5)).is_some());
+        assert!(bounded(|| ticker.tick(&mut tm, u64::MAX)).is_none());
     }
 
     fn validator() -> Validator {
