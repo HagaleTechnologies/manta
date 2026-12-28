@@ -51,9 +51,10 @@ fn bin_index(power_db: f64) -> usize {
 /// the quantile itself is the exact ring value of that rank. SPEC §2.1.
 ///
 /// MAN-751: a read keeps the cursor (`q_bin`, `below`) where it found the
-/// rank, `push` keeps `below` current, and `members` holds `q_bin`'s exact
-/// values in `f64::total_cmp` order, so a read moves the cursor a bin or
-/// two at most and indexes the cache instead of scanning the ring.
+/// rank. `push` keeps `below` current and maintains the sorted `members`
+/// cache when it is valid. A typical read stays in the same bin or moves
+/// a bin or two. A valid cache lets the read index it without scanning
+/// the ring.
 struct ChannelFloor {
     ring: [u16; RING_LEN],
     /// MAN-633: the exact dB value of each ring entry, so the floor is a
@@ -2034,47 +2035,51 @@ mod tests {
         ]
     }
 
-    /// MAN-751 (AC1): after every push the quartile cursor reads the same
-    /// bits as the pre-MAN-751 scan, for the raw floor and, while leading
-    /// silence remains, for the usable floor.
+    /// MAN-751 (AC1): compare raw and usable floors against the pre-MAN-751
+    /// scan both after every push and with gaps between reads.
     #[test]
     fn quartile_cursor_matches_the_scan_bit_for_bit() {
-        let mut reads = 0usize;
-        for seed in 1..=40u64 {
-            for (name, vals) in cursor_scenarios(seed * 0x9e37_79b9, 1200) {
-                let lead = (seed % 4) as usize * 40; // 0, 40, 80 or 120 leading silent pushes
-                let mut new = ChannelFloor::new();
-                let mut old = ScanFloor::new();
-                let mut st = seed;
-                for (i, v) in std::iter::repeat_n(-200.0, lead).chain(vals).enumerate() {
-                    new.push(v);
-                    old.push(v);
-                    if i < lead {
-                        new.lead_silent += 1;
-                        old.lead_silent += 1;
-                    }
-                    // Read on two pushes in three, so the cursor also catches up
-                    // across several pushes.
-                    if !xorshift64(&mut st).is_multiple_of(3) {
-                        let (a, b) = (new.floor_db(), old.floor_db());
-                        assert_eq!(
-                            a.to_bits(),
-                            b.to_bits(),
-                            "{name} seed {seed} push {i} floor"
-                        );
-                        if new.lead_silent != 0 {
-                            let (a, b) = (new.usable_floor_db(), old.usable_floor_db());
+        for every_push in [true, false] {
+            let mut reads = 0usize;
+            for seed in 1..=40u64 {
+                for (name, vals) in cursor_scenarios(seed * 0x9e37_79b9, 1200) {
+                    let lead = (seed % 4) as usize * 40; // 0, 40, 80 or 120 leading silent pushes
+                    let mut new = ChannelFloor::new();
+                    let mut old = ScanFloor::new();
+                    let mut st = seed;
+                    for (i, v) in std::iter::repeat_n(-200.0, lead).chain(vals).enumerate() {
+                        new.push(v);
+                        old.push(v);
+                        if i < lead {
+                            new.lead_silent += 1;
+                            old.lead_silent += 1;
+                        }
+                        // The sparse pass reads on about two pushes in three.
+                        if every_push || !xorshift64(&mut st).is_multiple_of(3) {
+                            let (a, b) = (new.floor_db(), old.floor_db());
                             assert_eq!(
                                 a.to_bits(),
                                 b.to_bits(),
-                                "{name} seed {seed} push {i} usable"
+                                "{name} seed {seed} push {i} floor (every_push={every_push})"
                             );
+                            if old.lead_silent != 0 {
+                                let (a, b) = (new.usable_floor_db(), old.usable_floor_db());
+                                assert_eq!(
+                                    a.to_bits(),
+                                    b.to_bits(),
+                                    "{name} seed {seed} push {i} usable (every_push={every_push})"
+                                );
+                            }
+                            reads += 1;
                         }
-                        reads += 1;
                     }
                 }
             }
+            if every_push {
+                assert_eq!(reads, 504_000, "AC1 requires a comparison after every push");
+            } else {
+                assert!(reads > 300_000, "{reads} sparse reads");
+            }
         }
-        assert!(reads > 300_000, "{reads} reads");
     }
 }

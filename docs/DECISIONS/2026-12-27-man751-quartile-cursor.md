@@ -38,10 +38,11 @@ and the selection to be about 85 % of the lookup.
 - **D3. One cursor serves both reads.** Leaving out `skip` bottom-bin
   entries makes the read's target the `(target + skip)`-th smallest entry
   of the whole ring, so the raw floor (`skip = 0`) and the usable floor
-  (`skip = lead_silent`) read from one cursor. While a ring still holds
-  leading silence the two reads can sit in different bins, and the cache
-  is rebuilt on each move: about today's cost, for at most the first 10 s
-  after a source opens with digital silence.
+  (`skip = lead_silent`) read from one cursor. After a block first seeds,
+  the two reads can land in different bins until the remaining leading
+  entries age out, within one 10 s ring window. A bin change invalidates
+  the cache. The read rebuilds it for a nonzero bin holding at most 32
+  entries. Bin 0 returns its centre and an over-capacity bin uses the scan.
 - **D4. Invariants.** `below` is the number of ring entries in bins below
   `q_bin`. While `members_valid` is set, `members[..members_len]` is
   exactly `q_bin`'s ring entries in `f64::total_cmp` order. A fresh channel
@@ -61,10 +62,12 @@ and the selection to be about 85 % of the lookup.
   against the old scan.
 - **D6. A frozen test reference.** The test module keeps `ScanFloor`, the
   pre-MAN-751 `ChannelFloor` copied verbatim (less `usable_len`).
-  `quartile_cursor_matches_the_scan_bit_for_bit` compares the two after
-  every push over ten input streams. The reference is independent of
-  production code, so it also catches a bookkeeping bug in `push` that
-  the in-place oracle would share.
+  `quartile_cursor_matches_the_scan_bit_for_bit` checks the raw floor
+  after every push and the usable floor while leading silence remains.
+  A second pass over the same inputs skips about a third of reads to
+  check cursor catch-up. The reference is independent of production
+  code, so it also catches a bookkeeping bug in `push` that the in-place
+  oracle would share.
 - **D7. One pass per channel and a stack block median.** The decimated
   branch pushes and reads each channel in one visit, and `median` sorts a
   `[f64; BLOCK_CHANNELS]` stack copy with the same stable sort and
@@ -93,7 +96,9 @@ release profiles. It covers stationary noise, keyed carriers, 6 dB level
 steps, repeated values over ten bins, a constant input, bottom-bin silence
 mixed in, exact 0.5 dB bin edges, ±inf with ±0.0, a slow drift, a
 quartile bin too full for the cache, the partial ring, and 0, 40, 80 or
-120 leading silent pushes, in more than 300,000 reads.
+120 leading silent pushes. It compares 504,000 raw floors in the
+every-push pass and 334,270 in the sparse pass, with usable-floor
+comparisons while leading silence remains.
 
 The test catches cache bugs without the debug oracle. Each mutation below
 was applied alone, run under
@@ -160,25 +165,23 @@ The old read pulled about 40 cache lines per channel per push (2.5 kB of
 `ring` and `vals`) through a 1 MB L2 that cannot hold 2.9 MB of floor
 state; a push and a cursor read together touch six to eight.
 
-## Follow-up
+## Maintainer checks and follow-up
 
-These need the `ross` Pi 4 and the recordings under
-`/Volumes/data/manta-rec`, so the maintainer runs them on the branch or
-after merge, with the commands in the ticket:
+The maintainer recorded these results on MAN-751 for base `2bfb9a3` and
+PR #801 head `893af776`. The ticket gives the location of the profiles
+and replay evidence.
 
-- **M1** (ticket scenario 1): take a fresh baseline at current
-  `origin/main` first (MAN-748 and MAN-749 changed the profile since
-  `096b083e`). Then `perf record -F 199 -e cycles:u -g --user-callchains --
-  manta decode rp160_13.cf32 --config dec.toml --json` on the branch build:
-  the inclusive share of `FloorBank::update_holding_reference` times the
-  run's CPU time should be under 4 CPU-s.
-- **M2** (ticket scenario 2 on the real corpus): `manta decode --json` is
-  `cmp` identical on the frozen bench corpus before and after, and
-  `/Volumes/data/manta-rec/bench/tools/ab_gate.sh <before> <after>` prints
-  `GATE PASS`.
+- **M1.** On the Raspberry Pi 4, the first 300 s of the 96 kS/s 160 m
+  recording took 14.93 to 15.21 CPU-seconds in
+  `FloorBank::update_holding_reference` on the base and 5.71 to 5.99 on
+  the branch. The measurement uses the inclusive `perf` user-space cycle
+  share times the run's user CPU time. The branch missed the target of
+  under 4 CPU-seconds. The profile attributed about 3.5 CPU-seconds to
+  `ChannelFloor::push`.
+- **M2.** All 162 frozen-corpus `manta decode --json` outputs were
+  byte-identical across v1, v2, and the three configurations. The v1
+  `ab_gate.sh` run printed `GATE PASS` with the same matched and false spot
+  counts on both builds. The v2 gate did not finish.
 
-The merge is not held for M1 or M2: the differential test, the oracle and
-the scene `cmp` show the output cannot move. If M1 lands at or above
-4 CPU-s, the maintainer files a follow-up with that profile. The levers
-left are `ChannelFloor::push`, dropping `ring` (it can be recomputed from
-`vals`), the per-hop linear EMA and the two block-median loops.
+MAN-826 accepted the measured improvement for PR #801 and moved the
+under-4-CPU-second target to MAN-831.
