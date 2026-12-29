@@ -260,7 +260,11 @@ A strict miss is not always a decode error. `score-against-rbn.py` sorts
 every primary spot into one of four outcomes, in this order:
 
 1. **true positives**: the strict match against the RBN CSV
-   (`--time-tol-s`, default 90 s; `--freq-tol-hz`, default 500 Hz).
+   (`--time-tol-s`, default 90 s; `--freq-tol-hz`, default 500 Hz), or
+   between two RBN reports of the call on its frequency (MAN-731: each
+   within `--bracket-s`, default 900 s, with no report of the call on
+   another frequency in between; printed as
+   `  between RBN reports on its frequency:`).
 2. **RBN near**: the CSV holds the same call within 900 s and 1000 Hz,
    from any spotter, even when `--spotter` or `--min-spotters` narrows the
    strict reference.
@@ -270,8 +274,10 @@ every primary spot into one of four outcomes, in this order:
    over all primary spots.
 
 The evidence limits are inclusive and fixed: the strict tolerances do not
-move them. `confirmed elsewhere` is the sum of outcomes 2 and 3. Precision,
-recall and `scripts/corpus.py`'s numbers stay strict.
+move them. `confirmed elsewhere` is the sum of outcomes 2 and 3. Recall and
+the truth-bin count stay strict. Precision and `scripts/corpus.py`'s matched
+counts include spots between RBN reports; `--bracket-s 0` gives the strict
+figures. `scripts/progress-trend.py` stays strict.
 
 Grade the 122-16's 12:00-13:00 UTC hour with the RSP1B as the second
 receiver:
@@ -289,7 +295,8 @@ scripts/score-against-rbn.py 122-16-1200.json rbn-1145-1315.csv \
   It must cover the scored hour plus at least two minutes either side when
   that audio exists, or a spot near the hour edge loses its corroboration.
 - Give the RBN CSV 15 minutes either side of the hour, or a spot near the
-  edge loses its RBN-near evidence.
+  edge loses its RBN-near evidence. The same padding supplies the bracket
+  endpoints (MAN-731) for a spot near the hour edge.
 - The CSV and the strict filters set the recall denominator: `RBN truth
   unique call+kHz bins in window` counts the strict reference's bins in the
   CSV you supplied, so a padded CSV adds bins from outside the hour and
