@@ -103,6 +103,7 @@ else
   linux_suite ci_gates
   linux_suite decisions_index
   suite field_node
+  suite analysis_host
   suite release_profile_ab
   linux_suite verify_dependabot_diff_safe
   suite ci_shards

@@ -52,6 +52,7 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+<<<<<<< HEAD
 - MAN-674: `manta dataset export RECORDING --rbn CSV --out DIR` cuts
   labelled clips for a learned reader from one station recording and the
   RBN reports for its time: one clip per RBN-spotted call whose reports
@@ -62,6 +63,10 @@ the git history and `docs/DECISIONS/`.
   manifest. Once the dataset holds three UTC days, whole days go to train
   or test in `split.json`; an assigned day never moves, and `--test-day`
   pins a day to test. The output folder is refused inside a git work tree.
+=======
+- `scripts/analysis-host.py check` and `audit` keep grading, the nightly gate and A/B runs off the recording host and prove it (MAN-678). See `docs/RUNBOOKS/analysis-host.md`.
+
+>>>>>>> 2ebf170cbffac2ffe4723f0f15786ebc278aeb1e
 - MAN-771: scheduled recording now pauses below `[recording] min_free_gb` (default 25 GB), narrowing the old free-disk-space cap; `0` restores it.
 - MAN-825: `manta decode --without` takes eight more values, one per
   default-on decoder output change since the live build: `trailer-split`
