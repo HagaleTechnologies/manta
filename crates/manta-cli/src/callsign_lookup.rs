@@ -362,7 +362,9 @@ impl Worker {
         self.failures = 0;
         self.backoff_until = None;
         self.login_paused_until = None;
-        self.backoff = next_backoff(self.backoff, &AttemptOutcome::Disconnected);
+        // An answered lookup is not a timed session (MAN-770): the next
+        // failure starts the ladder from the bottom.
+        self.backoff = INITIAL_BACKOFF;
     }
 
     fn failed(&mut self, failure: Failure) -> Answer {

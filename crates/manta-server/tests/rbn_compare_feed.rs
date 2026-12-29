@@ -325,7 +325,7 @@ async fn idle_feed_reconnects_after_60_s() {
     assert_stops_within(feed, Duration::from_secs(2)).await;
 }
 
-/// Real time (about 4 s): paused time auto-advances through the client's
+/// Real time (about 7 s): paused time auto-advances through the client's
 /// connect and login timeouts while socket I/O is in flight, which turns
 /// the measured gaps into noise.
 #[tokio::test]
@@ -353,8 +353,9 @@ async fn reconnects_with_backoff_after_close() {
         "expected the 2 s second rung, got {gap:?}"
     );
 
-    // A session that reached Up resets the ladder: the next attempt
-    // follows after 1 s, not 4 s.
+    // A session that reached Up but stayed up for less than
+    // `STABLE_UPTIME` does not reset the ladder (MAN-770): the next attempt
+    // follows on the 4 s rung, not after 1 s.
     sock.write_all(b"login: ").await.unwrap();
     read_login(&mut sock).await;
     sock.write_all(CW_LINE.as_bytes()).await.unwrap();
@@ -375,9 +376,115 @@ async fn reconnects_with_backoff_after_close() {
     let (_sock, _) = listener.accept().await.unwrap();
     let gap = last.elapsed();
     assert!(
-        gap >= Duration::from_secs(1) && gap < Duration::from_secs(2),
-        "expected the 1 s reset rung after a session that was up, got {gap:?}"
+        gap >= Duration::from_secs(4) && gap < Duration::from_secs(5),
+        "a session that was up for less than STABLE_UPTIME climbs the ladder (MAN-770), \
+         got {gap:?}"
     );
+
+    assert_stops_within(feed, Duration::from_secs(2)).await;
+}
+
+/// MAN-770: on an already logged-in session, sends one CW spot, waits for
+/// `Up` and the report, then closes and waits for `Down`. Returns when the
+/// socket was dropped.
+async fn one_spot_then_close(mut sock: TcpStream, feed: &mut Feed) -> std::time::Instant {
+    sock.write_all(CW_LINE.as_bytes()).await.unwrap();
+    assert!(matches!(
+        next_event(feed, Duration::from_secs(5)).await,
+        FeedEvent::Up { .. }
+    ));
+    assert!(matches!(
+        next_event(feed, Duration::from_secs(5)).await,
+        FeedEvent::Report(_)
+    ));
+    drop(sock);
+    let dropped_at = std::time::Instant::now();
+    assert!(matches!(
+        next_event(feed, Duration::from_secs(5)).await,
+        FeedEvent::Down { .. }
+    ));
+    dropped_at
+}
+
+async fn accept_and_login_within_10_s(listener: &TcpListener) -> TcpStream {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        accept_and_login(listener, b"login: "),
+    )
+    .await
+    .expect("feed did not reconnect in time")
+}
+
+/// MAN-770, ticket scenario 1: a server that accepts the login, sends one
+/// spot line and closes is retried on a growing ladder (1 s, then 2 s ...),
+/// not once a second forever. Real time, about 3 s.
+#[tokio::test]
+async fn a_feed_that_drops_after_one_spot_is_retried_on_a_growing_ladder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut feed = spawn_feed(listener.local_addr().unwrap().port(), tokio_clock(0));
+
+    let sock = accept_and_login_within_10_s(&listener).await;
+    let mut dropped_at = one_spot_then_close(sock, &mut feed).await;
+    let mut gaps = Vec::new();
+    for _ in 0..2 {
+        let sock = accept_and_login_within_10_s(&listener).await;
+        gaps.push(dropped_at.elapsed());
+        dropped_at = one_spot_then_close(sock, &mut feed).await;
+    }
+    assert!(
+        gaps[0] >= Duration::from_secs(1) && gaps[0] < Duration::from_secs(2),
+        "expected the 1 s first rung, got {gaps:?}"
+    );
+    assert!(
+        gaps[1] >= Duration::from_secs(2) && gaps[1] < Duration::from_secs(3),
+        "a session up for less than STABLE_UPTIME climbs the ladder (MAN-770), got {gaps:?}"
+    );
+
+    assert_stops_within(feed, Duration::from_secs(2)).await;
+}
+
+/// MAN-770: a session that delivered a spot and then stayed up a minute
+/// (here, until the 60 s idle timeout) restarts the ladder: the next
+/// attempt follows after 1 s, even after two short sessions grew it to 4 s.
+/// Paused time for the silent minute only, as in
+/// `idle_feed_reconnects_after_60_s`.
+#[tokio::test]
+async fn a_feed_session_that_stayed_up_a_minute_restarts_the_ladder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut feed = spawn_feed(listener.local_addr().unwrap().port(), tokio_clock(0));
+
+    // Two short sessions: waits 1 s and 2 s, the rung is now 4 s.
+    let sock = accept_and_login_within_10_s(&listener).await;
+    one_spot_then_close(sock, &mut feed).await;
+    let sock = accept_and_login_within_10_s(&listener).await;
+    one_spot_then_close(sock, &mut feed).await;
+
+    let mut third = accept_and_login_within_10_s(&listener).await;
+    third.write_all(CW_LINE.as_bytes()).await.unwrap();
+    assert!(matches!(
+        next_event(&mut feed, Duration::from_secs(5)).await,
+        FeedEvent::Up { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut feed, Duration::from_secs(5)).await,
+        FeedEvent::Report(_)
+    ));
+    // Silence, with the connection held open (`third` stays alive).
+    tokio::time::pause();
+    assert!(matches!(
+        next_event(&mut feed, Duration::from_secs(120)).await,
+        FeedEvent::Down { .. }
+    ));
+    tokio::time::resume();
+    let lost_at = std::time::Instant::now();
+
+    let _fourth = accept_and_login_within_10_s(&listener).await;
+    let gap = lost_at.elapsed();
+    assert!(
+        gap < Duration::from_secs(2),
+        "a session up for STABLE_UPTIME restarts the ladder at 1 s, got {gap:?}"
+    );
+    drop(third);
 
     assert_stops_within(feed, Duration::from_secs(2)).await;
 }

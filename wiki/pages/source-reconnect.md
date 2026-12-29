@@ -6,6 +6,7 @@ status: current
 maintainer: agent
 sources:
   - docs/DECISIONS/2026-10-05-man73-source-reconnect.md
+  - docs/DECISIONS/2026-12-28-man770-reconnect-stable-uptime.md
   - docs/DECISIONS/2026-10-16-man259-acquisition-anchored-outage.md
   - docs/DECISIONS/2026-11-03-man407-ka9q-stash-stamps-a-lower-bound-on-arrival.md
   - crates/manta-cli/src/reconnect.rs
@@ -66,7 +67,7 @@ long as the receiver took to reopen.
 
 ## Where this is implemented
 
-`manta-cli::reconnect::ReconnectingSource` wraps independently reconnectable sources and retries with `manta-server::backoff`'s shared 1s-60s policy; `manta_source_health`
+`manta-cli::reconnect::ReconnectingSource` wraps independently reconnectable sources and retries with `manta-server::backoff`'s shared 1s-60s policy. Gotcha (MAN-770): only a connection that stayed productive for `STABLE_UPTIME` (60s) restarts the ladder at 1s; one that delivers and drops sooner climbs it like a failed open, see [the decision record](../../docs/DECISIONS/2026-12-28-man770-reconnect-stable-uptime.md). `manta_source_health`
 tracks it live (ARCHITECTURE §8).
 `manta_source_outages_total`/`manta_source_down_seconds_total` (MAN-96) count each drop and its
 completed down time, so a reconnect between two scrapes still shows; the 30-day field-node

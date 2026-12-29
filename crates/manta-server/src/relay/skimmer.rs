@@ -6,12 +6,13 @@
 //! Connection handling is `rbn_compare/feed.rs`'s: the bounded connect with
 //! a resolver slot, the tolerant login read that answers a newline-less
 //! `Please enter your callsign: ` prompt, and the `backoff.rs` 1 s -> 60 s
-//! ladder. Unlike the RBN feed there is no idle timeout -- a skimmer on a
+//! ladder (a session must stay logged in `STABLE_UPTIME` to restart it,
+//! MAN-770). Unlike the RBN feed there is no idle timeout -- a skimmer on a
 //! dead band can be silent for hours -- so a blank CRLF line goes out every
 //! [`KEEPALIVE_INTERVAL`] to notice a vanished peer; a failed or timed-out
 //! keepalive write ends the session. No `SKIMMER/SETT`, no password.
 
-use crate::backoff::{next_backoff, AttemptOutcome, INITIAL_BACKOFF};
+use crate::backoff::{sleep_then_climb, AttemptOutcome, INITIAL_BACKOFF};
 use crate::bounded_io::{read_line_bounded, Utf8Tail, MAX_LINE_BYTES};
 use crate::bus::SpotBus;
 use crate::metrics::{DropReason, RelayStats};
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{watch, Semaphore};
+use tokio::time::Instant;
 
 /// One `[[skimmer_relay]]` block, as the worker needs it.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,9 +45,11 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum SessionEnd {
     Shutdown,
-    /// Lost; `true` once the login went out (the 1 s retry rung).
+    /// Lost; `up_since` is when the login went out, `None` before it. Only
+    /// a session that stayed up `STABLE_UPTIME` retries on the reset 1 s
+    /// rung (MAN-770).
     Lost {
-        logged_in: bool,
+        up_since: Option<Instant>,
         why: String,
     },
 }
@@ -99,21 +103,15 @@ pub async fn run_with_keepalive(
         )
         .await;
         stats.set_up(false);
-        let (logged_in, why) = match end {
+        let (up_since, why) = match end {
             SessionEnd::Shutdown => return,
-            SessionEnd::Lost { logged_in, why } => (logged_in, why),
+            SessionEnd::Lost { up_since, why } => (up_since, why),
         };
-        let outcome = if logged_in {
-            AttemptOutcome::Disconnected
-        } else {
-            AttemptOutcome::NeverConnected
-        };
-        let sleep_for = match outcome {
-            AttemptOutcome::Disconnected => INITIAL_BACKOFF,
-            AttemptOutcome::NeverConnected => backoff,
-        };
-        backoff = next_backoff(sleep_for, &outcome);
-        if logged_in {
+        // A skimmer that takes the login and hangs up climbs the ladder like
+        // one that refuses the connection (MAN-770).
+        let outcome = AttemptOutcome::from_uptime(up_since.map(|t| t.elapsed()));
+        let sleep_for = sleep_then_climb(&mut backoff, &outcome);
+        if up_since.is_some() {
             tracing::warn!(
                 "skimmer_relay {label}: connection lost ({why}); reconnecting in {} s",
                 sleep_for.as_secs()
@@ -131,9 +129,9 @@ pub async fn run_with_keepalive(
     }
 }
 
-fn lost(logged_in: bool, why: impl Into<String>) -> SessionEnd {
+fn lost(up_since: Option<Instant>, why: impl Into<String>) -> SessionEnd {
     SessionEnd::Lost {
-        logged_in,
+        up_since,
         why: why.into(),
     }
 }
@@ -152,7 +150,7 @@ async fn session(
     let stream = tokio::select! {
         r = connect(&cfg.host, cfg.port, resolver_slot) => match r {
             Ok(s) => s,
-            Err(e) => return lost(false, format!("connect failed: {e}")),
+            Err(e) => return lost(None, format!("connect failed: {e}")),
         },
         _ = shutdown_signalled(shutdown) => return SessionEnd::Shutdown,
     };
@@ -169,7 +167,7 @@ async fn session(
         };
         match read {
             Err(_silence) => break,
-            Ok(Ok(0)) => return lost(false, "closed before the login prompt"),
+            Ok(Ok(0)) => return lost(None, "closed before the login prompt"),
             Ok(Ok(n)) => {
                 let bytes = &chunk[..n];
                 if bytes.contains(&b'\n') {
@@ -181,12 +179,12 @@ async fn session(
                 }
                 if unterminated.len() > MAX_LINE_BYTES {
                     return lost(
-                        false,
+                        None,
                         format!("login prompt longer than {MAX_LINE_BYTES} bytes with no line end"),
                     );
                 }
             }
-            Ok(Err(e)) => return lost(false, format!("read error: {e}")),
+            Ok(Err(e)) => return lost(None, format!("read error: {e}")),
         }
     }
 
@@ -194,11 +192,14 @@ async fn session(
     tokio::select! {
         r = tokio::time::timeout(WRITE_TIMEOUT, wr.write_all(login.as_bytes())) => match r {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return lost(false, format!("login write failed: {e}")),
-            Err(_) => return lost(false, "login write failed: timed out"),
+            Ok(Err(e)) => return lost(None, format!("login write failed: {e}")),
+            Err(_) => return lost(None, "login write failed: timed out"),
         },
         _ = shutdown_signalled(shutdown) => return SessionEnd::Shutdown,
     }
+    // Stamped with no `.await` before `set_up(true)`, so a caller that sees
+    // the relay up knows the uptime is being measured (MAN-770).
+    let up_since = Some(Instant::now());
     stats.set_up(true);
     tracing::info!("skimmer_relay {label}: logged in as {}", cfg.callsign);
 
@@ -220,19 +221,19 @@ async fn session(
             _ = keepalive.tick() => {
                 match tokio::time::timeout(WRITE_TIMEOUT, wr.write_all(b"\r\n")).await {
                     Ok(Ok(())) => continue,
-                    Ok(Err(e)) => return lost(true, format!("keepalive write failed: {e}")),
-                    Err(_) => return lost(true, "keepalive write failed: timed out"),
+                    Ok(Err(e)) => return lost(up_since, format!("keepalive write failed: {e}")),
+                    Err(_) => return lost(up_since, "keepalive write failed: timed out"),
                 }
             }
             _ = shutdown_signalled(shutdown) => return SessionEnd::Shutdown,
         };
         match read {
-            Ok(0) => return lost(true, "connection closed by the skimmer"),
+            Ok(0) => return lost(up_since, "connection closed by the skimmer"),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return lost(true, format!("bad line from the skimmer: {e}"))
+                return lost(up_since, format!("bad line from the skimmer: {e}"))
             }
-            Err(e) => return lost(true, format!("read error: {e}")),
+            Err(e) => return lost(up_since, format!("read error: {e}")),
         }
         relay_line(
             &line,
