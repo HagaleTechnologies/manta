@@ -1,5 +1,7 @@
 # manta wiki index
 
+- [Where do grading, the nightly gate and A/B runs run, and how is the recording host shown to stay clear?](../docs/DECISIONS/2026-12-29-man678-analysis-off-the-recording-host.md) — MAN-678: scripts/analysis-host.py check refuses the recording host, a live recorder, the wrong build or unreadable recordings; audit counts analysis processes on the recording host; the steps are in [the analysis-host runbook](../docs/RUNBOOKS/analysis-host.md).
+
 - [Why does manta reject some SoapySDR sample rates before opening the receiver?](../docs/DECISIONS/2026-12-28-man776-soapy-rate-validation.md) — MAN-776: requested native rates must be channelizer table rates; capture rates may divide by a power of two, while the actual device rate remains checked after open.
 - [Why is a downloaded cty.dat refused as implausible, and what are the limits?](../docs/DECISIONS/2026-12-28-man797-cty-download-plausibility.md) — MAN-797: at most 8× the built-in copy's bytes and aliases, seven continent codes, CQ zones 1–40, latitude ±90, longitude ±180, short fields; checked before any table is built; --cty files and pins stay unchecked but no longer cost memory per alias.
 - [Why is a weak call that lost its final dit still spotted?](../docs/DECISIONS/2026-12-26-man820-final-element-reread.md) — MAN-820: the debounce stays at 5 hops; an absorbed final element becomes a restored reading that can only join a call another copy already read.
