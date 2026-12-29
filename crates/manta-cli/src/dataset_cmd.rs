@@ -320,6 +320,7 @@ fn export(
             offset_hz: tx.freq_hz / factor - center,
             stored_start: w.stored_start,
             stored_end: w.stored_end,
+            quiet: false,
         });
         lines.insert(
             clip_id.clone(),
@@ -369,6 +370,7 @@ fn export(
             offset_hz: c.freq_hz / factor - center,
             stored_start: c.stored_start,
             stored_end: c.stored_end,
+            quiet: true,
         });
         lines.insert(
             clip_id.clone(),
@@ -424,7 +426,11 @@ fn export(
             center_freq_hz: (center + cuts_offset(&cuts, &clip.id)).max(0.0),
             start_unix_seconds: clip.start_unix_ns.div_euclid(1_000_000_000) as i64,
             start_nanoseconds: clip.start_unix_ns.rem_euclid(1_000_000_000) as u32,
-            rf_passband_hz: rf_half(clip.fs),
+            rf_passband_hz: if line.kind == "negative" {
+                [-rules.clip_half_width_hz, rules.clip_half_width_hz]
+            } else {
+                rf_half(clip.fs)
+            },
             trusted_band_hz: None,
             analytic_guard_hz: 0.0,
             iq_swapped: false,

@@ -2,9 +2,10 @@
 //! (decision D7).
 //!
 //! Each clip is one window of stored samples moved to DC and decimated by
-//! a [`Downconverter`] with a 400 Hz half-width, which lands on 1500 Hz for
-//! every station rate (48000, 96000 and 192000 Hz). The pass reads the
-//! recording once through [`RecordedIqSource`], counting stored samples,
+//! a [`Downconverter`] configured for a 400 Hz minimum half-width, which
+//! lands on 1500 Hz for every station rate (48000, 96000 and 192000 Hz).
+//! Quiet clips get an additional low-pass filter before audio rendering.
+//! The pass reads the recording once through [`RecordedIqSource`], counting stored samples,
 //! with one downconverter per open clip, so overlapping clips cost one
 //! read. A clip's first output sample is the first whose filter centre
 //! falls at or after the window's first stored sample; its time is that
@@ -23,6 +24,11 @@ use std::path::Path;
 /// Stored samples read per call.
 const READ_CHUNK: usize = 1 << 16;
 
+/// The quiet filter's stopband starts at the negative activity guard.
+pub(super) const QUIET_STOP_HZ: f64 = 600.0;
+const QUIET_FILTER_RADIUS: usize = 31;
+const QUIET_FILTER_TAPS: usize = 2 * QUIET_FILTER_RADIUS + 1;
+
 /// One clip to cut.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipCut {
@@ -34,6 +40,8 @@ pub struct ClipCut {
     pub stored_start: u64,
     /// Exclusive.
     pub stored_end: u64,
+    /// Apply the quiet clip's low-pass filter.
+    pub quiet: bool,
 }
 
 /// One cut clip.
@@ -61,8 +69,8 @@ struct Open {
     feed_start: u64,
     /// The first kept output.
     first: usize,
-    /// Outputs kept.
-    count: usize,
+    /// Exclusive output index, including quiet filter padding.
+    out_end: usize,
 }
 
 /// Cuts every clip in `cuts` out of the recording at `path` in one pass
@@ -96,9 +104,10 @@ pub fn cut_clips(
     let decimation = probe.decimation() as u64;
     let delay_in = probe.group_delay_s() * fs;
     let preroll = delay_in.ceil() as u64 + decimation;
+    let quiet_taps = quiet_low_pass(&rules);
 
     // Each cut's stretch and first fed sample, in feed order.
-    let mut plan: Vec<(u64, usize, Stretch)> = Vec::with_capacity(cuts.len());
+    let mut plan = Vec::with_capacity(cuts.len());
     for (index, cut) in cuts.iter().enumerate() {
         if cut.stored_end <= cut.stored_start || cut.stored_end - cut.stored_start < decimation {
             bail!("clip {} is empty", cut.id);
@@ -109,13 +118,14 @@ pub fn cut_clips(
             .copied()
             .find(|s| s.stored_start <= cut.stored_start && cut.stored_end <= s.stored_end)
             .with_context(|| format!("clip {} does not lie inside one gap-free stretch", cut.id))?;
+        let padding = if cut.quiet { QUIET_FILTER_RADIUS } else { 0 };
         let feed_start = cut
             .stored_start
-            .saturating_sub(preroll)
+            .saturating_sub(preroll + padding as u64 * decimation)
             .max(stretch.stored_start);
-        plan.push((feed_start, index, stretch));
+        plan.push((feed_start, index, stretch, padding));
     }
-    plan.sort_by_key(|&(feed_start, index, _)| (feed_start, index));
+    plan.sort_by_key(|&(feed_start, index, _, _)| (feed_start, index));
 
     let mut next = 0usize;
     let mut open: Vec<Open> = Vec::new();
@@ -133,7 +143,7 @@ pub fn cut_clips(
             bail!("clip {} runs into a gap in {name}", cuts[o.index].id);
         }
         while next < plan.len() && plan[next].0 < end {
-            let (feed_start, index, stretch) = plan[next];
+            let (feed_start, index, stretch, padding) = plan[next];
             next += 1;
             let cut = &cuts[index];
             let mut dc = Downconverter::new(fs, cut.offset_hz, rules.clip_half_width_hz)
@@ -143,29 +153,36 @@ pub fn cut_clips(
             // Output k is centred at feed_start + k*decimation - delay_in.
             let lead = (cut.stored_start - feed_start) as f64 + delay_in;
             let first = (lead / decimation as f64).ceil().max(0.0) as usize;
+            if first < padding {
+                bail!(
+                    "clip {} starts too close to a gap or recording edge",
+                    cut.id
+                );
+            }
             let count = ((cut.stored_end - cut.stored_start) / decimation) as usize;
+            let out_end = first + count + padding;
             open.push(Open {
                 index,
                 stretch,
                 dc,
-                out: Vec::with_capacity(first + count + 1),
+                out: Vec::with_capacity(out_end + 1),
                 feed_start,
                 first,
-                count,
+                out_end,
             });
         }
         let mut done: Vec<usize> = Vec::new();
         for (slot, o) in open.iter_mut().enumerate() {
             let from = o.feed_start.max(pos);
             // Feed no further than the outputs still needed, plus one step.
-            let wanted = (o.first + o.count + 1) as u64 * decimation;
+            let wanted = (o.out_end + 1) as u64 * decimation;
             let to = end.min(o.feed_start + wanted).min(o.stretch.stored_end);
             if from < to {
                 let a = (from - pos) as usize;
                 let b = (to - pos) as usize;
                 o.dc.push(&buf[a..b], &mut o.out);
             }
-            if o.out.len() >= o.first + o.count {
+            if o.out.len() >= o.out_end {
                 done.push(slot);
             } else if to >= o.stretch.stored_end && end >= o.stretch.stored_end {
                 bail!("clip {} runs into a gap in {name}", cuts[o.index].id);
@@ -178,7 +195,21 @@ pub fn cut_clips(
         finished.sort_by_key(|o| o.index);
         for o in finished {
             let cut = &cuts[o.index];
-            let iq = o.out[o.first..o.first + o.count].to_vec();
+            let iq: Vec<_> = if cut.quiet {
+                // Symmetric taps centred on the original sample clock.
+                o.out[o.first - QUIET_FILTER_RADIUS..o.out_end]
+                    .windows(QUIET_FILTER_TAPS)
+                    .map(|samples| {
+                        samples
+                            .iter()
+                            .zip(&quiet_taps)
+                            .map(|(&x, &tap)| x * tap)
+                            .sum()
+                    })
+                    .collect()
+            } else {
+                o.out[o.first..o.out_end].to_vec()
+            };
             let centre = o.feed_start as f64 + (o.first as u64 * decimation) as f64 - delay_in;
             let time_index = centre - o.stretch.stored_start as f64 + o.stretch.time_start as f64;
             let whole = time_index.floor().max(0.0);
@@ -198,10 +229,32 @@ pub fn cut_clips(
     if let Some(o) = open.first() {
         bail!("{name} ends inside clip {}", cuts[o.index].id);
     }
-    if let Some(&(_, index, _)) = plan.get(next) {
+    if let Some(&(_, index, _, _)) = plan.get(next) {
         bail!("{name} ends before clip {}", cuts[index].id);
     }
     Ok(())
+}
+
+/// Blackman-windowed sinc with the transition centred between the clip
+/// half-width and the activity guard. Normalize for unity gain at DC.
+fn quiet_low_pass(rules: &Rules) -> [f32; QUIET_FILTER_TAPS] {
+    use std::f64::consts::PI;
+
+    let cutoff = (rules.clip_half_width_hz + QUIET_STOP_HZ) / 2.0;
+    let taps: [f64; QUIET_FILTER_TAPS] = std::array::from_fn(|i| {
+        let offset = i as f64 - QUIET_FILTER_RADIUS as f64;
+        let x = 2.0 * PI * cutoff * offset / rules.clip_rate_hz;
+        let sinc = if i == QUIET_FILTER_RADIUS {
+            1.0
+        } else {
+            x.sin() / x
+        };
+        let phase = PI * offset / QUIET_FILTER_RADIUS as f64;
+        let window = 0.42 + 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos();
+        sinc * window
+    });
+    let gain: f64 = taps.iter().sum();
+    taps.map(|tap| (tap / gain) as f32)
 }
 
 /// Reads stored samples, stepping over a zero-length read a gap record at
@@ -278,6 +331,7 @@ mod tests {
             offset_hz,
             stored_start: from_s * 48_000,
             stored_end: to_s * 48_000,
+            quiet: false,
         }
     }
 
@@ -289,6 +343,52 @@ mod tests {
         })
         .unwrap();
         got
+    }
+
+    #[test]
+    fn a_quiet_clip_rejects_activity_beyond_its_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rx.cf32");
+        let iq: Vec<_> = tone(3 * 48_000, 3_400.0)
+            .into_iter()
+            .zip(tone(3 * 48_000, 3_650.0))
+            .map(|(inside, outside)| inside + outside)
+            .collect();
+        write_recording(&path, &iq, &spec(FS), &[]).unwrap();
+        let timeline = Timeline::new(FS, T0, 0, iq.len() as u64, &[]);
+        let negative = ClipCut {
+            quiet: true,
+            ..cut("negative", 3_000.0, 1, 2)
+        };
+        let got = cut_all(&path, &timeline, &[negative]);
+        let clip = &got[0];
+        assert_eq!(clip.iq.len(), 1_500);
+        assert_eq!(clip.audio.len(), 3_000);
+        assert!((clip.start_unix_ns - i128::from(T0 + 1) * 1_000_000_000).abs() <= 1_000_000);
+        let amplitude = |samples: &[Complex32], rate, hz| {
+            samples
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    x * Complex32::from_polar(
+                        1.0,
+                        (-std::f64::consts::TAU * hz * i as f64 / rate) as f32,
+                    )
+                })
+                .sum::<Complex32>()
+                .norm()
+                / samples.len() as f32
+        };
+        let inside = amplitude(&clip.iq, clip.fs, 400.0);
+        let outside = amplitude(&clip.iq, clip.fs, 650.0);
+        assert!(inside > 0.45, "400 Hz amplitude {inside}");
+        assert!(outside < 0.001, "650 Hz amplitude {outside}");
+
+        let audio: Vec<_> = clip.audio.iter().map(|&x| Complex32::new(x, 0.0)).collect();
+        let inside = amplitude(&audio, 2.0 * clip.fs, 750.0 + 400.0);
+        let outside = amplitude(&audio, 2.0 * clip.fs, 750.0 + 650.0);
+        assert!(inside > 0.20, "1150 Hz audio amplitude {inside}");
+        assert!(outside < 0.001, "1400 Hz audio amplitude {outside}");
     }
 
     #[test]

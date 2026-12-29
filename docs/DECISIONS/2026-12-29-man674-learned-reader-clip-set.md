@@ -74,7 +74,9 @@ in [CLI-JSON.md](../CLI-JSON.md).
   spike), 30 s windows tiling each gap-free stretch, with no track or
   refused rise within 600 Hz during the window ±10 s and no RBN row of any
   kind within 1 kHz and 300 s. Cells are picked in `stable_hash` order, no
-  random number generator. Hard negatives stay with MAN-645.
+  random number generator. A low-pass filter gives quiet IQ clips a
+  ±400 Hz passband and attenuates offsets beyond the 600 Hz guard.
+  Their WAV files use that filtered IQ. Hard negatives stay with MAN-645.
 - D11. The split is by UTC day and frozen in `split.json`: a day is test
   when `stable_hash("manta-dataset-split-v1:" + day) % 5 == 0`; once three
   days exist each side has a day (the lowest-hash new day is forced to

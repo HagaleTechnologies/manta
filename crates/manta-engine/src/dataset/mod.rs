@@ -63,7 +63,7 @@ pub struct Rules {
     /// The usable band is the trusted (or RF) band less this fraction of
     /// its width at each end.
     pub edge_fraction: f64,
-    /// A clip keeps this far either side of its frequency.
+    /// Minimum half-width for decimation, and passband of a quiet clip.
     pub clip_half_width_hz: f64,
     /// The IQ clip's sample rate.
     pub clip_rate_hz: f64,
@@ -117,7 +117,7 @@ impl Default for Rules {
             negative_s: 30,
             negative_grid_hz: 1000.0,
             negative_min_offset_hz: 1000.0,
-            negative_guard_hz: 600.0,
+            negative_guard_hz: clip::QUIET_STOP_HZ,
             negative_guard_s: 10,
             negative_report_hz: 1000.0,
             negative_report_s: 300,

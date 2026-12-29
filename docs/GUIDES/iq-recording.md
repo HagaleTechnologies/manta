@@ -484,7 +484,8 @@ with the weak-signal report's matching (a track within 50 Hz):
 decoder read it within two edits, and `missed` otherwise. Each spotted
 clip also brings one 30 s `quiet` clip from passband where manta saw no
 track or rise within 600 Hz and RBN reported nothing within 1 kHz and
-5 minutes.
+5 minutes. Quiet IQ clips retain a ±400 Hz passband and attenuate offsets
+beyond the 600 Hz guard before conversion to audio.
 
 The split is by UTC day, so one transmission never lands on both sides.
 Until the dataset holds three days, no day has a side. Then each day goes

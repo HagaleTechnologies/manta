@@ -447,7 +447,7 @@ station storage and is never published.
 | `coreS` | integer | never | The first report ± `coreS` + `marginS` seconds must lie in one gap-free stretch, else the transmission is `cutShort`. 20. |
 | `marginS` | integer | never | Windows stay this many seconds inside their stretch. 1. |
 | `edgeFraction` | number | never | The share of the band's width left out at each end of `usableHz`. 0.05. |
-| `clipHalfWidthHz` | number | never | A clip keeps this many Hz either side of its frequency. 400. |
+| `clipHalfWidthHz` | number | never | Minimum half-width for decimation and passband half-width of a quiet clip. 400 Hz. |
 | `clipRateHz` | number | never | The IQ clip's sample rate in Hz. 1500. |
 | `wavRateHz` | number | never | The WAV clip's sample rate in Hz. 3000. |
 | `wavToneHz` | number | never | The audio frequency the clip frequency sits on in the WAV. 750. |
