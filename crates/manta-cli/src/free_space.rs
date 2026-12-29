@@ -40,9 +40,10 @@ pub(crate) fn available_bytes(dir: &Path) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-pub(crate) fn available_bytes(dir: &Path) -> io::Result<u64> {
+fn windows_directory_path(dir: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use std::path::{Component, Prefix};
+
     let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
         return Err(io::Error::new(
@@ -50,7 +51,25 @@ pub(crate) fn available_bytes(dir: &Path) -> io::Result<u64> {
             "path contains NUL",
         ));
     }
+    // GetDiskFreeSpaceExW requires a trailing backslash on UNC paths.
+    let is_unc = matches!(
+        dir.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    );
+    let backslash = u16::from(b'\\');
+    if is_unc && !wide.ends_with(&[backslash]) {
+        wide.push(backslash);
+    }
     wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+pub(crate) fn available_bytes(dir: &Path) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide = windows_directory_path(dir)?;
     let (mut available, mut total) = (0, 0);
     // SAFETY: all pointers are valid for this call and the input is NUL terminated.
     if unsafe {
@@ -78,6 +97,25 @@ pub(crate) fn available_bytes(_: &Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_terminates_unc_directories_with_a_backslash() {
+        for (input, normalized) in [
+            (r"\\server\captures", r"\\server\captures\"),
+            (r"\\server\captures\", r"\\server\captures\"),
+            (r"\\server\captures\nested", r"\\server\captures\nested\"),
+            (r"\\?\UNC\server\captures", r"\\?\UNC\server\captures\"),
+            (r"C:\captures", r"C:\captures"),
+        ] {
+            let expected: Vec<u16> = normalized.encode_utf16().chain([0]).collect();
+            assert_eq!(
+                windows_directory_path(Path::new(input)).unwrap(),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
     #[test]
     fn an_existing_directory_reports_free_bytes() {
         assert!(available_bytes(tempfile::tempdir().unwrap().path()).unwrap() > 0);

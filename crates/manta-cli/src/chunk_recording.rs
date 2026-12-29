@@ -412,7 +412,12 @@ impl ChunkController {
         target: &BTreeMap<String, f64>,
     ) -> anyhow::Result<()> {
         let config = self.policy();
-        let pause = self.space.lock().unwrap().pause.clone();
+        let pause = {
+            let mut space = self.space.lock().unwrap();
+            // Only this chunk's successful publication can be annotated.
+            space.current = None;
+            space.pause.clone()
+        };
         let activity = self.activity.drain();
         // A finisher removes its entry only after publishing, under this
         // lock: each closed chunk is in the ledger or in a list, not both.
@@ -1313,6 +1318,31 @@ mod tests {
             }
         });
         assert_eq!(logs.matches("recording paused:").count(), 1);
+        finish_all(controller.close_all());
+    }
+    #[test]
+    fn a_failed_boundary_publish_keeps_the_previous_selection_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = ProbeFixture::new(40);
+        let (controller, mut pairs) = controls_with(dir.path(), 1, 1, 20, probe.probe());
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        controller.tick(now, &BTreeMap::new());
+        read_all(&mut pairs);
+        let previous = selection_at(dir.path(), now);
+        assert!(previous.get("paused").is_none());
+
+        let next = now + Duration::from_secs(60);
+        let (day, hhmm, _) = stamp(next);
+        std::fs::create_dir_all(dir.path().join(day).join(format!("selection_{hhmm}.json")))
+            .unwrap();
+        controller.tick(next, &BTreeMap::new());
+        read_all(&mut pairs);
+        assert!(pairs[0].1.open_chunk().is_none());
+
+        probe.set(12);
+        controller.tick(next + Duration::from_secs(30), &BTreeMap::new());
+        assert!(controller.space.lock().unwrap().pause.is_some());
+        assert_eq!(selection_at(dir.path(), now), previous);
         finish_all(controller.close_all());
     }
     #[test]
