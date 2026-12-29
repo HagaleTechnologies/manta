@@ -357,7 +357,11 @@ The rule is a heuristic, not ground truth. The decisions and the fixture
 result are in
 [the decision record](../DECISIONS/2026-12-20-man643-hourly-grade-bust-rate.md).
 
+A move to a host whose parity run differs also starts a new baseline ([analysis-host.md](analysis-host.md#parity-before-moving-a-baseline)).
+
 ## Bench-host nightly build progress (MAN-676)
+
+Run the job on the analysis host, never on the recording host ([analysis-host.md](analysis-host.md)).
 
 The private bench nightly job runs the existing pass gate first. For a passed
 build, export the same 21 `corpus/v1` slices, the sealed 33 `corpus/v2` slices,
@@ -685,7 +689,7 @@ jq -c '{call: .callsign, freq_hz: .freq, start_s: .t0, wpm: .wpm, snr_db: .snr}'
 
 A bad key fails before any decoding with `<path>:<line>: <problem>`.
 
-On the bench host, with the bench's own config:
+On the analysis host, with the bench's own config:
 
 ```sh
 manta decode inject/set-s1/40m.wav --config <bench config> \
