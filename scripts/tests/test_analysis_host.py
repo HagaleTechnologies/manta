@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -64,6 +65,28 @@ class ClassifyTests(unittest.TestCase):
             mod.classify("/bin/sh hourly-grade.sh", ("hourly-grade.sh",)), "analysis"
         )
 
+    def test_flattened_paths_keep_program_and_script_roles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "operator's  tools"
+            folder.mkdir()
+            for name in ("manta", "python3", "ensemble.py", "hourly-grade.sh"):
+                (folder / name).touch()
+            cases = (
+                (f"{folder}/manta run --config local.toml", "live"),
+                (f"{folder}/manta decode input.wav", "analysis"),
+                (f"{folder}/python3 {folder}/ensemble.py gate m.json", "analysis"),
+                (f"python3 {folder}/ensemble.py run-check", None),
+                (f"/bin/sh {folder}/hourly-grade.sh", "analysis"),
+                (f"vim {folder}/ensemble.py", None),
+                (f"python3 -c import {folder}/ensemble.py", None),
+                (f"python3 /some/other.py {folder}/ensemble.py", None),
+            )
+            for command, expected in cases:
+                with self.subTest(command=command):
+                    self.assertEqual(
+                        mod.classify(command, also=("hourly-grade.sh",)), expected
+                    )
+
 
 class PsTests(unittest.TestCase):
     def test_parses_linux_and_macos_ps_output(self):
@@ -112,7 +135,7 @@ class AuditTests(unittest.TestCase):
 
         def listing():
             value = next(iterator)
-            if isinstance(value, Exception):
+            if isinstance(value, (Exception, KeyboardInterrupt)):
                 raise value
             return value
 
@@ -182,6 +205,19 @@ class AuditTests(unittest.TestCase):
         self.assertIn("FAIL: 1 of 3 samples could not list processes", output)
         self.assertEqual(ledger[1]["error"], "denied")
         self.assertFalse(ledger[1]["ok"])
+
+    def test_an_interrupted_audit_reports_the_incomplete_window(self):
+        for completed in (0, 1):
+            with self.subTest(completed=completed):
+                code, output, ledger = self.run_audit(
+                    [[]] * completed + [KeyboardInterrupt()]
+                )
+                self.assertEqual(code, 1, output)
+                self.assertEqual(len(ledger), completed)
+                self.assertIn(
+                    f"FAIL: audit interrupted after {completed} of 3 samples", output
+                )
+                self.ledger.unlink(missing_ok=True)
 
     def test_bad_interval_or_duration_is_a_usage_error(self):
         for duration, interval in (
@@ -327,6 +363,14 @@ class CheckTests(unittest.TestCase):
             self.args.build = build
             self.assertEqual(self.run_check()[0], 2)
 
+    def test_empty_build_is_rejected_but_omission_is_allowed(self):
+        self.recording()
+        version = "manta 0.2.0 (git unknown)"
+        self.args.build = ""
+        self.assertEqual(self.run_check(version=version)[0], 2)
+        self.args.build = None
+        self.assertEqual(self.run_check(version=version)[0], 0)
+
 
 class LiveTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "ps is Unix only")
@@ -344,6 +388,26 @@ class LiveTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("pid %d" % child.pid, result.stdout)
+            finally:
+                child.kill()
+                child.wait()
+
+    @unittest.skipIf(os.name == "nt", "ps is Unix only")
+    def test_audit_finds_a_scorer_in_a_path_with_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="analysis  checkout ") as tmp:
+            script = Path(tmp) / "score-against-rbn.py"
+            script.write_text("import time\ntime.sleep(30)\n")
+            child = subprocess.Popen([sys.executable, "-u", str(script)])
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "audit"],
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"pid {child.pid}:", result.stdout)
             finally:
                 child.kill()
                 child.wait()
@@ -414,6 +478,47 @@ class WiringTests(unittest.TestCase):
 
 
 class DocsTests(unittest.TestCase):
+    def test_runbook_parity_command_compares_fixed_and_held_out_reports(self):
+        data = (ROOT / "docs/RUNBOOKS/analysis-host.md").read_text()
+        section = data.split("## Parity before moving a baseline", 1)[1]
+        command = section.split("```sh\n", 1)[1].split("\n```", 1)[0]
+        _, script, *args = shlex.split(command.replace("\\\n", " "))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            bench = folder / "bench"
+            bench.mkdir()
+            (bench / "truth.csv").write_text("callsign,freq,dx,mode,date\n")
+            entry = {
+                "capture_start": "2026-12-29T00:00:00Z",
+                "duration_s": 60,
+                "sample_rate_hz": 48000,
+                "rbn_csv": "truth.csv",
+            }
+            (bench / "nightly-sets.json").write_text(
+                json.dumps(
+                    {
+                        "fixed": [dict(entry, id="fixed")],
+                        "heldout": [dict(entry, id="heldout")],
+                    }
+                )
+            )
+            for arm in ("recording", "analysis"):
+                reports = folder / "reports" / arm
+                reports.mkdir(parents=True)
+                for slice_id in ("fixed", "heldout"):
+                    (reports / (slice_id + ".json")).write_text('{"spots": []}')
+            result = subprocess.run(
+                [sys.executable, str(ROOT / script), *args],
+                cwd=folder,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Slices: fixed, heldout", result.stdout)
+        self.assertTrue(result.stdout.endswith("none\n"), result.stdout)
+
     def test_runbook_names_both_commands_and_its_links_resolve(self):
         runbook = ROOT / "docs/RUNBOOKS/analysis-host.md"
         data = runbook.read_text()

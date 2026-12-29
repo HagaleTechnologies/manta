@@ -86,11 +86,67 @@ def first_positional(tokens):
     return None, []
 
 
+def restore_path(words, start, matches):
+    """Join a path split by ps, using the filesystem to disambiguate it."""
+    first = words[start].rstrip()
+    if "/" not in first and matches(first):
+        return first
+    for index in range(start + 1, len(words)):
+        part = words[index].rstrip()
+        if part.startswith(("-", "/", "./", "../")):
+            break
+        if "/" not in part or not matches(os.path.basename(part)):
+            continue
+        path = "".join(words[start : index + 1]).rstrip()
+        if not os.path.isfile(path):
+            continue
+        if any(
+            os.path.isfile("".join(words[start:end]).rstrip())
+            for end in range(start + 1, index + 1)
+        ):
+            break
+        words[start : index + 1] = [path]
+        return path
+    return first
+
+
+def restore_ps_paths(args, scripts):
+    # Keep the whitespace inside candidate paths exactly as ps printed it.
+    words = re.findall(r"\S+\s*", args)
+    if not words:
+        return []
+    count = len(words)
+
+    def known_program(name):
+        return (
+            MANTA_BIN.fullmatch(name)
+            or INTERPRETER.fullmatch(name.lower())
+            or name in scripts
+        )
+
+    program = restore_path(words, 0, known_program)
+    if INTERPRETER.fullmatch(os.path.basename(program).lower()):
+        script, rest = first_positional([word.rstrip() for word in words[1:]])
+        if script is not None:
+            restore_path(words, len(words) - len(rest) - 1, scripts.__contains__)
+    if len(words) < count:
+        return [word.rstrip() for word in words]
+    return []
+
+
 def classify(args, also=()):
+    scripts = ANALYSIS_SCRIPTS + EXTERNAL_DRIVERS + tuple(also)
     try:
         tokens = shlex.split(args)
     except ValueError:
         tokens = args.split()
+    category = classify_command(tokens, scripts)
+    if category is not None:
+        return category
+    return classify_command(restore_ps_paths(args, scripts), scripts)
+
+
+def classify_command(tokens, scripts):
     if not tokens:
         return None
     program = os.path.basename(tokens[0])
@@ -112,7 +168,7 @@ def classify(args, also=()):
         if script is None:
             return None
         script = os.path.basename(script)
-    if script in ANALYSIS_SCRIPTS or script in EXTERNAL_DRIVERS or script in also:
+    if script in scripts:
         subcommand, _ = first_positional(rest)
         if subcommand in MONITOR_SUBCOMMANDS.get(script, ()):
             return None
@@ -188,6 +244,7 @@ def cmd_audit(
     offenders = {}
     errors = 0
     samples = 0
+    interrupted = False
     print("host: " + label, file=out)
     try:
         for number in range(total):
@@ -228,7 +285,7 @@ def cmd_audit(
             append_ledger(args.ledger, entry)
             samples += 1
     except KeyboardInterrupt:
-        pass
+        interrupted = True
     except OSError as exc:
         print("analysis-host: cannot write ledger: " + str(exc), file=sys.stderr)
         return 2
@@ -259,7 +316,12 @@ def cmd_audit(
         )
     if offenders:
         print("FAIL: analysis ran on this host", file=out)
-    if errors or offenders:
+    if interrupted:
+        print(
+            f"FAIL: audit interrupted after {samples} of {total} samples",
+            file=out,
+        )
+    if errors or offenders or interrupted:
         return 1
     print(
         "PASS: no analysis process ran on this host in any of %d samples" % samples,
@@ -323,7 +385,7 @@ def cmd_check(
     if not args.recording_host.strip():
         print("analysis-host: --recording-host needs a host name", file=sys.stderr)
         return 2
-    if args.build and not re.fullmatch(r"[0-9a-f]{12}", args.build):
+    if args.build is not None and not re.fullmatch(r"[0-9a-f]{12}", args.build):
         print("analysis-host: --build needs 12 lowercase hex digits", file=sys.stderr)
         return 2
     failures = []
@@ -359,7 +421,7 @@ def cmd_check(
         )
     except (OSError, subprocess.SubprocessError) as exc:
         failures.append("cannot run %s --version: %s" % (args.manta, exc))
-    if args.build and version is not None:
+    if args.build is not None and version is not None:
         match = BUILD.search(version)
         found = match.group(1) if match else "unknown"
         if found != args.build:

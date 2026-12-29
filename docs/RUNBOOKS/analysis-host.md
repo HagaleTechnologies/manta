@@ -46,17 +46,18 @@ Keep relative layout because manifests resolve paths relative to themselves. Car
 
 ## Parity before moving a baseline
 
-With the same build on both machines, run the fixed and held-out slices and compare reports:
+With the same build on both machines, run the fixed and held-out slices in `bench/nightly-sets.json`. Put each host's reports in its own directory and name each file `<slice-id>.json`.
 
 ```sh
-python3 scripts/progress-trend.py compare --arm recording=DIR --arm <host>=DIR
+python3 scripts/progress-trend.py compare --sets bench/nightly-sets.json \
+  --arm recording=reports/recording --arm analysis=reports/analysis
 ```
 
 Require `Matched change` and `False change` of `+0`, and `none` under `Calls whose matched count differs`. If they differ, start a new trend TSV with a new two-build baseline. An A/B gate compares both builds on the same host and needs no cross-host parity run. Like-for-like builds can also use the [decode fingerprint tests](../../crates/manta-cli/tests/decode_fingerprints.rs). Across different OS or arch, [the decode spec](../SPEC-decode-core.md) promises decoded-text equality, not identical bytes.
 
 ## Driver preamble
 
-Put this first in each hourly, nightly and A/B driver. Set `RECORDING_HOST` to the recording machine's hostname and `RECORDINGS_DIR` to the read-only recording mount. Keep the analysis tooling checkout on the analysis host.
+Put this first in each hourly, nightly and A/B driver. Set `RECORDING_HOST` to the recording machine's hostname, `RECORDINGS_DIR` to the read-only recording mount and `BUILD` to the expected 12-digit build ID. Keep the analysis tooling checkout on the analysis host.
 
 ```sh
 python3 "$TOOLS/scripts/analysis-host.py" check --recording-host "$RECORDING_HOST" \
@@ -89,4 +90,4 @@ Append `## Cutover (<date>)` to the MAN-678 decision record. Include host name, 
 
 ## Known limits
 
-The classifier matches a script as the program or an interpreter's script argument. A replay hidden behind `manta run --config` looks live from the command line. A process can start and end between audit samples; keep `--also` on long-running drivers. The audit sees processes, not threads within another process. It measures analysis load, not total host CPU.
+The classifier matches a script as the program or an interpreter's script argument. When `ps` flattens a path that contains spaces, the classifier checks that the reconstructed path points to a file. Use absolute paths for tools in directories with spaces so the audit can resolve them from its own working directory. A replay hidden behind `manta run --config` looks live from the command line. A process can start and end between audit samples; keep `--also` on long-running drivers. The audit sees processes, not threads within another process. It measures analysis load, not total host CPU.
