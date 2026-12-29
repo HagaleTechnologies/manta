@@ -528,8 +528,11 @@ fn export(
     };
     let mut w = BufWriter::new(manifest_file);
     writeln!(w, "{}", serde_json::to_string(&manifest_header)?)?;
-    for l in lines.values() {
-        writeln!(w, "{}", serde_json::to_string(l)?)?;
+    // Positives first, then negatives: the map's id order puts `-n` before `-p`.
+    for kind in ["positive", "negative"] {
+        for l in lines.values().filter(|l| l.kind == kind) {
+            writeln!(w, "{}", serde_json::to_string(l)?)?;
+        }
     }
     let summary_json = serde_json::to_string(&summary_line)?;
     writeln!(w, "{summary_json}")?;

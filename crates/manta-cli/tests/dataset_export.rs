@@ -226,6 +226,16 @@ fn a_graded_hour_becomes_one_clip_per_spotted_call() {
     assert_eq!(lines.len(), 10, "{lines:#?}");
     assert_eq!(lines[0]["type"], "header");
     assert_eq!(lines[9]["type"], "summary");
+    // Positives first, then negatives (docs/CLI-JSON.md, plan AC1).
+    let kinds: Vec<&Value> = lines[1..9].iter().map(|l| &l["kind"]).collect();
+    assert_eq!(
+        kinds,
+        [
+            "positive", "positive", "positive", "positive", "negative", "negative", "negative",
+            "negative"
+        ],
+        "{lines:#?}"
+    );
     let pos = clips(&lines, "positive");
     let want = [
         (
