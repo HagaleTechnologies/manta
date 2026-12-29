@@ -1,5 +1,6 @@
 # manta wiki index
 
+- [How does `manta dataset export` label clips and split train from test?](../docs/DECISIONS/2026-12-29-man674-learned-reader-clip-set.md) — MAN-674: one clip per RBN call whose reports agree within 50 Hz, labelled from the weak-signal report's 50 Hz track match (whole word decoded, at most 2 edits misread, else missed); quiet clips need no track, rise or RBN row within 600 Hz/1 kHz; whole UTC days split by a fixed hash once three exist, and an assigned day never moves.
 - [Where do grading, the nightly gate and A/B runs run, and how is the recording host shown to stay clear?](../docs/DECISIONS/2026-12-29-man678-analysis-off-the-recording-host.md) — MAN-678: scripts/analysis-host.py check refuses the recording host, a live recorder, the wrong build or unreadable recordings; audit counts analysis processes on the recording host; the steps are in [the analysis-host runbook](../docs/RUNBOOKS/analysis-host.md).
 
 - [Why does manta reject some SoapySDR sample rates before opening the receiver?](../docs/DECISIONS/2026-12-28-man776-soapy-rate-validation.md) — MAN-776: requested native rates must be channelizer table rates; capture rates may divide by a power of two, while the actual device rate remains checked after open.

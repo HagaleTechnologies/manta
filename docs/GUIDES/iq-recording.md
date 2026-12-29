@@ -446,6 +446,60 @@ in [CLI-JSON.md](../CLI-JSON.md). The command needs a recording made with
 `manta run --record-iq`: a WAV or headerless file has no start time, and is
 refused.
 
+## Export labelled clips for a learned reader
+
+A learned decoder needs labelled examples, and a station that records its
+passband and is graded against RBN already has them: every call RBN
+spotted, at a known time and frequency. `manta dataset export` turns one
+recording and the RBN reports for its time into labelled clips:
+
+```sh
+manta dataset export 20261217/rx1_1300.cf32 --rbn rbn-20261217.csv \
+    --out /srv/station/dataset --exclude-spotter N0DE
+```
+
+`--rbn` takes RBN's daily CSV, or any CSV with its columns (`callsign`,
+`freq`, `dx`, `date`, `mode`, `tx_mode`, and optionally `db` and `speed`).
+Only CW `CQ` and `DX` rows become clips; beacon and other rows still keep
+negative clips away from their frequency. `--exclude-spotter` drops a
+spotter's reports, such as the station's own node.
+
+For each call, the reports that agree within 50 Hz make one transmission.
+Its clip runs from 20 s before the first report to 20 s after the last, at
+most 60 s, centred on the reports' median frequency. The export writes,
+under the output folder:
+
+- `clips/<day>/<id>.cf32` with its `.meta.jsonl`: the clip as a 1500 Hz
+  manta IQ recording, so `manta decode` reads it;
+- `clips/<day>/<id>.wav`: the same clip as 3000 Hz mono audio, the clip
+  frequency at 750 Hz;
+- `manifest/<recording id>.jsonl`: one line per clip with its call, RBN's
+  median speed and SNR (500 Hz), frequency, times and label, between a
+  header line and a summary line ([CLI-JSON.md](../CLI-JSON.md));
+- `split.json`: the train/test side of every UTC day.
+
+Each spotted clip's label comes from one decode of the whole recording
+with the weak-signal report's matching (a track within 50 Hz):
+`decoded` when a track read the call as a whole word, `misread` when a
+decoder read it within two edits, and `missed` otherwise. Each spotted
+clip also brings one 30 s `quiet` clip from passband where manta saw no
+track or rise within 600 Hz and RBN reported nothing within 1 kHz and
+5 minutes. Quiet IQ clips retain a ±400 Hz passband and attenuate offsets
+beyond the 600 Hz guard before conversion to audio.
+
+The split is by UTC day, so one transmission never lands on both sides.
+Until the dataset holds three days, no day has a side. Then each day goes
+to test when a fixed hash of its date says so (about one day in five), at
+least one day is forced to each side, and an assigned day never moves.
+`--test-day 2026-12-19` pins a day to test, now or when its first
+recording arrives; a day already on the train side cannot move to test.
+
+Run the export on a host that mounts the recordings, not on the recorder,
+one recording at a time; a recording already in the dataset is refused.
+The output is derived from station recordings: keep it on station storage.
+It is not published, and the export refuses an output folder inside a git
+work tree.
+
 ## Headerless cf32 and ci16
 
 ```sh
