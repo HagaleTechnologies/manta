@@ -73,15 +73,20 @@ Expectations are the words a human reads on air. They do not copy what main
 decodes.
 
 - **NZ0T** (`nz0t_*`): the call is `NZ0T`. His long 0→T gap is a character
-  gap, never a word gap. Main decodes 7 copies whole: 157.60, 161.83, 166.76
-  and 239.77 s (t290), 475.76 s (t10828), and 1310.65 and 1314.94 s
-  (t26314). `852be6ec` splits 6 of them as `NZ0 T`; only 239.77 s stays
-  whole. Main has 5 copies that are whole and bounded on both sides.
-  - Guarded: each of the 7 copies stays whole, and the fixtures hold at least
-    5 cleanly bounded copies.
-  - Targets (`#[ignore]`): the t25371 copy at 1241.72 s, which main splits
-    and `852be6ec` decodes whole; and every copy whole. Main splits 15 of
-    the 22 copies.
+  gap, never a word gap. So is a long gap before his digit (`NZ | 0`,
+  `N | Z | 0`). When these fixtures were made, main (`dbc3ada4`) decoded 7
+  copies whole: 157.60, 161.83, 166.76 and 239.77 s (t290), 475.76 s
+  (t10828), and 1310.65 and 1314.94 s (t26314). `852be6ec` split 6 of them
+  as `NZ0 T`; only 239.77 s stayed whole. Main had 5 copies that were whole
+  and bounded on both sides.
+  - Guarded: every one of the 22 copies in the four fixtures is whole
+    (`nz0t_every_copy_is_whole`). Each of the 7 copies above stays whole,
+    the t25371 copy at 1241.72 s is whole, and the fixtures hold at least 5
+    cleanly bounded copies.
+  - History: main at `dbc3ada4` split 15 of the 22 copies. MAN-653 left 2
+    split, both before the digit (`NZ 0 T`): t290 at 211.09 s and t10828
+    at 446.40 s. MAN-698 fixed both, and both copies are now asserted
+    bounded on both sides.
 - **WB5NHH** (`wb5nhh_t17211`): main has 4 copies, none split, and 2 bounded
   on both sides. The other two read `CQDEWB5NHH`. This guards against getting
   worse than main.
@@ -95,6 +100,6 @@ decodes.
     Guarded: `SAY | HITO`, and no break inside `SAY`, `HI` or `TO`. Target:
     `HI | TO`.
   - `ANYWAY HAV A SKED`: main reads `ANYWAYHAV ASKEDO…` and `852be6ec` reads
-    `ANY WAY HAV A SKED O…`. Target: the breaks before `HAV`, `A` and
-    `SKED`. `ANY WAY` against `ANYWAY` is the sender's own spacing and is not
-    asserted.
+    `ANY WAY HAV A SKED O…`. Guarded since MAN-653: the breaks before `HAV`,
+    `A` and `SKED`. `ANY WAY` against `ANYWAY` is the sender's own spacing
+    and is not asserted.

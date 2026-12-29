@@ -1563,7 +1563,37 @@ hops; an input loss, turn pause, regime change, garble, prosign
 or end of track releases it as classified. Classification and learning are
 unchanged. The held-readings prior and HSMM bypass it.
 `DecodeConfig::short_breaks` (default on, Rust-only; `manta decode
---without short-breaks`) turns the stage off for measurement (MAN-825).
+--without short-breaks`) turns pairing off for measurement (MAN-825). The
+stage still runs for the callsign prefix join below unless `prefix_gap` is
+off too.
+
+**Callsign prefix join** — **[DEVIATION]** (MAN-698). The same stage also
+joins a call split before its digit (`NZ | 0T`, `N | Z | 0T`). The shape is
+a word that starts with exactly two letters, then a digit, then a letter.
+A lone letter never joins: a faded call's misread first letter (`N4UMU`
+read `I 4UMU`) would otherwise become a bogus call (V8w). A word
+starts after a word break, at the start of the stream or after a garble.
+Every gap from the first letter through the gap after the digit must be a
+character gap or a word gap with room, and at least one must be a word gap.
+A word gap has room when it is shorter than the threshold the callsign
+prefix raise above would select for it: `1.5` times the selected word
+threshold, capped at the flush limit and at `0.9` times the sender's
+expected word gap, and never below the unscaled threshold. It is judged on
+the same pre-gap statistics as the gap's class. When the shape completes,
+those word breaks are dropped. One exception: when the letter after the
+digit is `N` and the next glyph is also `N` (the `5NN` cut-number report),
+nothing joins.
+Flushed, added and pause word breaks have no room and never join.
+Classification and timing learning are unchanged, so a joined gap is still
+learned as a word gap. While a join is pending, text is held in order for
+at most 6 s (`2250` hops). End of track, input loss, a tracker regime
+change, a garble, a prosign, a word gap without room or that deadline
+releases it as classified. A turn pause after the letter that follows the
+digit does not stop the join. Decision record:
+docs/DECISIONS/2026-12-29-man698-pre-digit-call-join.md.
+`DecodeConfig::prefix_gap` (`manta decode --without prefix-gap`) turns the
+join off together with the raise. The held-readings prior and HSMM get no
+join.
 
 A trailing space reaching `7·μ_dit` without a new mark forces character +
 word flush immediately (don't wait for the next mark to close a word —

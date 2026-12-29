@@ -989,6 +989,36 @@ impl GapClassifier {
         word_scale: f32,
         flush_dits: f32,
     ) -> GapClass {
+        self.classify_probed(
+            gap_ms,
+            mu_dit_ms,
+            word_scale,
+            flush_dits,
+            1.0,
+            f32::INFINITY,
+        )
+        .0
+    }
+
+    /// `classify_scaled`, also reporting whether the gap is shorter than
+    /// the word threshold `probe_scale` and `probe_flush_dits` would
+    /// select, by the same rule as `word_scale` and `flush_dits`. The
+    /// probe reads the statistics this classification uses, before the
+    /// gap is incorporated, so it never needs a second call (which would
+    /// move the Farnsworth pair). MAN-698: the decoder probes at the
+    /// callsign prefix raise, and the text stage joins a call split before
+    /// its digit only across word gaps that raise would have kept inside
+    /// the call. A probe scale of 1.0 reports whether the class is below
+    /// `InterWord`.
+    pub fn classify_probed(
+        &mut self,
+        gap_ms: f32,
+        mu_dit_ms: f32,
+        word_scale: f32,
+        flush_dits: f32,
+        probe_scale: f32,
+        probe_flush_dits: f32,
+    ) -> (GapClass, bool) {
         let u = gap_ms / mu_dit_ms;
         // A rebuild from flushed one-character words assumes every
         // character gap outran the flush. A character gap below
@@ -1008,11 +1038,15 @@ impl GapClassifier {
             // MAN-315 D4: the sender's own boundary when one is learned.
             self.sender_word_dits.unwrap_or(WORD_GAP_DITS)
         };
-        let word_thr = if word_scale > 1.0 {
-            (word_thr * word_scale).min(flush_dits.max(word_thr))
-        } else {
-            word_thr
+        let scaled = |scale: f32, flush: f32| {
+            if scale > 1.0 {
+                (word_thr * scale).min(flush.max(word_thr))
+            } else {
+                word_thr
+            }
         };
+        let probe_thr = scaled(probe_scale, probe_flush_dits);
+        let word_thr = scaled(word_scale, flush_dits);
         let class = if u < self.char_gap_dits {
             GapClass::InterElement
         } else if u < word_thr {
@@ -1024,7 +1058,7 @@ impl GapClassifier {
             self.pair.observe(u);
             self.long_seen += 1;
         }
-        class
+        (class, u < probe_thr)
     }
 }
 
@@ -1739,6 +1773,61 @@ mod tests {
             g.classify_scaled(5.5 * mu, mu, 1.5, 3.0),
             GapClass::InterWord
         );
+    }
+
+    /// MAN-698: the probe reports exactly what the prefix raise would
+    /// classify, from the same pre-gap statistics, for nominal, sender
+    /// and active-Farnsworth thresholds, and never at or above its cap.
+    #[test]
+    fn probe_matches_the_prefix_raise() {
+        let mu = 48.0;
+        let check = |g: &GapClassifier, cap: f32, gaps: &[f32]| {
+            for &d in gaps {
+                let (class, room) =
+                    g.clone()
+                        .classify_probed(d * mu, mu, 1.0, f32::INFINITY, 1.5, cap);
+                let raised = g.clone().classify_scaled(d * mu, mu, 1.5, cap);
+                assert_eq!(class, g.clone().classify(d * mu, mu), "{d} dits: class");
+                if raised != GapClass::InterElement {
+                    assert_eq!(room, raised == GapClass::InterChar, "{d} dits: room");
+                }
+                if d >= cap.max(5.0) {
+                    assert!(!room, "{d} dits at or above the cap {cap}");
+                }
+            }
+        };
+        let gaps = [
+            3.0, 4.0, 5.0, 5.5, 6.0, 6.2, 6.3, 6.5, 7.0, 7.5, 9.0, 12.0, 14.0,
+        ];
+        // Nominal 5.0: raised to 7.5, capped at 6.3.
+        let g = GapClassifier::new();
+        check(&g, 6.3, &gaps);
+        let (_, room) = g
+            .clone()
+            .classify_probed(6.0 * mu, mu, 1.0, f32::INFINITY, 1.5, 6.3);
+        assert!(room, "6 dits is under the 6.3 cap");
+        let (_, room) = g
+            .clone()
+            .classify_probed(6.5 * mu, mu, 1.0, f32::INFINITY, 1.5, 6.3);
+        assert!(!room, "6.5 dits is over the 6.3 cap");
+        // Sender boundary 4.0: raised to 6.0, under the cap.
+        let mut g = GapClassifier::new();
+        g.set_sender_word_dits(Some(4.0));
+        check(&g, 7.0, &gaps);
+        // Active Farnsworth pair (~9.2-dit boundary).
+        let mut g = GapClassifier::new();
+        for _ in 0..5 {
+            g.classify(6.0 * mu, mu);
+            g.classify(14.0 * mu, mu);
+        }
+        assert!(g.farnsworth_active());
+        let farns_flush = g.flush_threshold_dits(7.0);
+        check(&g, farns_flush, &gaps);
+        // Probe scale 1.0 reports whether the class is below a word gap.
+        let mut g = GapClassifier::new();
+        let (class, room) = g.classify_probed(6.0 * mu, mu, 1.0, f32::INFINITY, 1.0, 6.3);
+        assert_eq!(class, GapClass::InterWord);
+        assert!(!room);
     }
 
     #[test]
