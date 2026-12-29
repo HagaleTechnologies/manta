@@ -68,3 +68,9 @@ band set or scheduled recording now uses the scheduled runner. One input with
 neither table keeps its existing execution path. A lone HPSDR receiver must
 explicitly use protocol 1 for live retuning. Scheduled single-input runs use
 the named-input log shape from MAN-13 D13.
+
+## MAN-771 addendum (2026-12-28)
+
+D17's full-disk case now pauses scheduled recording below `[recording] min_free_gb`
+(default 25 GB) instead of failing each chunk. D9 gains `recording.min_free_gb`
+as a live reload key. See [MAN-771](2026-12-28-man771-recording-free-space-floor.md).

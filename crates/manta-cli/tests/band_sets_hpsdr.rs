@@ -458,7 +458,7 @@ fn single_hpsdr_records_across_a_chunk_boundary() {
     let captures = dir.path().join("captures");
     std::fs::create_dir(&captures).unwrap();
     let path = dir.path().join("manta.toml");
-    std::fs::write(&path, format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nport={}\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n[recording]\ndir='captures'\nmax_bands=1\nchunk_minutes=1\n", radio.port)).unwrap();
+    std::fs::write(&path, format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nport={}\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n[recording]\ndir='captures'\nmax_bands=1\nchunk_minutes=1\nmin_free_gb=0\n", radio.port)).unwrap();
     let start = SystemTime::now() + Duration::from_secs(25);
     let next = UNIX_EPOCH
         + Duration::from_secs(
@@ -717,6 +717,85 @@ fn reload_retunes_one_receiver_and_the_other_seven_record_without_a_gap() {
 }
 
 #[test]
+fn recording_pauses_below_min_free_gb_while_decoding_and_spots_continue() {
+    let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
+    let radio = Radio::start();
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("rec");
+    std::fs::create_dir(&rec_dir).unwrap();
+    let path = dir.path().join("manta.toml");
+    let rec = format!(
+        "\n[recording]\ndir='{}'\nmax_bands=4\nchunk_minutes=1\nmin_free_gb=1000000\n",
+        rec_dir.display()
+    );
+    let metrics = config(&path, &radio, 4, Some(&rec), None, false);
+    let mut daemon = Daemon::start(&path);
+    daemon.ready();
+    wait(
+        Duration::from_secs(15),
+        || daemon.stderr.lock().unwrap().contains("recording paused:"),
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    wait(
+        Duration::from_secs(75),
+        || selection_files(&rec_dir).len() >= 2,
+        || daemon.stderr.lock().unwrap().clone(),
+    );
+    let logs = daemon.stderr.lock().unwrap().clone();
+    assert_eq!(logs.matches("recording paused:").count(), 1);
+    assert!(
+        logs.contains(&rec_dir.display().to_string())
+            && logs.contains("1000000 GB min_free_gb floor")
+    );
+    for file in selection_files(&rec_dir) {
+        let selected: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(selected["paused"]["reason"], "low_disk_space");
+        assert!(selected["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["chosen"] == false));
+    }
+    assert!(!std::fs::read_dir(&rec_dir)
+        .unwrap()
+        .flatten()
+        .any(|day| std::fs::read_dir(day.path())
+            .unwrap()
+            .flatten()
+            .any(|f| f.path().extension().is_some_and(|e| e == "cf32"))));
+    wait(
+        Duration::from_secs(20),
+        || {
+            let health = http(metrics, "/healthz");
+            (1..=4).all(|i| health.contains(&format!("source rx{i}: healthy")))
+        },
+        || http(metrics, "/healthz"),
+    );
+    wait(
+        Duration::from_secs(90),
+        || {
+            daemon.spots.lock().unwrap().iter().any(|spot| {
+                (0..4).any(|i| {
+                    spot["frequency"]
+                        .as_f64()
+                        .is_some_and(|hz| (hz - (FREQ[i] as f64 + 12_340.0)).abs() < 100.0)
+                })
+            })
+        },
+        || {
+            format!(
+                "spots {:?}; {}",
+                daemon.spots.lock().unwrap(),
+                daemon.stderr.lock().unwrap()
+            )
+        },
+    );
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    daemon.signal(libc::SIGINT);
+}
+
+#[test]
 fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
     let _heavy = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let radio = Radio::start();
@@ -729,7 +808,7 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
     seed_history(&rec_dir, "12m", FREQ[6], 1);
     let path = dir.path().join("manta.toml");
     let rec = format!(
-        "\n[recording]\ndir = \"{}\"\nmax_bands = 4\nchunk_minutes = 1\ncontest_bands = [\"10m\"]\n",
+        "\n[recording]\ndir = \"{}\"\nmax_bands = 4\nchunk_minutes = 1\nmin_free_gb = 0\ncontest_bands = [\"10m\"]\n",
         rec_dir.display()
     );
     config(&path, &radio, 8, Some(&rec), None, false);

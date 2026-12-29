@@ -667,7 +667,7 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
     }
     if let Some(recording) = &loaded.recording {
         lines.push(format!(
-            "recording: dir={} max_bands={} chunk_minutes={} history_days={} contest_bands={}",
+            "recording: dir={} max_bands={} chunk_minutes={} history_days={} contest_bands={} min_free_gb={}{}",
             recording.dir.display(),
             recording.max_bands,
             recording.chunk_minutes,
@@ -676,6 +676,12 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
                 "none".to_string()
             } else {
                 recording.contest_bands.join(",")
+            },
+            recording.min_free_gb,
+            match recording.min_free_gb {
+                0 => " (disabled)",
+                crate::config::DEFAULT_MIN_FREE_GB => " (default; set min_free_gb = 0 to disable)",
+                _ => "",
             }
         ));
     }

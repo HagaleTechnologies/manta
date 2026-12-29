@@ -397,6 +397,7 @@
 #contest_bands = []                 # valid band names, chosen first
 #chunk_minutes = 60                 # divides 60
 #history_days = 7                  # trailing days for least-recorded ranking
+#min_free_gb = 25                  # whole GB kept free on dir's volume; 0 turns it off
 
 # --- Spot filters ------------------------------------------------------------
 
