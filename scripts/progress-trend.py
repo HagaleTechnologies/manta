@@ -9,7 +9,8 @@ report per slice, named `<slice id>.json`. `--sets` is the nightly sets file
 schema; compare checks neither the 21/33 counts nor the held-out seal. It
 reports and does not judge. Per arm it prints `Without` (the reports'
 `without` values, `none` when absent; every report of an arm must agree),
-`Matched` (strict RBN matches, len(tp), summed over the slices), `False`
+`Matched` (strict RBN matches, len(tp), summed over the slices; the strict
+90 s rule, without MAN-731's bracket), `False`
 (false spots, len(false_spots), summed), `Calls` (distinct matched callsigns
 across the slices) and `Matched change` and `False change` (this arm minus
 the first arm). Then `Matched`, `False` and `Calls` per slice and arm. Then,
@@ -171,7 +172,11 @@ def score_entry(entry, report, manifest):
             writer.writeheader()
             writer.writerows(reference)
             prepared.flush()
-            return scorer.score_report(str(report), prepared.name, start, entry['sample_rate_hz'], receiver_reports=peers)
+            # MAN-731: the trend stays on the strict 90 s rule. Its history and
+            # held-out anchor were recorded under it, and a rule change mid-history
+            # would read as a decoder gain; moving it needs a new trend file.
+            return scorer.score_report(str(report), prepared.name, start, entry['sample_rate_hz'],
+                                       receiver_reports=peers, bracket_s=0)
     except Exception as exc:
         raise DataError(f'cannot score {sid}: {exc}') from exc
 
