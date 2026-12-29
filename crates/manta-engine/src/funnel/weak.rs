@@ -308,7 +308,11 @@ pub fn attribute_station(st: &WeakStation, ev: &WeakEvidence, tol: &WeakToleranc
     let open_s = st.start_s - tol.start_slack_s;
     let in_window = |t: f64| t >= open_s && t <= st.end_s;
     let on_birth = |t: &WeakTrack| within(t.birth_freq_hz, st.freq_hz, tol.track_tol_hz);
-    let (born, pre) = born_and_pre_existing(st, ev, tol);
+    // `matching_tracks` lists those born in the window, then those alive
+    // when it opened.
+    let (born, pre): (Vec<&WeakTrack>, Vec<&WeakTrack>) = matching_tracks(st, ev, tol)
+        .into_iter()
+        .partition(|t| in_window(t.born_s));
     let births = born.len();
     let track = if births > 0 {
         TrackFound::Born

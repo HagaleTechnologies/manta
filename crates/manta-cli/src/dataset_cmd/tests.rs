@@ -101,14 +101,42 @@ fn the_git_guard_finds_a_work_tree_above_a_missing_folder() {
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join(".git")).expect("mkdir");
     let found = files::git_work_tree(&repo.join("ds").join("more")).expect("guard");
-    assert_eq!(found, Some(repo.join(".git")));
+    let real_repo = std::fs::canonicalize(&repo).expect("canonicalize");
+    assert_eq!(found, Some(real_repo.join(".git")));
     // A worktree's `.git` is a file.
     let wt = dir.path().join("wt");
     std::fs::create_dir_all(&wt).expect("mkdir");
     std::fs::write(wt.join(".git"), "gitdir: elsewhere\n").expect("write");
     assert_eq!(
         files::git_work_tree(&wt.join("ds")).expect("guard"),
-        Some(wt.join(".git"))
+        Some(
+            std::fs::canonicalize(&wt)
+                .expect("canonicalize")
+                .join(".git")
+        )
+    );
+    // Outside any work tree, even spelled through a repository with `..`.
+    let free = dir.path().join("free");
+    std::fs::create_dir_all(&free).expect("mkdir");
+    assert_eq!(
+        files::git_work_tree(&repo.join("..").join("free").join("ds")).expect("guard"),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_git_guard_follows_a_symlink_into_a_work_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).expect("mkdir");
+    std::fs::create_dir_all(repo.join("data")).expect("mkdir");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(repo.join("data"), &link).expect("symlink");
+    let real_repo = std::fs::canonicalize(&repo).expect("canonicalize");
+    assert_eq!(
+        files::git_work_tree(&link.join("ds")).expect("guard"),
+        Some(real_repo.join(".git"))
     );
 }
 

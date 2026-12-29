@@ -9,8 +9,10 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The `.git` (file or folder) of the git work tree holding `out`, if any:
-/// walks from `out` itself up through its ancestors.
+/// The `.git` (file or folder) of the git work tree holding `out`, if any.
+/// Resolves the nearest existing ancestor of `out` (symlinks and `..`
+/// included), so a link into a repository is caught, then walks up from
+/// there; folders still to be created cannot hold a `.git` of their own.
 pub(super) fn git_work_tree(out: &Path) -> Result<Option<PathBuf>> {
     let abs = if out.is_absolute() {
         out.to_path_buf()
@@ -19,7 +21,15 @@ pub(super) fn git_work_tree(out: &Path) -> Result<Option<PathBuf>> {
             .context("cannot read the current folder")?
             .join(out)
     };
-    Ok(abs.ancestors().map(|a| a.join(".git")).find(|g| g.exists()))
+    let Some(existing) = abs.ancestors().find(|a| a.exists()) else {
+        return Ok(None);
+    };
+    let real = std::fs::canonicalize(existing)
+        .with_context(|| format!("cannot resolve {}", existing.display()))?;
+    Ok(real
+        .ancestors()
+        .map(|a| a.join(".git"))
+        .find(|g| g.exists()))
 }
 
 /// The files and folders one export created, removed again unless the
