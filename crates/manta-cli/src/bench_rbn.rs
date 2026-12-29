@@ -44,7 +44,7 @@ struct Archive {
     non_cw: usize,
 }
 
-fn is_trailer(s: &str) -> bool {
+pub(crate) fn is_trailer(s: &str) -> bool {
     let s = s.trim();
     s.strip_prefix('(')
         .and_then(|x| x.strip_suffix(" rows)"))

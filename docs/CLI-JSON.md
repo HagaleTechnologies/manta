@@ -1,8 +1,10 @@
 # manta command-line JSON
 
 This page lists every field of the JSON that `manta decode --json`,
-`manta run --json` (alias `listen`), `manta doctor --json` and
-`manta beacons --json` print on stdout. It is a debugging and scripting format:
+`manta run --json` (alias `listen`), `manta doctor --json`,
+`manta beacons --json` and `manta dataset export --json` print on stdout,
+and of the files `manta dataset export` writes: its manifest (JSON Lines)
+and the dataset's `split.json`. It is a debugging and scripting format:
 
 - It is not the `:7301` spot stream ([SPOT-SCHEMA.md](SPOT-SCHEMA.md)) and
   not a dispensa contract. A spot here has no `id`, `timestamp`, station
@@ -10,7 +12,9 @@ This page lists every field of the JSON that `manta decode --json`,
 - A field change is listed in [CHANGELOG.md](../CHANGELOG.md).
 - Every `snr` on this page is in dB in a 2500 Hz reference bandwidth, like
   the stream's `snr` with `snrRefHz: 2500`. Telnet and the RBN uplink quote
-  500 Hz, about 7 dB higher.
+  500 Hz, about 7 dB higher. The one exception is `dataset export`'s
+  `rbnSnrDb`, which is RBN's own figure in 500 Hz; its `trackSnrDb` is
+  manta's figure in 2500 Hz.
 - Values are not rounded. `frequency` is in Hz with a fraction, and `snr`
   and `wpm` keep their decimals; the stream rounds all three to integers.
 - Key order follows the tables below, but a script should look keys up by
@@ -393,6 +397,201 @@ be off the air, so `notHeard` is not proof that the band was closed.
 | `snrDb` | number or null | when the 100 W dash was not heard, or under a clock mismatch | The 100 W dash's SNR in dB, 2500 Hz reference. |
 | `lowestStepWatts` | number or null | unless `steps` is `clear` | As for the cell. |
 | `steps` | string or null | unless `heard` | `clear`, `unclear` or `withheld`, as for the cell. |
+
+## `dataset export` manifest header
+
+`manta dataset export` writes one manifest per recording,
+`manifest/<recordingId>.jsonl` under the dataset folder: one header line,
+then one line per clip (positives first, then negatives), then the summary
+line. Every key is always present, with `null` where it does not apply.
+Paths are relative to the dataset folder and use `/`. The dataset stays on
+station storage and is never published.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `type` | string | never | Always `header`. |
+| `schema` | string | never | Always `manta-dataset.v1`. |
+| `recordingId` | string | never | The header start time in UTC, whole seconds (`20261217T130000Z`), then `-` and the file stem with any character outside `A-Za-z0-9_-` replaced by `_`. |
+| `recording` | string | never | The recording's file name. |
+| `recordingMetaSha256` | string | never | SHA-256 of the recording's `.meta.jsonl`, 64 hex digits. With `payloadBytes` and `startUtc` it identifies the recording. |
+| `payloadBytes` | integer | never | The payload file's size in bytes. |
+| `startUtc` | string | never | The header start time, ISO-8601 UTC with nanoseconds. |
+| `durationS` | number | never | Seconds the recording covers, gaps included. |
+| `gaps` | integer | never | How many gap records the recording holds. |
+| `missingS` | number | never | Seconds of samples the gaps lost. |
+| `sampleRateHz` | number | never | The recording's sample rate in Hz. |
+| `centerFreqHz` | number | never | The recording's centre frequency in Hz, as stored. |
+| `passbandHz` | array of two numbers | never | The RF passband in Hz, absolute, with `freqCorrectionPpm` applied. |
+| `usableHz` | array of two numbers | never | The band clips may use: the trusted band when the header has one, else the passband, less `rules.edgeFraction` of its width at each end, calibrated. A clip's ±400 Hz lies inside it. |
+| `rbnFile` | string | never | The RBN CSV's file name. |
+| `rbnSha256` | string | never | SHA-256 of the RBN CSV. |
+| `excludedSpotters` | array of strings | never | The `--exclude-spotter` values, as given. |
+| `testDays` | array of strings | never | The `--test-day` values, as given. |
+| `configSha256` | string or null | without `--config` | SHA-256 of the config file. |
+| `build` | string | never | The manta build that cut the clips, `manta-<version>+<12 hex>`. |
+| `engine` | string | never | The decode engine the labelling pass ran, such as `legacy`. |
+| `freqCorrectionPpm` | number | never | `--freq-correction-ppm`. |
+| `rules` | object | never | Every constant the export used. See [`dataset export` manifest `rules`](#dataset-export-manifest-rules). |
+
+## `dataset export` manifest `rules`
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `trackTolHz` | number | never | A manta track matches a clip when its birth or decoder frequency is within this many Hz (inclusive) of the clip frequency. 50. |
+| `agreeHz` | number | never | A report is kept when it is within this many Hz (inclusive) of its transmission's median frequency; the rest count as `offFrequency`. 50. |
+| `clusterHz` | number | never | One call's reports join a transmission within this many Hz of its running median frequency. 500. |
+| `transmissionGapS` | integer | never | ... and within this many seconds of its previous report. 900. |
+| `leadS` | integer | never | A positive window opens this many seconds before the first report. 20. |
+| `tailS` | integer | never | It closes this many seconds after the last report, capped by `maxS` and its stretch. 20. |
+| `maxS` | integer | never | The longest positive window, seconds. 60. |
+| `coreS` | integer | never | The first report ± `coreS` + `marginS` seconds must lie in one gap-free stretch, else the transmission is `cutShort`. 20. |
+| `marginS` | integer | never | Windows stay this many seconds inside their stretch. 1. |
+| `edgeFraction` | number | never | The share of the band's width left out at each end of `usableHz`. 0.05. |
+| `clipHalfWidthHz` | number | never | A clip keeps this many Hz either side of its frequency. 400. |
+| `clipRateHz` | number | never | The IQ clip's sample rate in Hz. 1500. |
+| `wavRateHz` | number | never | The WAV clip's sample rate in Hz. 3000. |
+| `wavToneHz` | number | never | The audio frequency the clip frequency sits on in the WAV. 750. |
+| `misreadEdits` | integer | never | A clip that is not `decoded` is `misread` when manta's text is at most this many edits from the call. 2. |
+| `negativeS` | integer | never | A negative clip's length in seconds. 30. |
+| `negativeGridHz` | number | never | Negative clips sit on this grid of offsets from the recording centre, Hz. 1000. |
+| `negativeMinOffsetHz` | number | never | ... at least this many Hz from the centre, away from an SDR's DC spike. 1000. |
+| `negativeGuardHz` | number | never | No track and no refused rise within this many Hz (inclusive) of a negative clip ... 600. |
+| `negativeGuardS` | integer | never | ... during its window widened by this many seconds either side. 10. |
+| `negativeReportHz` | number | never | No RBN row of any kind within this many Hz of a negative clip ... 1000. |
+| `negativeReportS` | integer | never | ... and this many seconds of its window. 300. |
+| `negativesPerPositive` | integer | never | Negative clips cut per positive clip. 1. |
+| `rangePadS` | integer | never | An RBN row counts as inside the recording within this many seconds of its span ... 900. |
+| `rangePadHz` | number | never | ... and this many Hz of its passband. 1000. |
+
+## `dataset export` manifest clip lines
+
+One line per clip. A positive clip holds one RBN-spotted transmission; a
+negative clip holds quiet passband. Each clip is a 1500 Hz complex IQ
+recording `manta decode` reads (`iq`, with its `.meta.jsonl` next to it)
+and a mono 16-bit WAV at 3000 Hz with the clip frequency at 750 Hz (`wav`).
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `type` | string | never | Always `clip`. |
+| `clipId` | string | never | `<recordingId>-p0001` upward for positives in (start, frequency, call) order, `<recordingId>-n0001` upward for negatives in (start, frequency) order. |
+| `kind` | string | never | `positive` or `negative`. |
+| `day` | string | never | The UTC day the window starts in, `YYYY-MM-DD`. Its side is in `split.json`. |
+| `startUtc` | string | never | The window's start, ISO-8601 UTC, whole seconds. |
+| `endUtc` | string | never | The window's end. |
+| `freqHz` | number | never | The clip frequency in Hz: the median of the kept RBN reports for a positive, the cell's frequency for a negative. |
+| `label` | string | never | `decoded`: a manta track within 50 Hz, alive in the window, has the call as a whole space-separated word in its text from 0.5 s before the window to 3 s after it. `misread`: not decoded, a decoder ran on a matching track, and the fewest edits turning some part of its text (spaces dropped) into the call is 2 or less; a call glued to another word or split by a space is `misread` with 0 edits. `missed`: no matching track, no decoder on it, or more edits. `quiet`: a negative clip. |
+| `call` | string or null | for a negative | The spotted call, upper case. |
+| `rbnWpm` | number or null | for a negative, or when no kept report had a speed | The median speed of the kept reports, RBN's figure. |
+| `rbnSnrDb` | number or null | for a negative, or when no kept report had an SNR | The median SNR of the kept reports in dB, RBN's own 500 Hz figure. |
+| `spotters` | integer or null | for a negative | Distinct spotters among the kept reports. |
+| `reports` | integer or null | for a negative | Kept reports. |
+| `firstReportUtc` | string or null | for a negative | The first kept report's time. |
+| `lastReportUtc` | string or null | for a negative | The last kept report's time. |
+| `edits` | integer or null | for a negative, or when no decoder ran on a matching track | The fewest edits that turn some part of a matching track's text, spaces dropped, into the call; 0 for `decoded`. |
+| `callLen` | integer or null | for a negative | The call's length in characters. |
+| `trackFound` | string | never | `born`: a matching track was born inside the window. `pre-existing`: one born earlier was still alive when it opened. `no`: neither; always `no` for a negative. |
+| `decoder` | boolean | never | A decoder ran on a matching track; always false for a negative. |
+| `lostAt` | string or null | for a negative, and for a full copy | The first step that lost the call: `track-start` (no matching track), `decoder` (a track but no decoder) or `copy` (a decoder that did not copy the whole call). |
+| `mantaText` | string or null | when no decoder ran on a matching track | The window text of the matching track with the fewest edits (ties to the lowest track id), word spaces kept. |
+| `trackFreqHz` | number or null | when `mantaText` is null | That track's decoder frequency in Hz. |
+| `trackSnrDb` | number or null | when no matching track reported an SNR inside the window | The median of the matching tracks' SNR inside the window, manta's own figure in 2500 Hz. |
+| `nearestActivityHz` | number or null | for a positive, and when nothing was near | For a negative: the distance in Hz to the nearest track or refused rise in the window widened by 10 s, or RBN row within 300 s of it. |
+| `sourceStartSample` | integer | never | The first stored sample of the recording the window covers. |
+| `sourceEndSample` | integer | never | The stored sample after the last one it covers. |
+| `iq` | string | never | The IQ clip's path. |
+| `wav` | string | never | The WAV clip's path. |
+| `clipSamples` | integer | never | Samples in the IQ clip. |
+| `wavGain` | number | never | The factor the audio was scaled by so its largest sample is half of full scale. |
+
+## `dataset export --json` summary
+
+The manifest's last line. `--json` prints the same object on stdout
+instead of the seven text lines.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `type` | string | never | Always `summary`. |
+| `recordingId` | string | never | As in the header. |
+| `reports` | object | never | How each RBN row was counted. See [summary `reports`](#summary-reports). |
+| `transmissions` | object | never | How each transmission was used. See [summary `transmissions`](#summary-transmissions). |
+| `labels` | object | never | Positive clips per label. See [summary `labels`](#summary-labels). |
+| `negatives` | integer | never | Negative clips written. |
+| `clips` | integer | never | Clips written, positive and negative. |
+| `days` | array of strings | never | The UTC days this recording's clips fall on. |
+| `manifest` | string | never | This manifest's path. |
+| `split` | object | never | The split after the export. See [summary `split`](#summary-split). |
+
+## summary `reports`
+
+Each row of the CSV is counted once, in this order.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `used` | integer | never | Rows that became transmission input. |
+| `notCw` | integer | never | Rows whose `tx_mode` is not `CW` or whose `mode` is not `CQ` or `DX`, beacons included. |
+| `excluded` | integer | never | Rows from an `--exclude-spotter` spotter. |
+| `outsideRecording` | integer | never | Rows more than 900 s outside the recording's span or 1 kHz outside its passband. |
+| `badCall` | integer | never | Rows whose `dx` is not 1 to 12 characters from `A-Z`, `0-9` and `/`. |
+| `offFrequency` | integer | never | Used rows more than 50 Hz from their transmission's median, dropped. |
+| `spotters` | integer | never | Distinct spotters among the used rows. |
+
+## summary `transmissions`
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `total` | integer | never | Transmissions built from the used rows. |
+| `clipped` | integer | never | Transmissions that got a positive clip. |
+| `outsidePassband` | integer | never | Skipped: the clip's ±400 Hz leaves `usableHz`. |
+| `notInRecording` | integer | never | Skipped: the window would start outside this recording. |
+| `cutShort` | integer | never | Skipped: the first report ± 21 s is not inside one gap-free stretch. |
+| `acrossMidnight` | integer | never | Skipped: the reports ± 20 s cross 00:00 UTC, so the transmission could reach two days. |
+
+## summary `labels`
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `decoded` | integer | never | Positive clips labelled `decoded`. |
+| `misread` | integer | never | Positive clips labelled `misread`. |
+| `missed` | integer | never | Positive clips labelled `missed`. |
+
+## summary `split`
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `status` | string | never | `needsThreeDays` until the dataset holds clips from three UTC days, then `assigned`. |
+| `days` | integer | never | Days in `split.json`. |
+| `train` | integer | never | Days on the train side. |
+| `test` | integer | never | Days on the test side. |
+| `thisRecording` | array | never | This recording's days and their sides. See [summary `split.thisRecording` entries](#summary-splitthisrecording-entries). |
+
+## summary `split.thisRecording` entries
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `day` | string | never | A UTC day this recording's clips fall on. |
+| `side` | string or null | while `status` is `needsThreeDays` | `train` or `test`. |
+
+## `split.json` file
+
+One JSON object at the dataset root, rewritten after every export through
+a temporary file and a rename. It only ever adds days: an assigned day
+never moves, so a test day is never used for training.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `schema` | string | never | Always `manta-dataset-split.v1`. |
+| `rule` | string | never | The split rule in words: a UTC day is test when `stable_hash("manta-dataset-split-v1:" + day) % 5 == 0` (FNV-1a 64, then the splitmix64 finalizer); once three days exist each side has at least one day; days named by `--test-day` are test; an assigned day never moves. |
+| `status` | string | never | `needsThreeDays` or `assigned`, as in the summary. |
+| `namedTestDays` | array of strings | never | Every day ever named by `--test-day`, sorted, including days that have not arrived yet. |
+| `days` | array | never | One entry per day that holds clips, sorted. See [`split.json` `days` entries](#splitjson-days-entries). |
+
+## `split.json` `days` entries
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `day` | string | never | A UTC day, `YYYY-MM-DD`. |
+| `side` | string or null | while `status` is `needsThreeDays` | `train` or `test`. |
+| `why` | string or null | while `side` is null | `hash`: the rule's hash chose the side. `forced`: a side had no day, so the lowest-hash new day was forced to test (or the highest-hash hash-test day to train). `named`: a `--test-day`. |
 
 ## Names before MAN-139
 

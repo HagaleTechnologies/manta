@@ -52,6 +52,16 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-674: `manta dataset export RECORDING --rbn CSV --out DIR` cuts
+  labelled clips for a learned reader from one station recording and the
+  RBN reports for its time: one clip per RBN-spotted call whose reports
+  agree within 50 Hz, labelled `decoded`, `misread` or `missed` from
+  manta's own reading of it, plus one 30 s `quiet` clip from empty
+  passband per spotted clip. Each clip is a 1500 Hz manta IQ recording
+  (`manta decode` reads it) and a 3000 Hz mono WAV, listed in a JSON Lines
+  manifest. Once the dataset holds three UTC days, whole days go to train
+  or test in `split.json`; an assigned day never moves, and `--test-day`
+  pins a day to test. The output folder is refused inside a git work tree.
 - MAN-771: scheduled recording now pauses below `[recording] min_free_gb` (default 25 GB), narrowing the old free-disk-space cap; `0` restores it.
 - MAN-825: `manta decode --without` takes eight more values, one per
   default-on decoder output change since the live build: `trailer-split`

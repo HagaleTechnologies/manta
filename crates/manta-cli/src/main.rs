@@ -79,6 +79,7 @@ mod config;
 mod config_cmd;
 mod config_edit;
 mod daemon_client;
+mod dataset_cmd;
 mod devices;
 mod doctor_checks;
 mod ensemble;
@@ -1089,6 +1090,14 @@ enum Command {
         #[command(flatten)]
         args: grade_cmd::Args,
     },
+    /// Cut labelled clips from graded recordings, for training and testing a decoder.
+    ///
+    /// `manta dataset export` turns one station recording and the RBN
+    /// reports for its time into labelled clips and keeps a day-based
+    /// train/test split. The clips stay on station storage: the output
+    /// folder may not sit inside a git work tree.
+    #[command(subcommand)]
+    Dataset(DatasetCommand),
     /// Print a tab-completion script for your shell.
     ///
     /// Load it from your shell's startup file, for example by adding
@@ -1177,6 +1186,13 @@ fn apply_without(cfg: &mut PipelineConfig, without: &[Without]) {
     cfg.decode.restore_final_element = on(Without::FinalElement);
     // MAN-765: MAN-621's distinct-track count for unlisted station memory.
     cfg.distinct_tracks = on(Without::DistinctTracks);
+}
+
+// MAN-674: `manta dataset export`; see dataset_cmd.rs and
+// docs/DECISIONS/2026-12-29-man674-learned-reader-clip-set.md.
+#[derive(Subcommand)]
+enum DatasetCommand {
+    Export(dataset_cmd::ExportArgs),
 }
 
 // MAN-116: `manta bench sensitivity`; see bench.rs and
@@ -4420,6 +4436,7 @@ fn run_command() -> Result<std::process::ExitCode> {
         Command::Bench(BenchCommand::Sensitivity(args)) => bench::sensitivity(args)?,
         Command::Bench(BenchCommand::RbnBusts(args)) => bench_rbn::run(args)?,
         Command::Grade { args } => grade_cmd::run(args)?,
+        Command::Dataset(DatasetCommand::Export(args)) => dataset_cmd::run_export(args)?,
         Command::Completions { shell } => {
             cli_docs::write_completions(shell, &mut Cli::command(), &mut std::io::stdout().lock())?
         }
