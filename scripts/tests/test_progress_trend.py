@@ -124,6 +124,34 @@ class ProgressTrendTests(unittest.TestCase):
             receiver_reports=[(str(peer), datetime(2026, 12, 16, tzinfo=timezone.utc), 48000)])
         self.assertEqual([len(evidence[k]) for k in ('tp', 'false_spots', 'rbn_near', 'corroborated_not_in_rbn')], [1, 1, 1, 1])
 
+    def test_trend_matched_stays_strict_between_rbn_reports(self):
+        # MAN-731: K2BRK is spotted at 00:05:00, 300 s from K5TR's two reports of it on
+        # 7021.0 kHz. The hourly grade's bracket pass credits it; the trend does not.
+        with self.csv.open('w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['callsign', 'de_pfx', 'de_cont', 'freq', 'band', 'dx', 'dx_pfx', 'dx_cont', 'mode', 'db', 'date', 'speed', 'tx_mode'])
+            for call, when in [('N4RV', '00:00:00'), ('K2BRK', '00:00:00'), ('K2BRK', '00:10:00')]:
+                w.writerow(['K5TR', '', '', '7021.0', '40m', call, '', '', 'CQ', '20', f'2026-12-16 {when}', '33', 'CW'])
+            w.writerow(['K5TR', '', '', '7021.0', '40m', 'N4RV', '', '', 'CQ', '20', '2026-12-19 00:00:00', '33', 'CW'])
+        self.set_spots('s21', ['N4RV'])
+        spots = [dict(dxCall='N4RV', frequency=7021000, sampleTs=0, snr=10, decodeConfidence=0.9, spotType='cq'),
+                 dict(dxCall='K2BRK', frequency=7021000, sampleTs=300 * 48000, snr=10, decodeConfidence=0.9, spotType='cq')]
+        (self.root / 's00.json').write_text(json.dumps({'spots': spots}))
+        self.save()
+        graded = trend.scorer.score_report(str(self.root / 's00.json'), str(self.csv),
+                                           datetime(2026, 12, 16, tzinfo=timezone.utc), 48000)
+        self.assertEqual([s['callsign'] for s in graded['tp']], ['N4RV', 'K2BRK'])
+        self.assertEqual([s['callsign'] for s in graded['bracketed']], ['K2BRK'])
+        result = self.call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rows()[0]['matched'], '1')
+        self.assertEqual(self.rows()[0]['false'], '0')
+        result = self.compare('--slices', 's00', f'--arm=a={self.root}', f'--arm=b={self.root}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ('a', 'b'):
+            row = next(line.split() for line in result.stdout.splitlines() if line.split()[:1] == [name])
+            self.assertEqual((int(row[2]), int(row[3])), (1, 0))
+
     def test_injection_recall_preserves_counts(self):
         self.assertEqual(self.record('2026-12-16', '111111111111').returncode, 0)
         self.assertEqual((self.rows()[0]['inj_spotted'], self.rows()[0]['inj_total'], self.rows()[0]['inj_recall']), ('10', '40', '0.250000'))

@@ -168,6 +168,7 @@ manta spots: 4
 RBN truth rows excluded (callsign shape manta's grammar can never accept): 0
 RBN truth unique call+kHz bins in window: 2
 true positives: 1
+  between RBN reports on its frequency: 0
 confirmed elsewhere: 2
   RBN near: 1
   corroborated, not in RBN: 1
@@ -179,6 +180,8 @@ recall:    50.000%
 
 --- sample true positives (up to 10) ---
   K1ABC         14020.00 kHz  2026-12-17T12:10:00+00:00  conf=0.80 type=cq
+
+--- sample true positives between RBN reports (up to 10) ---
 
 --- sample RBN near (up to 10) ---
   KA3L          14030.00 kHz  2026-12-17T12:15:00+00:00  conf=0.80 type=cq
@@ -413,6 +416,7 @@ class ReceiverEvidenceTests(unittest.TestCase):
             "spotters: all\nmin_spotters: 1\nmanta spots: 0\n"
             "RBN truth rows excluded (callsign shape manta's grammar can never accept): 0\n"
             "RBN truth unique call+kHz bins in window: 0\ntrue positives: 0\n"
+            "  between RBN reports on its frequency: 0\n"
             "confirmed elsewhere: 0\n  RBN near: 0\n  corroborated, not in RBN: 0\n"
             "false positives: 0\nfalse-spot rate: 0.000%\nfalse negatives: 0\n"
             "precision: 0.000%\nrecall:    0.000%\n"))
@@ -502,6 +506,335 @@ class ReceiverEvidenceTests(unittest.TestCase):
 
 
 # MAN-643: MAN-642's committed RBN days and the Rust benchmark's goldens for them.
+# MAN-731: the ticket's sample hour (2026-12-20 20:00-21:00 UTC, 192 kS/s). W5ESE CQs on
+# 7060.0 kHz all hour and RBN reports it every 10 minutes; manta spots it 30 s after the
+# first report (a strict match) and twice between reports. K1ABC leaves 14025.0 kHz for
+# 14040.0 kHz before manta's spot on 14025.0; N4RV is a strict match; K9ZZZ nobody heard.
+BRACKET_START = "2026-12-20T20:00:00Z"
+
+
+def _at(hms):
+    """Seconds from BRACKET_START to 20:MM:SS given as "20:MM:SS"."""
+    h, m, s = (int(x) for x in hms.split(":"))
+    return (h - 20) * 3600 + m * 60 + s
+
+
+def _d(hms):
+    return "2026-12-20 " + hms
+
+
+def _utc(hms):
+    return scorer.parse_iso("2026-12-20T%sZ" % hms)
+
+
+BRACKET_RBN = [
+    ("K5TR", "7060.0", "W5ESE", _d("20:01:00")),
+    ("K5TR", "14025.0", "K1ABC", _d("20:01:00")),
+    ("N5RZ", "7060.1", "W5ESE", _d("20:11:00")),
+    ("N5RZ", "14040.0", "K1ABC", _d("20:15:00")),
+    ("K5TR", "7060.0", "W5ESE", _d("20:21:00")),
+    ("K5TR", "7021.0", "N4RV", _d("20:30:00")),
+]
+BRACKET_SPOTS = [
+    ("W5ESE", 7060000.0, _at("20:01:30")),
+    ("W5ESE", 7060000.0, _at("20:06:00")),
+    ("K1ABC", 14025000.0, _at("20:10:00")),
+    ("W5ESE", 7060000.0, _at("20:16:00")),
+    ("K9ZZZ", 7037000.0, _at("20:20:00")),
+    ("N4RV", 7021000.0, _at("20:30:20")),
+]
+# A spot whose truth bin has no strict match but is bracketed (N0BIN), and a bin with one
+# strict and two bracketed spots (W1MIX).
+MIXED_RBN = BRACKET_RBN + [
+    ("K5TR", "7030.0", "N0BIN", _d("20:02:00")),
+    ("N5RZ", "7030.0", "N0BIN", _d("20:12:00")),
+    ("K5TR", "7040.0", "W1MIX", _d("20:00:00")),
+    ("N5RZ", "7040.0", "W1MIX", _d("20:10:00")),
+    ("K5TR", "7040.0", "W1MIX", _d("20:20:00")),
+]
+MIXED_SPOTS = BRACKET_SPOTS + [
+    ("N0BIN", 7030000.0, _at("20:07:00")),
+    ("W1MIX", 7040000.0, _at("20:00:30")),
+    ("W1MIX", 7040000.0, _at("20:05:00")),
+    ("W1MIX", 7040000.0, _at("20:15:00")),
+]
+
+BRACKET_DESIGN_STDOUT = """spotters: all
+min_spotters: 1
+manta spots: 6
+RBN truth rows excluded (callsign shape manta's grammar can never accept): 0
+RBN truth unique call+kHz bins in window: 4
+true positives: 4
+  between RBN reports on its frequency: 2
+confirmed elsewhere: 1
+  RBN near: 1
+  corroborated, not in RBN: 0
+false positives: 1
+false-spot rate: 16.667%
+false negatives: 2
+precision: 66.667%
+recall:    50.000%
+
+--- sample true positives (up to 3) ---
+  W5ESE          7060.00 kHz  2026-12-20T20:01:30+00:00  conf=0.80 type=cq
+  W5ESE          7060.00 kHz  2026-12-20T20:06:00+00:00  conf=0.80 type=cq
+  W5ESE          7060.00 kHz  2026-12-20T20:16:00+00:00  conf=0.80 type=cq
+
+--- sample true positives between RBN reports (up to 3) ---
+  W5ESE          7060.00 kHz  2026-12-20T20:06:00+00:00  conf=0.80 type=cq  RBN 20:01:00Z and 20:11:00Z
+  W5ESE          7060.00 kHz  2026-12-20T20:16:00+00:00  conf=0.80 type=cq  RBN 20:11:00Z and 20:21:00Z
+
+--- sample RBN near (up to 3) ---
+  K1ABC         14025.00 kHz  2026-12-20T20:10:00+00:00  conf=0.80 type=cq
+
+--- sample corroborated, not in RBN (up to 3) ---
+
+--- sample false positives (no supporting observation; up to 3) ---
+  K9ZZZ          7037.00 kHz  2026-12-20T20:20:00+00:00  conf=0.80 type=cq
+
+"""
+BRACKET_DESIGN_FALSE_NEGATIVES = {"  K1ABC        ~14025 kHz", "  K1ABC        ~14040 kHz"}
+
+
+class BracketTests(unittest.TestCase):
+    """MAN-731: a strict miss between two RBN reports of its call on its frequency is a
+    true positive, unless RBN put the call on another frequency in between; recall stays
+    strict."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="corpus-bracket-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.n = 0
+
+    def write(self, rows, spots):
+        self.n += 1
+        report = write_evidence_report(os.path.join(self.tmp, "r%d.json" % self.n), spots, 192000)
+        rbn = write_evidence_rbn(os.path.join(self.tmp, "r%d.csv" % self.n), rows)
+        return report, rbn
+
+    def grade(self, rows, spots, **kw):
+        report, rbn = self.write(rows, spots)
+        return scorer.score_report(report, rbn, scorer.parse_iso(BRACKET_START), 192000.0, **kw)
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = scorer.main(list(args))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def calls(spots):
+        return [s["callsign"] for s in spots]
+
+    @staticmethod
+    def ids(spots):
+        return {(s["callsign"], s["freq_hz"], s["time"]) for s in spots}
+
+    def test_spot_between_two_reports_on_its_frequency_is_a_true_positive(self):
+        rows = [("K5TR", "7060.0", "W5ESE", _d("20:01:00")),
+                ("N5RZ", "7060.1", "W5ESE", _d("20:11:00"))]
+        spots = [("W5ESE", 7060000.0, _at("20:06:00"))]
+        # No RBN row lands within 90 s of the spot: the strict pass misses it.
+        strict = self.grade(rows, spots, bracket_s=0)
+        self.assertEqual((self.calls(strict["fp"]), strict["precision"]), (["W5ESE"], 0.0))
+        r = self.grade(rows, spots)
+        self.assertEqual(self.calls(r["tp"]), ["W5ESE"])
+        self.assertEqual(r["fp"], [])
+        self.assertEqual(self.calls(r["bracketed"]), ["W5ESE"])
+        self.assertEqual((r["bracketed"][0]["rbn_before"], r["bracketed"][0]["rbn_after"]),
+                         (_utc("20:01:00"), _utc("20:11:00")))
+        self.assertEqual(r["precision"], 1.0)
+
+    def test_spot_on_a_frequency_the_station_left_stays_a_miss(self):
+        spots = [("K1ABC", 14025000.0, _at("20:10:00"))]
+        cases = [
+            ("moved", [("K5TR", "14025.0", "K1ABC", _d("20:01:00")),
+                       ("N5RZ", "14040.0", "K1ABC", _d("20:15:00"))], {}),
+            ("moved and returned", [("K5TR", "14025.0", "K1ABC", _d("20:01:00")),
+                                    ("N5RZ", "14040.0", "K1ABC", _d("20:05:00")),
+                                    ("K5TR", "14025.0", "K1ABC", _d("20:12:00"))], {}),
+            ("moved, seen only by another skimmer",
+             [("K5TR", "14025.0", "K1ABC", _d("20:01:00")),
+              ("N5RZ", "7070.0", "K1ABC", _d("20:05:00")),
+              ("K5TR", "14025.0", "K1ABC", _d("20:12:00"))], {"spotters": {"K5TR"}}),
+        ]
+        for name, rows, kw in cases:
+            with self.subTest(case=name):
+                r = self.grade(rows, spots, **kw)
+                self.assertEqual(self.calls(r["fp"]), ["K1ABC"])
+                self.assertEqual((r["tp"], r["bracketed"]), ([], []))
+                self.assertEqual(r["precision"], 0.0)
+                # Without the report from the other frequency, the same endpoints bracket it.
+                if len(rows) == 3:
+                    kept = [rows[0], rows[2]]
+                    self.assertEqual(self.calls(self.grade(kept, spots, **kw)["bracketed"]),
+                                     ["K1ABC"])
+
+    def test_recall_and_truth_bins_do_not_change(self):
+        for kw in ({}, {"spotters": {"K5TR"}}, {"min_spotters": 2}):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                strict = self.grade(MIXED_RBN, MIXED_SPOTS, bracket_s=0, **kw)
+                new = self.grade(MIXED_RBN, MIXED_SPOTS, **kw)
+                for key in ("n_truth", "fn_keys", "recall"):
+                    self.assertEqual(new[key], strict[key], key)
+        r = self.grade(MIXED_RBN, MIXED_SPOTS)
+        self.assertEqual(self.calls(r["bracketed"]), ["W5ESE", "W5ESE", "N0BIN", "W1MIX", "W1MIX"])
+        # N0BIN is credited for precision but its bin is still a false negative.
+        self.assertIn(("N0BIN", 7030), r["fn_keys"])
+        self.assertNotIn(("W1MIX", 7040), r["fn_keys"])
+
+    def test_bracket_boundaries(self):
+        spot = [("W5ESE", 7060000.0, _at("20:15:00"))]
+        off_bin_spot = [("W5ESE", 7060400.0, _at("20:15:00"))]
+        k5tr, n5rz = "K5TR", "N5RZ"
+        cases = [
+            ("endpoints exactly 900 s before and after",
+             [(k5tr, "7060.0", "W5ESE", _d("20:00:00")), (k5tr, "7060.0", "W5ESE", _d("20:30:00"))],
+             spot, {}, True),
+            ("later endpoint 901 s after",
+             [(k5tr, "7060.0", "W5ESE", _d("20:00:00")), (k5tr, "7060.0", "W5ESE", _d("20:30:01"))],
+             spot, {}, False),
+            ("endpoints 500 Hz from the spot on either side",
+             [(k5tr, "7059.5", "W5ESE", _d("20:05:00")), (k5tr, "7060.5", "W5ESE", _d("20:25:00"))],
+             spot, {}, True),
+            ("an endpoint 501 Hz from the spot",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00")), (k5tr, "7060.501", "W5ESE", _d("20:25:00"))],
+             spot, {}, False),
+            ("off-frequency row at the same second as an endpoint",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00")), (k5tr, "7060.0", "W5ESE", _d("20:25:00")),
+              (n5rz, "7070.0", "W5ESE", _d("20:25:00"))],
+             spot, {}, False),
+            ("off-frequency row 600 Hz away between the endpoints",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00")), (n5rz, "7060.6", "W5ESE", _d("20:10:00")),
+              (k5tr, "7060.0", "W5ESE", _d("20:25:00"))],
+             spot, {}, False),
+            ("off-frequency row before the nearest earlier endpoint",
+             [(k5tr, "7060.0", "W5ESE", _d("20:01:00")), (n5rz, "7070.0", "W5ESE", _d("20:03:00")),
+              (k5tr, "7060.0", "W5ESE", _d("20:05:00")), (k5tr, "7060.0", "W5ESE", _d("20:25:00"))],
+             spot, {}, True),
+            ("only an earlier report",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00"))], spot, {}, False),
+            ("CSV rows out of time order",
+             [(k5tr, "7060.0", "W5ESE", _d("20:25:00")), (k5tr, "7060.0", "W5ESE", _d("20:05:00"))],
+             spot, {}, True),
+            ("an endpoint from another skimmer counts without --spotter",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00")), (n5rz, "7060.1", "W5ESE", _d("20:25:00"))],
+             spot, {}, True),
+            ("--spotter K5TR: an endpoint only N5RZ reported does not count",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00")), (n5rz, "7060.1", "W5ESE", _d("20:25:00"))],
+             spot, {"spotters": {"K5TR"}}, False),
+            ("--min-spotters 2: the later endpoint's bin has one spotter",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00")), (n5rz, "7060.0", "W5ESE", _d("20:06:00")),
+              (k5tr, "7060.6", "W5ESE", _d("20:25:00"))],
+             off_bin_spot, {"min_spotters": 2}, False),
+            ("--min-spotters 2: both endpoints' bins have two spotters",
+             [(k5tr, "7060.0", "W5ESE", _d("20:05:00")), (n5rz, "7060.0", "W5ESE", _d("20:06:00")),
+              (k5tr, "7060.6", "W5ESE", _d("20:25:00")), (n5rz, "7060.6", "W5ESE", _d("20:26:00"))],
+             off_bin_spot, {"min_spotters": 2}, True),
+        ]
+        for name, rows, spots, kw, expected in cases:
+            with self.subTest(case=name):
+                r = self.grade(rows, spots, **kw)
+                # No case has an RBN row within 90 s of the spot.
+                self.assertEqual(self.grade(rows, spots, bracket_s=0, **kw)["tp"], [])
+                self.assertEqual(self.calls(r["bracketed"]), ["W5ESE"] if expected else [])
+                self.assertEqual(self.calls(r["tp"]), ["W5ESE"] if expected else [])
+                self.assertEqual(self.calls(r["fp"]), [] if expected else ["W5ESE"])
+
+    def test_bracket_lands_between_strict_and_900_s_tolerance(self):
+        strict = self.grade(MIXED_RBN, MIXED_SPOTS, bracket_s=0)
+        new = self.grade(MIXED_RBN, MIXED_SPOTS)
+        wide = self.grade(MIXED_RBN, MIXED_SPOTS, bracket_s=0, time_tol_s=900.0)
+        self.assertLess(self.ids(strict["tp"]), self.ids(new["tp"]))
+        self.assertLess(self.ids(new["tp"]), self.ids(wide["tp"]))
+        self.assertLess(strict["precision"], new["precision"])
+        self.assertLess(new["precision"], wide["precision"])
+        # The plain 900 s tolerance credits K1ABC on the frequency it left; the bracket does not.
+        self.assertIn(("K1ABC", 14025000.0, _utc("20:10:00")), self.ids(wide["tp"]))
+        self.assertNotIn(("K1ABC", 14025000.0, _utc("20:10:00")), self.ids(new["tp"]))
+        # At default settings every bracketed spot was RBN near before: the residual
+        # false spots and their rate do not move.
+        self.assertEqual(self.ids(new["false_spots"]), self.ids(strict["false_spots"]))
+        self.assertEqual(new["false_spot_rate"], strict["false_spot_rate"])
+
+    def test_report_order_and_bucket_invariants(self):
+        for bracket_s in (scorer.BRACKET_S, 0):
+            with self.subTest(bracket_s=bracket_s):
+                r = self.grade(BRACKET_RBN, BRACKET_SPOTS, bracket_s=bracket_s)
+                self.assertEqual(len(r["tp"]) + len(r["fp"]), r["n_manta"])
+                self.assertEqual(r["n_manta"], len(r["tp"]) + len(r["rbn_near"])
+                                 + len(r["corroborated_not_in_rbn"]) + len(r["false_spots"]))
+        r = self.grade(BRACKET_RBN, BRACKET_SPOTS)
+        self.assertEqual([(s["callsign"], s["time"]) for s in r["tp"]],
+                         [("W5ESE", _utc("20:01:30")), ("W5ESE", _utc("20:06:00")),
+                          ("W5ESE", _utc("20:16:00")), ("N4RV", _utc("20:30:20"))])
+        # `tp` holds the report's own spot dicts; only `bracketed` carries the RBN times.
+        self.assertFalse(any("rbn_before" in s for s in r["tp"]))
+        self.assertEqual([(s["rbn_before"], s["rbn_after"]) for s in r["bracketed"]],
+                         [(_utc("20:01:00"), _utc("20:11:00")), (_utc("20:11:00"), _utc("20:21:00"))])
+        self.assertEqual((self.calls(r["rbn_near"]), self.calls(r["false_spots"])),
+                         (["K1ABC"], ["K9ZZZ"]))
+
+    def test_bracket_flag(self):
+        report, rbn = self.write(BRACKET_RBN, BRACKET_SPOTS)
+        args = [report, rbn, "--capture-start", BRACKET_START, "--sample-rate-hz", "192000",
+                "--show-samples", "0"]
+        code, out, _ = self.run_main(*args, "--bracket-s", "0")
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[:3], ["spotters: all", "min_spotters: 1", "bracket_s: 0"])
+        for line in ("true positives: 2", "  between RBN reports on its frequency: 0",
+                     "precision: 33.333%", "recall:    50.000%"):
+            self.assertIn(line, lines)
+        code, out, _ = self.run_main(*args, "--bracket-s", "600")
+        self.assertEqual((code, out.splitlines()[2]), (0, "bracket_s: 600"))
+        for extra in ((), ("--bracket-s", "900")):
+            with self.subTest(extra=extra):
+                code, out, _ = self.run_main(*args, *extra)
+                self.assertEqual(code, 0)
+                self.assertNotIn("bracket_s:", out)
+                self.assertIn("true positives: 4\n", out)
+                self.assertIn("recall:    50.000%\n", out)
+        for bad in ("nan", "inf", "-1"):
+            with self.subTest(bad=bad):
+                code, out, err = self.run_main(*args, "--bracket-s", bad)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("--bracket-s must be finite and >= 0, got %r" % bad, err)
+        code, out, err = self.run_main("--node-log", self.tmp, "--rbn", rbn, "--bracket-s", "900")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--bracket-s applies to decode-report scoring, not --node-log", err)
+        self.assertEqual(scorer.BRACKET_S, 900.0)
+        # bracket_s=0 is the strict grade `match()` alone gives.
+        start = scorer.parse_iso(BRACKET_START)
+        r = scorer.score_report(report, rbn, start, 192000.0, bracket_s=0)
+        manta = scorer.load_manta_spots(report, start, 192000.0)
+        truth, _ = scorer.load_rbn_truth(rbn, start)
+        tp, fp, fn_keys = scorer.match(manta, scorer.dedup_truth(truth), 500.0, 90.0)
+        self.assertEqual(r["bracketed"], [])
+        self.assertEqual((r["tp"], r["fp"], r["fn_keys"]), (tp, fp, fn_keys))
+        self.assertEqual(r["precision"], len(tp) / len(manta))
+
+    def test_design_stdout(self):
+        report, rbn = self.write(BRACKET_RBN, BRACKET_SPOTS)
+        code, out, err = self.run_main(report, rbn, "--capture-start", BRACKET_START,
+                                       "--sample-rate-hz", "192000", "--show-samples", "3")
+        self.assertEqual((code, err), (0, ""))
+        head, sep, tail = out.partition("--- sample false negatives (strict RBN reference; up to 3) ---\n")
+        self.assertEqual(sep, "--- sample false negatives (strict RBN reference; up to 3) ---\n")
+        self.assertEqual(head, BRACKET_DESIGN_STDOUT)
+        # Set order: false-negative keys print in hash order.
+        self.assertEqual(set(tail.splitlines()), BRACKET_DESIGN_FALSE_NEGATIVES)
+        self.assertEqual(len(tail.splitlines()), 2)
+        # --show-samples 0 prints exactly the counts block.
+        code, out, _ = self.run_main(report, rbn, "--capture-start", BRACKET_START,
+                                     "--sample-rate-hz", "192000", "--show-samples", "0")
+        self.assertEqual(out, BRACKET_DESIGN_STDOUT.split("\n\n", 1)[0] + "\n")
+
+
 BUSTS = os.path.join(ROOT, "crates", "manta-cli", "tests", "fixtures", "rbn_busts")
 SYNTHETIC_DAY = os.path.join(BUSTS, "rbn-20261217.csv")
 EXCERPT_DAY = os.path.join(BUSTS, "rbn-20261217-excerpt.csv")
@@ -528,6 +861,7 @@ manta spots: 7
 RBN truth rows excluded (callsign shape manta's grammar can never accept): 0
 RBN truth unique call+kHz bins in window: 16
 true positives: 3
+  between RBN reports on its frequency: 0
 confirmed elsewhere: 0
   RBN near: 0
   corroborated, not in RBN: 0

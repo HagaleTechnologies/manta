@@ -206,15 +206,18 @@ station_callsign = "N0CALL"
 type = "soapy"
 driver = "driver=rtlsdr"
 freq_hz = 7030000.0
-rate_hz = 1024000.0
+rate_hz = 1536000.0
+capture_rate_hz = 192000.0
 ```
+
+Choose a rate your receiver lists that equals 93.75 Hz times a power of two of at least 4, then use `capture_rate_hz` to decimate by a power of two if you need a narrower passband. This RTL-SDR example is not hardware-verified.
 
 Check it, and test the receiver without a config file:
 
 ```sh
 manta config check --config manta.toml
 manta doctor --config manta.toml
-manta doctor --soapy-driver driver=rtlsdr --soapy-freq-hz 7030000 --soapy-rate-hz 1024000 --duration 5
+manta doctor --soapy-driver driver=rtlsdr --soapy-freq-hz 7030000 --soapy-rate-hz 1536000 --capture-rate-hz 192000 --duration 5
 ```
 
 `manta doctor` must pass its receiver check. A `no match` error means the

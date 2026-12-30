@@ -336,6 +336,18 @@ class CliTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, args)
             self.assertIn("docs/DECISIONS/2026-10-29-Bad-Name.md: ", proc.stderr)
 
+    def test_two_unlisted_records_pass_the_default_check_and_are_named(self):
+        names = {
+            "2027-01-05-man911-a.md": "MAN-911: a",
+            "2027-01-05-man912-b.md": "MAN-912: b",
+        }
+        write_records(self.dir, names)
+        proc = run_cli("--dir", self.dir)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("lists 3 of 5 records; not listed yet", proc.stdout)
+        for name in names:
+            self.assertIn(name, proc.stdout)
+
     def test_write_reports_row_count(self):
         write_records(self.dir, {"2026-10-29-man999-x.md": "MAN-999: x"})
         proc = run_cli("--write", "--dir", self.dir)
@@ -500,11 +512,10 @@ class RefreshWorkflowShapeTests(unittest.TestCase):
 
     def test_triggers(self):
         on = top_level(self.text, "on")
-        self.assertEqual(keys(on), ["push", "schedule", "workflow_dispatch"])
-        push = wf.sub(on, "push")
-        self.assertEqual(wf.field(push, "branches"), "[main]")
-        self.assertEqual(wf.field(push, "paths"), "['docs/DECISIONS/**']")
-        for forbidden in ("pull_request", "pull_request_target", "merge_group", "issue_comment", "workflow_run"):
+        self.assertEqual(keys(on), ["schedule", "workflow_dispatch"])
+        schedule = wf.sub(on, "schedule")
+        self.assertEqual([line.strip() for line in wf.code_lines(schedule[1:])], ["- cron: '23 5 * * *'"])
+        for forbidden in ("push", "pull_request", "pull_request_target", "merge_group", "issue_comment", "workflow_run"):
             self.assertNotIn(forbidden, keys(on))
 
     def test_permissions(self):
@@ -536,7 +547,7 @@ class RefreshWorkflowShapeTests(unittest.TestCase):
         self.assertEqual(len(ours), 1)
         self.assertEqual(wf.field(wf.sub(ours[0], "with"), "persist-credentials"), "false")
         self.assertEqual(set(pin.findall(self.text)), set(pin.findall(wf.read("ci-full.yml"))))
-        self.assertIsNone(wf.field(wf.sub(ours[0], "with"), "ref"), "check out the pushed main commit")
+        self.assertIsNone(wf.field(wf.sub(ours[0], "with"), "ref"), "check out main's tip")
 
     def test_title_passes_the_pr_title_rule(self):
         title = wf.field(wf.sub(named_step("Open the refresh PR"), "env"), "TITLE").strip('"')
@@ -713,6 +724,19 @@ class GenerateStepBehaviourTests(unittest.TestCase):
         self.assertEqual(outputs, ["changed=true", f"old_blob={blob}"])
         self.assertEqual(self.git("status", "--porcelain"), " M docs/DECISIONS/README.md\n")
         self.assertEqual(di.check(self.readme(), di.load_records(self.dir), strict=True), ([], []))
+
+    def test_one_run_after_four_merges_lists_all_four(self):
+        names = [f"2027-01-05-man{number}-r.md" for number in range(921, 925)]
+        for number, name in zip(range(921, 925), names):
+            write_records(self.dir, {name: f"MAN-{number}: r"})
+            self.commit()
+        proc, outputs = self.run_gen()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(outputs[0], "changed=true")
+        self.assertEqual(self.git("status", "--porcelain"), " M docs/DECISIONS/README.md\n")
+        self.assertEqual(di.check(self.readme(), di.load_records(self.dir), strict=True), ([], []))
+        for name in names:
+            self.assertIn(f"]({name})", self.readme())
 
     def test_any_other_changed_path_fails(self):
         write_records(self.dir, {"2026-10-27-man901-a.md": "MAN-901: a"})

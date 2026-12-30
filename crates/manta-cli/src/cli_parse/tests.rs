@@ -15,11 +15,8 @@ fn parse_replay_epoch_rejects_negative_and_non_numeric_values() {
 #[test]
 fn parse_replay_epoch_rejects_unrealistic_far_future_values() {
     // Regression (round-9 review): an unbounded upper end let
-    // i64::MAX (or anything close to it) through, which later
-    // overflows SystemTime arithmetic in SpotBus::unix_ts_for
-    // (`epoch + elapsed`) and panics on the very first spot delivered
-    // to any client -- reject it here, at CLI-parse time, with a
-    // clear error instead.
+    // i64::MAX (or anything close to it) through, giving spots
+    // implausibly distant dates. Reject it at CLI-parse time.
     assert!(parse_replay_epoch(&i64::MAX.to_string()).is_err());
     // A plausible near-future value must still be accepted.
     assert!(parse_replay_epoch("2000000000").is_ok());

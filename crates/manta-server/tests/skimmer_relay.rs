@@ -238,6 +238,77 @@ async fn reconnects_after_the_skimmer_closes_and_logs_in_again() {
     let _ = h.shutdown_tx.send(true);
 }
 
+/// MAN-770: accepts and logs in one session, waits until the relay is up,
+/// then hangs up. Returns when the socket was dropped.
+async fn login_then_hang_up(listener: &TcpListener, h: &Harness) -> std::time::Instant {
+    let (login, r, w) = accept_and_login(listener).await;
+    assert_eq!(login, RELAY_CALL);
+    wait_for("up", || h.stats.up()).await;
+    drop((r, w));
+    std::time::Instant::now()
+}
+
+/// MAN-770: a skimmer that takes the login and hangs up is retried on a
+/// growing ladder (1 s, then 2 s ...), not once a second forever. Real
+/// time, about 3 s.
+#[tokio::test]
+async fn a_skimmer_that_hangs_up_after_login_is_retried_on_a_growing_ladder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h = spawn_relay(listener.local_addr().unwrap().port());
+
+    let mut dropped_at = login_then_hang_up(&listener, &h).await;
+    let mut gaps = Vec::new();
+    for _ in 0..2 {
+        let (login, r, w) = accept_and_login(&listener).await;
+        gaps.push(dropped_at.elapsed());
+        assert_eq!(login, RELAY_CALL);
+        wait_for("up again", || h.stats.up()).await;
+        drop((r, w));
+        dropped_at = std::time::Instant::now();
+    }
+    assert!(
+        gaps[0] >= Duration::from_secs(1) && gaps[0] < Duration::from_secs(2),
+        "expected the 1 s first rung, got {gaps:?}"
+    );
+    assert!(
+        gaps[1] >= Duration::from_secs(2) && gaps[1] < Duration::from_secs(3),
+        "a session up for less than STABLE_UPTIME climbs the ladder (MAN-770), got {gaps:?}"
+    );
+    let _ = h.shutdown_tx.send(true);
+}
+
+/// MAN-770: a skimmer session that stayed logged in for 2 minutes and then
+/// drops is retried after 1 s, even after two short sessions grew the
+/// ladder to 4 s. Tokio time is paused only while the session sits idle
+/// (the 300 s keepalive is not due, no I/O in flight), as in
+/// `a_quiet_skimmer_is_not_disconnected`.
+#[tokio::test]
+async fn a_skimmer_session_that_stayed_up_restarts_the_ladder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h = spawn_relay(listener.local_addr().unwrap().port());
+
+    // Two short sessions: waits 1 s and 2 s, the rung is now 4 s.
+    login_then_hang_up(&listener, &h).await;
+    login_then_hang_up(&listener, &h).await;
+
+    let (_login, r, w) = accept_and_login(&listener).await;
+    wait_for("up", || h.stats.up()).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::time::resume();
+    assert!(h.stats.up(), "a quiet session under the keepalive stays up");
+    drop((r, w));
+    let dropped_at = std::time::Instant::now();
+
+    let (_login, _r, _w) = accept_and_login(&listener).await;
+    let gap = dropped_at.elapsed();
+    assert!(
+        gap < Duration::from_secs(2),
+        "a session up for STABLE_UPTIME or longer restarts the ladder at 1 s, got {gap:?}"
+    );
+    let _ = h.shutdown_tx.send(true);
+}
+
 #[tokio::test]
 async fn shutdown_stops_the_worker_during_login_and_while_reading() {
     // During login: the skimmer accepts but never prompts.

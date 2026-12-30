@@ -77,8 +77,101 @@ fn succeeds(o: &Output) -> String {
     stdout(o)
 }
 
+#[test]
+fn check_rejects_off_table_soapy_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "rate.toml",
+        "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1024000\n",
+    );
+    let out = check_file(&path);
+    assert!(out.stdout.is_empty());
+    let err = fails(&out);
+    for part in [
+        "input.rate_hz 1024000",
+        "768000 Hz below",
+        "1536000 Hz above",
+        "capture_rate_hz",
+    ] {
+        assert!(err.contains(part), "{err}");
+    }
+}
+
+#[test]
+fn check_accepts_soapy_rate_with_capture_decimation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "rate.toml", "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1536000\ncapture_rate_hz=192000\n");
+    let out = check_file(&path);
+    if cfg!(feature = "soapy") {
+        assert!(succeeds(&out).contains("valid"));
+    } else {
+        assert!(fails(&out).contains("needs a manta built with --features soapy"));
+    }
+}
+
+#[test]
+fn check_rejects_incompatible_soapy_capture_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "rate.toml", "[input]\ntype='soapy'\ndriver='driver=rtlsdr'\nfreq_hz=7030000\nrate_hz=1536000\ncapture_rate_hz=200000\n");
+    let err = fails(&check_file(&path));
+    assert!(
+        err.contains("input.capture_rate_hz 200000 Hz must equal 1536000 Hz"),
+        "{err}"
+    );
+}
+
 const SERVER_TOML: &str = "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\n\
                            telnet_port = 0\njson_port = 0\nmetrics_port = 0\n";
+
+#[test]
+fn config_check_accepts_single_receiver_schedules_in_both_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("captures")).unwrap();
+    for (form, name) in [("[input]", "rx1"), ("[[input]]", "hpsdr")] {
+        let name_line = if name == "rx1" { "name='rx1'\n" } else { "" };
+        let base = format!("{form}\n{name_line}type='hpsdr'\nhost='127.0.0.1'\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n");
+        let sets = format!("[[band_set]]\nname='day'\nat_utc='13:00'\nreceivers={{ {name}=14050000 }}\n[[band_set]]\nname='night'\nat_utc='23:00'\nreceivers={{ {name}=7050000 }}\n");
+        let recording = "[recording]\ndir='captures'\nmax_bands=1\nchunk_minutes=60\n";
+        for (suffix, band, capture) in [
+            (sets.clone(), true, false),
+            (recording.to_string(), false, true),
+            (format!("{sets}{recording}"), true, true),
+        ] {
+            let path = write_cfg(dir.path(), "manta.toml", &format!("{base}{suffix}"));
+            let checked = check_file(&path);
+            let out = succeeds(&checked);
+            assert!(checked.stderr.is_empty(), "{}", stderr(&checked));
+            if band {
+                assert!(
+                    out.contains("band_set day:") && out.contains("band_set night:"),
+                    "{out}"
+                );
+            }
+            if capture {
+                assert!(
+                    out.contains("recording: dir=") && out.contains("max_bands=1 chunk_minutes=60"),
+                    "{out}"
+                );
+            }
+        }
+        if form == "[[input]]" {
+            let path = write_cfg(
+                dir.path(),
+                "manta.toml",
+                &format!("{base}{sets}{recording}"),
+            );
+            let out = manta()
+                .args(["config", "check", "--config"])
+                .arg(&path)
+                .env("MANTA_INPUT_FREQ_CORRECTION_PPM", "2.5")
+                .output()
+                .unwrap();
+            let printed = succeeds(&out);
+            assert!(printed.contains("freq_correction_ppm=2.5"), "{printed}");
+        }
+    }
+}
 
 #[test]
 fn config_check_summarizes_band_sets_and_recording() {
@@ -94,6 +187,34 @@ fn config_check_summarizes_band_sets_and_recording() {
         out.contains("max_bands=1 chunk_minutes=60 history_days=7 contest_bands=40m"),
         "{out}"
     );
+}
+
+#[test]
+fn config_check_states_the_min_free_gb_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = format!("[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[recording]\ndir='{}'\nmax_bands=1\n", dir.path().display());
+    for (setting, expected) in [
+        (
+            "",
+            "min_free_gb=25 (default; set min_free_gb = 0 to disable)",
+        ),
+        ("min_free_gb=0\n", "min_free_gb=0 (disabled)"),
+        ("min_free_gb=20\n", "min_free_gb=20"),
+    ] {
+        let path = write_cfg(dir.path(), "floor.toml", &format!("{base}{setting}"));
+        let output = check_file(&path);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(expected), "{stdout}");
+        if setting.contains("20") {
+            assert!(!stdout.contains("(default"));
+        }
+    }
 }
 
 #[test]

@@ -133,9 +133,13 @@ pub(crate) fn check_rf_references(inputs: &[ResolvedInput]) -> Result<()> {
                 LiveSourceSpec::File { path, .. } => format!(" ({})", path.display()),
                 _ => String::new(),
             };
+            let section = if inputs.len() == 1 {
+                "input"
+            } else {
+                "[[input]]"
+            };
             bail!(
-                "input {}{what} carries no frequency of its own: set center_freq_hz in its \
-                 [[input]] entry",
+                "input {}{what} carries no frequency of its own: set center_freq_hz in its {section} entry",
                 fmt::quoted(&input.name)
             );
         }
@@ -1744,7 +1748,7 @@ mod tests {
         let err = check_rf_references(&inputs).unwrap_err().to_string();
         assert_eq!(
             err,
-            "input \"b\" carries no frequency of its own: set center_freq_hz in its [[input]] \
+            "input \"b\" carries no frequency of its own: set center_freq_hz in its input \
              entry"
         );
     }

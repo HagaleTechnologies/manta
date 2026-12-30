@@ -1,6 +1,7 @@
 # MAN-316: scheduled refresh of cty.dat and MASTER.SCP
 
 > **Partly superseded by MAN-536** (2026-11-09-man536-https-list-downloads.md): downloads are HTTPS by default and `https://` URLs are accepted; plain HTTP remains only for an operator-chosen `http://` mirror. Follow-up 3 is done.
+> **Partly superseded by MAN-797** (2026-12-28-man797-cty-download-plausibility.md): a downloaded cty.dat is also refused when it is over 8 times the built-in copy's size, lists over 8 times its prefixes as aliases, or has a header field out of range; see D5.
 
 manta builds `cty.dat` (country prefixes: a call whose prefix it lacks is
 not spotted) and `MASTER.SCP` (known calls: a listed call gains confidence)
@@ -56,7 +57,7 @@ its SHA-256 for a repeatable replay.
    bundled data never needs them retuned.
    - `cty.dat`: UTF-8; the trimmed text ends with `;`; at least 90% of the
      bundled table's prefixes; all eight canary calls allocated (K1ABC,
-     VE3ABC, G4ABC, UA3ABC, JA1ABC, VK2ABC, PY1ABC, ZS6ABC).
+     VE3ABC, G4ABC, UA3ABC, JA1ABC, VK2ABC, PY1ABC, ZS6ABC); since MAN-797, also at most 8 times the bundled copy's bytes and prefixes (as aliases), with plausible header fields.
    - `MASTER.SCP`: UTF-8; at least half the bundled set's calls; every
      member line is `[A-Z0-9/]+` after uppercasing.
 

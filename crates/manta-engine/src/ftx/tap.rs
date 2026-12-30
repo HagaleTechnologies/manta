@@ -66,6 +66,8 @@ pub struct SlotResult {
     pub window: FtxWindow,
     /// The slot's UTC start, milliseconds since the Unix epoch.
     pub slot_start_ms: i64,
+    /// Number of consecutive slots this result represents.
+    pub count: u64,
     pub outcome: CycleOutcome,
     /// What the decoder returned, in its order (empty unless decoded).
     pub messages: Vec<FtxMessage>,
@@ -76,12 +78,27 @@ pub struct SlotResult {
     pub error: Option<String>,
 }
 
+impl SlotResult {
+    /// Last slot start covered by a counted run, saturating at the clock limit.
+    pub fn last_slot_start_ms(&self) -> i64 {
+        // Exact in i128 (the product is below 2^78), then clamped: a run
+        // only moves forward, so only the upper bound can be exceeded.
+        let last = i128::from(self.slot_start_ms)
+            + i128::from(self.count.saturating_sub(1)) * i128::from(self.window.mode.slot_ms());
+        i64::try_from(last).unwrap_or(i64::MAX)
+    }
+}
+
 /// Where slot results go: the CLI's publisher, or a test's recorder.
 pub trait FtxSink: Send + Sync {
     /// One slot of one window ended.
     fn slot(&self, result: SlotResult);
     /// The input's stream ended; it reports no more slots.
     fn input_ended(&self, input: usize);
+    /// The replay window's clock ran out. Its last result has reached
+    /// [`FtxSink::slot`], and the input can continue. Replay ordering sinks
+    /// can release the window's watermark here.
+    fn window_ended(&self, _input: usize, _window: FtxWindow) {}
 }
 
 /// Builds the decoder for a window's mode; [`super::new_decoder`] in
@@ -222,6 +239,7 @@ impl FtxTap {
                     input: self.input,
                     window,
                     slot_start_ms: slot.start_ms,
+                    count: slot.count,
                     outcome: CycleOutcome::Incomplete,
                     messages: Vec::new(),
                     decode_s: 0.0,
@@ -238,6 +256,7 @@ impl FtxTap {
                             input: self.input,
                             window,
                             slot_start_ms: slot.start_ms,
+                            count: 1,
                             outcome: CycleOutcome::Decoded,
                             messages,
                             decode_s,
@@ -247,6 +266,10 @@ impl FtxTap {
                     Placement::Live(service) => service.post(self.input, window, slot),
                 },
             }
+        }
+        if matches!(self.placement, Placement::Replay) && self.chains[chain].slicer.exhausted() {
+            self.sink
+                .window_ended(self.input, self.chains[chain].window);
         }
     }
 }
@@ -291,6 +314,9 @@ impl IqSource for FtxTap {
         for c in 0..self.chains.len() {
             let mut slots = std::mem::take(&mut self.slots);
             let chain = &mut self.chains[c];
+            if chain.slicer.exhausted() {
+                continue;
+            }
             if let Some(g) = gap {
                 chain.demod.reset();
                 chain.slicer.gap(g, fs, |s| slots.push(s));
@@ -300,12 +326,17 @@ impl IqSource for FtxTap {
                 // As with CW, invalidate continuity without inventing elapsed time.
                 chain.slicer.gap(0, fs, |s| slots.push(s));
             }
+            if chain.slicer.exhausted() {
+                self.slots = slots;
+                self.dispatch(c);
+                continue;
+            }
             if let Some(m) = missing {
                 // Zero IQ through the demodulator, so its decimation phase
                 // and filter history stay in step with the slicer's clock.
                 static ZEROS: [Complex32; 4096] = [Complex32::new(0.0, 0.0); 4096];
                 let mut left = m as usize;
-                while left > 0 {
+                while left > 0 && !chain.slicer.exhausted() {
                     let k = left.min(ZEROS.len());
                     self.audio.clear();
                     chain.demod.process(&ZEROS[..k], &mut self.audio);
@@ -313,11 +344,11 @@ impl IqSource for FtxTap {
                     left -= k;
                 }
             }
-            if n > 0 {
+            if n > 0 && !chain.slicer.exhausted() {
                 self.audio.clear();
                 chain.demod.process(&buf[..n], &mut self.audio);
                 chain.slicer.push(&self.audio, |s| slots.push(s));
-            } else if !stalled {
+            } else if n == 0 && !stalled {
                 chain.slicer.finish(|s| slots.push(s));
             }
             self.slots = slots;
@@ -457,6 +488,7 @@ impl ServiceShared {
             input: key.0,
             window: key.1,
             slot_start_ms,
+            count: 1,
             outcome: CycleOutcome::Dropped,
             messages: Vec::new(),
             decode_s: 0.0,
@@ -497,6 +529,7 @@ impl ServiceShared {
                 input: key.0,
                 window: key.1,
                 slot_start_ms: slot.start_ms,
+                count: 1,
                 outcome: CycleOutcome::Decoded,
                 messages,
                 decode_s,
@@ -527,6 +560,8 @@ mod tests {
     struct Recorder {
         slots: Mutex<Vec<SlotResult>>,
         ended: Mutex<Vec<usize>>,
+        /// `(input, window, results received before the call)`.
+        windows_ended: Mutex<Vec<(usize, FtxWindow, usize)>>,
     }
 
     impl FtxSink for Recorder {
@@ -535,6 +570,13 @@ mod tests {
         }
         fn input_ended(&self, input: usize) {
             self.ended.lock().unwrap().push(input);
+        }
+        fn window_ended(&self, input: usize, window: FtxWindow) {
+            let seen = self.slots.lock().unwrap().len();
+            self.windows_ended
+                .lock()
+                .unwrap()
+                .push((input, window, seen));
         }
     }
 
@@ -736,6 +778,69 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_last_slot_start_saturates() {
+        let mut r = SlotResult {
+            input: 0,
+            window: FT8_20M,
+            slot_start_ms: 0,
+            count: 4,
+            outcome: CycleOutcome::Incomplete,
+            messages: Vec::new(),
+            decode_s: 0.0,
+            error: None,
+        };
+        assert_eq!(r.last_slot_start_ms(), 45_000);
+        r.window = FT4_20M;
+        assert_eq!(r.last_slot_start_ms(), 22_500);
+        r.count = u64::MAX;
+        assert_eq!(r.last_slot_start_ms(), i64::MAX);
+        // Clamp the final sum even when the start is before the epoch.
+        r.window = FT8_20M;
+        r.slot_start_ms = -15_000;
+        assert_eq!(r.last_slot_start_ms(), i64::MAX);
+        r.count = 1 << 63;
+        assert_eq!(r.last_slot_start_ms(), i64::MAX);
+        r.slot_start_ms = i64::MIN;
+        // Even an offset above i64::MAX can give a representable sum.
+        r.count = (1_u64 << 63).div_ceil(15_000) + 1;
+        assert_eq!(r.last_slot_start_ms(), 4_192);
+    }
+
+    #[test]
+    fn a_gap_past_the_clock_limit_ends_the_window_but_not_the_input() {
+        let mut source = Scripted::zeros(24_000.0, 10.0, 24_000);
+        source.blocks[2].1 = Some(u64::MAX);
+        let sink = Arc::new(Recorder::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut tap = attach(
+            Box::new(source),
+            spec(
+                vec![FT8_20M],
+                Placement::Replay,
+                sink.clone(),
+                fake_factory(calls),
+                BOUNDARY_MS,
+            ),
+        );
+        let mut buf = vec![Complex32::new(0.0, 0.0); 24_000];
+        for _ in 0..10 {
+            assert_eq!(tap.read(&mut buf).unwrap(), 24_000);
+            assert_eq!(buf[7], Complex32::new(7.0, -7.0));
+        }
+        assert_eq!(tap.read(&mut buf).unwrap(), 0);
+        assert_eq!(*sink.ended.lock().unwrap(), vec![0]);
+        // The window retires once, after its last result, so a publisher
+        // can stop waiting on its replay watermark.
+        assert_eq!(*sink.windows_ended.lock().unwrap(), vec![(0, FT8_20M, 2)]);
+        let slots = sink.slots.lock().unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].count, 1);
+        assert_eq!(slots[1].count, 1);
+        assert_eq!(slots[0].slot_start_ms, BOUNDARY_MS as i64 - 15_000);
+        assert_eq!(slots[1].slot_start_ms, BOUNDARY_MS as i64);
+    }
+
+    #[test]
     fn forwards_every_iq_source_hook() {
         let fs = 48_000.0;
         let mut inner = Scripted::zeros(fs, 1.0, 4800);
@@ -856,6 +961,7 @@ mod tests {
             start_ms,
             audio: vec![0.0; mode.slot_samples()],
             outcome: SlotOutcome::Complete,
+            count: 1,
         }
     }
 

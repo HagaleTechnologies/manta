@@ -31,7 +31,8 @@ use crate::relay::RelaySpot;
 use crate::spot_message::FtxSpot;
 use manta_spot::{Spot, SpotMode, SpotPolicy};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::broadcast;
 
@@ -381,10 +382,7 @@ impl SpotBus {
         // the fix: the occurrence count a spot carries is fixed at the
         // instant of this publish, before any subscriber can observe it.
         let occurrence_count = {
-            let mut counts = self
-                .occurrence_counts
-                .lock()
-                .expect("occurrence_counts lock poisoned");
+            let mut counts = lock_recovering(&self.occurrence_counts);
             counts.touch(&spot.callsign, spot.mode)
         };
         let bus_spot = BusSpot {
@@ -392,7 +390,7 @@ impl SpotBus {
             occurrence_count,
         };
         let truncated = if canonical {
-            let mut recent = self.recent.lock().expect("recent lock poisoned");
+            let mut recent = lock_recovering(&self.recent);
             // `recent` retains the SAME occurrence_count as the live
             // broadcast, not just the bare Spot -- otherwise a caller
             // replaying history (`sh/dx`) has no way to apply the same
@@ -407,7 +405,7 @@ impl SpotBus {
         // Subscribe snapshots under this same lock: replay ends exactly where
         // the receiver starts. No other lock is acquired while this is held.
         let stream_history_truncated = if to_json {
-            let mut stream = self.stream.lock().expect("stream lock poisoned");
+            let mut stream = lock_recovering(&self.stream);
             stream.last_seq += 1;
             let item = JsonItem::Spot {
                 seq: stream.last_seq,
@@ -440,14 +438,13 @@ impl SpotBus {
     /// subscribers only. Telnet and the uplink never see it.
     /// The renderer must not call back into this bus: it runs under the
     /// stream lock, with seq assignment, history push and nonblocking send.
+    /// A panicking renderer consumes no sequence number.
     pub fn publish_grade(&self, render: impl FnOnce(u64) -> Arc<str>) -> usize {
-        let mut stream = self.stream.lock().expect("stream lock poisoned");
-        stream.last_seq += 1;
-        let seq = stream.last_seq;
-        let item = JsonItem::Grade {
-            seq,
-            line: render(seq),
-        };
+        let mut stream = lock_recovering(&self.stream);
+        let seq = stream.last_seq + 1;
+        let line = render(seq);
+        stream.last_seq = seq;
+        let item = JsonItem::Grade { seq, line };
         let heard_ts = stream.records.newest_sample_ts;
         let n = stream.records.push(
             StreamRecord {
@@ -466,7 +463,7 @@ impl SpotBus {
     /// start time. Returns ceiling evictions, as `publish_grade` does.
     pub fn publish_ftx(&self, spot: FtxSpot) -> usize {
         let heard_ts = self.sample_ts_for_unix_ms(spot.slot_start_ms);
-        let mut stream = self.stream.lock().expect("stream lock poisoned");
+        let mut stream = lock_recovering(&self.stream);
         stream.last_seq += 1;
         let item = JsonItem::Ftx {
             seq: stream.last_seq,
@@ -487,7 +484,11 @@ impl SpotBus {
     /// The inverse of [`SpotBus::unix_ts_for`] for a Unix-millisecond
     /// instant: samples since `epoch`, 0 for an instant before it.
     fn sample_ts_for_unix_ms(&self, unix_ms: i64) -> u64 {
-        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(unix_ms.max(0) as u64);
+        let Some(at) =
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(unix_ms.max(0) as u64))
+        else {
+            return u64::MAX;
+        };
         let elapsed = at.duration_since(self.epoch).unwrap_or(Duration::ZERO);
         (elapsed.as_secs_f64() * self.sample_rate_hz).round() as u64
     }
@@ -495,7 +496,7 @@ impl SpotBus {
     /// Subscribe and snapshot under the publication lock, so every live
     /// record has seq greater than the snapshot. Broadcast send never blocks.
     pub fn subscribe_json_with_seq(&self) -> (broadcast::Receiver<JsonItem>, u64) {
-        let stream = self.stream.lock().expect("stream lock poisoned");
+        let stream = lock_recovering(&self.stream);
         (self.json_tx.subscribe(), stream.last_seq)
     }
 
@@ -507,7 +508,7 @@ impl SpotBus {
     /// Decide and copy a resume suffix under one lock; eviction cannot race
     /// the decision. Never replay beyond the connection's subscription snapshot.
     pub fn json_resume(&self, session: Option<&str>, since: Option<u64>, upto: u64) -> Resume {
-        let stream = self.stream.lock().expect("stream lock poisoned");
+        let stream = lock_recovering(&self.stream);
         let history_from = stream
             .records
             .entries
@@ -611,13 +612,13 @@ impl SpotBus {
 
     /// Newest `limit` matching retained entries, in publication order (oldest first).
     /// Filters under the history lock and clones only selected entries. `keep`
-    /// must not call a method that locks history; `unix_ts_for` is safe.
+    /// must not call a method that locks history; keep it a cheap comparison.
     pub fn select_recent(
         &self,
         mut keep: impl FnMut(&BusSpot) -> bool,
         limit: usize,
     ) -> Vec<BusSpot> {
-        let recent = self.recent.lock().expect("recent lock poisoned");
+        let recent = lock_recovering(&self.recent);
         let mut selected: Vec<_> = recent
             .entries
             .iter()
@@ -630,15 +631,63 @@ impl SpotBus {
         selected
     }
 
-    /// Converts a spot's `sample_ts` (samples since session start) to a
-    /// Unix wall-clock timestamp, using this bus's `epoch`/`sample_rate_hz`.
+    /// Converts samples since session start to Unix seconds. Times beyond the
+    /// clock saturate at `i64::MAX`; times before 1970 read as zero.
     pub fn unix_ts_for(&self, sample_ts: u64) -> i64 {
-        let elapsed = Duration::from_secs_f64(sample_ts as f64 / self.sample_rate_hz);
-        (self.epoch + elapsed)
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("epoch predates the Unix epoch")
-            .as_secs() as i64
+        let at = Duration::try_from_secs_f64(sample_ts as f64 / self.sample_rate_hz)
+            .ok()
+            .and_then(|elapsed| self.epoch.checked_add(elapsed));
+        match at {
+            None => i64::MAX,
+            Some(at) => at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+        }
     }
+
+    /// Inclusive sample range for a Unix-second window. Searching the
+    /// monotone conversion itself preserves its whole-second boundaries.
+    pub(crate) fn sample_ts_range_for(
+        &self,
+        oldest: i64,
+        newest: i64,
+    ) -> Option<RangeInclusive<u64>> {
+        if oldest > newest {
+            return None;
+        }
+        let lo = self.first_sample_heard_from(oldest)?;
+        let hi = match newest
+            .checked_add(1)
+            .and_then(|next| self.first_sample_heard_from(next))
+        {
+            Some(0) => return None,
+            Some(s) => s - 1,
+            None => u64::MAX,
+        };
+        (lo <= hi).then_some(lo..=hi)
+    }
+
+    fn first_sample_heard_from(&self, unix_secs: i64) -> Option<u64> {
+        if self.unix_ts_for(u64::MAX) < unix_secs {
+            return None;
+        }
+        let (mut lo, mut hi) = (0_u64, u64::MAX);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.unix_ts_for(mid) < unix_secs {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    }
+}
+
+/// A panic in a bus critical section leaves its guarded state usable, so one
+/// failed query or renderer must not stop later publications (MAN-791).
+fn lock_recovering<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Total items (spots, or on the JSON channel spots and grades) a subscriber will never receive once disconnected right
@@ -1456,6 +1505,113 @@ mod tests {
         assert_eq!(tracker.touch("K5ARH", SpotMode::Cw), 2);
         assert_eq!(tracker.touch("JA1ABC", SpotMode::Cw), 1);
         assert_eq!(tracker.touch("K5ARH", SpotMode::Cw), 3);
+    }
+
+    #[test]
+    fn unix_ts_for_saturates_a_time_no_clock_can_hold() {
+        let bus = SpotBus::new(1.0, SystemTime::UNIX_EPOCH, 0);
+        for sample in [1 << 63, u64::MAX] {
+            assert_eq!(bus.unix_ts_for(sample), i64::MAX);
+        }
+        if let Some(epoch) =
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(i64::MAX as u64 - 10))
+        {
+            let near = SpotBus::new(1.0, epoch, 0);
+            assert_eq!(near.unix_ts_for(11), i64::MAX);
+        }
+        for rate in [0.0, f64::NAN] {
+            assert_eq!(
+                SpotBus::new(rate, SystemTime::UNIX_EPOCH, 0).unix_ts_for(1),
+                i64::MAX
+            );
+        }
+        let before = SpotBus::new(1.0, SystemTime::UNIX_EPOCH - Duration::from_secs(10), 0);
+        assert_eq!(before.unix_ts_for(0), 0);
+        assert_eq!(before.unix_ts_for(15), 5);
+    }
+
+    #[test]
+    fn sample_ts_range_for_selects_exactly_what_unix_ts_for_puts_in_the_window() {
+        for (rate, nanos) in [
+            (96_000.0, 370_000_000),
+            (48_000.0, 500),
+            (1.0, 0),
+            (192_000.0, 999_999_999),
+        ] {
+            let bus = SpotBus::new(
+                rate,
+                SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, nanos),
+                0,
+            );
+            let base = bus.unix_ts_for(0);
+            for (oldest, newest) in [
+                (base, base),
+                (base + 5, base + 65),
+                (base - 100, base + 3),
+                (base + 3599, base + 3600),
+                (base + 10, base + 9),
+                (i64::MIN, i64::MAX),
+                (0, i64::MAX),
+            ] {
+                let range = bus.sample_ts_range_for(oldest, newest);
+                let check = |sample| {
+                    assert_eq!(
+                        range.as_ref().is_some_and(|r| r.contains(&sample)),
+                        (oldest..=newest).contains(&bus.unix_ts_for(sample)),
+                        "rate={rate}, window={oldest}..={newest}, sample={sample}"
+                    )
+                };
+                if let Some(r) = &range {
+                    for edge in [*r.start(), *r.end()] {
+                        for offset in 0..=2_000 {
+                            check(edge.saturating_sub(offset));
+                            check(edge.saturating_add(offset));
+                        }
+                    }
+                }
+                let step = ((rate as usize) / 7).max(1);
+                for sample in (0..(rate as u64 * 4_000)).step_by(step) {
+                    check(sample);
+                }
+                check(u64::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn a_poisoned_bus_lock_does_not_stop_later_publishes() {
+        let bus = SpotBus::new(1.0, SystemTime::UNIX_EPOCH, 0);
+        let mut canonical = bus.subscribe();
+        let mut json = bus.subscribe_json();
+        bus.publish(sample_spot(1));
+        assert_eq!(canonical.try_recv().unwrap().spot.sample_ts, 1);
+        assert_eq!(json.try_recv().unwrap().seq(), Some(1));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || bus.select_recent(|_| panic!("history"), 10)
+        ))
+        .is_err());
+        assert!(bus.recent.is_poisoned());
+        bus.publish(sample_spot(2));
+        assert_eq!(canonical.try_recv().unwrap().spot.sample_ts, 2);
+        let previous = json.try_recv().unwrap().seq().unwrap();
+        assert_eq!(previous, 2);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || bus.publish_grade(|_| panic!("grade"))
+        ))
+        .is_err());
+        assert!(bus.stream.is_poisoned());
+        bus.publish(sample_spot(3));
+        assert_eq!(canonical.try_recv().unwrap().spot.sample_ts, 3);
+        assert_eq!(json.try_recv().unwrap().seq(), Some(previous + 1));
+        assert_eq!(bus.recent(10).len(), 3);
+    }
+
+    #[test]
+    fn an_ftx_slot_past_the_clock_ceiling_does_not_panic() {
+        let bus = SpotBus::new(1.0, SystemTime::UNIX_EPOCH, 0);
+        assert!(
+            bus.sample_ts_for_unix_ms(i64::MAX) >= bus.sample_ts_for_unix_ms(4_102_444_800_000)
+        );
     }
 
     #[test]

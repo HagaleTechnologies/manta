@@ -1164,7 +1164,8 @@ const DEFAULT_SHOW_DX_COUNT: usize = 10;
 /// time -- the Zulu time the row shows -- inclusive at both ends, so an
 /// entry stamped in the future is excluded. Every request is still bounded
 /// by the bus's heard-time window, newest-entry floor and `bus::MAX_HISTORY_SPOTS`
-/// ceiling (MAN-93).
+/// ceiling (MAN-93). The minutes window becomes a sample range before the
+/// history lock is taken (MAN-791).
 ///
 /// The connection's cq/band/snr `spot_filter` (MAN-546) joins the band and
 /// mode selectors before count truncation, so `sh/dx 3` means three
@@ -1203,11 +1204,11 @@ fn select_history_at(
         HistorySelection::Window { secs: 0 } => Vec::new(),
         HistorySelection::Window { secs } => {
             let oldest = now_unix_secs.saturating_sub(secs).max(0);
+            let Some(heard) = bus.sample_ts_range_for(oldest, now_unix_secs) else {
+                return Vec::new();
+            };
             bus.select_recent(
-                |entry| {
-                    wanted(entry)
-                        && (oldest..=now_unix_secs).contains(&bus.unix_ts_for(entry.spot.sample_ts))
-                },
+                |entry| wanted(entry) && heard.contains(&entry.spot.sample_ts),
                 usize::MAX,
             )
         }
@@ -1831,6 +1832,41 @@ mod tests {
             .map(|(name, _, _)| band(name).len())
             .sum();
         assert_eq!(named, 4, "K1BELOW/K1ABOVE/K1GAP match no named band");
+    }
+
+    #[test]
+    fn a_minutes_window_survives_a_spot_heard_past_the_clock_ceiling() {
+        let bus = selector_bus();
+        let mut rx = bus.subscribe();
+        for (call, ts) in [("K1MAX", u64::MAX), ("K1BIG", 1 << 63), ("K1NOW", 990)] {
+            bus.publish(heard(call, TWENTY, ts));
+        }
+        let now = SELECTOR_EPOCH_SECS + 1_000;
+        assert_eq!(
+            calls(&select_history_at(
+                &bus,
+                &q(HistorySelection::Window { secs: 1_200 }, None, None),
+                now,
+                SpotMode::Cw,
+                &SpotFilter::default()
+            )),
+            ["K1NOW"]
+        );
+        bus.publish(heard("K1NEW", TWENTY, 995));
+        let received: Vec<_> = (0..4)
+            .map(|_| rx.try_recv().unwrap().spot.callsign)
+            .collect();
+        assert_eq!(received, ["K1MAX", "K1BIG", "K1NOW", "K1NEW"]);
+        assert_eq!(
+            calls(&select_history_at(
+                &bus,
+                &q(HistorySelection::Count(None), None, None),
+                now,
+                SpotMode::Cw,
+                &SpotFilter::default()
+            )),
+            ["K1MAX", "K1BIG", "K1NOW", "K1NEW"]
+        );
     }
 
     #[test]

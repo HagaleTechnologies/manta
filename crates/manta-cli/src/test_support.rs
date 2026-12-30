@@ -74,3 +74,34 @@ pub(crate) fn test_server_config(callsign: &str) -> manta_server::config::Server
     let file: manta_server::config::DaemonConfigFile = toml::from_str(&text).unwrap();
     file.server
 }
+
+/// Captures the current thread's tracing output for scheduler assertions.
+pub(crate) fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Writer;
+        fn make_writer(&'a self) -> Self::Writer {
+            Writer(self.0.clone())
+        }
+    }
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Capture(bytes.clone()))
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    (result, output)
+}

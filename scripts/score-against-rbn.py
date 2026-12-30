@@ -40,8 +40,8 @@ $MANTA_BIN, then `manta` on PATH, then target/release/manta, then
 target/debug/manta under the repo root), maps --spotter,
 --exclude-spotter, --window-s and --freq-tol-hz onto its flags, and relays
 its stdout and exit status verbatim. The decode-report-only options
-(--capture-start, --sample-rate-hz, --time-tol-s, --min-spotters,
---show-samples, --also-heard-by) are refused there.
+(--capture-start, --sample-rate-hz, --time-tol-s, --bracket-s,
+--min-spotters, --show-samples, --also-heard-by) are refused there.
 
 Evidence beyond the strict match (MAN-636): a primary spot the strict pass
 misses is "RBN near" when the supplied CSV holds the same call within
@@ -49,7 +49,20 @@ misses is "RBN near" when the supplied CSV holds the same call within
 else "corroborated, not in RBN" when an --also-heard-by report from an
 independent receiver holds the same call in the same amateur band within
 +-120 s and +-1000 Hz. Only what is left counts toward the false-spot rate.
-Precision, recall and the legacy `fp` list stay the strict figures.
+Recall and the truth-bin counts stay strict; precision and `tp` also count
+MAN-731's spots between RBN reports.
+
+Repeat spots between RBN reports (MAN-731): RBN skimmers report a CQing
+station about every 10 minutes, so manta's correct repeat spots between
+those reports miss the 90 s window. A strict miss is still a true positive
+when the selected RBN reference (after --spotter/--min-spotters) heard the
+same call within --freq-tol-hz of the spot both at or before it and at or
+after it, each within --bracket-s (default 900 s; 0 turns it off), and no
+row of the CSV, from any spotter, puts that call farther than --freq-tol-hz
+from the spot between those two reports. The PR #144 guard holds: a station
+that has left the frequency lends no credit there. The grade prints these
+as `  between RBN reports on its frequency:` under `true positives:`.
+Recall stays strict: did manta spot what RBN heard, when RBN heard it.
 
 Bust rate (MAN-643): `--rbn-day` names one unzipped RBN daily CSV for the
 recording's UTC day. The report's canonical CW `cq` spots (no `mode` is CW,
@@ -70,6 +83,8 @@ Usage:
   score-against-rbn.py hour-0100.json rbn-0100.csv \
       --capture-start 2026-12-17T01:00:00Z --sample-rate-hz 192000 \
       --rbn-day rbn-20261217.csv
+  score-against-rbn.py hour-0100.json rbn-0100.csv \
+      --capture-start 2026-12-17T01:00:00Z --sample-rate-hz 192000 --bracket-s 0
   score-against-rbn.py --node-log node/ --rbn 20261011.zip --spotter K5TR
 """
 import sys
@@ -288,6 +303,51 @@ def match(manta_spots, truth_by_key, freq_tol_hz, time_tol_s, *,
             fp.append(m)
     fn_keys = set(truth_by_key.keys()) - matched_truth_keys
     return tp, fp, fn_keys
+
+
+# MAN-731: a strict miss is a true positive when the selected RBN reference heard the
+# same call within --freq-tol-hz of it at or before it and at or after it, each within
+# --bracket-s, and no row of the CSV (any spotter) puts that call farther than
+# --freq-tol-hz from the spot between those two reports. Limits are inclusive.
+BRACKET_S = 900.0
+
+
+def rows_by_call(truth):
+    """{callsign: [truth row, ...]}: the frequency-change guard's index."""
+    out = {}
+    for t in truth:
+        out.setdefault(t["callsign"], []).append(t)
+    return out
+
+
+def bracket(misses, truth_by_key, guard_by_call, freq_tol_hz, bracket_s, *,
+            bin_offsets=(0, -1, 1)):
+    """Splits strict misses into (bracketed, rest). Endpoints come from
+    `truth_by_key` (the strict reference, strict bins); the guard reads
+    `guard_by_call` (every plausible row). A bracketed item is a copy of the spot
+    plus `rbn_before` and `rbn_after`, the nearest bracketing RBN times; `rest`
+    holds the original dicts."""
+    bracketed, rest = [], []
+    for m in misses:
+        before = after = None
+        for df_khz in bin_offsets:
+            key = (m["callsign"], round(m["freq_hz"] / 1000.0) + df_khz)
+            for t in truth_by_key.get(key, ()):
+                if abs(t["freq_hz"] - m["freq_hz"]) > freq_tol_hz:
+                    continue
+                dt = (t["time"] - m["time"]).total_seconds()
+                if -bracket_s <= dt <= 0 and (before is None or t["time"] > before):
+                    before = t["time"]
+                if 0 <= dt <= bracket_s and (after is None or t["time"] < after):
+                    after = t["time"]
+        moved = before is None or after is None or any(
+            before <= g["time"] <= after and abs(g["freq_hz"] - m["freq_hz"]) > freq_tol_hz
+            for g in guard_by_call.get(m["callsign"], ()))
+        if moved:
+            rest.append(m)
+        else:
+            bracketed.append(dict(m, rbn_before=before, rbn_after=after))
+    return bracketed, rest
 
 
 class ReceiverReportError(Exception):
@@ -595,7 +655,7 @@ SCORE_POLICIES = ("all", "canonical")
 
 def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
                  spotters=None, min_spotters=1, freq_tol_hz=500.0, time_tol_s=90.0,
-                 *, receiver_reports=(), rbn_day=None, policy="all"):
+                 *, receiver_reports=(), rbn_day=None, policy="all", bracket_s=BRACKET_S):
     """Scores one `manta decode --json` report against an RBN truth CSV.
 
     Returns a dict: `n_manta` (manta spots), `n_truth` (unique call+kHz truth
@@ -625,6 +685,16 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
     is "permissive" (W1AW, and an agreement ensemble's single-member calls),
     so they count in neither matched nor false. A report without
     `policyLevel` is canonical throughout. ValueError for another value.
+
+    MAN-731: `bracketed` lists the strict misses that lie between two RBN
+    reports of their call on their frequency: the selected reference heard the
+    call within `freq_tol_hz` of the spot at or before it and at or after it,
+    each within `bracket_s`, and no row of the CSV (any spotter) puts the call
+    farther than `freq_tol_hz` from the spot between those two reports. Each
+    item is a copy of the spot plus `rbn_before` and `rbn_after`. `tp` (report
+    order) and `precision` include these spots and `fp` leaves them out;
+    `fn_keys`, `n_truth` and `recall` stay the strict pass's. `bracket_s=0`
+    turns the pass off.
     """
     if policy not in SCORE_POLICIES:
         raise ValueError("policy must be one of %s, got %r" % (", ".join(SCORE_POLICIES), policy))
@@ -642,15 +712,20 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
                                       spotters=spotters, min_spotters=min_spotters)
     truth_by_key = dedup_truth(truth)
 
-    tp, fp, fn_keys = match(manta_spots, truth_by_key, freq_tol_hz, time_tol_s)
+    _, misses, fn_keys = match(manta_spots, truth_by_key, freq_tol_hz, time_tol_s)
 
-    # RBN near: every plausible-call row of the supplied CSV, even when the strict
-    # reference is spotter-filtered, without touching the strict counts above.
+    # RBN near and the bracket guard read every plausible-call row of the supplied
+    # CSV, even when the strict reference is spotter-filtered, without touching the
+    # strict truth counts above.
     if spotters or min_spotters > 1:
         near_truth, _ = load_rbn_truth(rbn_truth_csv, capture_start)
         near_by_key = dedup_truth(near_truth)
     else:
-        near_by_key = truth_by_key
+        near_truth, near_by_key = truth, truth_by_key
+    bracketed, fp = bracket(misses, truth_by_key, rows_by_call(near_truth),
+                            freq_tol_hz, bracket_s)
+    unmatched = {id(s) for s in fp}
+    tp = [s for s in manta_spots if id(s) not in unmatched]
     rbn_near, not_near, _ = match(fp, near_by_key, RBN_NEAR_FREQ_HZ, RBN_NEAR_TIME_S,
                                   bin_offsets=EVIDENCE_BIN_OFFSETS)
     # Receiver agreement: only the primary's spots are counted; the pooled peer
@@ -678,6 +753,7 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
         "fn_keys": fn_keys,
         "precision": precision,
         "recall": recall,
+        "bracketed": bracketed,
         "rbn_near": rbn_near,
         "corroborated_not_in_rbn": corroborated,
         "false_spots": false_spots,
@@ -732,7 +808,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # --node-log refuses these: they describe a decode report, not a node log.
 DECODE_REPORT_ONLY = ("--capture-start", "--sample-rate-hz", "--time-tol-s",
                       "--min-spotters", "--show-samples", "--also-heard-by", "--rbn-day",
-                      "--policy")
+                      "--policy", "--bracket-s")
 
 
 def resolve_manta(explicit, environ=None, repo_root=None):
@@ -838,6 +914,10 @@ def main(argv=None):
                      help="Frequency tolerance in Hz (default: 500)")
     ap.add_argument("--time-tol-s", type=_finite("--time-tol-s", min_inclusive=0), default=None,
                      help="Max seconds between a manta spot and some real RBN observation of that call+freq (default: 90s, matching RepetitionGate's own window)")
+    ap.add_argument("--bracket-s", type=_finite("--bracket-s", min_inclusive=0), default=None,
+                    help="Also count a spot as a true positive when RBN heard its call on its "
+                         "frequency within this many seconds before and after it, and nowhere "
+                         "else in between (default: 900; 0 turns it off; MAN-731)")
     ap.add_argument("--show-samples", type=int, default=None)
     ap.add_argument("--policy", choices=SCORE_POLICIES, default=None,
                     help="Spots to score: all (default) or canonical, which leaves out "
@@ -889,6 +969,8 @@ def main(argv=None):
         args.freq_tol_hz = 500.0
     if args.time_tol_s is None:
         args.time_tol_s = 90.0
+    if args.bracket_s is None:
+        args.bracket_s = BRACKET_S
     if args.show_samples is None:
         args.show_samples = 10
     if args.policy is None:
@@ -916,7 +998,7 @@ def main(argv=None):
                          args.sample_rate_hz, spotters=spotters, min_spotters=args.min_spotters,
                          freq_tol_hz=args.freq_tol_hz, time_tol_s=args.time_tol_s,
                          receiver_reports=receiver_reports, rbn_day=args.rbn_day,
-                         policy=args.policy)
+                         policy=args.policy, bracket_s=args.bracket_s)
     except ReceiverReportError as e:
         if e.reason.startswith("--also-heard-by"):
             ap.error("%s: %s" % (e.reason, e.path))
@@ -940,6 +1022,8 @@ def main(argv=None):
     print(f"min_spotters: {args.min_spotters}")
     if args.policy != "all":
         print(f"policy: {args.policy}")
+    if args.bracket_s != BRACKET_S:
+        print(f"bracket_s: {args.bracket_s:g}")
     bust = r["bust"]
     if bust is not None:
         day = bust["day"]
@@ -951,6 +1035,7 @@ def main(argv=None):
     print(f"RBN truth rows excluded (callsign shape manta's grammar can never accept): {excluded}")
     print(f"RBN truth unique call+kHz bins in window: {n_truth}")
     print(f"true positives: {len(tp)}")
+    print(f"  between RBN reports on its frequency: {len(r['bracketed'])}")
     print(f"confirmed elsewhere: {len(rbn_near) + len(corroborated)}")
     print(f"  RBN near: {len(rbn_near)}")
     print(f"  corroborated, not in RBN: {len(corroborated)}")
@@ -971,6 +1056,10 @@ def main(argv=None):
     if n:
         print(f"\n--- sample true positives (up to {n}) ---")
         spot_rows(tp)
+
+        print(f"\n--- sample true positives between RBN reports (up to {n}) ---")
+        spot_rows(r["bracketed"],
+                  lambda s: f"  RBN {s['rbn_before']:%H:%M:%S}Z and {s['rbn_after']:%H:%M:%S}Z")
 
         print(f"\n--- sample RBN near (up to {n}) ---")
         spot_rows(rbn_near)

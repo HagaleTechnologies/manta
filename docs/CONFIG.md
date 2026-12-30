@@ -115,7 +115,8 @@ with a `[server]` table) re-reads the file and applies `[spot]` `allowlist`,
 `blocklist_path` and `notch_path`, and each `[[rbn_uplink]]` block's `dry_run`.
 It also applies `[[band_set]]` edits and `freq_hz` edits for live-retunable
 protocol-1 inputs. `[recording].max_bands` and `contest_bands` apply at the
-next chunk. Every other key, `cty_path`, `scp_path` and the list-refresh keys included,
+next chunk, and `min_free_gb` at the next free-space check. Every other key,
+`cty_path`, `scp_path` and the list-refresh keys included,
 needs a restart; a reload logs the changed keys it did not apply. A
 `refresh_lists` download replaces `cty.dat`, `MASTER.SCP` or, with
 `pattern_url` set, the callsign-pattern list on its own schedule, not on
@@ -489,7 +490,7 @@ keys hold one centre for the whole run. See [GUIDES/tci.md](GUIDES/tci.md).
 | `lna_state` | none; example `4` | live: `type = "sdrconnect"`; restart required | RSP RF gain reduction step. The radio reports its range and the applied value; `/status` shows provenance `reported`. `MANTA_INPUT_LNA_STATE` overrides it. |
 | `bands` | none; example `["40m"]`; set instead of `freq_hz` | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"`; restart required | `"all"`, band names such as `"40m"`, or centre frequencies in kHz such as `"7030"` (a string, a number or a list of them). manta plans one stream per slice of each band's CW segment and runs each as an input. `"all"` is 160m to 10m, plus 6m when `tuning_range_hz` overlaps its segment (MAN-543). See [Band plans: bands](#band-plans-bands) (MAN-310). |
 | `tuning_range_hz` | `[0.0, 30000000.0]`; only with `bands` | live: `type = "kiwi"`, `"soapy"` or `"hpsdr"`; restart required | The receiver's tuning range, `[low, high]` in Hz. A band outside it is skipped and a band partly outside it is clipped, each with a note. See [Band plans: bands](#band-plans-bands). |
-| `rate_hz` | none; example `192000.0`; required for soapy and hpsdr; optional for tci | live: `type = "soapy"`, `"hpsdr"` or `"tci"` | Sample rate, Hz. `--soapy-rate-hz` or `--hpsdr-rate-hz` overrides it. For tci, one of `24000`, `48000`, `96000`, `192000` or `384000`; manta asks the radio program for that IQ rate. Unset keeps the program's rate. A TCI 1.6 program shares one IQ rate among all its clients, so setting it also changes the rate for every other TCI client of that program. |
+| `rate_hz` | none; example `192000.0`; required for soapy and hpsdr; optional for tci | live: `type = "soapy"`, `"hpsdr"` or `"tci"` | Sample rate, Hz. SoapySDR needs a rate supported by the receiver that equals 93.75 Hz times a power of two of at least 4. Use `capture_rate_hz` to decimate to a lower channelizer rate. `--soapy-rate-hz` or `--hpsdr-rate-hz` overrides it. For tci, one of `24000`, `48000`, `96000`, `192000` or `384000`; manta asks the radio program for that IQ rate. Unset keeps the program's rate. A TCI 1.6 program shares one IQ rate among all its clients, so setting it also changes the rate for every other TCI client of that program. |
 | `receivers` | none; example `4` | live: `type = "hpsdr"` | Optional hardware capacity declaration, integer 1 to 255, on the first entry for a radio only. Shared HL2 radios report capacity at startup; other gateware needs this fallback. The smaller reported/declared count applies. This is not the active receiver count. |
 | `group` | none; example `"239.101.6.1"`; required for ka9q | live: `type = "ka9q"` | Multicast data group of one ka9q-radio (radiod) IQ channel: an IPv4 multicast address, or the name in the channel's `data =` line, resolved by the system resolver when the source opens. Checked when the file loads; an IPv6 group is refused. manta reads the channel's sample rate, encoding and frequency from radiod's status packets. `--ka9q-group` overrides it. |
 | `ssrc` | none; example `14100000`; unset reads the group's only channel | live: `type = "ka9q"` | SSRC of the channel to read, 0 to 4294967295; needed only when the group carries more than one channel. `--ka9q-ssrc` overrides it. |
@@ -762,14 +763,44 @@ per receiver. Each entry takes the keys above, plus `name`. A one-entry
 
 ## [[band_set]]
 
-Daily UTC band sets need at least two `[[input]]` entries. At each `at_utc`,
+Daily UTC band sets work with one `[input]`, one `[[input]]` entry, or several entries. At each `at_utc`,
 manta retunes the named protocol-1 receivers without restarting the radio.
 Before the first time of a day, the previous day's last set remains active.
-An unnamed receiver uses its own `freq_hz`. Eligible receivers use HPSDR
+A receiver omitted from a set uses its own `freq_hz`. Eligible receivers use HPSDR
 protocol 1, either in a group or explicitly with `protocol = "1"`.
 `record_iq`, `record_required`, `center_freq_hz`,
 `iq_calibrated_center_hz`, `bands`, `digital_modes` and `spectrum_udp`
 fix a centre for the run and exclude that input from a band set.
+For one input, a source selector such as `--source` replaces the configured
+receiver and bypasses its schedules. `--dial-freq-hz`, `--record-iq` and
+`--record-required` conflict with a band set. A scheduled single receiver uses
+the named-input log lines described in MAN-13 D13; without schedules, the
+single-input log lines stay unchanged.
+
+```toml
+[input]
+name = "rx1"
+type = "hpsdr"
+host = "192.168.1.40"
+protocol = "1"
+freq_hz = 14050000.0
+rate_hz = 48000.0
+
+[[band_set]]
+name = "day"
+at_utc = "13:00"
+receivers = { rx1 = 14050000 }
+
+[[band_set]]
+name = "night"
+at_utc = "23:00"
+receivers = { rx1 = 7050000 }
+
+[recording]
+dir = "captures"
+max_bands = 1
+chunk_minutes = 60
+```
 
 | Key | Default | Wired | Notes |
 |---|---|---|---|
@@ -779,7 +810,9 @@ fix a centre for the run and exclude that input from a band set.
 
 ## [recording]
 
-Scheduled IQ recording needs at least two live inputs. It selects up to
+Scheduled IQ recording accepts one or more live inputs. An omitted single-input
+name defaults to its source type, such as `hpsdr`. Create the destination
+directory before starting `manta run`. It selects up to
 `max_bands` inputs at each UTC-aligned chunk boundary. Contest bands rank
 first, then recent spot activity, then least recorded time in the trailing
 window, then config order. Contest bands count against the cap. The output
@@ -787,7 +820,9 @@ is `<dir>/<YYYYMMDD>/<input>_<HHMM>.cf32` with a `.meta.jsonl` sidecar.
 Names that exist gain `-2`, `-3` and so on. A `selection_HHMM.json` file
 lists every candidate and the reason for each choice. Chunk headers add
 `input`, `band` and `chunk`; a retune rolls the file at the new centre.
-`record_iq` cannot be combined with `[recording]`.
+The `min_free_gb` floor pauses scheduled recording before the volume fills.
+`record_iq`, `--record-iq` and `--record-required` cannot be combined with
+`[recording]`. A source selector bypasses the configured recording schedule.
 
 | Key | Default | Wired | Notes |
 |---|---|---|---|
@@ -796,6 +831,7 @@ lists every candidate and the reason for each choice. Chunk headers add
 | `contest_bands` | `[]` | `run`; reloads on SIGHUP at next chunk | Band names chosen first, within the cap. |
 | `chunk_minutes` | `60` | `run` | UTC-aligned chunk length; must divide 60. |
 | `history_days` | `7` | `run` | 1 to 31 trailing days of recorded-time history. |
+| `min_free_gb` | `25` | `run`; reloads on SIGHUP | 0 to 1000000 whole gigabytes (10^9 bytes) to keep free on the volume that holds `dir`. Below it no chunk starts and open chunks close cleanly; recording resumes at the first chunk boundary with this much free. `0` turns the check off. |
 
 ## [spot]
 
@@ -815,7 +851,7 @@ and
 | `cty_path` | none; example `"cty.dat"`; unset uses the built-in `cty.dat` | live: `run`, `soak`, `doctor`, `decode` | AD1C's country-prefix file. A relative path set in the file is relative to the file's directory; from `--cty`, which overrides it, or `MANTA_SPOT_CTY_PATH` it is relative to the working directory. See [DECISIONS/2026-10-10-man79-operator-cty-scp-override.md](DECISIONS/2026-10-10-man79-operator-cty-scp-override.md). |
 | `scp_path` | none; example `"MASTER.SCP"`; unset uses the built-in `master.scp` | live: `run`, `soak`, `doctor`, `decode` | Known-callsign list that raises confidence. A relative path set in the file is relative to the file's directory; from `--scp`, which overrides it, or `MANTA_SPOT_SCP_PATH` it is relative to the working directory. |
 | `calls_heard_path` | none; example `"calls-heard.txt"` | restart-only: `run`, `soak`, `doctor`, `decode` | Optional local calls-heard file. One CALL per line with an optional count, e.g. `W1AW 12`. Blank and `#`/`!!` comment lines are skipped; a missing file supplies no frequency evidence. Relative paths resolve against the config file directory, or the working directory for `MANTA_SPOT_CALLS_HEARD_PATH`. SIGHUP does not reload this file. No download is performed. |
-| `refresh_lists` | `false` | live: `run` with a live source; file replay ignores it | Downloads `cty.dat` every 7 days and `MASTER.SCP` every day from `cty_url` and `scp_url` and, when `pattern_url` is set, the callsign-pattern list every 7 days, with `If-Modified-Since`. A download replaces the list in use only after it parses and passes the completeness checks; a failed or rejected one is logged as a `warning: list refresh:` line, counted in `manta_list_refresh_total{outcome="failed"}` and retried an hour later, and the list in use stays. Skipped for a list that `cty_path`/`scp_path`/`pattern_path` or `cty_sha256`/`scp_sha256` sets. `soak`, `decode` and file replay never download. Needs outbound TCP port 443 to the two list hosts, or the configured pattern-list or `http://` mirror URL's port. `HTTPS_PROXY`/`HTTP_PROXY` are not used. |
+| `refresh_lists` | `false` | live: `run` with a live source; file replay ignores it | Downloads `cty.dat` every 7 days and `MASTER.SCP` every day from `cty_url` and `scp_url` and, when `pattern_url` is set, the callsign-pattern list every 7 days, with `If-Modified-Since`. A download replaces the list in use only after it parses and passes the completeness checks. A `cty.dat` download must also be plausible: at most 8 times the built-in copy's size and 8 times its prefix count in aliases, every continent `AF`, `AN`, `AS`, `EU`, `NA`, `OC` or `SA`, every CQ zone 1 to 40, latitudes -90 to 90 and longitudes -180 to 180 ([MAN-797](DECISIONS/2026-12-28-man797-cty-download-plausibility.md)). A failed or rejected one is logged as a `warning: list refresh:` line, counted in `manta_list_refresh_total{outcome="failed"}` and retried an hour later, and the list in use stays. Skipped for a list that `cty_path`/`scp_path`/`pattern_path` or `cty_sha256`/`scp_sha256` sets. `soak`, `decode` and file replay never download. Needs outbound TCP port 443 to the two list hosts, or the configured pattern-list or `http://` mirror URL's port. `HTTPS_PROXY`/`HTTP_PROXY` are not used. |
 | `list_cache_dir` | none; example `"/var/cache/manta"`; unset keeps downloads in memory only | live: `run` with a live source; file replay ignores it | Where accepted downloads are kept (`cty/<sha256>.dat`, `scp/<sha256>.scp`, `patterns/<sha256>.lst`, each list's `state.json`; the 30 newest versions per list), so a restart starts from the last good download. `cty_sha256`/`scp_sha256` pins also look here, for every validating command, when `cty_path`/`scp_path` is not set. A relative path set in the file is relative to the file's directory; from `MANTA_SPOT_LIST_CACHE_DIR` it is relative to the working directory. The systemd unit and Compose file set it to `/var/cache/manta`. |
 | `cty_url` | `"https://www.country-files.com/cty/cty.dat"` | live: `run` with a live source; file replay ignores it | Where `refresh_lists` downloads `cty.dat`: an `https://` URL, whose certificate is checked against the Mozilla roots built into manta (not the system trust store), or an `http://` URL for a local mirror. Other schemes, a user name, or a character a URL cannot carry are refused at load. Redirects and chunked responses count as failures. Point it at a mirror to share one download. |
 | `scp_url` | `"https://www.supercheckpartial.com/MASTER.SCP"` | live: `run` with a live source; file replay ignores it | Where `refresh_lists` downloads `MASTER.SCP`. Same rules as `cty_url`. |

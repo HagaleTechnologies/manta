@@ -94,7 +94,11 @@ specific IP, `localhost` stops answering on the daemon's host too, but
     column), **even if it happens to be connected at the instant you
     check**. A target stuck in a reconnect loop cycles through brief
     connected windows; `flapping` exists specifically so that doesn't
-    read as healthy.
+    read as healthy. A target that accepts the login and hangs up
+    climbs the same 1s to 60s ladder as one that never connects
+    (MAN-770: only a session that stayed up 60s restarts it at 1s), so
+    once at the cap it makes 4 to 5 reconnects per 5-minute window and
+    reads `flapping`.
   - `down` — not connected, and not (yet) flapping by the above
     threshold. This is a brief, transitional state: with the uplink's
     `INITIAL_BACKOFF` = 1s, an unreachable target's first three reconnect

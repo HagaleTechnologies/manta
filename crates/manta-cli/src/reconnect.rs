@@ -262,11 +262,18 @@ pub(crate) struct ReconnectingSource<E: ReconnectEnv = RealEnv> {
     attempt_started: Option<Instant>,
     /// Open time of the last failed attempt, taken off the next wait.
     open_time_credit: Duration,
-    /// Whether the current `inner` has returned at least one real sample
-    /// since it was (re)opened -- decides `Disconnected` vs
-    /// `NeverConnected` the next time it errors, mirroring `uplink.rs`'s
-    /// own "reached login" distinction.
-    productive: bool,
+    /// When the current `inner` returned its first real sample since it
+    /// was (re)opened, on the env clock; `None` until then. Decides
+    /// `Disconnected { up_for }` vs `NeverConnected` the next time it
+    /// errors, mirroring `uplink.rs`'s own "reached login" distinction, and
+    /// whether it stayed up `STABLE_UPTIME` -- the only loss that restarts
+    /// the ladder (MAN-770).
+    productive_since: Option<Instant>,
+    /// The wait the current connection's attempt slept before it opened;
+    /// `Duration::ZERO` for the original source. A short productive loss
+    /// climbs one rung above it, so a receiver that sends a little and
+    /// hangs up is not retried once a second forever (MAN-770).
+    attempt_rung: Duration,
     /// Whether the current `inner` came from `opener` (a reconnect) rather
     /// than being the original source passed to `new`/`with_env` -- gates
     /// the pre-first-read stop check (MAN-252): a stop that lands before
@@ -368,7 +375,8 @@ impl<E: ReconnectEnv> ReconnectingSource<E> {
             pace_from_attempt_start: false,
             attempt_started: None,
             open_time_credit: Duration::ZERO,
-            productive: false,
+            productive_since: None,
+            attempt_rung: Duration::ZERO,
             reopened: false,
             resumption_anchor: None,
             last_ok,
@@ -580,6 +588,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                     let wait = self
                         .backoff
                         .saturating_sub(std::mem::take(&mut self.open_time_credit));
+                    self.attempt_rung = self.backoff;
                     if !self.env.sleep(wait, &self.stop) {
                         // Ctrl-C during the outage: end of stream, with the
                         // outage left pending (MAN-258).
@@ -663,7 +672,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                                 .map_or(now, |anchor| anchor.min(now)),
                         );
                         self.inner = Some(src as Box<dyn IqSource>);
-                        self.productive = false;
+                        self.productive_since = None;
                         self.reopened = true;
                         continue;
                     }
@@ -707,10 +716,12 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                     return Ok(0);
                 }
                 Ok(n) => {
-                    if !self.productive {
-                        self.productive = true;
+                    if self.productive_since.is_none() {
+                        // The ladder restarts only once this connection has
+                        // stayed up `STABLE_UPTIME` (MAN-770), decided at
+                        // its loss below.
+                        self.productive_since = Some(self.env.now());
                         self.attempt_started = None;
-                        self.backoff = INITIAL_BACKOFF; // ladder resets on recovery
                         if let Some(resumed_at) = self.resumption_anchor.take() {
                             let outage = resumed_at.duration_since(self.last_ok);
                             let gap = (outage.as_secs_f64() * self.fs).round() as u64;
@@ -735,16 +746,24 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                     return Ok(n);
                 }
                 Err(e) => {
-                    let outcome = if self.productive {
-                        AttemptOutcome::Disconnected
-                    } else {
-                        AttemptOutcome::NeverConnected
-                    };
+                    let now = self.env.now();
+                    let outcome = AttemptOutcome::from_uptime(
+                        self.productive_since
+                            .take()
+                            .map(|since| now.saturating_duration_since(since)),
+                    );
                     self.inner = None;
                     if let Some(totals) = &self.input_health {
                         totals.retire_current();
                     }
-                    self.backoff = next_backoff(self.backoff, &outcome).min(self.max_backoff);
+                    // A short productive loss climbs from the rung this
+                    // connection's attempt waited on; a never-productive one
+                    // from the current rung; a stable one restarts at 1 s.
+                    let below = match outcome {
+                        AttemptOutcome::Disconnected { .. } => self.attempt_rung,
+                        AttemptOutcome::NeverConnected => self.backoff,
+                    };
+                    self.backoff = next_backoff(below, &outcome).min(self.max_backoff);
                     // A reopen that failed before its first sample is still
                     // one attempt: its handshake and read count against the
                     // next wait, as a failed open's do.
@@ -771,7 +790,8 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
                     // MAN-201: an outage delivers no hops, so report it now:
                     // the engine settles each track's last call rather than
                     // holding it for however long the outage lasts.
-                    if self.report_stalls && outcome == AttemptOutcome::Disconnected {
+                    if self.report_stalls && matches!(outcome, AttemptOutcome::Disconnected { .. })
+                    {
                         self.stalled = true;
                         return Ok(0);
                     }
@@ -800,6 +820,7 @@ impl<E: ReconnectEnv> IqSource for ReconnectingSource<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manta_server::backoff::STABLE_UPTIME;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::rc::Rc;
@@ -1776,7 +1797,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 8);
         assert_eq!(env_handle.sleeps_secs(), vec![1, 2, 4, 8, 16, 32, 60, 60]);
 
-        // The recovered source drops again -- the ladder must have reset.
+        // The recovered source held for `STABLE_UPTIME`, then drops -- the
+        // ladder must have reset (MAN-770: a shorter hold would climb).
+        env_handle.advance(STABLE_UPTIME);
         let n2 = src.read(&mut b).unwrap();
         assert_eq!(n2, 8);
         assert_eq!(
@@ -1784,6 +1807,89 @@ mod tests {
             Some(1),
             "the ladder must reset to the initial backoff after a productive connection"
         );
+    }
+
+    /// MAN-770: `count` sources (the first plus `count - 1` reopened) that
+    /// each deliver one chunk and then error, then a source that keeps
+    /// delivering. Returns the waits slept, in seconds.
+    fn waits_for_sources_that_deliver_and_drop(
+        count: usize,
+        max_backoff: Option<Duration>,
+        hold_before_drop: impl Fn(usize) -> Duration,
+    ) -> Vec<u64> {
+        let first = scripted(FS, CENTER, vec![ok_chunk(8), err_chunk("hung up")]);
+        let mut script: VecDeque<anyhow::Result<ScriptedSource>> = (1..count)
+            .map(|_| {
+                Ok(scripted(
+                    FS,
+                    CENTER,
+                    vec![ok_chunk(8), err_chunk("hung up")],
+                ))
+            })
+            .collect();
+        script.push_back(Ok(scripted(FS, CENTER, vec![ok_chunk(8)])));
+        let (opener, calls) = opener_from(script);
+        let (health, _log) = health_recorder();
+        let env = FakeEnv::new();
+        let env_handle = env.clone();
+        let mut src = ReconnectingSource::with_env(
+            "test",
+            Box::new(first),
+            opener,
+            no_stop(),
+            true,
+            health,
+            env,
+        );
+        if let Some(cap) = max_backoff {
+            src = src.with_max_backoff(cap);
+        }
+
+        let mut b = buf(8);
+        for connection in 0..=count {
+            // Each read returns the next connection's first chunk (the
+            // first read, the original source's).
+            assert_eq!(src.read(&mut b).unwrap(), 8, "connection {connection}");
+            if connection < count {
+                env_handle.advance(hold_before_drop(connection));
+            }
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), count);
+        env_handle.sleeps_secs()
+    }
+
+    /// MAN-770: a receiver that sends a little and hangs up, again and
+    /// again, climbs the ladder like one that refuses the connection --
+    /// before, every first sample reset it and the loop retried once a
+    /// second forever.
+    #[test]
+    fn a_source_that_delivers_and_drops_within_a_minute_climbs_the_ladder() {
+        let waits = waits_for_sources_that_deliver_and_drop(10, None, |_| Duration::ZERO);
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
+    }
+
+    /// MAN-770: an input capped at 5 s (SDRconnect, TCI) climbs to its cap.
+    #[test]
+    fn a_capped_source_that_keeps_dropping_climbs_to_its_cap() {
+        let waits =
+            waits_for_sources_that_deliver_and_drop(5, Some(Duration::from_secs(5)), |_| {
+                Duration::from_secs(2)
+            });
+        assert_eq!(waits, vec![1, 2, 4, 5, 5]);
+    }
+
+    /// MAN-770: a connection that held for `STABLE_UPTIME` and then drops
+    /// retries after 1 s, and the ladder starts again from the bottom.
+    #[test]
+    fn a_source_that_held_a_minute_restarts_the_ladder() {
+        let waits = waits_for_sources_that_deliver_and_drop(4, None, |connection| {
+            if connection == 2 {
+                STABLE_UPTIME
+            } else {
+                Duration::from_secs(5)
+            }
+        });
+        assert_eq!(waits, vec![1, 2, 1, 2]);
     }
 
     #[test]

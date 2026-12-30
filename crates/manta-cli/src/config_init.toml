@@ -294,6 +294,7 @@
 # Optional HPSDR capacity declaration, only on the first input for a radio.
 # Shared HL2 receivers are probed at startup; other gateware needs this fallback.
 #receivers = 4
+# For soapy, choose a receiver rate equal to 93.75 Hz times a power of two of at least 4.
 #rate_hz = 192000.0                  # required for soapy and hpsdr: sample rate, Hz; optional for tci (24000 to 384000; omit to keep the radio program's rate)
 
 # type = "sdrconnect", SDRconnect headless: host and freq_hz required.
@@ -381,8 +382,8 @@
 
 
 # --- Daily band sets ---------------------------------------------------------
-# With two or more [[input]] entries, switch protocol-1 receivers at UTC times.
-# Repeat this table for each daily set. Unnamed receivers use input.freq_hz.
+# With one or more inputs, switch protocol-1 receivers at UTC times.
+# Repeat this table for each daily set. Receivers omitted from a set use input.freq_hz.
 #[[band_set]]
 #name = "night"                     # no default; unique set name
 #at_utc = "21:00"                   # no default; HH:MM UTC
@@ -396,6 +397,7 @@
 #contest_bands = []                 # valid band names, chosen first
 #chunk_minutes = 60                 # divides 60
 #history_days = 7                  # trailing days for least-recorded ranking
+#min_free_gb = 25                  # whole GB kept free on dir's volume; 0 turns it off
 
 # --- Spot filters ------------------------------------------------------------
 

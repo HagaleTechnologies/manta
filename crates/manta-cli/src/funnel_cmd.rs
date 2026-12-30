@@ -58,7 +58,7 @@ struct Header<'a> {
     bypasses: Vec<&'static str>,
 }
 
-fn sha256_file(p: &Path) -> Result<String> {
+pub(crate) fn sha256_file(p: &Path) -> Result<String> {
     let bytes = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
     Ok(Sha256::digest(&bytes)
         .iter()
@@ -83,7 +83,7 @@ fn sidecar_sha256(recording: &Path) -> Result<Option<String>> {
 
 /// Unix seconds as ISO-8601 UTC (`2025-11-29T00:00:00Z`), the form
 /// `--capture-start` takes. Howard Hinnant's `civil_from_days`.
-fn utc_iso(unix_s: i64) -> String {
+pub(crate) fn utc_iso(unix_s: i64) -> String {
     let days = unix_s.div_euclid(86_400);
     let rem = unix_s.rem_euclid(86_400);
     let z = days + 719_468;

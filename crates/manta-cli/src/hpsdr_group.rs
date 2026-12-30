@@ -51,7 +51,10 @@ struct Generation {
     metadata: Vec<Metadata>,
     started_at: Instant,
     retired: AtomicBool,
-    productive: AtomicBool,
+    /// When a member first delivered samples from this generation, on the
+    /// group clock. Only a generation productive for `STABLE_UPTIME`
+    /// restarts the ladder when it fails (MAN-770).
+    productive_at: OnceLock<Instant>,
     retire: Box<dyn Fn() + Send + Sync>,
     retune: Option<RetuneCallback>,
 }
@@ -217,7 +220,7 @@ impl Group {
                 started_at: opened.started_at,
                 slots: Mutex::new(opened.sources.into_iter().map(Some).collect()),
                 retired: AtomicBool::new(false),
-                productive: AtomicBool::new(false),
+                productive_at: OnceLock::new(),
                 retire: opened.retire,
                 retune: opened.retune,
             });
@@ -319,11 +322,22 @@ impl Group {
         }
         let mut state = self.state.lock().expect("HPSDR group poisoned");
         if matches!(state.phase, Phase::Retiring) {
-            state.backoff = if generation.productive.load(Ordering::Relaxed) {
-                INITIAL_BACKOFF
-            } else {
-                next_backoff(state.backoff, &AttemptOutcome::NeverConnected)
+            let now = self.now();
+            let outcome = AttemptOutcome::from_uptime(
+                generation
+                    .productive_at
+                    .get()
+                    .map(|since| now.saturating_duration_since(*since)),
+            );
+            // A short productive generation climbs one rung above the wait
+            // that preceded it (none for the first open, so its short loss
+            // waits 1 s); a never-productive one from the current rung; one
+            // productive for `STABLE_UPTIME` restarts at 1 s (MAN-770).
+            let below = match outcome {
+                AttemptOutcome::Disconnected { .. } if generation.id == 0 => Duration::ZERO,
+                _ => state.backoff,
             };
+            state.backoff = next_backoff(below, &outcome);
             state.phase = Phase::Retrying(self.now() + state.backoff);
         }
         self.changed.notify_all();
@@ -346,7 +360,7 @@ impl Group {
         if !self.is_current(generation) {
             return false;
         }
-        generation.productive.store(true, Ordering::Relaxed);
+        generation.productive_at.get_or_init(|| self.now());
         health[index](true);
         true
     }
@@ -1489,6 +1503,34 @@ mod tests {
         );
         assert_eq!(f.opens.load(Ordering::Relaxed), 11);
         assert_eq!(f.retires.load(Ordering::Relaxed), 10);
+    }
+
+    /// MAN-770: a radio that delivers and fails within a minute, again and
+    /// again, climbs the ladder; before, every productive generation reset
+    /// it and the group reopened once a second forever. A generation
+    /// productive for `STABLE_UPTIME` still restarts it at 1 s.
+    #[test]
+    fn a_generation_that_delivers_and_fails_within_a_minute_climbs_the_ladder() {
+        let f = fixture();
+        let _sources = open_pair(&f.group);
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let generation = current(&f.group);
+            assert!(f.group.productive(&generation, 0));
+            *f.time.lock().unwrap() += Duration::from_secs(2);
+            f.group.failed(&generation);
+            let backoff = f.group.state.lock().unwrap().backoff;
+            waits.push(backoff.as_secs());
+            *f.time.lock().unwrap() += backoff;
+            f.group.wait(0).unwrap().unwrap();
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+
+        let generation = current(&f.group);
+        assert!(f.group.productive(&generation, 0));
+        *f.time.lock().unwrap() += manta_server::backoff::STABLE_UPTIME;
+        f.group.failed(&generation);
+        assert_eq!(f.group.state.lock().unwrap().backoff, INITIAL_BACKOFF);
     }
 
     #[test]

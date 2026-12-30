@@ -102,11 +102,14 @@ type ResultKey = (i64, usize, FtxWindow);
 #[derive(Default)]
 struct State {
     registered: BTreeSet<WindowKey>,
-    // A window's slots arrive in time order. Publish only when every replay
-    // window has passed a slot's start, or its input has ended. Keeping a
-    // watermark per window matters when FT4 and FT8 share an input.
+    // A window's slots arrive in time order. An active replay window must
+    // pass a slot's start before it can publish. Keeping a watermark per
+    // window matters when FT4 and FT8 share an input.
     watermarks: BTreeMap<WindowKey, Option<i64>>,
     ended: BTreeSet<usize>,
+    // MAN-794: windows whose clock ran out before their input ended; they
+    // report nothing more, so their watermark no longer holds peers back.
+    retired: BTreeSet<WindowKey>,
     pending: BTreeMap<ResultKey, SlotResult>,
     dedupe: Dedupe,
 }
@@ -162,7 +165,7 @@ impl Publisher {
             CycleOutcome::Incomplete => FtxCycleOutcome::Incomplete,
             CycleOutcome::Dropped => FtxCycleOutcome::Dropped,
         };
-        metrics.record_ftx_cycle(name, mode, outcome);
+        metrics.record_ftx_cycles(name, mode, outcome, result.count);
         if result.outcome == CycleOutcome::Decoded {
             metrics.set_ftx_decode_seconds(name, mode, result.decode_s);
             metrics.record_ftx_decodes(mode, result.messages.len() as u64);
@@ -213,8 +216,10 @@ impl Publisher {
 
     fn flush(&self, st: &mut State) {
         while let Some((&key, _)) = st.pending.first_key_value() {
-            if !st.watermarks.iter().all(|(&(input, _), at)| {
-                st.ended.contains(&input) || at.is_some_and(|at| at > key.0)
+            if !st.watermarks.iter().all(|(&(input, window), at)| {
+                st.ended.contains(&input)
+                    || st.retired.contains(&(input, window))
+                    || at.is_some_and(|at| at > key.0)
             }) {
                 break;
             }
@@ -240,7 +245,7 @@ impl FtxSink for Publisher {
                 .watermarks
                 .get_mut(&key)
                 .expect("registered replay window");
-            *at = Some(result.slot_start_ms);
+            *at = Some(result.last_slot_start_ms());
             st.pending
                 .insert((result.slot_start_ms, result.input, result.window), result);
             self.flush(&mut st);
@@ -252,6 +257,13 @@ impl FtxSink for Publisher {
         let mut st = self.state.lock().expect("FTx publisher lock");
         st.ended.insert(input);
         self.flush(&mut st);
+    }
+    fn window_ended(&self, input: usize, window: FtxWindow) {
+        let mut st = self.state.lock().expect("FTx publisher lock");
+        let key = (input, window);
+        if st.watermarks.contains_key(&key) && st.retired.insert(key) {
+            self.flush(&mut st);
+        }
     }
 }
 
@@ -377,6 +389,7 @@ mod tests {
             input,
             window: FT8,
             slot_start_ms: start,
+            count: 1,
             outcome: CycleOutcome::Decoded,
             messages: vec![FtxMessage {
                 text: text.into(),
@@ -387,6 +400,69 @@ mod tests {
             decode_s: 0.1,
             error: None,
         }
+    }
+    fn incomplete(input: usize, start: i64, count: u64) -> SlotResult {
+        SlotResult {
+            input,
+            window: FT8,
+            slot_start_ms: start,
+            count,
+            outcome: CycleOutcome::Incomplete,
+            messages: Vec::new(),
+            decode_s: 0.0,
+            error: None,
+        }
+    }
+    #[test]
+    fn an_incomplete_run_counts_every_slot_it_covers() {
+        let (p, _, m) = publisher(0.0);
+        p.slot(incomplete(0, 0, 4));
+        assert!(m.render_prometheus_text().contains(
+            "manta_ftx_cycles_total{input=\"file\",mode=\"FT8\",outcome=\"incomplete\"} 4"
+        ));
+    }
+    #[test]
+    fn an_incomplete_run_moves_the_replay_watermark_to_its_last_slot() {
+        let (p, b, m) = publisher(0.0);
+        p.register(0, &[FT8], true);
+        p.register(1, &[FT8], true);
+        let mut rx = b.subscribe_json();
+        p.slot(result(1, 30_000, "CQ K1ABC FN31"));
+        p.slot(result(1, 45_000, "K1ABC W1AW -12"));
+        assert!(spots(&mut rx).is_empty());
+        p.slot(incomplete(0, 0, 4));
+        let got = spots(&mut rx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].callsign, "K1ABC");
+        assert!(m.render_prometheus_text().contains(
+            "manta_ftx_cycles_total{input=\"file\",mode=\"FT8\",outcome=\"incomplete\"} 4"
+        ));
+    }
+    #[test]
+    fn a_retired_replay_window_stops_holding_back_its_peers() {
+        let (p, b, _) = publisher(0.0);
+        let ft4 = FtxWindow {
+            mode: FtxMode::Ft4,
+            dial_hz: 14_080_000,
+        };
+        p.register(0, &[FT8, ft4], true);
+        p.register(1, &[FT8], true);
+        let mut rx = b.subscribe_json();
+        p.slot(result(1, 30_000, "CQ K1ABC FN31"));
+        p.slot(result(1, 45_000, "K1ABC W1AW -12"));
+        // Input 0's window reports its last slot, then its clock runs out.
+        p.slot(incomplete(0, 15_000, 1));
+        assert!(spots(&mut rx).is_empty());
+        p.window_ended(0, FT8);
+        // FT4 on input 0 is still active and must pass the peer's slot.
+        assert!(spots(&mut rx).is_empty());
+        p.slot(SlotResult {
+            window: ft4,
+            ..incomplete(0, 37_500, 1)
+        });
+        let got = spots(&mut rx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].callsign, "K1ABC");
     }
     fn publisher(ppm: f64) -> (Publisher, Arc<SpotBus>, Arc<Metrics>) {
         let p = Publisher::new(vec![("file".into(), ppm), ("other".into(), 0.0)]);

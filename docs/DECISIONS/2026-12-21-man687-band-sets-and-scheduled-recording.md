@@ -60,3 +60,17 @@ The implementation is exercised by loopback protocol-1 radio fixtures, config te
 ## Overlap
 
 MAN-685 changes protocol-1 receive threading. The receiver's retune state stays in `Inner` and the settle discard stays in `Inner::enqueue`, so the branch merged second must rebase and verify both behaviors together.
+
+## MAN-781 addendum (2026-12-28)
+
+The input-count requirement in D1 and D10 is lifted. A one-input run with a
+band set or scheduled recording now uses the scheduled runner. One input with
+neither table keeps its existing execution path. A lone HPSDR receiver must
+explicitly use protocol 1 for live retuning. Scheduled single-input runs use
+the named-input log shape from MAN-13 D13.
+
+## MAN-771 addendum (2026-12-28)
+
+D17's full-disk case now pauses scheduled recording below `[recording] min_free_gb`
+(default 25 GB) instead of failing each chunk. D9 gains `recording.min_free_gb`
+as a live reload key. See [MAN-771](2026-12-28-man771-recording-free-space-floor.md).
