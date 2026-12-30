@@ -217,7 +217,10 @@ class ReleaseJobTests(unittest.TestCase):
         text = wf.read(WORKFLOW)
         build = wf.job_block(text, "build")
         names = re.findall(r"^\s*(?:- )?artifact:\s*(\S+)\s*$", "\n".join(wf.code_lines(build)), re.M)
-        uploads = [s for s in wf.steps(build) if uses(s).startswith("actions/upload-artifact@")]
+        # MAN-761's pinned arm64 baseline (`pgo-arm64-baseline`, outside the `manta-*` download
+        # pattern) is a measurement input, never a release asset.
+        uploads = [s for s in wf.steps(build) if uses(s).startswith("actions/upload-artifact@")
+                   and with_field(s, "name") != "pgo-arm64-baseline"]
         self.assertEqual(len(uploads), 1)
         self.assertEqual(with_field(uploads[0], "name"), "${{ matrix.artifact }}")
         # MAN-540: the build upload's path list, so a leg's .deb reaches the release job.

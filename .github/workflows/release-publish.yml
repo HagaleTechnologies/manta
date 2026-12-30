@@ -59,6 +59,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
   BIN_NAME: manta
+  # MAN-761: whether a v* tag ships the profile-guided arm64 binary. 'false' until the
+  # candidate passes the hosted dry run, the Pi 5 and Pi 4 runs and the frozen-corpus gate
+  # (docs/DECISIONS/2026-11-10-man528-release-profile.md, MAN-761; docs/RUNBOOKS/release.md).
+  # Until then a tag ships the pinned-profile binary and only a publish=false dispatch builds
+  # the candidate. Activation is a reviewed change to 'true'; reverting it is the rollback.
+  ARM64_PGO_QUALIFIED: 'false'
 
 concurrency:
   # Deliberately per-ref, NOT repo-wide: each release genuinely is
@@ -239,7 +245,63 @@ jobs:
 
       - name: Build (cross)
         if: matrix.use_cross
-        run: cross build --release -p manta-cli --target ${{ matrix.target }}
+        run: cross build --release --locked -p manta-cli --target ${{ matrix.target }}
+
+      # The arm64 package check below and the MAN-761 training run both run arm64
+      # containers on this x86_64 runner.
+      - name: Set up QEMU for the arm64 package check
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      # MAN-761: the profile-guided arm64 candidate, for the default-feature arm64 archive and
+      # .deb only. A publish=false dispatch always builds it, for qualification; a tag builds
+      # it only once ARM64_PGO_QUALIFIED is 'true'. A publishing dispatch and every other
+      # target keep the pinned-profile binary. scripts/tests/test_package_release.py runs
+      # this step's body.
+      - name: Decide the arm64 PGO candidate
+        id: pgo
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          enabled=false
+          if [ "$EVENT" = workflow_dispatch ] && [ "$PUBLISH" != true ]; then
+            enabled=true
+          elif [ "$EVENT" = push ] && [ "$ARM64_PGO_QUALIFIED" = true ]; then
+            enabled=true
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+
+      # llvm-profdata comes from the pinned toolchain's llvm-tools (rust-toolchain.toml picks
+      # it in this checkout), so it reads the profile format that compiler writes. ALSA is
+      # for the host-side scene render and parity test.
+      - name: Install the arm64 PGO tools
+        if: steps.pgo.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup component add llvm-tools
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+
+      # Regenerates the profile from this commit on every run (a committed profile goes stale
+      # silently), checks decode parity against the pinned binary, and only then replaces
+      # the binary the two package steps below read. Any failure stops the job here.
+      - name: Build the arm64 PGO candidate
+        if: steps.pgo.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/pgo-arm64-baseline/${BIN_NAME}"
+          mkdir -p "$(dirname "$baseline")"
+          cp "target/${{ matrix.target }}/release/${BIN_NAME}" "$baseline"
+          bash scripts/build-arm64-pgo.sh \
+            --baseline "$baseline" \
+            --scratch "$RUNNER_TEMP/pgo" \
+            --output "target/${{ matrix.target }}/release/${BIN_NAME}"
 
       # MAN-65 finding 2 (PR #78 review): on a clean Windows install without
       # the VC++ 2015-2022 Redistributable, a dynamically-CRT-linked
@@ -321,10 +383,23 @@ jobs:
             --man-dir man-pages \
             --out-dir .
 
-      # The arm64 package's check below runs an arm64 container on this x86_64 runner.
-      - name: Set up QEMU for the arm64 package check
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      # MAN-761: both packages ship the checked candidate, byte for byte.
+      - name: Check both arm64 packages carry the PGO candidate
+        if: steps.pgo.outputs.enabled == 'true'
+        shell: bash
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          BINARY: target/${{ matrix.target }}/release/manta
+        run: |
+          set -euo pipefail
+          check="$RUNNER_TEMP/pgo-package-check"
+          rm -rf "$check"
+          mkdir -p "$check/tar" "$check/deb"
+          tar -xzf "$ARTIFACT.tar.gz" -C "$check/tar"
+          dpkg-deb -x "$ARTIFACT.deb" "$check/deb"
+          cmp "$BINARY" "$check/tar/$ARTIFACT/${BIN_NAME}"
+          cmp "$BINARY" "$check/deb/usr/bin/${BIN_NAME}"
+          sha256sum "$BINARY"
 
       # The operator's machine: a fresh Debian bookworm (the base of 64-bit Raspberry Pi OS
       # bookworm) with nothing from this runner but the package and the checker, both read-only.
@@ -365,6 +440,17 @@ jobs:
             ${{ matrix.artifact }}.zip
             ${{ matrix.artifact }}.deb
           if-no-files-found: ignore
+          retention-days: 14
+
+      # The pinned binary the candidate is measured against on the Pis, from the same run.
+      # Not a `manta-*` name, so the release job's download never publishes it.
+      - name: Upload the pinned arm64 baseline
+        if: steps.pgo.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch' && !inputs.publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgo-arm64-baseline
+          path: ${{ runner.temp }}/pgo-arm64-baseline/manta
+          if-no-files-found: error
           retention-days: 14
 
   # MAN-82: one extra Linux x86_64 archive with the `soapy` input, for RTL-SDR, Airspy,

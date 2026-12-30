@@ -29,6 +29,24 @@ and on macOS (no taskset there, so no --cpu):
 
     python3 scripts/release-profile-ab.py --out /tmp/ab --threads 1,all --reps 7
 
+MAN-761 adds a `compare` mode for a PREBUILT pair: the pinned-profile release binary and its
+profile-guided (PGO) build. It builds nothing. It decodes every input in an ordered JSON list
+(`[{"id": ..., "path": ..., "decode_args": [...]}]`, paths relative to the list file; use
+absolute paths inside `decode_args`) with both binaries, the same argv and environment
+(`RAYON_NUM_THREADS=1`), and compares raw `manta decode --json` stdout byte for byte. stderr is
+kept apart. Default: one parity pass. `--reps N` adds a warm-up per input and arm, then N timed
+rounds that alternate which arm runs first (Pi 4: `--reps 3`). `--pi5-gate` is the ticket's Pi 5
+verdict: exactly four 300 s, 96 kS/s inputs (160, 40, 20, 15 m), three rounds, and PASS only when
+the sum of per-input minimum user+system CPU seconds of the PGO arm is at most 120.5, below the
+pinned arm's sum, and every decode (warm-ups included) succeeded with identical stdout:
+
+    python3 scripts/release-profile-ab.py compare --pinned-bin "$pinned" --pgo-bin "$candidate" \
+        --inputs four_bands.json --out /tmp/pi5 --pi5-gate
+
+Exit 0 on PASS, 1 on a failed decode, a stdout difference or a missed Pi 5 verdict, 2 on bad
+arguments or inputs (checked before any decode). Writes results.json and results.md in --out,
+with both binaries' SHA-256, every output digest and the first differing byte of a mismatch.
+
 Tests: python3 -m unittest scripts.tests.test_release_profile_ab -v
 """
 import argparse
@@ -37,6 +55,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import statistics
 import struct
@@ -402,8 +421,332 @@ def parse_args(argv):
     return args
 
 
+# MAN-761: compare a prebuilt pinned / profile-guided pair (see the module docstring).
+ARMS = ("pinned", "pgo")
+PI5_CAP_CPU_S = 120.5
+PI5_INPUTS = 4
+PI5_DURATION_S = 300.0
+PI5_DURATION_TOL_S = 0.5
+PI5_RATE_HZ = 96_000
+PI5_REPS = 3
+INPUT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+INPUT_KEYS = {"id", "path", "decode_args"}
+
+
+def load_inputs(path):
+    """The ordered input list as [{"id", "path" (absolute), "decode_args"}]. Raises ValueError
+    naming every problem: not a non-empty array, a bad or duplicate id, a missing recording, or
+    decode_args that is not a list of strings."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{path}: cannot read the input list: {e}") from e
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"{path}: the input list must be a non-empty JSON array")
+    base = os.path.dirname(os.path.abspath(path))
+    problems, entries, seen = [], [], set()
+    for i, item in enumerate(data):
+        where = f"{path}: entry {i}"
+        if not isinstance(item, dict):
+            problems.append(f"{where}: not a JSON object")
+            continue
+        extra = sorted(set(item) - INPUT_KEYS)
+        if extra:
+            problems.append(f"{where}: unknown keys {', '.join(extra)}")
+        ident = item.get("id")
+        if not isinstance(ident, str) or not INPUT_ID.match(ident):
+            problems.append(f"{where}: id must be letters, digits, '.', '_' or '-'")
+        elif ident in seen:
+            problems.append(f"{where}: duplicate id {ident!r}")
+        else:
+            seen.add(ident)
+        rel = item.get("path")
+        full = None
+        if not isinstance(rel, str) or not rel:
+            problems.append(f"{where}: path must be a non-empty string")
+        else:
+            full = os.path.normpath(os.path.join(base, rel))
+            if not os.path.isfile(full):
+                problems.append(f"{where}: recording {full} does not exist")
+        args = item.get("decode_args", [])
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            problems.append(f"{where}: decode_args must be a list of strings")
+            args = []
+        entries.append({"id": ident, "path": full, "decode_args": list(args)})
+    if problems:
+        raise ValueError("\n".join(problems))
+    return entries
+
+
+def pi5_input_problems(entries, info=wav_info):
+    """Why `entries` is not the ticket's Pi 5 set: four 300 s, 96 kS/s WAVs. Empty when it is."""
+    problems = []
+    if len(entries) != PI5_INPUTS:
+        problems.append(f"--pi5-gate needs exactly {PI5_INPUTS} inputs (160, 40, 20 and 15 m), "
+                        f"got {len(entries)}")
+    for e in entries:
+        try:
+            i = info(e["path"])
+        except (OSError, ValueError) as err:
+            problems.append(f"{e['id']}: {err}")
+            continue
+        if i["rate"] != PI5_RATE_HZ:
+            problems.append(f"{e['id']}: {i['rate']} Hz; --pi5-gate needs {PI5_RATE_HZ} Hz")
+        seconds = i["frames"] / i["rate"]
+        if abs(seconds - PI5_DURATION_S) > PI5_DURATION_TOL_S:
+            problems.append(f"{e['id']}: {seconds:.1f} s; --pi5-gate needs "
+                            f"{PI5_DURATION_S:.0f} s")
+    return problems
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def first_difference(a, b):
+    """Byte offset of the first difference between two files, or None when they are equal. A
+    file that is a strict prefix of the other differs at its own length."""
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        offset = 0
+        while True:
+            x, y = fa.read(1 << 16), fb.read(1 << 16)
+            if x != y:
+                n = min(len(x), len(y))
+                for i in range(n):
+                    if x[i] != y[i]:
+                        return offset + i
+                return offset + n
+            if not x:
+                return None
+            offset += len(x)
+
+
+def compare_decode_command(binary, path, decode_args):
+    return [binary, "decode", path, "--json"] + list(decode_args)
+
+
+def decode_schedule(entries, reps):
+    """[(label, entry, arm)] in run order, one decode at a time. reps 0: one parity pass, pinned
+    then pgo per input. Otherwise a warm-up of both arms per input, then `reps` rounds over the
+    inputs in list order; round r runs the arms rotated by r, so each goes first in turn."""
+    if reps == 0:
+        return [("parity", e, arm) for e in entries for arm in ARMS]
+    schedule = [("warmup", e, arm) for e in entries for arm in ARMS]
+    for r in range(reps):
+        order = ARMS[r % len(ARMS):] + ARMS[:r % len(ARMS)]
+        schedule += [(f"round{r + 1}", e, arm) for e in entries for arm in order]
+    return schedule
+
+
+def compare_pair(bins, entries, out, reps, runner=run_measured):
+    """Runs decode_schedule(); returns one record per input with every decode, its exit code,
+    stdout digest and any problem (a failed decode or stdout that differs from the input's
+    first successful decode, warm-ups included), plus the timed CPU seconds per arm."""
+    for sub in ("runs", "logs"):
+        os.makedirs(os.path.join(out, sub), exist_ok=True)
+    records = {
+        e["id"]: {"id": e["id"], "path": e["path"], "decode_args": e["decode_args"],
+                  "decodes": [], "reference": None, "cpu_s": {arm: [] for arm in ARMS}}
+        for e in entries
+    }
+    for label, entry, arm in decode_schedule(entries, reps):
+        rec = records[entry["id"]]
+        argv = compare_decode_command(bins[arm], entry["path"], entry["decode_args"])
+        stdout_path = os.path.join(out, "runs", f"{entry['id']}.{arm}.{label}.json")
+        err_path = os.path.join(out, "logs", f"{entry['id']}.{arm}.stderr.log")
+        with open(stdout_path, "wb") as sink, open(err_path, "ab") as err:
+            r = runner(argv, decode_env("1"), stdout=sink, stderr=err)
+        d = {"label": label, "arm": arm, "exit": r["exit"], "cpu_s": r.get("cpu_s"),
+             "wall_s": r.get("wall_s"), "stdout": stdout_path,
+             "bytes": os.path.getsize(stdout_path), "sha256": file_sha256(stdout_path)}
+        if r["exit"] != 0:
+            d["problem"] = f"exited {r['exit']}; see {err_path}"
+        elif rec["reference"] is None:
+            rec["reference"] = stdout_path
+        else:
+            offset = first_difference(rec["reference"], stdout_path)
+            if offset is not None:
+                d["first_difference"] = offset
+                d["problem"] = (f"stdout differs from {os.path.basename(rec['reference'])} "
+                                f"at byte {offset}")
+        if label.startswith("round"):
+            rec["cpu_s"][arm].append(r.get("cpu_s"))
+        rec["decodes"].append(d)
+        status = d.get("problem", "ok")
+        print(f"{entry['id']} {arm} {label}: {status}", flush=True)
+    return [records[e["id"]] for e in entries]
+
+
+def timing_summary(records):
+    """Per input: each arm's timed CPU seconds and their minimum; the sums of those minima and
+    the PGO arm's reduction against the pinned arm."""
+    bands, sums = [], {arm: 0.0 for arm in ARMS}
+    for rec in records:
+        row = {"id": rec["id"]}
+        for arm in ARMS:
+            trials = [c for c in rec["cpu_s"][arm] if c is not None]
+            if not trials:
+                raise ValueError(f"{rec['id']}: no timed {arm} decode")
+            row[arm] = {"trials": trials, "min": min(trials)}
+            sums[arm] += row[arm]["min"]
+        bands.append(row)
+    reduction = 1 - sums["pgo"] / sums["pinned"] if sums["pinned"] > 0 else None
+    return {"bands": bands, "sum_min_cpu_s": sums, "reduction": reduction}
+
+
+def compare_verdict(records, summary=None, pi5=False, cap=PI5_CAP_CPU_S):
+    """(passed, reasons). Every decode must succeed with identical stdout; under the Pi 5 gate
+    the PGO sum must also be at most `cap` and below the pinned sum (rounded to 1 us)."""
+    reasons = [f"{rec['id']} {d['arm']} {d['label']}: {d['problem']}"
+               for rec in records for d in rec["decodes"] if d.get("problem")]
+    if pi5:
+        pgo = round(summary["sum_min_cpu_s"]["pgo"], 6)
+        pinned = round(summary["sum_min_cpu_s"]["pinned"], 6)
+        if pgo > cap:
+            reasons.append(f"PGO total {pgo:.2f} CPU-s is above the {cap} CPU-s cap")
+        if pgo >= pinned:
+            reasons.append(f"PGO total {pgo:.2f} CPU-s is not below the pinned total "
+                           f"{pinned:.2f} CPU-s")
+    return not reasons, reasons
+
+
+def render_compare_markdown(report):
+    host = report["host"]
+    lines = [
+        "host: {machine}, {platform}, {cpu_model} x{cpus}, commit {commit}".format(
+            **{k: host.get(k, "?") for k in ("machine", "platform", "cpu_model", "cpus", "commit")}
+        ),
+    ]
+    if host.get("load_start") or host.get("load_end"):
+        lines.append(f"load average: start {host.get('load_start')}, end {host.get('load_end')}")
+    for key in ("throttled_start", "throttled_end", "arm_clock_start", "arm_clock_end"):
+        if host.get(key):
+            lines.append(f"{key}: {host[key]}")
+    for arm in ARMS:
+        b = report["binaries"][arm]
+        lines.append(f"{arm}: {b['path']} sha256 {b['sha256']} ({b['size_bytes']} B)")
+    lines += [
+        f"mode: {report['mode']}",
+        "",
+        "| input | decodes | pinned stdout sha256 | pgo stdout sha256 | parity |",
+        "|---|---|---|---|---|",
+    ]
+    for rec in report["inputs"]:
+        digests = {arm: " ".join(sorted({d["sha256"][:16] for d in rec["decodes"]
+                                         if d["arm"] == arm and d["exit"] == 0})) or "-"
+                   for arm in ARMS}
+        problems = [d["problem"] for d in rec["decodes"] if d.get("problem")]
+        parity = "identical" if not problems else problems[0]
+        lines.append(f"| {rec['id']} | {len(rec['decodes'])} | {digests['pinned']} | "
+                     f"{digests['pgo']} | {parity} |")
+    summary = report.get("timing")
+    if summary:
+        lines += [
+            "",
+            "| input | pinned CPU s | pinned min s | pgo CPU s | pgo min s | reduction |",
+            "|---|---|---|---|---|---|",
+        ]
+        for row in summary["bands"]:
+            p, g = row["pinned"], row["pgo"]
+            red = f"{1 - g['min'] / p['min']:.1%}" if p["min"] > 0 else "?"
+            lines.append(
+                f"| {row['id']} | {' '.join(f'{c:.2f}' for c in p['trials'])} | {p['min']:.2f} | "
+                f"{' '.join(f'{c:.2f}' for c in g['trials'])} | {g['min']:.2f} | {red} |"
+            )
+        sums = summary["sum_min_cpu_s"]
+        red = f"{summary['reduction']:.1%}" if summary["reduction"] is not None else "?"
+        lines.append(f"| sum of minima | | {sums['pinned']:.2f} | | {sums['pgo']:.2f} | {red} |")
+    verdict = report["verdict"]
+    lines.append("")
+    lines.append("verdict: PASS" if verdict["passed"] else "verdict: FAIL")
+    lines += [f"- {r}" for r in verdict["reasons"]]
+    return "\n".join(lines) + "\n"
+
+
+def parse_compare_args(argv):
+    p = argparse.ArgumentParser(
+        prog="release-profile-ab.py compare",
+        description="MAN-761: decode-parity and CPU A/B of a prebuilt pinned / PGO binary pair",
+    )
+    p.add_argument("--pinned-bin", required=True, help="the pinned-profile release binary")
+    p.add_argument("--pgo-bin", required=True, help="the profile-guided candidate binary")
+    p.add_argument("--inputs", required=True,
+                   help='ordered JSON list of {"id", "path", "decode_args"} entries')
+    p.add_argument("--out", required=True, help="directory for outputs, logs and results")
+    p.add_argument("--reps", type=int, default=None,
+                   help="timed rounds after a warm-up (default 0: one parity pass)")
+    p.add_argument("--pi5-gate", action="store_true",
+                   help=f"the ticket's Pi 5 verdict: four 300 s 96 kS/s inputs, {PI5_REPS} "
+                        f"rounds, PGO sum of minima <= {PI5_CAP_CPU_S} CPU-s")
+    args = p.parse_args(argv)
+    if args.pi5_gate:
+        if args.reps not in (None, PI5_REPS):
+            p.error(f"--pi5-gate runs exactly {PI5_REPS} rounds; drop --reps")
+        args.reps = PI5_REPS
+    elif args.reps is None:
+        args.reps = 0
+    if args.reps < 0:
+        p.error("--reps must be at least 0")
+    return args
+
+
+def compare_main(argv, runner=run_measured):
+    args = parse_compare_args(argv)
+    bins = {"pinned": os.path.abspath(args.pinned_bin), "pgo": os.path.abspath(args.pgo_bin)}
+    problems = [f"--{arm}-bin {path}: not an executable file" for arm, path in bins.items()
+                if not (os.path.isfile(path) and os.access(path, os.X_OK))]
+    entries = []
+    try:
+        entries = load_inputs(args.inputs)
+    except ValueError as e:
+        problems.append(str(e))
+    if args.pi5_gate and entries:
+        problems += pi5_input_problems(entries)
+    if problems:
+        for line in problems:
+            print(line, file=sys.stderr)
+        return 2
+
+    out = os.path.abspath(args.out)
+    os.makedirs(out, exist_ok=True)
+    host = host_facts(None)
+    binaries = {arm: {"path": path, "sha256": file_sha256(path),
+                      "size_bytes": os.path.getsize(path)} for arm, path in bins.items()}
+    records = compare_pair(bins, entries, out, args.reps, runner)
+    summary = timing_summary(records) if args.reps else None
+    host["load_end"] = "/".join(f"{x:.2f}" for x in os.getloadavg())
+    if shutil.which("vcgencmd"):
+        host["throttled_end"] = _capture(["vcgencmd", "get_throttled"])
+        host["arm_clock_end"] = _capture(["vcgencmd", "measure_clock", "arm"])
+    passed, reasons = compare_verdict(records, summary, pi5=args.pi5_gate)
+    if args.pi5_gate:
+        mode = f"Pi 5 gate: {PI5_REPS} rounds, PGO sum of minima <= {PI5_CAP_CPU_S} CPU-s"
+    elif args.reps:
+        mode = f"timing: {args.reps} rounds, parity verdict only"
+    else:
+        mode = "parity: one decode per input and arm"
+    report = {"host": host, "binaries": binaries, "mode": mode, "pi5_gate": args.pi5_gate,
+              "reps": args.reps, "inputs": records, "timing": summary,
+              "verdict": {"passed": passed, "reasons": reasons}}
+    md = render_compare_markdown(report)
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump(report, f, indent=2)
+    with open(os.path.join(out, "results.md"), "w") as f:
+        f.write(md)
+    print(md, end="")
+    return 0 if passed else 1
+
+
 def main(argv=None):
-    args = parse_args(sys.argv[1:] if argv is None else argv)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "compare":
+        return compare_main(argv[1:])
+    args = parse_args(argv)
     out = os.path.abspath(args.out)
     scene_dir = os.path.abspath(args.scene) if args.scene else os.path.join(out, "scene")
     wav = os.path.join(scene_dir, f"{SCENE_NAME}.wav")

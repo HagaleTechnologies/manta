@@ -418,4 +418,211 @@ codegen.
 
 - `strip`: a full strip took the default binary from 25,486,488 to
   19,711,128 bytes in research, but drops the symbols backtraces use.
-- `opt-level`, `target-cpu` and PGO.
+- `opt-level`. `target-cpu` and PGO were measured later by MAN-761
+  (section 12).
+
+## 12. MAN-761: profile-guided optimisation for the Linux arm64 release
+
+MAN-761 builds on this pin. It adds a profile-guided (PGO) build of the
+default-feature Linux arm64 binary, the one in `manta-linux-arm64.tar.gz`
+and `manta-linux-arm64.deb`, and rejects CPU-specific code generation. The
+`[profile.release]` pin above does not change. The PGO path ships nothing
+on a tag until the qualification checks in section 12.6 pass and a reviewed
+change turns it on.
+
+### 12.1 Decisions
+
+**D7. Adopt PGO for the default Linux arm64 archive and `.deb` only.** It
+is the only build-profile change the ticket measured above its 5% bar. Every
+other route keeps the plain pinned build:
+
+- `build-soapy-arm64` and the Docker `linux/arm64` and `linux/arm/v7` images
+  build with `--features soapy` and other targets, so they would need their
+  own profiles. They are follow-up work.
+- macOS gained 4.0% in the ticket (27.2 against 28.4 CPU-s), under the 5%
+  bar. Not adopted.
+- The training decode is CW only, so the `ftx` feature's FT8/FT4 decoder
+  gets no profile counts. The default arm64 binary does not build `ftx`.
+
+**D8. Gate the release on a checked-in setting.**
+`.github/workflows/release-publish.yml` sets
+`ARM64_PGO_QUALIFIED: 'false'` at the top level. The `build` leg for
+`aarch64-unknown-linux-gnu` decides in its `Decide the arm64 PGO candidate`
+step (id `pgo`) and builds the PGO candidate only:
+
+- on `workflow_dispatch` with `publish=false`, so the owner can test the
+  candidate without publishing it; or
+- on a tag push when `ARM64_PGO_QUALIFIED` is `'true'`.
+
+While the setting is `'false'`, a tag ships the pinned binary as before.
+Activation is a reviewed change that sets it to `'true'` after section 12.6
+records every check as passed. From then on, a PGO step that fails stops the
+release. Rollback is reverting that change: the next tag ships the pinned
+binary again.
+
+**D9. Regenerate the profile in the release job, never commit it.** A
+profile matches functions by name and control-flow hash, and both move when
+code or the compiler moves. A committed profile would go stale without any
+error. `scripts/build-arm64-pgo.sh` builds a fresh one from the tagged tree
+in the same job.
+
+**D10. Reject `target-cpu`.** CPU tuning stays at the target default. The
+ticket measured no useful gain from it: on the Pi 5, `-C target-cpu=native`
+(cortex-a76) took 125.8 CPU-s and `-C target-cpu=cortex-a72` 125.5 CPU-s,
+against 126.5 for the pinned build. On Apple M4, `apple-m4` took 32.7 CPU-s
+against 32.0. Worse, `cortex-a72` produced a binary that died with an
+illegal instruction on the Pi 4 (`ross`). The pinned compiler shows why
+(rustc 1.98.0, LLVM 22.1.8):
+
+```text
+$ rustc --print cfg --target aarch64-unknown-linux-gnu -C target-cpu=generic | grep target_feature
+target_feature="neon"
+$ rustc --print cfg --target aarch64-unknown-linux-gnu -C target-cpu=cortex-a72 | grep target_feature
+target_feature="aes"
+target_feature="crc"
+target_feature="neon"
+target_feature="pmuv3"
+target_feature="sha2"
+```
+
+`cortex-a72` turns on `aes` and `sha2`, the Armv8 Cryptography Extension.
+The Pi 4's BCM2711 is a Cortex-A72 built without that extension, so any
+instruction the compiler emits for those features traps as illegal on a
+Pi 4. The name of the CPU core does not say which optional extensions a
+given chip carries. The generic target enables only `neon`, which every
+64-bit Pi has.
+
+### 12.2 How the candidate is built
+
+`scripts/build-arm64-pgo.sh` is the one entry point. The release job runs it
+after the usual `cross build --release --locked -p manta-cli --target
+aarch64-unknown-linux-gnu`, with QEMU already set up on the x86_64 runner:
+
+```sh
+bash scripts/build-arm64-pgo.sh \
+  --baseline "$RUNNER_TEMP/pgo-arm64-baseline/manta" \
+  --scratch "$RUNNER_TEMP/pgo" \
+  --output target/aarch64-unknown-linux-gnu/release/manta
+```
+
+In order, the helper:
+
+1. Renders the training input, the 60 s, 192 kS/s, 300-signal `cpu_budget`
+   scene (section 2, D3), with `write_cpu_budget_scene`.
+2. Cross-builds an instrumented binary with
+   `RUSTFLAGS=-Cprofile-generate=/target/pgo/raw`, using the same target,
+   default features, cross 0.2.5 and pinned toolchain as the release build.
+3. Clears the raw profile directory, so build-script output never enters the
+   profile.
+4. Decodes the scene once with the instrumented binary, with
+   `RAYON_NUM_THREADS=1`, inside an arm64 `debian:bookworm` container under
+   QEMU. It requires a successful decode and at least one non-empty
+   `.profraw` file.
+5. Merges with `llvm-profdata` from the rustup `llvm-tools` component of the
+   pinned toolchain, and checks that the merged profile holds counts for
+   manta functions.
+6. Rebuilds with `RUSTFLAGS=-Cprofile-use=/target/pgo/merged.profdata`. A
+   `hash mismatch` warning in the build log fails the step even when rustc
+   succeeds.
+7. Checks that the result is an AArch64 ELF whose highest required GLIBC
+   version is no higher than the pinned build's.
+8. Runs `decode_fingerprints` as a paired check
+   (`MANTA_FINGERPRINT_BASE_BIN`, `MANTA_FINGERPRINT_CANDIDATE_BIN`): 23
+   vectors x 2 engines, 46 comparisons, both binaries run in the same arm64
+   container, stdout byte for byte.
+9. Only then replaces the packaging input atomically.
+
+Any failure leaves the pinned binary in place and fails the job. The
+archive and `.deb` then package the candidate, and a later step checks that
+both carry the same bytes. On a `publish=false` dispatch the job also
+uploads the pinned binary as `pgo-arm64-baseline`, an artifact name outside
+the `manta-*` pattern the release job publishes.
+
+### 12.3 What has been measured, and on what
+
+Two different builds are in play, and only the first has numbers.
+
+**The ticket's build** (origin/main `096b083e`, rustc 1.98.0, profile trained
+on the Pi on real 20 m and 160 m band slices from 2026-12-20 13Z; 40 m and
+15 m held out). Sum over four bands of the per-band minimum user+sys CPU-s,
+three interleaved repeats:
+
+| board | pinned | PGO | saving |
+|---|---|---|---|
+| Pi 5 (`barnard`), run 1 | 126.5 | 118.6 | 6.2% |
+| Pi 5 (`barnard`), run 2 | 128.0 | 119.7 | 6.5% |
+| Pi 4 (`ross`), run 1 | 417.6 | 373.7 | 10.5% |
+| Pi 4 (`ross`), run 2 | 404.7 | 353.0 | 12.8% |
+
+Output was byte-identical on both boards. Both were shared with other jobs
+during parts of the A/B.
+
+**The x86_64 research build** (MAN-761 research, rustc 1.98.0, LLVM 22.1.8).
+A PGO build matched the pinned build's `manta decode --json` output on the
+`cpu_budget` scene, two held-out synthetic scenes and 21 golden-vector
+recordings under both engines (42 of 42 runs). A profile trained only on
+`cpu_budget` gained about as much on the held-out scenes as one trained on
+them. This says nothing about the size of the Pi gain.
+
+**The release job's candidate** (profile trained on the generated
+`cpu_budget` scene, built by `scripts/build-arm64-pgo.sh`): no measurement
+yet. It is a different build from the ticket's, and section 12.6 is where
+its numbers go.
+
+### 12.4 Thresholds
+
+- **Pi 5 performance:** at most 120.5 CPU-s, summed over the four 300 s,
+  96 kS/s band slices (160, 40, 20 and 15 m, 2026-12-20 13Z) of the
+  per-band minimum over three interleaved trials, and below the paired
+  pinned binary's sum. 120.5 is the ticket's cap, 5.9% below its 128.0
+  reference. Every decode, warm-ups included, must give byte-identical
+  stdout.
+- **Pi 4 compatibility:** both binaries start (`--version`) and decode the
+  four bands without an illegal instruction, with byte-identical stdout. The
+  saving is recorded, not gated.
+- **Frozen corpus:** every recording gives byte-identical
+  `manta decode --json` output from both binaries, and
+  `ab_gate.sh <pinned> <candidate>` prints `GATE PASS` (matched spots not
+  lower, false spots not higher).
+
+### 12.5 Command protocol
+
+`scripts/release-profile-ab.py compare` runs both binaries on the same
+inputs with the same arguments and environment and compares raw stdout:
+
+```sh
+python3 scripts/release-profile-ab.py compare --pinned-bin "$pinned" --pgo-bin "$candidate" \
+  --inputs "$four_bands" --out "$pi5_results" --pi5-gate
+```
+
+`--inputs` is an ordered JSON array of `{"id", "path", "decode_args"}`
+entries; `decode_args` is optional. With no timing flag the tool makes one
+parity pass. `--pi5-gate` requires exactly four 300 s, 96 kS/s WAVs, warms
+each arm once per band, then runs three timed rounds with the arms
+alternating first, one decode at a time with `RAYON_NUM_THREADS=1`. It sums
+each arm's per-band minimum and applies section 12.4. `--reps 3` in place of
+`--pi5-gate` runs the same timing protocol with no cap (the Pi 4 leg). The
+steps are in `docs/RUNBOOKS/release.md`, "Qualifying the arm64 PGO build
+(MAN-761)".
+
+Artifact identity: every check records the workflow run ID of the
+`publish=false` dispatch and the SHA-256 of both binaries, the candidate
+extracted from that run's `manta-linux-arm64.tar.gz` and the pinned binary
+from its `pgo-arm64-baseline` artifact.
+
+### 12.6 Qualification status
+
+None of these checks ran in the implementation container: it has no Docker
+daemon, no arm64 host and no access to the frozen corpus.
+
+| check | status | evidence |
+|---|---|---|
+| Hosted `publish=false` dispatch: cross mounts, QEMU training, arm64 profile merge, both packages, Debian smoke test | PENDING | run ID, wall time, training time |
+| Pi 5 performance (section 12.4) | PENDING | CPU totals, per-band times, board, OS, load, throttling |
+| Pi 4 compatibility (section 12.4) | PENDING | `--version` of both, saving, parity |
+| Frozen-corpus parity and `ab_gate.sh` `GATE PASS` | PENDING | slice coverage, matched and false spot totals, output digests |
+
+`ARM64_PGO_QUALIFIED` stays `'false'` until every row reads PASS for the same
+candidate recipe. If the Pi 5 cap is missed with parity intact, the next
+recipe adds a quiet, deterministic 96 kS/s scene to the training set, keeps
+the four measured bands held out, and re-runs every check.
