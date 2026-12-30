@@ -599,6 +599,122 @@ The checker changes the system it runs on: run
 disposable container or VM. The decisions behind the package are in
 [docs/DECISIONS/2026-11-09-man540-debian-package.md](../DECISIONS/2026-11-09-man540-debian-package.md).
 
+## Qualifying the arm64 PGO build (MAN-761)
+
+The default Linux arm64 archive and `.deb` can ship a profile-guided build.
+`.github/workflows/release-publish.yml` keeps it off for tags until
+`ARM64_PGO_QUALIFIED` is `'true'`. A `publish=false` dispatch always builds
+the candidate, so you can test it before turning it on. The decision, the
+thresholds and the status of each check are in
+[section 12 of the MAN-528 record](../DECISIONS/2026-11-10-man528-release-profile.md#12-man-761-profile-guided-optimisation-for-the-linux-arm64-release).
+Record every result there.
+
+### 1. Build the candidate
+
+Dispatch the workflow on the ref you want to qualify:
+
+```sh
+gh workflow run release-publish.yml --repo HagaleTechnologies/manta --ref <ref> -f publish=false
+```
+
+The `build (aarch64-unknown-linux-gnu, ...)` leg runs
+`scripts/build-arm64-pgo.sh`. Note the leg's wall time and the training
+step's time from its log. From that same run, download
+`manta-linux-arm64` (the archive and the `.deb`) and `pgo-arm64-baseline`
+(the pinned binary built in the same job):
+
+```sh
+gh run download <run-id> --repo HagaleTechnologies/manta -n manta-linux-arm64 -D cand
+gh run download <run-id> --repo HagaleTechnologies/manta -n pgo-arm64-baseline -D base
+tar -xzf cand/manta-linux-arm64.tar.gz -C cand
+dpkg-deb -x cand/manta-linux-arm64.deb cand/deb
+candidate=cand/manta-linux-arm64/manta
+pinned=base/manta
+chmod +x "$candidate" "$pinned"
+cmp "$candidate" cand/deb/usr/bin/manta
+"$candidate" --version && "$pinned" --version
+sha256sum "$candidate" "$pinned"
+```
+
+`cmp` must print nothing: the archive and the `.deb` carry the same binary.
+Record the run ID and both SHA-256 values. Use these two files for every
+check below.
+
+### 2. Pi 5 performance
+
+On an idle 64-bit Raspberry Pi 5 (`barnard` or equivalent), write
+`four_bands.json` with the 160, 40, 20 and 15 m 300 s, 96 kS/s slices from
+2026-12-20 13Z, in that order:
+
+```json
+[{"id": "160m", "path": "160m.wav"}, {"id": "40m", "path": "40m.wav"},
+ {"id": "20m", "path": "20m.wav"}, {"id": "15m", "path": "15m.wav"}]
+```
+
+Paths are relative to the list file. Then run:
+
+```sh
+python3 scripts/release-profile-ab.py compare --pinned-bin "$pinned" --pgo-bin "$candidate" \
+  --inputs four_bands.json --out pi5-results --pi5-gate
+```
+
+It passes at 120.5 CPU-s or less, below the pinned sum, with identical
+stdout on every decode. Record the totals, the per-band times, the board,
+the OS, the load and `vcgencmd get_throttled` before and after (the tool
+prints them). Repeat a session that other load or throttling disturbed.
+
+### 3. Pi 4 compatibility
+
+On a 64-bit Raspberry Pi 4 (`ross` or equivalent), run both binaries with
+`--version`, then the same comparison with `--reps 3` in place of
+`--pi5-gate`:
+
+```sh
+python3 scripts/release-profile-ab.py compare --pinned-bin "$pinned" --pgo-bin "$candidate" \
+  --inputs four_bands.json --out pi4-results --reps 3
+```
+
+It passes if both binaries start and finish every decode without an illegal
+instruction, and every comparison is identical. Record the saving.
+
+### 4. Frozen corpus
+
+On a Linux arm64 analysis host with read-only access to the bench corpus
+(`/Volumes/data/manta-rec/bench` or its mount), run the preamble from
+[the analysis-host runbook](analysis-host.md) once per binary:
+
+```sh
+python3 scripts/analysis-host.py check --recording-host "$RECORDING_HOST" \
+  --recordings "$RECORDINGS_DIR" --manta "$pinned" --build "$BUILD" || exit 1
+python3 scripts/analysis-host.py check --recording-host "$RECORDING_HOST" \
+  --recordings "$RECORDINGS_DIR" --manta "$candidate" --build "$BUILD" || exit 1
+```
+
+Write an inputs list that names every recording in the frozen corpus
+manifest, with the same per-input `decode_args` the gate uses, and compare
+the default `manta decode --json` output of both binaries on all of them:
+
+```sh
+python3 scripts/release-profile-ab.py compare --pinned-bin "$pinned" --pgo-bin "$candidate" \
+  --inputs corpus.json --out corpus-results
+"$bench/tools/ab_gate.sh" "$pinned" "$candidate"
+```
+
+Both must pass: every slice identical, and `GATE PASS` with no fewer matched
+spots and no more false spots. Record the slice count, the matched and false
+spot totals and the output digests. Keep the recordings and reports on the
+bench host.
+
+### 5. Activation and rollback
+
+When all four checks pass for the same candidate recipe, open a reviewed PR
+that records the results in section 12.6 of the MAN-528 record and sets
+`ARM64_PGO_QUALIFIED: 'true'` in `release-publish.yml`. After that, a tag
+builds the PGO binary, and a PGO step that fails stops the release. To roll
+back, revert that PR. The next tag ships the pinned binary again. If any
+check fails or a host is unavailable, record which one and leave the setting
+at `'false'`.
+
 ## What each artifact contains
 
 Every binary below is built with `[profile.release]` from the root
@@ -609,6 +725,9 @@ A change to that profile is re-measured with
 `gh workflow run release-publish.yml --repo HagaleTechnologies/manta --ref <branch> -f publish=false`
 before approval, so the Windows static-CRT, soapy and QEMU image builds run
 under it. See [the MAN-528 record](../DECISIONS/2026-11-10-man528-release-profile.md).
+Once `ARM64_PGO_QUALIFIED` is `'true'`, the default Linux arm64 binary is a
+profile-guided build of the same profile (see "Qualifying the arm64 PGO
+build (MAN-761)" above).
 
 - **Windows** (`manta-windows-x86_64.zip`): `manta.exe`, `README.md`,
   the two license files, and the unattended-service kit listed below. The

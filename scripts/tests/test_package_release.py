@@ -428,8 +428,10 @@ class WorkflowPackageStepTests(ArchiveAssertions):
                 build = wf.steps(wf.job_block(wf.read(name), "build"))
                 pkg = [i for i, s in enumerate(build)
                        if "scripts/package-release.py" in executable(wf.run_body(s))]
+                # MAN-761's pinned arm64 baseline upload is not a package upload.
                 upload = [i for i, s in enumerate(build)
-                          if (wf.field(s, "uses") or "").startswith("actions/upload-artifact@")]
+                          if (wf.field(s, "uses") or "").startswith("actions/upload-artifact@")
+                          and wf.field(wf.sub(s, "with"), "name") != "pgo-arm64-baseline"]
                 self.assertEqual(len(pkg), 1)
                 self.assertEqual(len(upload), 1)
                 self.assertLess(pkg[0], upload[0])
@@ -818,6 +820,228 @@ class CiFullTests(unittest.TestCase):
         self.assertEqual(len(found), 1, "ci-full.yml test job must run scripts.tests.test_package_release")
         self.assertIsNone(wf.field(found[0], "if"), "Windows keeps zip coverage: no if: gate")
         self.assertEqual(wf.field(found[0], "shell"), "bash")
+
+
+# MAN-761: the profile-guided arm64 candidate in the build job.
+PGO_WORKFLOW = "release-publish.yml"
+PGO_TARGET = "aarch64-unknown-linux-gnu"
+PGO_ARTIFACT = "manta-linux-arm64"
+PGO_BASELINE_ARTIFACT = "pgo-arm64-baseline"
+PGO_DEB_HELPERS = os.path.join(HERE, "test_package_deb.py")
+GH_TOKEN = re.compile(r"'[^']*'|==|!=|&&|\|\||!|\(|\)|[A-Za-z_][A-Za-z0-9_.-]*")
+
+
+def gh_eval(expr, ctx):
+    """Evaluates the GitHub expression subset the PGO steps use (context names, 'strings',
+    true/false, ==, !=, !, &&, ||, parentheses) against ctx {name: value}."""
+    tokens = GH_TOKEN.findall(expr)
+    if "".join(tokens) != "".join(expr.split()):
+        raise ValueError(f"unsupported expression: {expr}")
+    py = []
+    for t in tokens:
+        if t in ("&&", "||", "!"):
+            py.append({"&&": "and", "||": "or", "!": "not"}[t])
+        elif t in ("==", "!=", "(", ")") or t.startswith("'"):
+            py.append(t)
+        elif t in ("true", "false"):
+            py.append(repr(t == "true"))
+        else:
+            py.append(repr(ctx[t]))
+    return bool(eval(" ".join(py), {"__builtins__": {}}))
+
+
+def substitute(body, ctx):
+    """body with each ${{ name }} replaced by ctx[name]."""
+    return EXPR.sub(lambda m: str(ctx[m.group(1)]), body)
+
+
+class Arm64PgoWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.text = wf.read(PGO_WORKFLOW)
+        self.build = wf.steps(wf.job_block(self.text, "build"))
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def index(self, name):
+        found = [i for i, s in enumerate(self.build) if wf.field(s, "name") == name]
+        self.assertEqual(len(found), 1, name)
+        return found[0]
+
+    def step(self, name):
+        return self.build[self.index(name)]
+
+    def decide(self, event, publish, qualified):
+        """Runs the decide step's body as GitHub would; returns its `enabled` output."""
+        body = wf.run_body(self.step("Decide the arm64 PGO candidate"))
+        out = os.path.join(self.tmp, "github output")
+        open(out, "w").close()
+        env = dict(os.environ, EVENT=event, PUBLISH=publish, ARM64_PGO_QUALIFIED=qualified,
+                   GITHUB_OUTPUT=out)
+        subprocess.run(["bash", "-c", body], env=env, check=True)
+        with open(out) as f:
+            lines = [l.strip() for l in f if l.strip()]
+        self.assertEqual(len(lines), 1, lines)
+        key, _, value = lines[0].partition("=")
+        self.assertEqual(key, "enabled")
+        return value
+
+    def test_arm64_pgo_release_selection(self):
+        # The checked-in setting: qualification pending until a reviewed activation change.
+        self.assertRegex(self.text, r"(?m)^env:\n(?:  .*\n)*?  ARM64_PGO_QUALIFIED: 'false'\n")
+
+        decide = self.step("Decide the arm64 PGO candidate")
+        self.assertEqual(wf.field(decide, "id"), "pgo")
+        env = wf.sub(decide, "env")
+        self.assertIn("EVENT: ${{ github.event_name }}", " ".join(env))
+        self.assertIn("PUBLISH: ${{ inputs.publish }}", " ".join(env))
+
+        # (event, publish input as GitHub renders it, ARM64_PGO_QUALIFIED) -> enabled
+        cases = {
+            ("push", "", "false"): "false",               # a tag, qualification pending
+            ("push", "", "true"): "true",                 # a tag, qualification complete
+            ("workflow_dispatch", "false", "false"): "true",  # the qualification dry run
+            ("workflow_dispatch", "false", "true"): "true",
+            ("workflow_dispatch", "true", "false"): "false",  # a publishing dispatch
+            ("workflow_dispatch", "true", "true"): "false",
+        }
+        for (event, publish, qualified), want in cases.items():
+            with self.subTest(event=event, publish=publish, qualified=qualified):
+                self.assertEqual(self.decide(event, publish, qualified), want)
+
+        # Only the default arm64 leg runs the decide step; every PGO step follows its output.
+        gated = ("Install the arm64 PGO tools", "Build the arm64 PGO candidate",
+                 "Check both arm64 packages carry the PGO candidate")
+        for entry in matrix_include(self.text):
+            target = entry["target"]
+            with self.subTest(target=target):
+                runs = gh_eval(wf.field(decide, "if"), {"matrix.target": target})
+                self.assertEqual(runs, target == PGO_TARGET)
+                outputs = {"steps.pgo.outputs.enabled": "true" if runs else ""}
+                for name in gated:
+                    self.assertEqual(gh_eval(wf.field(self.step(name), "if"), outputs), runs, name)
+        for job in wf.job_ids(self.text):
+            if job != "build":
+                self.assertNotIn("build-arm64-pgo.sh", "\n".join(wf.job_block(self.text, job)), job)
+
+        # The pinned baseline is uploaded only by a nonpublishing dispatch that built a candidate,
+        # under a name the release job's `manta-*` download never publishes.
+        upload = self.step("Upload the pinned arm64 baseline")
+        self.assertEqual(wf.field(wf.sub(upload, "with"), "name"), PGO_BASELINE_ARTIFACT)
+        self.assertTrue((wf.field(upload, "uses") or "").startswith("actions/upload-artifact@"))
+        upload_if = wf.field(upload, "if")
+        for enabled, event, publish, want in (
+            ("true", "workflow_dispatch", False, True),
+            ("true", "workflow_dispatch", True, False),
+            ("true", "push", None, False),
+            ("false", "workflow_dispatch", False, False),
+            ("", "workflow_dispatch", False, False),
+        ):
+            ctx = {"steps.pgo.outputs.enabled": enabled, "github.event_name": event,
+                   "inputs.publish": publish}
+            with self.subTest(upload=ctx):
+                self.assertEqual(gh_eval(upload_if, ctx), want)
+        release = wf.job_block(self.text, "release")
+        patterns = [wf.field(wf.sub(s, "with"), "pattern") for s in wf.steps(release)
+                    if (wf.field(s, "uses") or "").startswith("actions/download-artifact@")]
+        self.assertIn("manta-*", patterns)
+        for pattern in patterns:
+            if pattern:
+                self.assertFalse(fnmatch.fnmatch(PGO_BASELINE_ARTIFACT, pattern), pattern)
+
+    def test_arm64_package_uses_checked_candidate(self):
+        order = ["Build (cross)", "Set up QEMU for the arm64 package check",
+                 "Decide the arm64 PGO candidate", "Install the arm64 PGO tools",
+                 "Build the arm64 PGO candidate", "Package", "Package (.deb)",
+                 "Check both arm64 packages carry the PGO candidate",
+                 "Verify the .deb in a clean Debian bookworm", "Upload the pinned arm64 baseline"]
+        at = [self.index(name) for name in order]
+        self.assertEqual(at, sorted(at), order)
+        self.assertIn("cross build --release --locked -p manta-cli",
+                      executable(wf.run_body(self.step("Build (cross)"))))
+
+        # A failed candidate build or check stops the job before anything is packaged.
+        for i in range(at[order.index("Build the arm64 PGO candidate")], len(self.build)):
+            step = self.build[i]
+            self.assertIsNone(wf.field(step, "continue-on-error"), wf.field(step, "name"))
+            self.assertNotRegex(wf.field(step, "if") or "", r"always\(\)|failure\(\)|cancelled\(\)",
+                                wf.field(step, "name"))
+
+        # Both package steps read the one canonical path the helper replaces.
+        ctx = {"matrix.target": PGO_TARGET, "matrix.exe_ext": "", "matrix.artifact": PGO_ARTIFACT,
+               "runner.os": "Linux", "needs.validate-tag.outputs.version": "0.1.0"}
+        canonical = f"target/{PGO_TARGET}/release/${{BIN_NAME}}"
+        candidate_body = substitute(wf.run_body(self.step("Build the arm64 PGO candidate")), ctx)
+        self.assertIn("bash scripts/build-arm64-pgo.sh", candidate_body)
+        self.assertIn(f'--output "{canonical}"', candidate_body)
+        for name in ("Package", "Package (.deb)"):
+            body = substitute(wf.run_body(self.step(name)), ctx)
+            self.assertIn(f'--binary "{canonical}"', body, name)
+
+        # Run the candidate step's body against a stand-in helper: a failure leaves the packaging
+        # input as it was, a success replaces it and keeps the pinned copy for the upload.
+        for helper_exit in (1, 0):
+            with self.subTest(helper_exit=helper_exit):
+                work = tempfile.mkdtemp(dir=self.tmp)
+                runner_temp = os.path.join(work, "runner temp")
+                os.makedirs(runner_temp)
+                binary = os.path.join(work, "target", PGO_TARGET, "release", "manta")
+                write_file(binary, b"pinned")
+                write_file(os.path.join(work, "scripts", "build-arm64-pgo.sh"),
+                           f'''#!/bin/bash
+set -euo pipefail
+while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift 2;; *) shift;; esac; done
+[ {helper_exit} -eq 0 ] || exit {helper_exit}
+printf candidate > "$out"
+'''.encode())
+                env = dict(os.environ, RUNNER_TEMP=runner_temp, BIN_NAME="manta")
+                proc = subprocess.run(["bash", "-c", candidate_body], cwd=work, env=env,
+                                      capture_output=True, text=True)
+                with open(binary, "rb") as f:
+                    shipped = f.read()
+                with open(os.path.join(runner_temp, "pgo-arm64-baseline", "manta"), "rb") as f:
+                    self.assertEqual(f.read(), b"pinned")
+                if helper_exit:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(shipped, b"pinned")
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(shipped, b"candidate")
+
+        self.check_packages_carry(ctx)
+
+    def check_packages_carry(self, ctx):
+        """Runs the package check against a real archive and .deb of one binary: it passes for
+        that binary and fails for any other."""
+        if shutil.which("dpkg-deb") is None:
+            self.skipTest("needs dpkg-deb to build and extract the .deb")
+        spec = importlib.util.spec_from_file_location("_pgo_deb_helpers", PGO_DEB_HELPERS)
+        deb_helpers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(deb_helpers)
+        deb, data = deb_helpers.build(self.tmp, target=PGO_TARGET)
+        work = tempfile.mkdtemp(dir=self.tmp)
+        shutil.copy(deb, os.path.join(work, f"{PGO_ARTIFACT}.deb"))
+        binary = os.path.join(work, "target", PGO_TARGET, "release", "manta")
+        write_file(binary, data)
+        os.chmod(binary, 0o755)
+        proc = run_helper("--binary", binary, "--artifact", PGO_ARTIFACT, "--format", "tar.gz",
+                          "--man-dir", fake_man_dir(work), "--out-dir", work)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        step = self.step("Check both arm64 packages carry the PGO candidate")
+        body = wf.run_body(step)
+        env = dict(os.environ, RUNNER_TEMP=os.path.join(work, "tmp"), BIN_NAME="manta")
+        for line in wf.sub(step, "env")[1:]:
+            key, _, value = line.strip().partition(": ")
+            env[key] = substitute(value, ctx)
+        os.makedirs(env["RUNNER_TEMP"])
+        proc = subprocess.run(["bash", "-c", body], cwd=work, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        write_file(binary, data + b"\x00")
+        proc = subprocess.run(["bash", "-c", body], cwd=work, env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":
