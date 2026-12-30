@@ -373,6 +373,34 @@ fn stop_ends_recording_until_the_next_start() {
     assert_eq!(samples(&dir.path().join("a.cf32")), [0.0, 1.0]);
     assert_eq!(samples(&dir.path().join("b.cf32")), [4.0, 5.0]);
 }
+
+#[test]
+fn a_chunk_closed_mid_block_keeps_its_held_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.cf32");
+    let steps = (0..100)
+        .map(|i| step(7_025_000.0, None, None, i * 20, 20))
+        .collect();
+    let (mut src, ctl) = start_chunked_recording(
+        Box::new(Script::new(steps)),
+        SystemTime::UNIX_EPOCH,
+        None,
+        namer(dir.path()),
+    );
+    ctl.post(start(path.clone()));
+    let mut buf = [Complex32::new(0.0, 0.0); 20];
+    for _ in 0..100 {
+        assert_eq!(src.read(&mut buf).unwrap(), 20);
+    }
+    ctl.post(ChunkCommand::Stop { when: When::Now });
+    assert_eq!(src.read(&mut buf).unwrap(), 0);
+    let closed = ctl.take_closed();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].samples, 2000);
+    finish(closed.into_iter().map(|c| c.handle).collect());
+    assert_eq!(samples(&path).len(), 2000);
+    assert_eq!(read_recording_summary(&path).unwrap().sample_count, 2000);
+}
 #[test]
 fn record_iq_headers_are_unchanged() {
     let header = RecordingHeader::for_source(&Script::new(vec![]), SystemTime::UNIX_EPOCH);

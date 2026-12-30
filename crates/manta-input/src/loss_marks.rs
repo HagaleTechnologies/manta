@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 
 /// Marks of samples lost before output positions of a buffering source.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct LossMarks {
     /// (output position, samples lost immediately before it); positions ascend.
     marks: VecDeque<(u64, u64)>,
@@ -114,6 +114,16 @@ impl LossMarks {
         }
     }
 
+    /// The next read's sample limit without promoting any pending report.
+    pub(crate) fn read_limit(&self, want: usize) -> usize {
+        match self.marks.iter().find(|&&(pos, _)| pos > self.delivered) {
+            Some(&(pos, _)) => {
+                want.min(usize::try_from(pos - self.delivered).unwrap_or(usize::MAX))
+            }
+            None => want,
+        }
+    }
+
     /// Record that `n` samples left the buffer: returned by a read, or
     /// dropped unread (protocol 1's bounded per-DDC queue evicting).
     ///
@@ -144,6 +154,19 @@ impl LossMarks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_limit_matches_begin_read_without_promoting() {
+        for position in [0, 50, 150] {
+            let mut marks = LossMarks::new(96_000.0);
+            marks.mark(position, 100);
+            marks.delivered(50);
+            let mut promoted = marks.clone();
+            assert_eq!(marks.read_limit(100), promoted.begin_read(100));
+            assert_eq!(marks.take_missing(), None);
+            assert_eq!(marks.take_discontinuity(), None);
+        }
+    }
 
     #[test]
     fn a_read_stops_at_the_mark_and_the_next_read_carries_the_report() {
