@@ -1121,10 +1121,17 @@ fn receive_worker(
             .filter_map(|(i, wait)| (guard.queues[i].is_empty()).then_some(wait.as_ref()?.since))
             .min();
         let waited = starved_since.map_or(Duration::ZERO, |since| elapsed.min(since.elapsed()));
-        let result = guard.accept_receive(received, &packet, waited, &mut demuxed);
+        // Valid IQ clears the restart budget before we consider another
+        // start. Queue those samples before a control send can fail.
+        let result = guard
+            .accept_receive(received, &packet, waited, &mut demuxed)
+            .and_then(|_| {
+                guard.send_keepalive_if_due()?;
+                guard.resend_start_if_stopped()
+            });
         if let Err(error) = result {
             guard.failure = Some(WorkerFailure {
-                message: error.to_string(),
+                message: format!("{error:#}"),
                 no_usable_samples: error.is::<NoUsableSamples>(),
             });
             drop(guard);
@@ -1224,8 +1231,6 @@ impl Inner {
         if self.retired.load(Ordering::SeqCst) {
             bail!("HPSDR session retired");
         }
-        self.send_keepalive_if_due()?;
-        self.resend_start_if_stopped()?;
         if self.silent_waited >= self.hard_stall_after {
             return Err(NoUsableSamples::new(format!(
                 "HPSDR device stalled: no data for {} s",
@@ -2756,6 +2761,26 @@ mod tests {
         let started = Instant::now();
         assert_eq!(source.read(&mut buf).unwrap(), LIVE_READ_FILL_SAMPLES);
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_receive_worker_failure_reports_the_socket_error() {
+        let (mut source, radio, client) = open_seq_test_ddc();
+        // An unconnected send socket forces a keepalive failure without ICMP.
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let cause = socket.send(&[0; METIS_PACKET_LEN]).unwrap_err();
+        let connected = {
+            let mut inner = source.inner.lock().unwrap();
+            inner.keepalive_interval = Duration::ZERO;
+            std::mem::replace(&mut inner.socket, socket)
+        };
+        radio.send_to(&[0], client).unwrap();
+        let error = source.read(&mut [Complex32::new(0.0, 0.0)]).unwrap_err();
+        source.inner.lock().unwrap().socket = connected;
+        assert_eq!(
+            format!("{error:#}"),
+            format!("send HPSDR C&C tuning packet: {cause}"),
+        );
     }
 
     #[test]
