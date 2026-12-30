@@ -531,7 +531,12 @@ In order, the helper:
 5. Merges with `llvm-profdata` from the rustup `llvm-tools` component of the
    pinned toolchain, and checks that the merged profile holds counts for
    manta functions.
-6. Rebuilds with `RUSTFLAGS=-Cprofile-use=/target/pgo/merged.profdata`. A
+6. Rebuilds with `RUSTFLAGS=-Cprofile-use=<scratch>/cross-target/pgo/merged.profdata`,
+   the profile's host path. `cross` runs `cargo` on the host before it starts
+   its container, and rustc there refuses a profile it cannot find, so a
+   container-only `/target/pgo` path fails; the second hosted dispatch failed
+   on exactly that. `CROSS_CONTAINER_OPTS` mounts the profile directory read
+   only at the same path in the container, so the flag holds on both sides. A
    `hash mismatch` warning in the build log fails the step even when rustc
    succeeds.
 7. Checks that the result is an AArch64 ELF whose highest required GLIBC
@@ -623,12 +628,12 @@ from its `pgo-arm64-baseline` artifact.
 ### 12.6 Qualification status
 
 None of these checks ran in the implementation container: it has no Docker
-daemon, no arm64 host and no access to the frozen corpus. The first hosted
-dispatch ran later and failed (first row).
+daemon, no arm64 host and no access to the frozen corpus. The
+hosted dispatches ran later (first row).
 
 | check | status | evidence |
 |---|---|---|
-| Hosted `publish=false` dispatch: cross mounts, QEMU training, arm64 profile merge, both packages, Debian smoke test | PENDING (first run FAILED, recipe changed, not yet re-run) | first run, 2026-12-30 on `ea8a367`: the arm64 build job (check run 163276672904) stopped at the instrumented link on the three ALSA symbols in section 12.2 step 2; the pinned binary was kept. Still needed: run ID, wall time, training time |
+| Hosted `publish=false` dispatch: cross mounts, QEMU training, arm64 profile merge, both packages, Debian smoke test | PASS on the third run (first two FAILED, recipe changed after each) | first run, 2026-12-30 on `ea8a367`: the arm64 build job (check run 163276672904) stopped at the instrumented link on the three ALSA symbols in section 12.2 step 2; the pinned binary was kept. Second run, 2026-12-30 on `5d87628` (run 52783346407, check run 163380320131): the instrumented build (310 s) and the training decode (178 s) passed, and the profile-use build stopped on the missing profile path in section 12.2 step 6; the pinned binary was kept. Third run, 2026-12-30 on `5e024cf` (run 52787864658, check run 163395676114): PASS, both packages carry the candidate and the clean Debian bookworm check passed (the systemd check was skipped). The job took 2 h 14 min: scene 150 s, instrumented build 311 s, training decode 191 s, profile-use build 203 s, decode parity under QEMU 6723 s |
 | Pi 5 performance (section 12.4) | PENDING | CPU totals, per-band times, board, OS, load, throttling |
 | Pi 4 compatibility (section 12.4) | PENDING | `--version` of both, saving, parity |
 | Frozen-corpus parity and `ab_gate.sh` `GATE PASS` | PENDING | slice coverage, matched and false spot totals, output digests |

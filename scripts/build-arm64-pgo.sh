@@ -183,12 +183,16 @@ fi
 grep -Eq 'manta_(engine|decode|dsp|cli)' "$scratch/logs/profile-show.txt" \
   || die "the merged profile counts no manta decoder or engine function"
 
-# 6. The profile-use build, into the same target directory.
+# 6. The profile-use build, into the same target directory. Before it starts its container, cross
+#    runs cargo on the host, and that cargo passes the same RUSTFLAGS to rustc, which refuses a
+#    -Cprofile-use file it cannot find. So the profile directory is also mounted in the container
+#    at its host path, read only, and the flag names that path: it is valid on both sides.
 echo "== profile-use build"
 t=$(now)
 set +e
 env CARGO_TARGET_DIR="$scratch/cross-target" CROSS_BUILD_ENV_PASSTHROUGH=RUSTFLAGS \
-  RUSTFLAGS="-Cprofile-use=/target/pgo/merged.profdata" \
+  CROSS_CONTAINER_OPTS="-v $pgo_dir:$pgo_dir:ro" \
+  RUSTFLAGS="-Cprofile-use=$merged" \
   "$CROSS" build --release --locked -p manta-cli --target "$TARGET" 2>&1 \
   | tee "$scratch/logs/build-pgo.log"
 status=${PIPESTATUS[0]}
