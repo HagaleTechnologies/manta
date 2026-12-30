@@ -369,12 +369,12 @@ PGO_PARITY_ARGV = ["test", "--release", "--locked", "-p", "manta-cli", "--test",
                    "decode_fingerprints", "--", "--ignored", "--exact", "decode_fingerprints"]
 PGO_LOGGED_ENV = ("RUSTFLAGS", "CARGO_TARGET_DIR", "MANTA_CPU_BUDGET_SCENE_DIR", "TMPDIR",
                   "MANTA_FINGERPRINT_BASE_BIN", "MANTA_FINGERPRINT_CANDIDATE_BIN",
-                  "MANTA_FINGERPRINT_JOBS")
+                  "MANTA_FINGERPRINT_JOBS", "CROSS_CONTAINER_OPTS")
 PINNED_BYTES = b"\x7fELF pinned manta\n"
 # The instrumented build alone tolerates the old image's missing ALSA symbols; the candidate's
 # profile-use build keeps the strict link (MAN-761, first hosted dispatch).
 PGO_GEN_RUSTFLAGS = "-Cprofile-generate=/target/pgo/raw -Clink-arg=-Wl,--warn-unresolved-symbols"
-PGO_USE_RUSTFLAGS = "-Cprofile-use=/target/pgo/merged.profdata"
+PGO_USE_PREFIX = "-Cprofile-use="
 INSTRUMENTED_BYTES = b"\x7fELF instrumented manta\n"
 PGO_BYTES = b"\x7fELF profile-use manta\n"
 
@@ -436,8 +436,18 @@ if tool == "cross":
         write(os.path.join(target_dir, "pgo", "raw", "build-script-stale.profraw"), b"stale")
         write(out, %(instrumented)r)
         sys.exit(0)
-    if flags == %(use_flags)r:
-        profile = os.path.join(target_dir, "pgo", "merged.profdata")
+    if flags.startswith(%(use_prefix)r):
+        # cross runs cargo on the host first, and rustc there refuses a missing profile. The
+        # path must also exist in the container, so its directory has to be mounted in place.
+        profile = flags[len(%(use_prefix)r):]
+        if not os.path.isfile(profile):
+            print(f"error: file `{profile}` passed to `-C profile-use` does not exist",
+                  file=sys.stderr)
+            sys.exit(101)
+        home = os.path.dirname(profile)
+        if os.environ.get("CROSS_CONTAINER_OPTS") != f"-v {home}:{home}:ro":
+            print(f"error: {home} is not mounted in the container", file=sys.stderr)
+            sys.exit(101)
         log(profile=open(profile, "rb").read().decode())
         if fail == "use-build":
             print("error: could not compile manta-engine", file=sys.stderr)
@@ -514,7 +524,7 @@ if tool == "readelf":
     sys.exit(0)
 sys.exit(7)
 ''' % {"keys": PGO_LOGGED_ENV, "target": PGO_TARGET, "instrumented": INSTRUMENTED_BYTES,
-       "pgo": PGO_BYTES, "gen_flags": PGO_GEN_RUSTFLAGS, "use_flags": PGO_USE_RUSTFLAGS}
+       "pgo": PGO_BYTES, "gen_flags": PGO_GEN_RUSTFLAGS, "use_prefix": PGO_USE_PREFIX}
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "the helper is a bash script")
@@ -593,8 +603,8 @@ class Arm64PgoBuildTests(unittest.TestCase):
                       and c["argv"][-4:-3] == [os.path.join(scratch, "bin", "manta-instrumented")],
                       "training decode")
         merge = index(lambda c: c["tool"] == "llvm-profdata" and c["argv"][0] == "merge", "merge")
-        use = index(lambda c: c["tool"] == "cross" and c["env"]["RUSTFLAGS"] == PGO_USE_RUSTFLAGS,
-                    "profile-use build")
+        use = index(lambda c: c["tool"] == "cross"
+                    and c["env"]["RUSTFLAGS"].startswith(PGO_USE_PREFIX), "profile-use build")
         parity = index(lambda c: c["tool"] == "cargo" and c["argv"] == PGO_PARITY_ARGV, "parity")
         rm = index(lambda c: c["tool"] == "docker" and c["argv"][:2] == ["rm", "-f"], "cleanup")
         self.assertEqual(sorted([scene, gen, run, train, merge, use, parity, rm]),
@@ -644,6 +654,12 @@ class Arm64PgoBuildTests(unittest.TestCase):
         self.assertFalse(any("stale" in p for p in inputs), inputs)
         self.assertFalse(os.path.exists(os.path.join(raw, "build-script-stale.profraw")))
         self.assertEqual(calls[use]["profile"], "merged:training counts")
+        # The profile-use build names the merged profile by its host path, mounted read only at
+        # the same path for the container. No other call gets the extra mount.
+        pgo_dir = os.path.dirname(merged)
+        self.assertEqual(calls[use]["env"]["RUSTFLAGS"], PGO_USE_PREFIX + merged)
+        self.assertEqual(calls[use]["env"]["CROSS_CONTAINER_OPTS"], f"-v {pgo_dir}:{pgo_dir}:ro")
+        self.assertIsNone(calls[gen]["env"]["CROSS_CONTAINER_OPTS"])
 
         # Parity runs the native test against both binaries through the container.
         penv = calls[parity]["env"]
