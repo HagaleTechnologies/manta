@@ -448,9 +448,9 @@ pub struct TrackDecoder {
     /// MAN-653: a turn pause closed since the last `deliver_text`; the
     /// short-break stage releases what it holds.
     gap_notes_break: bool,
-    /// MAN-698: the break came from a speed switch, so held text is
-    /// released before this delivery's glyphs, which use the new timing.
-    gap_notes_switch: bool,
+    /// MAN-698: a speed switch or turn replay needs a break before this
+    /// delivery's glyphs.
+    gap_notes_break_before: bool,
     /// Set by `check_flush` when its flush closed a one-character word: the
     /// gap's length at the flush, in ms. The rest of the gap arrives later
     /// as the space run `process_run` skips.
@@ -584,7 +584,7 @@ impl TrackDecoder {
             short_breaks: ShortBreaks::new(track_id),
             gap_notes: Vec::new(),
             gap_notes_break: false,
-            gap_notes_switch: false,
+            gap_notes_break_before: false,
             single_flush_ms: None,
             single_flush_gaps: Vec::new(),
             sender: SenderTiming::new(),
@@ -1753,7 +1753,7 @@ impl TrackDecoder {
         let Some(learned) = self.turn_recheck.take() else {
             return;
         };
-        self.gap_notes_break = true;
+        self.gap_notes_break_before = true;
         let mut fresh = std::mem::replace(&mut self.tracker, learned);
         let learned_dit = self.tracker.mu_dit_ms();
         let (lo, hi) = TURN_CORROBORATE_RATIO;
@@ -1907,8 +1907,7 @@ impl TrackDecoder {
     /// `sync_sender_regime` would not see the change).
     fn on_speed_switch(&mut self) {
         // MAN-653: short-break evidence does not span a timing change.
-        self.gap_notes_break = true;
-        self.gap_notes_switch = true;
+        self.gap_notes_break_before = true;
         self.gaps = GapClassifier::new();
         self.single_flush_gaps.clear();
         self.reset_sender_timing();
@@ -2384,7 +2383,7 @@ impl TrackDecoder {
     fn deliver_text(&mut self, out: &mut Vec<DecoderEvent>, start: usize, end: bool) {
         let notes = std::mem::take(&mut self.gap_notes);
         let pause = std::mem::take(&mut self.gap_notes_break);
-        let switch = std::mem::take(&mut self.gap_notes_switch);
+        let break_before = std::mem::take(&mut self.gap_notes_break_before);
         if !self.text_stage_active() {
             return;
         }
@@ -2393,18 +2392,18 @@ impl TrackDecoder {
         let sb = &mut self.short_breaks;
         sb.pairs = pairs;
         sb.joins = joins;
-        if out.len() == start && notes.is_empty() && sb.held.is_empty() && !pause {
+        if out.len() == start && notes.is_empty() && sb.held.is_empty() && !pause && !break_before {
             return;
         }
         // This call's events leave `out` before anything held is released,
         // so released text keeps its place ahead of them.
         let new: Vec<DecoderEvent> = out.drain(start..).collect();
         let regime = self.tracker.regime();
-        // MAN-698: a turn pause closes the gap after the glyph this call
-        // emits, so that glyph is pushed and resolved first (it may be the
-        // suffix a held prefix join waits for). A regime change or a speed
-        // switch releases first: nothing spans a timing change.
-        let early = regime != sb.regime || switch;
+        // MAN-698: a pause may close the gap after a held join's suffix,
+        // so process that glyph before releasing. A turn replay delivers
+        // glyphs from the resumed turn. Release first on replay or a
+        // timing change.
+        let early = regime != sb.regime || break_before;
         let late_pause = pause && !early;
         if early {
             sb.release_all(out);
@@ -4442,6 +4441,49 @@ mod tests {
         // Ordinary keying with no candidate is delivered as classified.
         let plain = [word("CQ", 10.0), word("DE", 10.0), word("TEST", 10.0)].concat();
         assert_eq!(keyed_text(&plain), "CQ DE TEST");
+    }
+
+    /// A short break replayed under the restored tracker can still pair
+    /// with another short break received live in the same turn.
+    #[test]
+    fn short_break_pair_survives_turn_recheck_restore() {
+        let mut glyphs = word("TEST", 50.0);
+        // The resumed turn starts with all dits. The mark limit ends the
+        // recheck just after the first candidate gap has been buffered.
+        let first_break = glyphs.len() + TURN_RECHECK_MAX_MARKS - 2;
+        glyphs.extend(std::iter::repeat_n(('E', 3.0), TURN_RECHECK_MAX_MARKS - 2));
+        glyphs.extend([
+            ('E', 4.5),
+            ('E', 2.3),
+            ('I', 15.0),
+            ('E', 4.4),
+            ('E', 2.3),
+            ('I', 15.0),
+        ]);
+        let (env, starts) = keyed_gaps(&glyphs, 18);
+        for prefix_gap in [false, true] {
+            let cfg = DecodeConfig {
+                prefix_gap,
+                ..Default::default()
+            };
+            let events = decode_seeded_with(cfg, &env, None);
+            assert_glyphs_once(&events, &glyphs, &starts);
+            let words: Vec<_> = text_events(&events)
+                .into_iter()
+                .filter_map(|(glyph, ts)| glyph.is_none().then_some(ts))
+                .collect();
+            assert_eq!(
+                words,
+                [
+                    starts[3],
+                    starts[first_break],
+                    starts[first_break + 2],
+                    starts[first_break + 3],
+                    starts[first_break + 5]
+                ],
+                "prefix_gap={prefix_gap}"
+            );
+        }
     }
 
     #[test]

@@ -176,17 +176,17 @@ lengths.
 
 ### D6. Turn pause
 
-When a turn pause closes without a regime change, `deliver_text` first
-pushes and resolves the events of the current call, then releases
-everything and marks a hard boundary. The glyph that call emits came before
-the pause. Before this reorder, the pause after `T` released the held `Z`
-and `0` before `T` arrived, and every deadline in the sweep failed.
+When a live turn pause closes without a turn replay or timing change,
+`deliver_text` pushes and resolves the current batch first. It then
+releases held text and marks a hard boundary. The batch includes the
+glyph before the pause. Before this reorder, the pause after `T`
+released the held `Z` and `0` before `T` arrived, and every deadline in
+the sweep failed.
 
-A regime change or a speed switch (`on_speed_switch`, which can leave the
-regime unchanged) keeps the old order and releases first: no join or pair
-spans a timing change. The reorder cannot create or confirm a
-short-break pair. The glyph before the pause ends in a word gap, so it is
-neither a candidate nor the character-gapped neighbour a candidate needs.
+A regime change, speed switch or turn-recheck replay releases held text
+before delivering the batch. A replay delivers glyphs from the resumed
+turn even when the tracker restores its learned speed. Those glyphs can
+still pair with later glyphs from the same turn.
 
 ### D7. Gating
 
