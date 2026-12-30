@@ -5,6 +5,8 @@
 //! original float comparison on each candidate. See
 //! docs/DECISIONS/2026-11-08-man524-linear-track-neighbour-queries.md.
 
+use std::collections::BTreeSet;
+
 /// MAN-524: added to every window radius. 0.0 gave 1 mismatch in 3,888,308
 /// randomized checks against the full scans (float rounding at the window
 /// edge after `rem_euclid`); 1e-6 gave none.
@@ -24,6 +26,8 @@ pub(super) struct CenterIndex {
     by_pos: Vec<(f64, u32, f64)>,
     /// False once any centre is NaN or infinite.
     all_finite: bool,
+    /// The coordinate range in which the geometry and merge bounds apply.
+    bounded: bool,
     /// MAN-752: `refresh` scratch, one flag per `by_id` entry.
     seen: Vec<bool>,
 }
@@ -105,7 +109,12 @@ impl CenterIndex {
         self.by_id.clear();
         self.by_id.extend(centers);
         debug_assert!(self.by_id.windows(2).all(|w| w[0].0 < w[1].0));
-        self.all_finite = self.by_id.iter().all(|&(_, c)| c.is_finite());
+        let mut bounded = (8..=(1 << 24)).contains(&n);
+        self.all_finite = self.by_id.iter().all(|&(_, c)| {
+            bounded &= c.abs() <= 4.0 * n as f64;
+            c.is_finite()
+        });
+        self.bounded = bounded && self.all_finite;
         if !self.all_finite || !reuse {
             self.by_pos.clear();
         }
@@ -152,6 +161,7 @@ impl CenterIndex {
             self.by_pos.retain(|&(_, other, _)| other != id);
         }
         self.by_id.insert(i, (id, center));
+        self.bounded = self.supports_bounds(center);
         if !center.is_finite() {
             self.all_finite = false;
             self.by_pos.clear();
@@ -197,6 +207,12 @@ impl CenterIndex {
         }
     }
 
+    /// A few unwrapped spans keep float error well within the window
+    /// slack. Short spans use the exact per-query scans.
+    pub(super) fn supports_bounds(&self, center: f64) -> bool {
+        self.bounded && center.abs() <= 4.0 * self.n as f64
+    }
+
     /// The id-ordered entries (merge sweep, tests).
     pub(super) fn by_id(&self) -> &[(u32, f64)] {
         &self.by_id
@@ -218,6 +234,111 @@ impl CenterIndex {
         assert_eq!(id_bits(&self.by_id), id_bits(&fresh.by_id), "{what}");
         assert_eq!(pos_bits(&self.by_pos), pos_bits(&fresh.by_pos), "{what}");
         assert_eq!(self.all_finite, fresh.all_finite, "{what}");
+    }
+}
+
+/// Potential merge pairs at the last merge snapshot. Membership changes
+/// repair only pairs incident to the changed id in its old and new bins.
+#[derive(Default)]
+pub(super) struct MergePairs {
+    bins: Vec<Vec<u32>>,
+    members: Vec<(u32, usize)>,
+    next: Vec<(u32, usize)>,
+    pairs: BTreeSet<(u32, u32)>,
+    #[cfg(test)]
+    pub(super) builds: u64,
+    #[cfg(test)]
+    pub(super) member_repairs: u64,
+}
+
+impl MergePairs {
+    /// For finite, bounded centres less than one channel apart, their
+    /// circular floor bins differ by at most two (allowing for rounding).
+    /// The caller still checks exact distance on every visit.
+    pub(super) fn refresh(&mut self, near: &CenterIndex) -> Option<&BTreeSet<(u32, u32)>> {
+        if !near.bounded {
+            return None;
+        }
+        let n = near.n;
+        if self.bins.len() != n {
+            self.bins.clear();
+            self.bins.resize_with(n, Vec::new);
+            self.members.clear();
+            self.pairs.clear();
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
+        self.next.clear();
+        self.next.extend(near.by_id.iter().map(|&(id, c)| {
+            // Only centres outside the canonical span need a remainder.
+            let bin = if (0.0..n as f64).contains(&c) {
+                c as usize
+            } else {
+                position(c, n) as usize
+            };
+            (id, bin)
+        }));
+
+        if self.members == self.next {
+            return Some(&self.pairs);
+        }
+
+        let old = std::mem::take(&mut self.members);
+        let new = std::mem::take(&mut self.next);
+        let mut before = old.iter().copied().peekable();
+        let mut after = new.iter().copied().peekable();
+        while let Some(id) = before
+            .peek()
+            .map(|&(id, _)| id)
+            .into_iter()
+            .chain(after.peek().map(|&(id, _)| id))
+            .min()
+        {
+            let old_bin = before
+                .next_if(|&(other, _)| other == id)
+                .map(|(_, bin)| bin);
+            let new_bin = after.next_if(|&(other, _)| other == id).map(|(_, bin)| bin);
+            if old_bin == new_bin {
+                continue;
+            }
+            if let Some(bin) = old_bin {
+                self.edit(id, bin, false);
+            }
+            if let Some(bin) = new_bin {
+                self.edit(id, bin, true);
+            }
+            #[cfg(test)]
+            {
+                self.member_repairs += 1;
+            }
+        }
+        self.members = new;
+        self.next = old;
+        Some(&self.pairs)
+    }
+
+    fn edit(&mut self, id: u32, bin: usize, insert: bool) {
+        let n = self.bins.len();
+        if !insert {
+            let ids = &mut self.bins[bin];
+            ids.swap_remove(ids.iter().position(|&other| other == id).unwrap());
+        }
+        // n >= 8 on the maintained path, so the wrapped bins are distinct.
+        for b in bin + n - 2..=bin + n + 2 {
+            for &other in &self.bins[b % n] {
+                let pair = (id.min(other), id.max(other));
+                if insert {
+                    self.pairs.insert(pair);
+                } else {
+                    self.pairs.remove(&pair);
+                }
+            }
+        }
+        if insert {
+            self.bins[bin].push(id);
+        }
     }
 }
 

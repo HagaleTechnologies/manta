@@ -1274,6 +1274,19 @@ fn floor_power(floor_db: f64) -> f32 {
     10f64.powf(floor_db / 10.0) as f32
 }
 
+/// Selection's empty three-channel window still rules out a peer
+/// within 1.35 channels after a move of at most one channel.
+fn adjacent_peer_may_exist(
+    center: f64,
+    centers: &CenterIndex,
+    n: usize,
+    isolated_at: Option<f64>,
+) -> bool {
+    !isolated_at.is_some_and(|old| {
+        centers.supports_bounds(center) && channel_distance(center, old, n) <= 1.0
+    })
+}
+
 /// MAN-627: the largest home-channel power among the tracks that sit one
 /// channel from the target: `ADJ_LIMIT_MIN_CH..=ADJ_LIMIT_MAX_CH` from both
 /// its `guard` and live `center`, on a different rounded channel. Reads
@@ -2170,12 +2183,22 @@ impl Track {
         power: &[f32],
         hop_index: u64,
         held: bool,
+        isolated_at: Option<f64>,
         floor_power: impl Fn() -> f32,
     ) {
         let Some(guard) = self.adj_limit.guard else {
             return;
         };
-        let peer = adjacent_peer_power(id, self.center, guard, centers, power);
+        let peer = if adjacent_peer_may_exist(self.center, centers, power.len(), isolated_at) {
+            adjacent_peer_power(id, self.center, guard, centers, power)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        assert_eq!(
+            peer.map(f32::to_bits),
+            adjacent_peer_power(id, self.center, guard, centers, power).map(f32::to_bits),
+        );
         self.adj_limit.update(hop_index, peer, held);
         if power.is_empty() {
             return;
@@ -2290,7 +2313,8 @@ impl Track {
     /// phase-lag outlier check needs the complex hop, which `HopHistory`
     /// does not keep, so it is not applied here. With no other track this
     /// is `select_live_channel`.
-    fn lead_in_channel(
+    #[cfg(test)]
+    fn lead_in_channel_old(
         &self,
         power: &[f32],
         centers: &CenterIndex,
@@ -2345,12 +2369,23 @@ impl Track {
         if let Some(reason) = short {
             self.lead_in_cut = LeadInCut::NotRecorded(reason);
         }
+        let mut selection = None;
         for h in hops {
             if fed.is_some_and(|f| h.m <= f) {
                 self.lead_in_cut = LeadInCut::AlreadyFed(fed.unwrap_or(0));
                 continue;
             }
-            let k = self.lead_in_channel(&h.power, centers, channel_cooldown_until, hop_counter, n);
+            let (geometry, straddle, decoder) = selection.get_or_insert_with(|| {
+                let geometry = self.channel_geometry(centers, n);
+                let straddle = geometry.straddle_override(channel_cooldown_until, hop_counter);
+                let decoder = geometry.decoder_override(channel_cooldown_until, hop_counter);
+                (geometry, straddle, decoder)
+            });
+            let selected =
+                geometry.select_exclusive(self, &h.power, channel_cooldown_until, hop_counter, n);
+            let k = straddle.unwrap_or(selected);
+            let k = decoder.unwrap_or(k);
+            let k = straddle.unwrap_or(k);
             let raw_power = h.power[k];
             let (amp, raw_power) = self.hold_crash(raw_power.sqrt(), raw_power, h.hold);
             self.lead_in.push((amp, raw_power, h.sample_ts));
@@ -2577,6 +2612,7 @@ impl Track {
         })
     }
 
+    #[cfg(test)]
     fn select_exclusive(
         &self,
         centers: &CenterIndex,
@@ -2594,6 +2630,7 @@ impl Track {
 
     /// F1: isolated tracks retain the drift/fading-tolerant selected input.
     /// Use the home channel only when a neighboring track can contaminate it.
+    #[cfg(test)]
     fn decoder_channel(
         &self,
         selected: usize,
@@ -2603,10 +2640,7 @@ impl Track {
         n: usize,
     ) -> usize {
         let home = (self.center.round() as i64).rem_euclid(n as i64) as usize;
-        let neighbor = centers.any_near(self.center, 2.5, |id, c| {
-            note_near_read(NearPass::Ownership);
-            id != self.id && channel_distance(c, self.center, n) < 2.5
-        });
+        let neighbor = self.has_decoder_neighbor(centers, n);
         if neighbor && cooldown[home] <= now && self.channel_exclusive(home, centers, n) {
             home
         } else {
@@ -2617,6 +2651,7 @@ impl Track {
     /// A straddle channel facing a close neighbor carries its keying
     /// sidebands. Select the opposite straddle channel consistently across
     /// key-up and key-down, retaining exclusivity and cooldown checks.
+    #[cfg(test)]
     fn select_straddle_channel(
         &self,
         selected: usize,
@@ -2625,36 +2660,110 @@ impl Track {
         now: u64,
         n: usize,
     ) -> usize {
-        if (self.center - self.center.round()).abs() < 0.40 {
+        if !self.is_straddled() {
             return selected;
         }
-        let mut nearest = STRADDLE_NEIGHBOR_CH;
-        let mut best: Option<u32> = None;
-        let mut candidate = selected;
-        centers.any_near(self.center, STRADDLE_NEIGHBOR_CH, |id, center| {
-            note_near_read(NearPass::Ownership);
-            let distance = channel_distance(center, self.center, n);
-            // MAN-524: old rule, in id order: skip when `distance >= nearest`.
-            // Position order also needs equal distance to keep the lower id.
-            let skip = distance > nearest || (distance == nearest && best.is_none_or(|b| id > b));
-            if id != self.id && !skip {
-                nearest = distance;
-                best = Some(id);
-                let direction =
-                    (center - self.center + n as f64 / 2.0).rem_euclid(n as f64) - n as f64 / 2.0;
-                let away = if direction > 0.0 {
-                    self.center.floor()
-                } else {
-                    self.center.ceil()
-                };
-                candidate = (away as i64).rem_euclid(n as i64) as usize;
-            }
-            false
-        });
+        let candidate = self.straddle_candidate(centers, n).unwrap_or(selected);
         if cooldown[candidate] <= now && self.channel_exclusive(candidate, centers, n) {
             candidate
         } else {
             selected
+        }
+    }
+
+    fn has_decoder_neighbor(&self, centers: &CenterIndex, n: usize) -> bool {
+        centers.any_near(self.center, 2.5, |id, c| {
+            note_near_read(NearPass::Ownership);
+            id != self.id && channel_distance(c, self.center, n) < 2.5
+        })
+    }
+
+    fn straddle_candidate(&self, centers: &CenterIndex, n: usize) -> Option<usize> {
+        if !self.is_straddled() {
+            return None;
+        }
+        let mut nearest = StraddleNeighbor::default();
+        centers.any_near(self.center, STRADDLE_NEIGHBOR_CH, |id, center| {
+            note_near_read(NearPass::Ownership);
+            if id != self.id {
+                nearest.consider(id, center, channel_distance(center, self.center, n));
+            }
+            false
+        });
+        nearest.channel_away(self.center, n)
+    }
+
+    fn is_straddled(&self) -> bool {
+        // Preserve the old fall-through for unordered (non-finite) centres.
+        !matches!(
+            (self.center - self.center.round()).abs().partial_cmp(&0.40),
+            Some(std::cmp::Ordering::Less)
+        )
+    }
+
+    /// Share one bounded visit across the three owned channels and both
+    /// decoder overrides. A competitor that ties or beats an owned channel
+    /// (at most 1.5 channels away) is within 3.0 channels by the circular
+    /// triangle inequality. Include slack for both legacy window edges.
+    fn channel_geometry(&self, centers: &CenterIndex, n: usize) -> ChannelGeometry {
+        let owned = self.owned(n);
+        if !centers.supports_bounds(self.center) {
+            let exclusive = owned.map(|k| self.channel_exclusive(k, centers, n));
+            return ChannelGeometry {
+                owned,
+                exclusive,
+                neighbor: self.has_decoder_neighbor(centers, n),
+                straddle: self.straddle_candidate(centers, n).filter(|&k| {
+                    match owned.iter().position(|&ch| ch == k) {
+                        Some(i) => exclusive[i],
+                        None => self.channel_exclusive(k, centers, n),
+                    }
+                }),
+                isolated_at: None,
+            };
+        }
+
+        let mut own_distances = None;
+        let mut exclusive = [true; 3];
+        let mut neighbor = false;
+        let mut nearest = StraddleNeighbor::default();
+        let straddled = self.is_straddled();
+        centers.any_near(
+            self.center,
+            3.0 + 2.0 * neighbours::NEAR_SLACK_CH,
+            |id, center| {
+                note_near_read(NearPass::Ownership);
+                if id == self.id {
+                    return false;
+                }
+                let own = own_distances.get_or_insert_with(|| {
+                    owned.map(|k| channel_distance(k as f64, self.center, n))
+                });
+                for (i, &k) in owned.iter().enumerate() {
+                    if exclusive[i] {
+                        let other = channel_distance(k as f64, center, n);
+                        exclusive[i] = own[i] < other || (own[i] == other && self.id < id);
+                    }
+                }
+                let distance = channel_distance(center, self.center, n);
+                neighbor |= distance < 2.5;
+                if straddled {
+                    nearest.consider(id, center, distance);
+                }
+                false
+            },
+        );
+        ChannelGeometry {
+            owned,
+            exclusive,
+            neighbor,
+            straddle: nearest.channel_away(self.center, n).filter(|&candidate| {
+                owned
+                    .iter()
+                    .zip(exclusive)
+                    .any(|(&k, exclusive)| k == candidate && exclusive)
+            }),
+            isolated_at: own_distances.is_none().then_some(self.center),
         }
     }
 
@@ -2780,6 +2889,87 @@ impl Track {
     }
 }
 
+/// Centre-only facts for one selection snapshot. Power, phase and cooldown
+/// remain inputs to the selection that uses these facts.
+struct ChannelGeometry {
+    owned: [usize; 3],
+    exclusive: [bool; 3],
+    neighbor: bool,
+    straddle: Option<usize>,
+    isolated_at: Option<f64>,
+}
+
+impl ChannelGeometry {
+    fn eligible<'a>(&self, cooldown: &'a [u64], now: u64) -> impl Iterator<Item = usize> + use<'a> {
+        self.owned
+            .into_iter()
+            .zip(self.exclusive)
+            .filter_map(move |(k, exclusive)| (exclusive && cooldown[k] <= now).then_some(k))
+    }
+
+    fn select_exclusive(
+        &self,
+        track: &Track,
+        power: &[f32],
+        cooldown: &[u64],
+        now: u64,
+        n: usize,
+    ) -> usize {
+        self.eligible(cooldown, now)
+            .max_by(|&a, &b| power[a].total_cmp(&power[b]))
+            .unwrap_or_else(|| track.select_live_channel(power, n, cooldown, now))
+    }
+
+    fn straddle_override(&self, cooldown: &[u64], now: u64) -> Option<usize> {
+        self.straddle
+            .filter(|&candidate| cooldown[candidate] <= now)
+    }
+
+    fn decoder_override(&self, cooldown: &[u64], now: u64) -> Option<usize> {
+        let home = self.owned[1];
+        (self.neighbor && self.exclusive[1] && cooldown[home] <= now).then_some(home)
+    }
+}
+
+struct StraddleNeighbor {
+    distance: f64,
+    peer: Option<(u32, f64)>,
+}
+
+impl Default for StraddleNeighbor {
+    fn default() -> Self {
+        Self {
+            distance: STRADDLE_NEIGHBOR_CH,
+            peer: None,
+        }
+    }
+}
+
+impl StraddleNeighbor {
+    fn consider(&mut self, id: u32, center: f64, distance: f64) {
+        // At equal distance the lower id wins. A first peer exactly at
+        // STRADDLE_NEIGHBOR_CH is outside the strict threshold.
+        let skip = distance > self.distance
+            || (distance == self.distance && self.peer.is_none_or(|(best, _)| id > best));
+        if !skip {
+            self.distance = distance;
+            self.peer = Some((id, center));
+        }
+    }
+
+    fn channel_away(&self, center: f64, n: usize) -> Option<usize> {
+        let (_, peer) = self.peer?;
+        let span = n as f64;
+        let direction = (peer - center + span / 2.0).rem_euclid(span) - span / 2.0;
+        let away = if direction > 0.0 {
+            center.floor()
+        } else {
+            center.ceil()
+        };
+        Some((away as i64).rem_euclid(n as i64) as usize)
+    }
+}
+
 /// MAN-524: what one hop's per-track channel selection
 /// (`TrackManager::select_channels`) reads besides the track itself: the
 /// pre-loop centre snapshot, this hop and its lag partner, the floor and
@@ -2846,6 +3036,7 @@ pub struct TrackManager {
     /// MAN-752: the neighbour index's buffers, refreshed per pass instead
     /// of rebuilt. Its contents never outlive the pass that refreshed it.
     center_scratch: CenterIndex,
+    merge_pairs: neighbours::MergePairs,
     next_id: u32,
     /// MAN-13 (D3): the first id this manager's input owns and the step
     /// between its ids (`crate::multi::TrackIdSpace`). `1`/`1` with one
@@ -3138,6 +3329,7 @@ impl TrackManager {
             owner_touched: Vec::new(),
             owner_mark: vec![false; n_channels],
             center_scratch: CenterIndex::default(),
+            merge_pairs: neighbours::MergePairs::default(),
             next_id: 1,
             id_first: 1,
             id_stride: 1,
@@ -3949,7 +4141,8 @@ impl TrackManager {
                 now: self.hop_counter,
                 n,
             };
-            let (k, k_dec) = Self::select_channels(track, &sel);
+            let geometry = track.channel_geometry(sel.centers, sel.n);
+            let (k, k_dec) = Self::select_channels(track, &sel, &geometry);
             let prev_state = track.lifecycle.state();
             // MAN-312: a crash's energy would drag the centroid toward
             // wherever the smear happens to peak this hop. MAN-108: a
@@ -4220,6 +4413,7 @@ impl TrackManager {
                             &hop.power,
                             self.hop_counter,
                             hold,
+                            geometry.isolated_at,
                             || floor_power(floor.effective_floor_db(k_dec)),
                         );
                     }
@@ -4312,6 +4506,7 @@ impl TrackManager {
                                 &hop.power,
                                 self.hop_counter,
                                 hold,
+                                geometry.isolated_at,
                                 || floor_power(floor.effective_floor_db(k_dec)),
                             );
                         }
@@ -4584,7 +4779,32 @@ impl TrackManager {
     /// One track's tracking channel `k` and decoder channel `k_dec` for
     /// this hop, read against the pre-loop centre snapshot `sel.centers`.
     /// MAN-524: moved out of `step_hop`.
-    fn select_channels(track: &Track, sel: &HopSelection<'_>) -> (usize, usize) {
+    fn select_channels(
+        track: &Track,
+        sel: &HopSelection<'_>,
+        geometry: &ChannelGeometry,
+    ) -> (usize, usize) {
+        let power = &sel.hop.power;
+        let k = geometry.select_exclusive(track, power, sel.cooldown, sel.now, sel.n);
+        let k = if sel.phase_matches(track, k) {
+            k
+        } else {
+            geometry
+                .eligible(sel.cooldown, sel.now)
+                .filter(|&ch| sel.phase_matches(track, ch))
+                .max_by(|&a, &b| power[a].total_cmp(&power[b]))
+                .unwrap_or(k)
+        };
+        let straddle = geometry.straddle_override(sel.cooldown, sel.now);
+        let k = straddle.unwrap_or(k);
+        let k_dec = geometry
+            .decoder_override(sel.cooldown, sel.now)
+            .unwrap_or(k);
+        (k, straddle.unwrap_or(k_dec))
+    }
+
+    #[cfg(test)]
+    fn select_channels_old(track: &Track, sel: &HopSelection<'_>) -> (usize, usize) {
         let n = sel.n;
         // MAN-197: selection skips channels still serving a post-Silent
         // cooldown, so a track whose window drifted onto a silenced
@@ -5143,15 +5363,18 @@ impl TrackManager {
                     .eq(self.tracks.iter().map(|(&id, t)| (id, t.center.to_bits()))),
                 "merge index differs from the post-spawn centres"
             );
-            let candidates = self.merge_candidates(&near);
-            self.center_scratch = near;
+            let n = self.n_channels();
+            let mut fallback = Vec::new();
+            let candidates =
+                Self::potential_merge_pairs(&mut self.merge_pairs, &near, n, &mut fallback);
             for (a, b) in candidates {
+                note_near_read(NearPass::Merge);
                 if to_close.iter().any(|&(loser, _)| loser == a || loser == b) {
                     continue;
                 }
                 let (ca, cb) = (self.tracks[&a].center, self.tracks[&b].center);
                 // Correlation is O(750), only for pairs closer than one channel.
-                let distance = channel_distance(ca, cb, self.n_channels());
+                let distance = channel_distance(ca, cb, n);
                 if distance < MERGE_ALWAYS_CH
                     || (distance < 1.0
                         && envelope_correlation(
@@ -5181,6 +5404,7 @@ impl TrackManager {
                 }
             }
         }
+        self.center_scratch = near;
         // MAN-19/MAN-199: a merge loser is `TrackClosed`-worthy only if it
         // emitted a real event, its close's own flush included (a track
         // promoted this same batch can be merged away before ever getting
@@ -5199,23 +5423,45 @@ impl TrackManager {
         (ever_emitted_closed, flush_events)
     }
 
-    /// MAN-524: pairs closer than one channel, ascending `(a, b)` with
-    /// `a < b`, the only pairs `merge_converged` can merge.
-    fn merge_candidates(&self, near: &CenterIndex) -> Vec<(u32, u32)> {
-        let n = self.n_channels();
-        let mut pairs = Vec::new();
-        for &(a, ca) in near.by_id() {
-            near.any_near(ca, 1.0, |b, cb| {
-                note_near_read(NearPass::Merge);
-                if b > a && channel_distance(ca, cb, n) < 1.0 {
-                    pairs.push((a, b));
-                }
-                false
-            });
+    /// Visit potential pairs in ascending id order. Unbounded snapshots use
+    /// the original exact scan. `near` is the post-spawn snapshot, so only
+    /// the bin changes visible at this merge boundary need to be applied.
+    fn potential_merge_pairs<'a>(
+        merge_pairs: &'a mut neighbours::MergePairs,
+        near: &CenterIndex,
+        n: usize,
+        fallback: &'a mut Vec<(u32, u32)>,
+    ) -> impl Iterator<Item = (u32, u32)> + use<'a> {
+        let maintained = merge_pairs.refresh(near);
+        if maintained.is_none() {
+            for &(a, ca) in near.by_id() {
+                near.any_near(ca, 1.0, |b, cb| {
+                    note_near_read(NearPass::Merge);
+                    if b > a && channel_distance(ca, cb, n) < 1.0 {
+                        fallback.push((a, b));
+                    }
+                    false
+                });
+            }
+            fallback.sort_unstable();
+            fallback.dedup();
         }
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs
+        maintained
+            .into_iter()
+            .flatten()
+            .chain(fallback.iter())
+            .copied()
+    }
+
+    #[cfg(test)]
+    fn merge_candidates(&mut self, near: &CenterIndex) -> Vec<(u32, u32)> {
+        let n = self.n_channels();
+        let mut fallback = Vec::new();
+        Self::potential_merge_pairs(&mut self.merge_pairs, near, n, &mut fallback)
+            .filter(|&(a, b)| {
+                channel_distance(self.tracks[&a].center, self.tracks[&b].center, n) < 1.0
+            })
+            .collect()
     }
 
     /// SPEC §2.4/ARCHITECTURE §4: track cap with lowest-current-SNR
@@ -6665,7 +6911,7 @@ mod tests {
             power[peer_k] = peer;
             let mut b = burst;
             let held = b.iter().any(|e| e.6);
-            t.limit_adjacent_leakage(1, &mut b, centers, &power, hop, held, floor);
+            t.limit_adjacent_leakage(1, &mut b, centers, &power, hop, held, None, floor);
             b
         };
         let leak = 50.0f32;
@@ -6777,7 +7023,7 @@ mod tests {
             power[10] = home;
             power[11] = peer;
             let mut b = vec![(home.sqrt(), home, None, hop * 256, 0.0, 0.0, crash)];
-            t.limit_adjacent_leakage(1, &mut b, &pair, &power, hop, crash, floor);
+            t.limit_adjacent_leakage(1, &mut b, &pair, &power, hop, crash, None, floor);
             b[0].0
         };
         let peer = 1_000.0f32;
@@ -7504,6 +7750,11 @@ mod tests {
         );
         assert_linear("ownership (integer centres)", p150[0], p300[0], 16, 300);
         assert_linear("ownership (straddled)", s150[0], s300[0], 16, 300);
+        assert_eq!(
+            (p300[0], s300[0]),
+            (300, 300),
+            "one geometry walk per isolated track"
+        );
     }
 
     #[test]
@@ -7534,7 +7785,133 @@ mod tests {
         let (p150, _) = hop_reads(150);
         let (p300, _) = hop_reads(300);
         eprintln!("MAN-524 merge reads: {} -> {}", p150[2], p300[2]);
-        assert_linear("merge", p150[2], p300[2], 4, 300);
+        assert_linear("merge", p150[2], p300[2], 4, 0);
+        assert_eq!(
+            (p150[2], p300[2]),
+            (0, 0),
+            "separated tracks have no potential pairs"
+        );
+    }
+
+    /// MAN-752 AC3: compare live selection and the actual replay buffer
+    /// against the per-query chain, using frozen peer centres in both.
+    #[test]
+    fn channel_choices_match_the_old_chain() {
+        use num_complex::Complex32;
+
+        type Scene = (usize, f64, f64, &'static [(u32, f64)]);
+        let scenes: &[Scene] = &[
+            (64, 10.49, 10.49, &[(3, 12.98)]),
+            (64, 10.49, 10.49, &[(3, 12.995)]),
+            (64, 0.40, 0.40, &[(3, 2.399_999)]),
+            (64, 0.40, 0.40, &[(3, 2.4)]),
+            (64, 63.51, 63.51, &[(3, 0.49), (1, 62.53)]),
+            (64, 0.5, 0.5, &[(1, 63.5), (3, 1.5)]),
+            (64, 10.5, 10.5, &[(1, 10.5), (3, 10.5)]),
+            (64, 10.49, 10.60, &[(1, 11.50), (3, 9.00)]),
+            (64, 10.0, 9.60, &[(1, 7.62), (3, 12.1)]),
+            (64, 10.3, 10.3, &[(3, f64::NAN), (1, 9.25)]),
+            (64, 10.45, 10.45, &[(3, 330.75), (1, 9.25)]),
+            (4, 3.50, 3.50, &[(1, 0.50), (3, 2.50)]),
+            (2, -0.50, -0.50, &[(3, 1.00)]),
+            (64, 30.0, 30.0, &[]),
+        ];
+        let mut rejected_phase = false;
+        for &(n, frozen, live, peers) in scenes {
+            let mut entries = peers.to_vec();
+            entries.push((2, frozen));
+            entries.sort_by_key(|&(id, _)| id);
+            let centers = CenterIndex::new(entries, n);
+            let mut track = Track::new(2, 0, &cfg());
+            track.center = live;
+            let tm = TrackManager::new(n, 48_000.0, 14_000_000.0, cfg(), DecodeConfig::default());
+            let spectrum = |m| {
+                let x = (0..n)
+                    .map(|k| {
+                        Complex32::from_polar(100.0 + k as f32, m as f32 * 1.30)
+                            * odd_channel_sign_correction(m, k)
+                    })
+                    .collect();
+                hop_with_x(m, x)
+            };
+            let prev = spectrum(0);
+            let current = spectrum(1);
+            let db: Vec<_> = current.power.iter().map(|&p| power_db(p)).collect();
+            let mut history = HopHistory::new(4);
+            for m in 0..4 {
+                let power: Vec<_> = (0..n).map(|k| (1 + (k + m as usize) % n) as f32).collect();
+                history.record(m, m, &power, false);
+            }
+
+            for cooldown in [
+                vec![0; n],
+                (0..n).map(|k| (k % 2) as u64 + 1).collect(),
+                vec![3; n],
+            ] {
+                for now in 0..=3 {
+                    let geometry = track.channel_geometry(&centers, n);
+                    // Compare geometry itself so tests catch stale predicates
+                    // even on inputs whose final channel happens to coincide.
+                    assert_eq!(
+                        geometry.exclusive,
+                        track
+                            .owned(n)
+                            .map(|k| track.channel_exclusive(k, &centers, n))
+                    );
+                    assert_eq!(geometry.neighbor, track.has_decoder_neighbor(&centers, n));
+                    for hop in [&current, &hop(1, vec![current.power[0]; n])] {
+                        let sel = HopSelection {
+                            centers: &centers,
+                            hop,
+                            prev_hop: Some(&prev),
+                            power_db: &db,
+                            floor: &tm.floor,
+                            cooldown: &cooldown,
+                            now,
+                            n,
+                        };
+                        rejected_phase |= track
+                            .owned(n)
+                            .into_iter()
+                            .any(|k| !sel.phase_matches(&track, k));
+                        assert_eq!(
+                            TrackManager::select_channels(&track, &sel, &geometry),
+                            TrackManager::select_channels_old(&track, &sel),
+                            "live centre {live}, peers {peers:?}, now {now}",
+                        );
+                    }
+                    let expected: Vec<_> = history
+                        .before(4, 4)
+                        .0
+                        .map(|h| {
+                            let k =
+                                track.lead_in_channel_old(&h.power, &centers, &cooldown, now, n);
+                            (h.power[k], h.sample_ts)
+                        })
+                        .collect();
+                    track.build_lead_in(
+                        &history,
+                        &centers,
+                        &vec![None; n],
+                        &cooldown,
+                        now,
+                        4,
+                        4,
+                        n,
+                    );
+                    assert_eq!(
+                        track
+                            .lead_in
+                            .iter()
+                            .map(|&(_, power, ts)| (power, ts))
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "replay centre {live}, peers {peers:?}, now {now}",
+                    );
+                }
+            }
+        }
+        assert!(rejected_phase, "fixture must exercise phase rejection");
     }
 
     /// MAN-752: the old `recompute_ownership`: clear the table, then write
@@ -7744,6 +8121,10 @@ mod tests {
         let (mut tm, power, m) = linear_work_scene(150);
         let repairs = tm.owner_repairs;
         let sorts = neighbours::sorts();
+        let merge_builds = tm.merge_pairs.builds;
+        let merge_repairs = tm.merge_pairs.member_repairs;
+        assert!(merge_builds > 0);
+        assert!(merge_repairs >= 150);
         for i in 0..20 {
             tm.step_hop(&hop(m + i, power.clone()), m + i);
         }
@@ -7758,12 +8139,18 @@ mod tests {
         tm.step_hop(&hop(m + 20, power.clone()), m + 20);
         assert_eq!(tm.owner_repairs, repairs, "same-bin drift repaired owners");
         assert_eq!(neighbours::sorts(), sorts, "same-bin drift sorted centres");
+        assert_eq!(tm.merge_pairs.builds, merge_builds);
+        assert_eq!(tm.merge_pairs.member_repairs, merge_repairs);
         // One close repairs that track's three channels and nothing else.
         let gone = *tm.tracks.keys().nth(70).unwrap();
         tm.tracks.remove(&gone);
         tm.recompute_ownership();
         assert_eq!(tm.owner_repairs, repairs + 3);
         assert_eq!(tm.owner_of, old_owner_table(&tm));
+        let near = tm.take_center_index();
+        tm.merge_converged_with(near);
+        assert_eq!(tm.merge_pairs.builds, merge_builds);
+        assert_eq!(tm.merge_pairs.member_repairs, merge_repairs + 1);
     }
 
     /// MAN-752 AC6: the screened spawn scan births the same tracks, in the
@@ -8009,6 +8396,38 @@ mod tests {
             tm.center_scratch = near;
         }
         assert!(pairs_seen > 200, "{pairs_seen} candidate pairs");
+    }
+
+    #[test]
+    fn merge_pairs_survive_same_bin_drift_and_only_repair_changed_members() {
+        let mut tm = TrackManager::new(64, 48_000.0, 14_000_000.0, cfg(), DecodeConfig::default());
+        tm.spawn(63);
+        tm.spawn(0);
+        tm.spawn(27);
+        tm.tracks.get_mut(&1).unwrap().center = 63.49;
+        tm.tracks.get_mut(&2).unwrap().center = 0.5;
+        let near = tm.take_center_index();
+        assert!(tm.merge_candidates(&near).is_empty());
+        let repairs = tm.merge_pairs.member_repairs;
+        tm.center_scratch = near;
+
+        tm.tracks.get_mut(&1).unwrap().center = 63.51;
+        let near = tm.take_center_index();
+        assert_eq!(tm.merge_candidates(&near), [(1, 2)]);
+        let counters = near_reads(|| {
+            let track = &tm.tracks[&2];
+            let geometry = track.channel_geometry(&near, 64);
+            assert!(geometry.straddle.is_some());
+            tm.merge_converged_with(near);
+        });
+        assert_eq!(counters[0], 2, "one geometry visit per nearby track");
+        assert_eq!(counters[2], 1, "one potential pair visited");
+        assert_eq!(tm.merge_pairs.member_repairs, repairs);
+
+        tm.tracks.get_mut(&1).unwrap().center = 15.0;
+        let near = tm.take_center_index();
+        assert!(tm.merge_candidates(&near).is_empty());
+        assert_eq!(tm.merge_pairs.member_repairs, repairs + 1);
     }
 
     #[test]
