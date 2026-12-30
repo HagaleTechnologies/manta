@@ -229,12 +229,12 @@ enum Command {
         /// (W2TK) is no longer split off, and such three-character calls need
         /// five repetitions again instead of three.
         ///
-        /// prefix-gap: a long gap after a callsign prefix (NZ0, then T) ends the
-        /// word again, instead of being read as a gap inside the call.
+        /// prefix-gap: a long gap around a callsign's digit (NZ0, then T; or
+        /// NZ, then 0T) ends the word again, instead of being read as a gap
+        /// inside the call.
         ///
         /// short-breaks: two similar long character gaps around one word break
-        /// are no longer turned into word breaks; text is delivered as the gap
-        /// classifier read it.
+        /// are no longer turned into word breaks.
         ///
         /// exact-pairs: two identical calls after a standalone DE are no longer
         /// confirmed across misplaced word boundaries ([spot] resegment only).

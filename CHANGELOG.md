@@ -24,6 +24,21 @@ the git history and `docs/DECISIONS/`.
 
 ### Decoder output
 
+- MAN-698: a call such as `NZ0T` keyed with a long gap before its digit now
+  reads whole. It used to read `NZ 0 T`, because the long-gap
+  rule for a call's prefix only applied once a digit had been decoded. Now
+  two letters, a digit and a letter join when every word break
+  after the letters is short enough that the prefix rule would have kept it
+  inside a call. A cut-number report (`5NN`), a lone letter before the
+  digit (`I 4UMU`), a word break between the two letters (`C N8OO`,
+  `N Z 0T`) and a word break after `TU` or `CQ` (`TU 9A7A`) do not join, and a letter after a gap with no timing record
+  does not start a call, so `CQ W1AW/1` keeps its word break. Track
+  16534's `N Z 0T` is a known miss. Live text that
+  may be a split call waits at most 6 s for the rest of it. In the replay
+  fixtures this changes exactly two copies, on tracks 290 and 10828.
+  `manta decode --without prefix-gap` turns this off too;
+  `--without short-breaks` leaves it on. See
+  [docs/DECISIONS/2026-12-29-man698-pre-digit-call-join.md](docs/DECISIONS/2026-12-29-man698-pre-digit-call-join.md).
 - MAN-824: a special-event call that signs a call area plus a state, such
   as `W1AW/4FL`, is now spotted. The grammar's portable-suffix set gains
   one form: a call-area digit plus one of the 50 US state codes, `DC` or

@@ -317,19 +317,49 @@ fn nz0t_t25371_copy_is_whole() {
     assert!(c.correct(), "{}", report("nz0t_t25371", "NZ0T", &all));
 }
 
-/// Every NZ0T copy in the fixtures is whole: the decoder-quality target
-/// beyond the regression (main splits most of his copies too).
+/// Every NZ0T copy in the fixtures is whole. MAN-698: the two copies
+/// that split before the digit (`NZ 0 T`, t290 @211.09 s and t10828
+/// @446.40 s) are whole and bounded on both sides. The count guards
+/// against a change that loses characters and so loses copies.
 #[test]
-#[ignore = "MAN-653: 2 of 22 copies still split at Z|0 before any digit (t290 @211.09s, t10828 @446.40s); main split 15; target, not a regression guard"]
 fn nz0t_every_copy_is_whole() {
     let mut listing = Vec::new();
     let mut split = 0;
+    let mut total = 0;
+    let mut pre_digit = Vec::new();
     for name in ["nz0t_t290", "nz0t_t10828", "nz0t_t25371", "nz0t_t26314"] {
         let all = copies(&replay(name), "NZ0T");
+        total += all.len();
         split += all.iter().filter(|c| !c.unsplit()).count();
         listing.push(report(name, "NZ0T", &all));
+        for (fixture, at) in [("nz0t_t290", 211.09), ("nz0t_t10828", 446.40)] {
+            if name == fixture {
+                pre_digit.push((name, at, copy_at(&all, "NZ0T", at).correct()));
+            }
+        }
     }
-    assert_eq!(split, 0, "split NZ0T copies:\n{}", listing.join("\n"));
+    let listing = listing.join("\n");
+    assert_eq!(total, 22, "NZ0T copies:\n{listing}");
+    assert_eq!(split, 0, "split NZ0T copies:\n{listing}");
+    for (name, at, correct) in pre_digit {
+        assert!(correct, "{name} NZ0T @{at:.2}s not bounded:\n{listing}");
+    }
+}
+
+/// MAN-698 AC3: across all seven fixtures the prefix join changes the
+/// replayed text of exactly the two copies main split before the digit
+/// (`NZ 0 T` became `NZ0T`). These are those two streams in full.
+#[test]
+fn replayed_text_changes_only_pre_digit_copies() {
+    let text = |name: &str, k: usize| replay(name)[k].text();
+    assert_eq!(
+        text("nz0t_t290", 1),
+        "CQ CQ CQ DE NZ0T CQ CQ CQDENZ0T CQ CQ CQDEN D0T NZ0T NZ0T K"
+    );
+    assert_eq!(
+        text("nz0t_t10828", 0),
+        "CQ CQ CQDE NZ0T CQ CQ CQ DE NZ0T CQ CQ CQDENZ0T NZ0T NZ0T K"
+    );
 }
 
 /// WB5NHH spaces his words tightly (char gap ~3.1, word gap ~6.1 dits):
