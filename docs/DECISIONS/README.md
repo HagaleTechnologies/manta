@@ -22,6 +22,9 @@ conflicts in a merge, regenerate it:
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-29 | MAN-731 | [MAN-731: a repeat spot between two RBN reports of its call on its frequency is a true positive](2026-12-29-man731-repeat-spots-between-rbn-reports.md) |
+| 2026-12-29 | MAN-678 | [MAN-678: Analysis runs off the recording host](2026-12-29-man678-analysis-off-the-recording-host.md) |
+| 2026-12-29 | MAN-674 | [MAN-674: cut labelled clips and a day-based train/test split from graded recordings](2026-12-29-man674-learned-reader-clip-set.md) |
 | 2026-12-28 | MAN-797 | [MAN-797: bound downloaded country files before parsing](2026-12-28-man797-cty-download-plausibility.md) |
 | 2026-12-28 | MAN-794 | [MAN-794: a long stream gap costs constant work](2026-12-28-man794-long-gaps-cost-constant-work.md) |
 | 2026-12-28 | MAN-791 | [MAN-791: a spot time no clock can hold no longer locks up the spot history, and a recording dated after 2100 is refused as a replay epoch](2026-12-28-man791-total-spot-time-conversion.md) |
