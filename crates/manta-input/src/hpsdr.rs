@@ -1121,10 +1121,10 @@ fn receive_worker(
             .filter_map(|(i, wait)| (guard.queues[i].is_empty()).then_some(wait.as_ref()?.since))
             .min();
         let waited = starved_since.map_or(Duration::ZERO, |since| elapsed.min(since.elapsed()));
-        let result = guard.accept_receive(received, &packet, waited, &mut demuxed);
+        let result = guard.accept_then_send_control(received, &packet, waited, &mut demuxed);
         if let Err(error) = result {
             guard.failure = Some(WorkerFailure {
-                message: error.to_string(),
+                message: format!("{error:#}"),
                 no_usable_samples: error.is::<NoUsableSamples>(),
             });
             drop(guard);
@@ -1201,6 +1201,23 @@ impl Inner {
         }
     }
 
+    /// Accept one receive result, then send the control traffic that is due.
+    /// A valid packet is queued and clears the start re-send budget first, so
+    /// a failing control send cannot drop samples the reader has not seen,
+    /// and a running stream does not get a start re-send.
+    fn accept_then_send_control(
+        &mut self,
+        received: std::io::Result<usize>,
+        packet: &[u8],
+        waited: Duration,
+        demuxed: &mut [Vec<Complex32>],
+    ) -> Result<bool> {
+        let accepted = self.accept_receive(received, packet, waited, demuxed)?;
+        self.send_keepalive_if_due()?;
+        self.resend_start_if_stopped()?;
+        Ok(accepted)
+    }
+
     /// Accept one receive result from the dedicated worker. The socket read
     /// has already completed outside the shared state lock. A valid packet
     /// fills every DDC queue; timeout and malformed traffic update the
@@ -1224,8 +1241,6 @@ impl Inner {
         if self.retired.load(Ordering::SeqCst) {
             bail!("HPSDR session retired");
         }
-        self.send_keepalive_if_due()?;
-        self.resend_start_if_stopped()?;
         if self.silent_waited >= self.hard_stall_after {
             return Err(NoUsableSamples::new(format!(
                 "HPSDR device stalled: no data for {} s",
@@ -2756,6 +2771,44 @@ mod tests {
         let started = Instant::now();
         assert_eq!(source.read(&mut buf).unwrap(), LIVE_READ_FILL_SAMPLES);
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_receive_worker_failure_reports_the_socket_error() {
+        let (mut source, radio, client) = open_seq_test_ddc();
+        // An unconnected send socket forces a keepalive failure without ICMP.
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let cause = socket.send(&[0; METIS_PACKET_LEN]).unwrap_err();
+        let connected = {
+            let mut inner = source.inner.lock().unwrap();
+            inner.keepalive_interval = Duration::ZERO;
+            std::mem::replace(&mut inner.socket, socket)
+        };
+        radio.send_to(&[0], client).unwrap();
+        let error = source.read(&mut [Complex32::new(0.0, 0.0)]).unwrap_err();
+        source.inner.lock().unwrap().socket = connected;
+        assert_eq!(
+            format!("{error:#}"),
+            format!("send HPSDR C&C tuning packet: {cause}"),
+        );
+    }
+
+    #[test]
+    fn a_valid_packet_is_queued_before_a_failing_control_send() {
+        let (source, _radio, _client) = open_seq_test_ddc();
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let (packet, _) = fake_iq_packet(1, 0, 0);
+        let mut demuxed = vec![Vec::new()];
+        let mut inner = source.inner.lock().unwrap();
+        inner.keepalive_interval = Duration::ZERO;
+        let connected = std::mem::replace(&mut inner.socket, socket);
+        let result =
+            inner.accept_then_send_control(Ok(packet.len()), &packet, Duration::ZERO, &mut demuxed);
+        inner.socket = connected;
+        let queued = inner.queues[0].len();
+        drop(inner);
+        assert!(result.is_err());
+        assert_eq!(queued, 126);
     }
 
     #[test]
