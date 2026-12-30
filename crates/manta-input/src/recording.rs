@@ -2,8 +2,8 @@
 //!
 //! `RecordingSource` wraps the source handed to the engine and passes every
 //! read, error, property and discontinuity through unchanged. A copy of each
-//! read goes, in blocks of at most 4096 frames, through a non-blocking queue
-//! bounded at 16 MiB of payload (a small read is charged as 64 frames) to
+//! read is gathered into 4096-frame blocks through a non-blocking queue
+//! bounded at 16 MiB of payload (a short block is charged as 64 frames) to
 //! one writer thread per recording, which alone touches the files.
 //! A full queue stops the recording (the file keeps a contiguous prefix) and
 //! never makes the decoder wait; a write failure stops it too. Neither
@@ -27,7 +27,7 @@ pub const RECORDING_BLOCK_FRAMES: usize = 4096;
 /// Payload bytes the queue may hold per recording.
 pub const RECORDING_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// The least a queued message is charged, in frames: it bounds the number
-/// of queued messages, and so their bookkeeping, for any read size.
+/// of queued messages, and so their bookkeeping, for any block size.
 const MIN_CHARGED_FRAMES: usize = 64;
 
 /// MAN-617: how a `RecordingOutcome::RequiredFailure` cause begins when the
@@ -144,6 +144,8 @@ struct Shared {
     sender: Mutex<Option<Sender<Msg>>>,
     /// The charge of every message sent and not yet written.
     queued: AtomicUsize,
+    #[cfg(test)]
+    sent_blocks: AtomicUsize,
     reason: AtomicU8,
     /// `PENDING`, `PUBLISHING`, `SETTLED` or `CANCELLED`.
     state: AtomicU8,
@@ -194,6 +196,8 @@ pub struct RecordingSource<S: ?Sized> {
     /// `take_stalled()`.
     stalled: bool,
     stop: Option<Arc<AtomicBool>>,
+    held: Vec<Complex32>,
+    held_gap: Option<GapReport>,
 }
 
 /// The completion side of a recording, kept outside the source.
@@ -466,6 +470,8 @@ fn start_with_sinks<S: IqSource + ?Sized>(
     let shared = Arc::new(Shared {
         sender: Mutex::new(Some(tx)),
         queued: AtomicUsize::new(0),
+        #[cfg(test)]
+        sent_blocks: AtomicUsize::new(0),
         reason: AtomicU8::new(REASON_STOPPED),
         state: AtomicU8::new(PENDING),
         outcome: Mutex::new(None),
@@ -517,6 +523,8 @@ fn start_with_sinks<S: IqSource + ?Sized>(
             pending_missing: None,
             stalled: false,
             stop: None,
+            held: Vec::with_capacity(RECORDING_BLOCK_FRAMES),
+            held_gap: None,
         },
         RecordingHandle {
             path: path.to_path_buf(),
@@ -669,7 +677,7 @@ fn write_recording(
         (Ok(done), _) => done,
         (Err(Fault::Payload(e) | Fault::Sidecar(e)), None) => return fail(e),
         (Err(fault), Some(required)) => {
-            return required_failure(fault, required, payload, meta, publish, shared)
+            return required_failure(fault, required, payload, meta, publish, shared);
         }
     };
     drop(payload);
@@ -766,52 +774,82 @@ impl<S: ?Sized> RecordingSource<S> {
     /// Copies `samples` (and the gaps before them) into the queue; when a
     /// block would take the queue past `RECORDING_QUEUE_BYTES`, stops the
     /// recording at the last accepted block.
-    fn enqueue(&self, mut gap: Option<GapReport>, samples: &[Complex32]) {
+    fn enqueue(&mut self, gap: Option<GapReport>, samples: &[Complex32]) {
+        if gap.is_some() {
+            self.flush_held();
+            self.held_gap = gap;
+        }
+        if samples.is_empty() {
+            if let Some(gap) = self.held_gap.take() {
+                self.send_msg(Msg::TerminalGap(gap));
+            }
+            return;
+        }
+        for chunk in samples.chunks(RECORDING_BLOCK_FRAMES) {
+            let mut remaining = chunk;
+            while !remaining.is_empty() {
+                let take = remaining
+                    .len()
+                    .min(RECORDING_BLOCK_FRAMES - self.held.len());
+                self.held.extend_from_slice(&remaining[..take]);
+                remaining = &remaining[take..];
+                if self.held.len() == RECORDING_BLOCK_FRAMES {
+                    self.flush_held();
+                }
+            }
+        }
+    }
+
+    fn flush_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let samples = std::mem::replace(&mut self.held, Vec::with_capacity(RECORDING_BLOCK_FRAMES));
+        let gap = self.held_gap.take();
+        self.send_msg(Msg::Block { gap, samples });
+    }
+
+    fn send_msg(&self, msg: Msg) {
         let Ok(mut guard) = self.shared.sender.lock() else {
             return;
         };
         let Some(tx) = guard.as_ref() else {
             return;
         };
-        let mut chunks = samples.chunks(RECORDING_BLOCK_FRAMES);
-        loop {
-            let msg = match (chunks.next(), gap.take()) {
-                (Some(chunk), gap) => Msg::Block {
-                    gap,
-                    samples: chunk.to_vec(),
-                },
-                (None, Some(g)) if samples.is_empty() => Msg::TerminalGap(g),
-                (None, _) => return,
-            };
-            let charge = msg.charge();
-            let queued = self.shared.queued.fetch_add(charge, Ordering::AcqRel);
-            if queued + charge > RECORDING_QUEUE_BYTES {
-                self.shared.queued.fetch_sub(charge, Ordering::AcqRel);
+        let charge = msg.charge();
+        let queued = self.shared.queued.fetch_add(charge, Ordering::AcqRel);
+        if queued + charge > RECORDING_QUEUE_BYTES {
+            self.shared.queued.fetch_sub(charge, Ordering::AcqRel);
+            self.shared
+                .reason
+                .store(REASON_BACKPRESSURE, Ordering::Release);
+            guard.take();
+            drop(guard);
+            if self.shared.stop.is_some() {
+                // MAN-617: the run stops before anyone reads the notice.
+                self.shared.request_stop();
+                self.shared.notify(&format!(
+                    "IQ recording stopped: writer queue full for {}. Stopping the run.",
+                    self.shared.path.display()
+                ));
+            } else {
                 self.shared
-                    .reason
-                    .store(REASON_BACKPRESSURE, Ordering::Release);
-                guard.take();
-                drop(guard);
-                if self.shared.stop.is_some() {
-                    // MAN-617: the run stops before anyone reads the notice.
-                    self.shared.request_stop();
-                    self.shared.notify(&format!(
-                        "IQ recording stopped: writer queue full for {}. Stopping the run.",
-                        self.shared.path.display()
-                    ));
-                } else {
-                    self.shared
-                        .notify("IQ recording stopped: writer queue full; decoding continues");
-                }
-                return;
+                    .notify("IQ recording stopped: writer queue full; decoding continues");
             }
-            // Unbounded, so it never waits; the charge above bounds it.
-            if tx.send(msg).is_err() {
-                // The writer has stopped (and reported why).
-                self.shared.queued.fetch_sub(charge, Ordering::AcqRel);
-                guard.take();
-                return;
-            }
+            return;
+        }
+        // Unbounded, so it never waits; the charge above bounds it.
+        #[cfg(test)]
+        let is_block = matches!(msg, Msg::Block { .. });
+        let sent = tx.send(msg).is_ok();
+        if !sent {
+            // The writer has stopped (and reported why).
+            self.shared.queued.fetch_sub(charge, Ordering::AcqRel);
+            guard.take();
+        }
+        #[cfg(test)]
+        if sent && is_block {
+            self.shared.sent_blocks.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -851,6 +889,9 @@ impl<S: IqSource + ?Sized> IqSource for RecordingSource<S> {
         // A report on an EOF read (n == 0) has no following block, so it
         // lands as a terminal gap record at `sample_count` (MAN-634).
         self.enqueue(merged, &buf[..n]);
+        if n == 0 {
+            self.flush_held();
+        }
         // MAN-201: a stalled stream's `0` is not an end of input. The engine
         // closes its tracks here, so a replay must too: a zero-length `gap`
         // record, in the existing format, has that effect.
@@ -913,6 +954,7 @@ impl<S: IqSource + ?Sized> IqSource for RecordingSource<S> {
 
 impl<S: ?Sized> Drop for RecordingSource<S> {
     fn drop(&mut self) {
+        self.flush_held();
         self.shared.close();
     }
 }
@@ -1087,8 +1129,8 @@ impl ChunkControl {
         state.closing = true;
         state.pending = None;
         if let Some(active) = state.active.take() {
-            active.handle.close();
             drop(active.source);
+            active.handle.close();
             state.closed.push(ClosedChunk {
                 header: active.header,
                 samples: active.samples,
@@ -1157,8 +1199,8 @@ impl IqSource for EmptySource {
 impl<S: IqSource + ?Sized> ChunkedRecordingSource<S> {
     fn close_active(state: &mut ChunkState) {
         if let Some(active) = state.active.take() {
-            active.handle.close();
             drop(active.source);
+            active.handle.close();
             state.closed.push(ClosedChunk {
                 header: active.header,
                 samples: active.samples,
@@ -1549,6 +1591,202 @@ mod tests {
     }
 
     #[test]
+    fn packet_sized_reads_reach_the_writer_in_full_blocks() {
+        for read_size in [20, 126, 2048] {
+            let (payload, _) = sink(None, false);
+            let (meta, _) = sink(None, false);
+            let (notices, notice) = Notices::new();
+            let (mut rec, handle) = start(payload, meta, Arc::new(AtomicBool::new(false)), notice);
+            let mut buf = vec![Complex32::new(0.0, 0.0); read_size];
+            let mut left = 960_000;
+            while left > 0 {
+                let take = left.min(read_size);
+                assert_eq!(rec.read(&mut buf[..take]).unwrap(), take);
+                left -= take;
+            }
+            drop(rec);
+            assert!(notices.get().is_empty());
+            assert_eq!(handle.shared.sent_blocks.load(Ordering::Relaxed), 235);
+            assert!(matches!(
+                handle.finish(Duration::from_secs(10), Duration::ZERO),
+                RecordingOutcome::Finished {
+                    samples: 960_000,
+                    ..
+                }
+            ));
+        }
+    }
+
+    struct FixedEvents {
+        position: usize,
+        stalled: bool,
+        gap: Option<u64>,
+        splice: Option<u64>,
+        stop_at: usize,
+    }
+
+    impl IqSource for FixedEvents {
+        fn sample_rate(&self) -> f64 {
+            48_000.0
+        }
+        fn center_freq_hz(&self) -> f64 {
+            0.0
+        }
+        fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+            if self.position == 3000 && !self.stalled {
+                self.stalled = true;
+                return Ok(0);
+            }
+            if self.position == self.stop_at {
+                return Ok(0);
+            }
+            if self.position == 1000 {
+                self.gap = Some(777);
+            }
+            if self.position == 2000 {
+                self.splice = Some(13);
+            }
+            let next = [1000, 2000, 3000, self.stop_at]
+                .into_iter()
+                .find(|&point| point > self.position)
+                .unwrap();
+            let n = buf.len().min(next - self.position);
+            for (offset, sample) in buf[..n].iter_mut().enumerate() {
+                let value = (self.position + offset) as f32;
+                *sample = Complex32::new(value, -value);
+            }
+            self.position += n;
+            Ok(n)
+        }
+        fn take_discontinuity(&mut self) -> Option<u64> {
+            self.gap.take()
+        }
+        fn take_missing_samples(&mut self) -> Option<u64> {
+            self.splice.take()
+        }
+        fn take_stalled(&mut self) -> bool {
+            self.stalled && self.position == 3000
+        }
+    }
+
+    fn record_fixed_events(schedule: &[usize]) -> (Vec<u8>, Vec<u8>, RecordingOutcome) {
+        let source = FixedEvents {
+            position: 0,
+            stalled: false,
+            gap: None,
+            splice: None,
+            stop_at: 5000,
+        };
+        let header = RecordingHeader::for_source(&source, std::time::UNIX_EPOCH);
+        let (payload, _, payload_bytes) = kept_sink(None, false, false);
+        let (meta, _, meta_bytes) = kept_sink(None, false, false);
+        let (mut rec, handle) = start_with_sinks(
+            Box::new(source),
+            Path::new("test.cf32"),
+            header,
+            Box::new(payload),
+            Box::new(meta),
+            Box::new(|| Ok(())),
+            None,
+            None,
+            spawn_writer,
+        )
+        .unwrap();
+        for index in 0..10_000 {
+            let mut buf = vec![Complex32::new(0.0, 0.0); schedule[index % schedule.len()]];
+            let n = rec.read(&mut buf).unwrap();
+            if n == 0 && !rec.take_stalled() {
+                break;
+            }
+        }
+        drop(rec);
+        let outcome = handle.finish(Duration::from_secs(10), Duration::ZERO);
+        let payload = payload_bytes.lock().unwrap().clone();
+        let meta = meta_bytes.lock().unwrap().clone();
+        (payload, meta, outcome)
+    }
+
+    #[test]
+    fn the_record_is_byte_identical_at_any_read_size() {
+        let reference = record_fixed_events(&[20]);
+        for schedule in [
+            &[125][..],
+            &[1000],
+            &[97, 1500, 4000, 333, 2048, 1, 1999, 777],
+        ] {
+            let actual = record_fixed_events(schedule);
+            assert_eq!(actual.0, reference.0);
+            assert_eq!(actual.1, reference.1);
+            assert_eq!(actual.2, reference.2);
+        }
+        assert_eq!(reference.0.len(), 5000 * 8);
+    }
+
+    #[test]
+    fn held_samples_reach_the_file_when_the_source_ends_mid_block() {
+        struct ShortEnding {
+            reads: usize,
+            mode: &'static str,
+        }
+        impl IqSource for ShortEnding {
+            fn sample_rate(&self) -> f64 {
+                48_000.0
+            }
+            fn center_freq_hz(&self) -> f64 {
+                0.0
+            }
+            fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+                self.reads += 1;
+                if self.reads == 1 {
+                    buf[..2000].fill(Complex32::new(0.25, -0.25));
+                    return Ok(2000);
+                }
+                if self.mode == "error" {
+                    anyhow::bail!("source failed");
+                }
+                Ok(0)
+            }
+            fn take_stalled(&mut self) -> bool {
+                self.mode == "stall" && self.reads > 1
+            }
+        }
+        for mode in ["eof", "stall", "error", "drop"] {
+            let source = ShortEnding { reads: 0, mode };
+            let header = RecordingHeader::for_source(&source, std::time::UNIX_EPOCH);
+            let (payload, _, payload_bytes) = kept_sink(None, false, false);
+            let (meta, _, _) = kept_sink(None, false, false);
+            let (mut rec, handle) = start_with_sinks(
+                Box::new(source),
+                Path::new("short.cf32"),
+                header,
+                Box::new(payload),
+                Box::new(meta),
+                Box::new(|| Ok(())),
+                None,
+                None,
+                spawn_writer,
+            )
+            .unwrap();
+            let mut buf = vec![Complex32::new(0.0, 0.0); 2000];
+            assert_eq!(rec.read(&mut buf).unwrap(), 2000);
+            if mode != "drop" {
+                let result = rec.read(&mut buf);
+                if mode == "error" {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.unwrap(), 0);
+                }
+            }
+            drop(rec);
+            assert!(matches!(
+                handle.finish(Duration::from_secs(10), Duration::ZERO),
+                RecordingOutcome::Finished { samples: 2000, .. }
+            ));
+            assert_eq!(payload_bytes.lock().unwrap().len(), 2000 * 8);
+        }
+    }
+
+    #[test]
     fn a_full_queue_stops_recording_without_blocking_reads() {
         let (release, gate) = std::sync::mpsc::channel();
         let (payload, payload_bytes) = sink(None, false);
@@ -1590,7 +1828,7 @@ mod tests {
     /// The 16 MiB bound counts queued bytes, not reads: small live reads
     /// (an HPSDR packet is 126 frames) fill it as 4096-frame blocks do.
     #[test]
-    fn small_reads_fill_the_whole_byte_bound_before_backpressure() {
+    fn packet_sized_reads_fill_the_byte_bound_in_whole_blocks() {
         const PACKET: usize = 126;
         let (release, gate) = std::sync::mpsc::channel();
         let (payload, payload_bytes) = sink(None, false);
@@ -1600,9 +1838,12 @@ mod tests {
         let (notices, notice) = Notices::new();
         let (mut rec, handle) = start(payload, meta, published.clone(), notice);
         let mut buf = vec![Complex32::new(0.0, 0.0); PACKET];
-        let fits = RECORDING_QUEUE_BYTES / (PACKET * 8);
-        for _ in 0..=fits {
+        let fits = RECORDING_QUEUE_BYTES / (RECORDING_BLOCK_FRAMES * 8);
+        for _ in 0..=(fits * RECORDING_BLOCK_FRAMES / PACKET + RECORDING_BLOCK_FRAMES) {
             assert_eq!(rec.read(&mut buf).unwrap(), PACKET);
+            if !notices.get().is_empty() {
+                break;
+            }
         }
         assert_eq!(notices.get().len(), 1, "{:?}", notices.get());
         release.send(()).unwrap();
@@ -1612,7 +1853,7 @@ mod tests {
                 samples, reason, ..
             } => {
                 assert_eq!(reason, EndReason::Backpressure);
-                assert_eq!(samples, (fits * PACKET) as u64);
+                assert_eq!(samples, (fits * RECORDING_BLOCK_FRAMES) as u64);
                 assert_eq!(payload_bytes.load(Ordering::Relaxed), samples as usize * 8);
             }
             other => panic!("{other:?}"),
@@ -1623,16 +1864,46 @@ mod tests {
     /// A read below `MIN_CHARGED_FRAMES` is charged as that many frames,
     /// so tiny reads cannot queue unbounded bookkeeping.
     #[test]
-    fn tiny_reads_are_charged_the_minimum_block() {
+    fn short_blocks_are_charged_the_minimum_block() {
+        struct GapEvery;
+        impl IqSource for GapEvery {
+            fn sample_rate(&self) -> f64 {
+                48_000.0
+            }
+            fn center_freq_hz(&self) -> f64 {
+                0.0
+            }
+            fn read(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+                buf[0] = Complex32::new(0.0, 0.0);
+                Ok(1)
+            }
+            fn take_discontinuity(&mut self) -> Option<u64> {
+                Some(1)
+            }
+        }
         let (release, gate) = std::sync::mpsc::channel();
         let (payload, _) = sink(None, false);
         let (meta, _) = sink(Some(gate), false);
         let published = Arc::new(AtomicBool::new(false));
         let (notices, notice) = Notices::new();
-        let (mut rec, handle) = start(payload, meta, published, notice);
+        let (mut rec, handle) = start_with_sinks(
+            Box::new(GapEvery),
+            Path::new("short.cf32"),
+            RecordingHeader::for_source(&GapEvery, std::time::UNIX_EPOCH),
+            Box::new(payload),
+            Box::new(meta),
+            Box::new(move || {
+                published.store(true, Ordering::Release);
+                Ok(())
+            }),
+            Some(notice),
+            None,
+            spawn_writer,
+        )
+        .unwrap();
         let mut buf = vec![Complex32::new(0.0, 0.0); 1];
         let fits = RECORDING_QUEUE_BYTES / (MIN_CHARGED_FRAMES * 8);
-        for _ in 0..=fits {
+        for _ in 0..=fits + 1 {
             assert_eq!(rec.read(&mut buf).unwrap(), 1);
         }
         assert_eq!(notices.get().len(), 1, "{:?}", notices.get());

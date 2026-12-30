@@ -86,6 +86,9 @@ pub struct WeakTrack {
     pub leased_freq_hz: Option<f64>,
     /// `(seconds, character)` in decode order.
     pub text: Vec<(f64, char)>,
+    /// MAN-674: `(seconds, snr)` from each `TrackMeta` the track's decoder
+    /// reported, in stream order; the SNR is 2500 Hz-referenced.
+    pub snr_db: Vec<(f64, f32)>,
 }
 
 /// Everything the report's pass left for the attribution to read.
@@ -245,28 +248,71 @@ fn within(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
 }
 
+/// The matching tracks behind a station, split into those born inside its
+/// window (opened `start_slack_s` early) and those born before it and still
+/// alive when it opened. A track matches on its birth or decoder frequency.
+fn born_and_pre_existing<'a>(
+    st: &WeakStation,
+    ev: &'a WeakEvidence,
+    tol: &WeakTolerances,
+) -> (Vec<&'a WeakTrack>, Vec<&'a WeakTrack>) {
+    let open_s = st.start_s - tol.start_slack_s;
+    let in_window = |t: f64| t >= open_s && t <= st.end_s;
+    let matches = |t: &WeakTrack| {
+        within(t.birth_freq_hz, st.freq_hz, tol.track_tol_hz)
+            || t.leased_freq_hz
+                .is_some_and(|f| within(f, st.freq_hz, tol.track_tol_hz))
+    };
+    let born = ev
+        .tracks
+        .iter()
+        .filter(|t| matches(t) && in_window(t.born_s))
+        .collect();
+    let pre = ev
+        .tracks
+        .iter()
+        .filter(|t| matches(t) && t.born_s < open_s && t.closed_s.is_none_or(|c| c >= open_s))
+        .collect();
+    (born, pre)
+}
+
+/// MAN-674: every matching track live in a station's window, the tracks
+/// [`attribute_station`] stands behind its track-start step: born inside
+/// the window, then those already alive when it opened, each in track
+/// order. The dataset export labels its clips on the same rule.
+pub fn matching_tracks<'a>(
+    st: &WeakStation,
+    ev: &'a WeakEvidence,
+    tol: &WeakTolerances,
+) -> Vec<&'a WeakTrack> {
+    let (mut born, pre) = born_and_pre_existing(st, ev, tol);
+    born.extend(pre);
+    born
+}
+
+/// MAN-674: a track's committed characters stamped in `[from_s, to_s]`,
+/// word spaces kept, trimmed.
+pub fn window_text(t: &WeakTrack, from_s: f64, to_s: f64) -> String {
+    let text: String = t
+        .text
+        .iter()
+        .filter(|(s, _)| *s >= from_s && *s <= to_s)
+        .map(|&(_, c)| c)
+        .collect();
+    text.trim().to_string()
+}
+
 /// Charges one station to the first step that lost it (the rules in
 /// docs/DECISIONS/2026-12-23-man742-weak-signal-report.md).
 pub fn attribute_station(st: &WeakStation, ev: &WeakEvidence, tol: &WeakTolerances) -> WeakRow {
     let open_s = st.start_s - tol.start_slack_s;
     let in_window = |t: f64| t >= open_s && t <= st.end_s;
     let on_birth = |t: &WeakTrack| within(t.birth_freq_hz, st.freq_hz, tol.track_tol_hz);
-    let on_decoder = |t: &WeakTrack| {
-        t.leased_freq_hz
-            .is_some_and(|f| within(f, st.freq_hz, tol.track_tol_hz))
-    };
-    let matches = |t: &WeakTrack| on_birth(t) || on_decoder(t);
-
-    let born: Vec<&WeakTrack> = ev
-        .tracks
-        .iter()
-        .filter(|t| matches(t) && in_window(t.born_s))
-        .collect();
-    let pre: Vec<&WeakTrack> = ev
-        .tracks
-        .iter()
-        .filter(|t| matches(t) && t.born_s < open_s && t.closed_s.is_none_or(|c| c >= open_s))
-        .collect();
+    // `matching_tracks` lists those born in the window, then those alive
+    // when it opened.
+    let (born, pre): (Vec<&WeakTrack>, Vec<&WeakTrack>) = matching_tracks(st, ev, tol)
+        .into_iter()
+        .partition(|t| in_window(t.born_s));
     let births = born.len();
     let track = if births > 0 {
         TrackFound::Born
@@ -293,13 +339,7 @@ pub fn attribute_station(st: &WeakStation, ev: &WeakEvidence, tol: &WeakToleranc
     let mut best: Option<(usize, String)> = None;
     if decoder == Some(true) {
         for t in behind.iter().filter(|t| t.leased_freq_hz.is_some()) {
-            let text: String = t
-                .text
-                .iter()
-                .filter(|(s, _)| *s >= open_s && *s <= copy_end)
-                .map(|&(_, c)| c)
-                .collect();
-            let text = text.trim().to_string();
+            let text = window_text(t, open_s, copy_end);
             let n = chars_copied(&st.call, &text);
             if best.as_ref().is_none_or(|(b, _)| n > *b) {
                 best = Some((n, text));
@@ -417,6 +457,8 @@ fn sort_rows(rows: &mut [WeakRow]) {
 struct EventTrack {
     promoted_freq_hz: Option<f64>,
     text: Vec<(u64, char)>,
+    /// `(sample_ts, snr)` from each `TrackMeta`, 2500 Hz-referenced.
+    snr: Vec<(u64, f32)>,
     /// Termination time of a track closed with no trace record: a
     /// discontinuity's `close_all` clears the tracker's tracks without a
     /// `TrackTraceRecord::Closed`, so the report learns of that close
@@ -475,6 +517,18 @@ impl EventCollector {
                         .text
                         .push((*sample_ts, c));
                 }
+            }
+            DecoderEvent::TrackMeta {
+                track_id,
+                sample_ts,
+                snr_2500_db,
+                ..
+            } => {
+                tracks
+                    .entry(*track_id)
+                    .or_default()
+                    .snr
+                    .push((*sample_ts, *snr_2500_db));
             }
             DecoderEvent::WordBoundary {
                 track_id,
@@ -545,6 +599,7 @@ fn weak_evidence(
                         confirmed: false,
                         leased_freq_hz: None,
                         text: Vec::new(),
+                        snr_db: Vec::new(),
                     },
                 );
             }
@@ -571,6 +626,7 @@ fn weak_evidence(
         };
         t.leased_freq_hz = e.promoted_freq_hz;
         t.text = e.text.into_iter().map(|(ts, c)| (secs(ts), c)).collect();
+        t.snr_db = e.snr.into_iter().map(|(ts, v)| (secs(ts), v)).collect();
         // A close the trace never recorded (a discontinuity's
         // `close_all`): terminate the track at the event stream's clock,
         // so it stops matching stations beyond its segment. The trace's
@@ -696,6 +752,29 @@ pub fn run_weak_report(
     stations: &[WeakStation],
     tol: &WeakTolerances,
 ) -> Result<WeakReport> {
+    let (ev, spots) = collect_weak_evidence(src, cfg)?;
+    let mut rows: Vec<WeakRow> = stations
+        .iter()
+        .map(|st| attribute_station(st, &ev, tol))
+        .collect();
+    sort_rows(&mut rows);
+    let (bands, all) = band_totals(&rows);
+    Ok(WeakReport {
+        rows,
+        bands,
+        all,
+        spots,
+    })
+}
+
+/// MAN-674: the evidence and spots of [`run_weak_report`]'s one traced
+/// production pass, before any station is attributed. The dataset export
+/// labels its clips from the same evidence. A source shorter than the
+/// runner's startup calibration is padded with silence to that length.
+pub fn collect_weak_evidence(
+    src: Box<dyn IqSource>,
+    cfg: &PipelineConfig,
+) -> Result<(WeakEvidence, Vec<crate::Spot>)> {
     let factor = manta_spot::calibration_factor_from_ppm(cfg.freq_correction_ppm)
         .map_err(|e| anyhow::anyhow!(e))?;
     let fs = src.sample_rate();
@@ -724,18 +803,7 @@ pub fn run_weak_report(
         |_| {},
     )?;
     let ev = weak_evidence(trace.take(), collector.tracks, fs, factor, passband_hz);
-    let mut rows: Vec<WeakRow> = stations
-        .iter()
-        .map(|st| attribute_station(st, &ev, tol))
-        .collect();
-    sort_rows(&mut rows);
-    let (bands, all) = band_totals(&rows);
-    Ok(WeakReport {
-        rows,
-        bands,
-        all,
-        spots,
-    })
+    Ok((ev, spots))
 }
 
 #[cfg(test)]
@@ -767,6 +835,7 @@ mod tests {
             confirmed: true,
             leased_freq_hz: None,
             text: Vec::new(),
+            snr_db: Vec::new(),
         }
     }
 
@@ -1189,6 +1258,43 @@ mod tests {
         assert_eq!(t.promoted_freq_hz, Some(F));
         let text: String = t.text.iter().map(|&(_, c)| c).collect();
         assert_eq!(text, "DE K");
+    }
+
+    #[test]
+    fn the_event_collector_keeps_track_meta_snr() {
+        let meta = |track_id: u32, sample_ts: u64, snr: f32| DecoderEvent::TrackMeta {
+            track_id,
+            sample_ts,
+            snr_2500_db: snr,
+            freq_hz: F,
+            last_char_ts: 0,
+        };
+        let mut collector = EventCollector::default();
+        for e in [
+            meta(3, 96_000, 4.5),
+            meta(7, 120_000, -2.0),
+            meta(3, 192_000, 6.0),
+        ] {
+            collector.observe(&e);
+        }
+        assert_eq!(
+            collector.tracks[&3].snr,
+            vec![(96_000, 4.5), (192_000, 6.0)]
+        );
+        assert_eq!(collector.tracks[&7].snr, vec![(120_000, -2.0)]);
+
+        // The evidence carries them in seconds on the track they belong to.
+        let mut trace = TraceLog::default();
+        for id in [3, 7] {
+            trace.records.push(TrackTraceRecord::Spawned {
+                track_id: id,
+                freq_hz: F,
+                sample_ts: 0,
+            });
+        }
+        let ev = weak_evidence(trace, collector.tracks, 96_000.0, 1.0, (0.0, 1.0e9));
+        assert_eq!(ev.tracks[0].snr_db, vec![(1.0, 4.5), (2.0, 6.0)]);
+        assert_eq!(ev.tracks[1].snr_db, vec![(1.25, -2.0)]);
     }
 
     #[test]

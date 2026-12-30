@@ -2160,6 +2160,14 @@ pub(crate) fn run_input_front(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn hpsdr_read_fill_matches_the_engine_block() {
+        assert_eq!(
+            manta_input::hpsdr::LIVE_READ_FILL_SAMPLES,
+            super::CHUNK_SAMPLES
+        );
+    }
+
+    #[test]
     fn spawn_veto_band_narrows_the_trusted_band() {
         use super::spawn_veto_band;
         assert_eq!(spawn_veto_band(None, None), None);
@@ -4728,7 +4736,9 @@ mod tests {
             "expected at least one post-gap track id, got {track_meta_ids:?}"
         );
         assert!(
-            post_gap_ids.iter().all(|id| pre_gap_ids.iter().all(|p| id > p)),
+            post_gap_ids
+                .iter()
+                .all(|id| pre_gap_ids.iter().all(|p| id > p)),
             "every post-gap track id must be greater than every pre-gap id: pre={pre_gap_ids:?} post={post_gap_ids:?}"
         );
         assert!(seen_post_gap_char, "expected a post-gap CharDecoded event");
