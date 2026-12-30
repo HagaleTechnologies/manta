@@ -152,9 +152,14 @@ Order statistics rather than a mean floor is the load-bearing choice: CW is burs
   [decision record](../../docs/DECISIONS/2026-12-27-man750-speech-dft-table.md).
 
 - MAN-524: ownership, spawn admission and merge read track centres through
-  a per-pass `CenterIndex` (`track/neighbours.rs`), never cached. A test
-  that moves `tm.tracks[..].center` must build `tm.center_index()` after
-  the move. A check written against it must keep the old predicate under an
+  a `CenterIndex` (`track/neighbours.rs`). MAN-752: the manager keeps one
+  and refreshes it at the start of the drive and of the spawn pass; merge
+  reuses the spawn pass's index. A test that moves `tm.tracks[..].center`
+  must build `tm.center_index()` after the move. `owner_of` is repaired
+  only where claims changed since the last `recompute_ownership`, and
+  `spawn` records each channel it overwrites. Any other direct write to
+  `owner_of` must do the same, or the next repair misses it. See the
+  [MAN-752 record](../../docs/DECISIONS/2026-12-30-man752-incremental-track-bookkeeping.md). A check written against it must keep the old predicate under an
   exact negation (`short_of(d, r)`, which is `!(d >= r)`, not `d < r`),
   or NaN centres decide differently. See the
   [decision record](../../docs/DECISIONS/2026-11-08-man524-linear-track-neighbour-queries.md).
