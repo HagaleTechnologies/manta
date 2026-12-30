@@ -12,7 +12,7 @@ MAN-760's M4 Pro run with eight 96 kS/s protocol-1 receivers cost 80.32 CPU-s pe
 - **D4.** Hard-stall and usable-sample budgets accrue only while a reader waits on an empty queue. Keepalives continue without readers; start re-sends still depend on the usable-sample budget.
 - **D5.** Retirement wakes readers, joins the worker, then sends stop datagrams. Dropping every handle also lets the worker exit after its bounded socket timeout.
 - **D6.** MAN-685 retains the falling-behind advisory, status and metric, kernel receive timestamps, and its busy-hour hardware gate. Those must be rebased onto this receive worker.
-- **D7.** Deterministic tests pin batching, continuity, loss and lifecycle. The two CPU limits remain owner gates on the M4 Pro.
+- **D7.** Deterministic tests pin batching, continuity, loss and lifecycle. On 2026-12-30, MAN-828 option B allowed PR #807 to proceed without conclusive M4 Pro measurements. Both CPU limits remain unproven.
 
 ## Evidence
 
@@ -32,10 +32,12 @@ The deterministic tests include `packet_sized_reads_reach_the_writer_in_full_blo
 
 ## Owner gates
 
-Both gates are **not run** here. Use the MAN-760 procedure on the M4 Pro with eight 96 kS/s protocol-1 receivers, a disconnected antenna and one `[[input]]` per band. For every 120 s run, measure CPU over seconds 10–110 with `ps -o utime,stime`; record user and system time separately and check every `manta_input_*` loss counter over the same window.
+Use the MAN-760 procedure on the M4 Pro with eight 96 kS/s protocol-1 receivers, a disconnected antenna and one `[[input]]` per band. For every 120 s run, measure CPU over seconds 10–110 with `ps -o utime,stime`. Record user and system time separately and check every `manta_input_*` loss counter over the same window.
 
 - **G1, recording:** run `manta run --config live.toml` with `record_iq` on all eight bands, then with the same config without `record_iq`. Recording may add at most 10 CPU-s over the 100 s window.
 - **G2, reception:** compare the live run without `record_iq` with `manta run --config replay.toml` over G1's recordings. Each replay input uses `type = "file"`, `iq = true`, `realtime = true`. Live may add at most 15 CPU-s, and no input loss counter may increase.
+
+The three 2026-12-28 rounds on the M4 Pro under test were inconclusive at host loads of 6.5 to 13. The G1 deltas were +8.62, −1.89 and −1.80 CPU-s. The G2 deltas were +0.66, +8.03 and +6.72 CPU-s. The live run without recording lost 496 packets in round 1 and zero in rounds 2 and 3. Two attempts to repeat the measurements did not run because the load stayed above 5.
 
 ## Follow-ups
 
