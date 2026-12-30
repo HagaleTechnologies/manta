@@ -371,6 +371,10 @@ PGO_LOGGED_ENV = ("RUSTFLAGS", "CARGO_TARGET_DIR", "MANTA_CPU_BUDGET_SCENE_DIR",
                   "MANTA_FINGERPRINT_BASE_BIN", "MANTA_FINGERPRINT_CANDIDATE_BIN",
                   "MANTA_FINGERPRINT_JOBS")
 PINNED_BYTES = b"\x7fELF pinned manta\n"
+# The instrumented build alone tolerates the old image's missing ALSA symbols; the candidate's
+# profile-use build keeps the strict link (MAN-761, first hosted dispatch).
+PGO_GEN_RUSTFLAGS = "-Cprofile-generate=/target/pgo/raw -Clink-arg=-Wl,--warn-unresolved-symbols"
+PGO_USE_RUSTFLAGS = "-Cprofile-use=/target/pgo/merged.profdata"
 INSTRUMENTED_BYTES = b"\x7fELF instrumented manta\n"
 PGO_BYTES = b"\x7fELF profile-use manta\n"
 
@@ -426,13 +430,13 @@ if tool == "cross":
     target_dir = os.environ["CARGO_TARGET_DIR"]
     flags = os.environ.get("RUSTFLAGS", "")
     out = os.path.join(target_dir, "%(target)s", "release", "manta")
-    if flags == "-Cprofile-generate=/target/pgo/raw":
+    if flags == %(gen_flags)r:
         log()
         # A build script's own profile, which the helper must drop before training.
         write(os.path.join(target_dir, "pgo", "raw", "build-script-stale.profraw"), b"stale")
         write(out, %(instrumented)r)
         sys.exit(0)
-    if flags == "-Cprofile-use=/target/pgo/merged.profdata":
+    if flags == %(use_flags)r:
         profile = os.path.join(target_dir, "pgo", "merged.profdata")
         log(profile=open(profile, "rb").read().decode())
         if fail == "use-build":
@@ -451,7 +455,7 @@ if tool == "docker":
         print("0123456789ab")
         sys.exit(0)
     if args[0] == "rm":
-        sys.exit(0)
+        sys.exit(1 if os.environ.get("FAKE_FAIL_RM") else 0)
     assert args[0] == "exec", args
     rest = args[1:]
     env = {}
@@ -510,7 +514,7 @@ if tool == "readelf":
     sys.exit(0)
 sys.exit(7)
 ''' % {"keys": PGO_LOGGED_ENV, "target": PGO_TARGET, "instrumented": INSTRUMENTED_BYTES,
-       "pgo": PGO_BYTES}
+       "pgo": PGO_BYTES, "gen_flags": PGO_GEN_RUSTFLAGS, "use_flags": PGO_USE_RUSTFLAGS}
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "the helper is a bash script")
@@ -529,7 +533,8 @@ class Arm64PgoBuildTests(unittest.TestCase):
         os.makedirs(tools_dir)
         body = f"#!{sys.executable}\n{PGO_FAKE}"
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in PGO_LOGGED_ENV and k not in ("LLVM_PROFDATA", "FAKE_FAIL")}
+                    if k not in PGO_LOGGED_ENV
+                    and k not in ("LLVM_PROFDATA", "FAKE_FAIL", "FAKE_FAIL_RM")}
         for tool in ("cargo", "cross", "docker", "rustc", "readelf", "llvm-profdata"):
             path = os.path.join(tools_dir if tool == "llvm-profdata" else fakes, tool)
             with open(path, "w") as f:
@@ -547,8 +552,10 @@ class Arm64PgoBuildTests(unittest.TestCase):
                 f.write(PINNED_BYTES)
         self.scratch = os.path.join(self.tmp, "scratch")
 
-    def run_helper(self, fail=""):
+    def run_helper(self, fail="", fail_rm=False):
         env = dict(self.env, FAKE_FAIL=fail)
+        if fail_rm:
+            env["FAKE_FAIL_RM"] = "1"
         return subprocess.run(
             ["bash", PGO_SCRIPT, "--baseline", self.baseline, "--scratch", self.scratch,
              "--output", self.output],
@@ -579,21 +586,23 @@ class Arm64PgoBuildTests(unittest.TestCase):
             return found[0]
 
         scene = index(lambda c: c["tool"] == "cargo" and c["argv"] == PGO_SCENE_ARGV, "scene")
-        gen = index(lambda c: c["tool"] == "cross"
-                    and c["env"]["RUSTFLAGS"] == "-Cprofile-generate=/target/pgo/raw",
+        gen = index(lambda c: c["tool"] == "cross" and c["env"]["RUSTFLAGS"] == PGO_GEN_RUSTFLAGS,
                     "instrumented build")
         run = index(lambda c: c["tool"] == "docker" and c["argv"][0] == "run", "container")
         train = index(lambda c: c["tool"] == "docker" and c["argv"][0] == "exec"
                       and c["argv"][-4:-3] == [os.path.join(scratch, "bin", "manta-instrumented")],
                       "training decode")
         merge = index(lambda c: c["tool"] == "llvm-profdata" and c["argv"][0] == "merge", "merge")
-        use = index(lambda c: c["tool"] == "cross"
-                    and c["env"]["RUSTFLAGS"] == "-Cprofile-use=/target/pgo/merged.profdata",
+        use = index(lambda c: c["tool"] == "cross" and c["env"]["RUSTFLAGS"] == PGO_USE_RUSTFLAGS,
                     "profile-use build")
         parity = index(lambda c: c["tool"] == "cargo" and c["argv"] == PGO_PARITY_ARGV, "parity")
         rm = index(lambda c: c["tool"] == "docker" and c["argv"][:2] == ["rm", "-f"], "cleanup")
         self.assertEqual(sorted([scene, gen, run, train, merge, use, parity, rm]),
                          [scene, gen, run, train, merge, use, parity, rm])
+
+        # Only the instrumented build may leave symbols unresolved; the candidate links strictly.
+        self.assertIn("--warn-unresolved-symbols", calls[gen]["env"]["RUSTFLAGS"])
+        self.assertNotIn("unresolved", calls[use]["env"]["RUSTFLAGS"])
 
         # Both arm64 builds: locked, default features, the same scratch target dir cross mounts
         # at /target. The flags reach only those two builds.
@@ -678,6 +687,20 @@ class Arm64PgoBuildTests(unittest.TestCase):
                 # The container is removed on the failure path too.
                 self.assertTrue(any(c["tool"] == "docker" and c["argv"][:2] == ["rm", "-f"]
                                     for c in self.calls()))
+
+    def test_arm64_pgo_build_reports_a_failed_container_removal(self):
+        # The EXIT trap's docker rm is best effort: its failure is reported on stderr and never
+        # replaces the helper's own exit status.
+        for fail, code in (("", 0), ("training", 1)):
+            with self.subTest(fail=fail or "success"):
+                shutil.rmtree(self.scratch, ignore_errors=True)
+                with open(self.output, "wb") as f:
+                    f.write(PINNED_BYTES)
+                r = self.run_helper(fail, fail_rm=True)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertRegex(r.stderr,
+                                 r"warning: could not remove the arm64 container manta-pgo-\d+")
+                self.assertEqual(self.output_bytes(), PGO_BYTES if code == 0 else PINNED_BYTES)
 
     def test_arm64_pgo_build_refuses_a_used_scratch_directory(self):
         os.makedirs(self.scratch)

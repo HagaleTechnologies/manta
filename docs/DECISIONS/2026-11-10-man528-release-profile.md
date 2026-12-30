@@ -510,8 +510,18 @@ In order, the helper:
 1. Renders the training input, the 60 s, 192 kS/s, 300-signal `cpu_budget`
    scene (section 2, D3), with `write_cpu_budget_scene`.
 2. Cross-builds an instrumented binary with
-   `RUSTFLAGS=-Cprofile-generate=/target/pgo/raw`, using the same target,
+   `RUSTFLAGS="-Cprofile-generate=/target/pgo/raw
+   -Clink-arg=-Wl,--warn-unresolved-symbols"`, using the same target,
    default features, cross 0.2.5 and pinned toolchain as the release build.
+   Instrumentation keeps alive alsa-crate wrappers that the pinned build
+   drops as dead code, and three of them call ALSA functions
+   (`snd_config_unref`, `snd_config_update_ref`,
+   `snd_seq_client_info_get_card`) that the Ubuntu 16.04 image's libasound
+   lacks. The first hosted dispatch failed on exactly that link. Only this
+   throwaway training binary relaxes the link. The pinned build proves no
+   live path reaches those calls, and a call to one would crash the training
+   decode, which fails the helper. The profile-use build in step 6 keeps the
+   strict link.
 3. Clears the raw profile directory, so build-script output never enters the
    profile.
 4. Decodes the scene once with the instrumented binary, with
@@ -613,11 +623,12 @@ from its `pgo-arm64-baseline` artifact.
 ### 12.6 Qualification status
 
 None of these checks ran in the implementation container: it has no Docker
-daemon, no arm64 host and no access to the frozen corpus.
+daemon, no arm64 host and no access to the frozen corpus. The first hosted
+dispatch ran later and failed (first row).
 
 | check | status | evidence |
 |---|---|---|
-| Hosted `publish=false` dispatch: cross mounts, QEMU training, arm64 profile merge, both packages, Debian smoke test | PENDING | run ID, wall time, training time |
+| Hosted `publish=false` dispatch: cross mounts, QEMU training, arm64 profile merge, both packages, Debian smoke test | PENDING (first run FAILED, recipe changed, not yet re-run) | first run, 2026-12-30 on `ea8a367`: the arm64 build job (check run 163276672904) stopped at the instrumented link on the three ALSA symbols in section 12.2 step 2; the pinned binary was kept. Still needed: run ID, wall time, training time |
 | Pi 5 performance (section 12.4) | PENDING | CPU totals, per-band times, board, OS, load, throttling |
 | Pi 4 compatibility (section 12.4) | PENDING | `--version` of both, saving, parity |
 | Frozen-corpus parity and `ab_gate.sh` `GATE PASS` | PENDING | slice coverage, matched and false spot totals, output digests |

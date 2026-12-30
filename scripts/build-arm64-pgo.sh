@@ -98,7 +98,11 @@ container_up=
 
 cleanup() {
   if [ -n "$container_up" ]; then
-    "$DOCKER" rm -f "$container" >/dev/null 2>&1 || true
+    # Best effort: a failed removal is reported, not discarded, and leaves the script's own exit
+    # status as it was while stderr is writable. If even the warning cannot be written, errexit
+    # makes the script exit non-zero, which fails the release job: it fails closed.
+    "$DOCKER" rm -f "$container" >/dev/null 2>&1 \
+      || echo "warning: could not remove the arm64 container $container" >&2
   fi
 }
 trap cleanup EXIT
@@ -119,10 +123,18 @@ t_scene=$(($(now) - t))
 
 # 2. The instrumented arm64 build. cross mounts CARGO_TARGET_DIR at /target; the passthrough
 #    setting makes it forward RUSTFLAGS into its container. Both are scoped to this one command.
+#    Instrumentation keeps every function alive, including alsa-crate wrappers that the pinned
+#    build drops as dead code. Three of them call ALSA functions newer than the libasound in
+#    cross 0.2.5's Ubuntu 16.04 image (snd_config_unref, snd_config_update_ref,
+#    snd_seq_client_info_get_card), so a strict link of this binary fails there. This build alone
+#    links with --warn-unresolved-symbols, which leaves such calls unresolved instead of failing.
+#    The pinned build proves no live path reaches them; a call to one would crash the training
+#    decode, which fails this helper. The profile-use build in step 6, the candidate, keeps the
+#    strict link.
 echo "== instrumented build"
 t=$(now)
 env CARGO_TARGET_DIR="$scratch/cross-target" CROSS_BUILD_ENV_PASSTHROUGH=RUSTFLAGS \
-  RUSTFLAGS="-Cprofile-generate=/target/pgo/raw" \
+  RUSTFLAGS="-Cprofile-generate=/target/pgo/raw -Clink-arg=-Wl,--warn-unresolved-symbols" \
   "$CROSS" build --release --locked -p manta-cli --target "$TARGET" \
   || die "the instrumented build failed"
 [ -s "$built" ] || die "the instrumented build wrote no $built"
