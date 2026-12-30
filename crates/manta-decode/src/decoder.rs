@@ -395,7 +395,7 @@ const SHORT_BREAK_DEADLINE_HOPS: u64 = 1125;
 /// MAN-698: the longest the stage holds a glyph for a callsign prefix join,
 /// in decoder hops (6 s). A sender's single-mark suffix (`T`) waits in the
 /// demod until the next mark, so 3 s missed both December 16 copies (3.27
-/// and 3.29 s); `N Z 0T` at NZ0T's speed needs about 4.2 s.
+/// and 3.29 s).
 const PREFIX_JOIN_DEADLINE_HOPS: u64 = 2250;
 
 /// Per-track decode glue: demod -> timing -> beam -> events. SPEC §3–§5.
@@ -2408,11 +2408,16 @@ impl TrackDecoder {
         let late_pause = pause && !early;
         if early {
             sb.release_all(out);
+            sb.word_start |= matches!(sb.prev_gap, HeldGap::Word { .. });
             sb.prev_gap = HeldGap::Hard;
             sb.regime = regime;
         }
         if !new.is_empty() {
             let mut matched = 0;
+            // MAN-835: the glyph stamps, and whether the last text event
+            // was a word event (with its stamp), to place a garble.
+            let mut char_ts = Vec::new();
+            let mut last_word = None;
             for ev in new {
                 match &ev {
                     DecoderEvent::CharDecoded {
@@ -2421,11 +2426,14 @@ impl TrackDecoder {
                         let ts = *sample_ts;
                         let note = notes.iter().find(|n| n.ts == ts).copied();
                         matched += usize::from(note.is_some());
+                        char_ts.push(ts);
+                        last_word = None;
                         let glyph = *glyph;
                         sb.push_char(ev, ts, glyph, note, out);
                     }
                     DecoderEvent::WordBoundary { sample_ts, .. } => {
                         let ts = *sample_ts;
+                        last_word = Some(ts);
                         sb.push_word(ev, ts, out);
                     }
                     // The live key diagnostic is not text: it goes out at once.
@@ -2437,17 +2445,27 @@ impl TrackDecoder {
                 }
             }
             if matched < notes.len() {
-                // A classified gap with no decoded glyph: a garble.
+                // A classified gap with no decoded glyph: a garble. A word
+                // event at or after it, with no glyph since, still starts
+                // a word.
+                let garble = notes
+                    .iter()
+                    .filter(|n| !char_ts.contains(&n.ts))
+                    .map(|n| n.ts)
+                    .max();
                 sb.release_all(out);
                 sb.prev_gap = HeldGap::Hard;
+                sb.word_start = matches!((last_word, garble), (Some(w), Some(g)) if w >= g);
             }
         } else if !notes.is_empty() {
             sb.release_all(out);
             sb.prev_gap = HeldGap::Hard;
+            sb.word_start = false;
         }
         sb.resolve(out);
         if late_pause {
             sb.release_all(out);
+            sb.word_start |= matches!(sb.prev_gap, HeldGap::Word { .. });
             sb.prev_gap = HeldGap::Hard;
         }
         // A glyph held for a prefix join waits longer than a short-break
@@ -2560,6 +2578,11 @@ struct ShortBreaks {
     /// while it can still start a call. `None` once released text rules
     /// the shape out. Read only while `prev_gap` is `Char`.
     frag: Option<u8>,
+    /// MAN-835: whether a word event was the last text emitted (or none
+    /// yet). Read only while `prev_gap` is `Hard`: a glyph after a gap
+    /// with no timing record and no word event may be inside a word
+    /// (`C`|`Q W1AW`), so it cannot start a prefix join.
+    word_start: bool,
     /// MAN-698: short-break pairing (`short_breaks`) and the prefix join
     /// (`prefix_gap`), set from the config each delivery.
     pairs: bool,
@@ -2576,6 +2599,7 @@ impl ShortBreaks {
             since: 0,
             regime: 0,
             frag: None,
+            word_start: true,
             pairs: true,
             joins: true,
         }
@@ -2593,6 +2617,7 @@ impl ShortBreaks {
             self.release_all(out);
             out.push(ev);
             self.prev_gap = HeldGap::Hard;
+            self.word_start = false;
             return;
         };
         let gap = match note {
@@ -2648,6 +2673,7 @@ impl ShortBreaks {
                 out.push(ev);
                 // A flush can end a garble without emitting a glyph.
                 self.prev_gap = HeldGap::Hard;
+                self.word_start = true;
             }
         }
     }
@@ -2659,6 +2685,7 @@ impl ShortBreaks {
                 return;
             };
             out.push(g.char_ev);
+            let word_ev = g.word_ev.is_some();
             if let Some(w) = g.word_ev {
                 out.push(w);
             }
@@ -2668,9 +2695,12 @@ impl ShortBreaks {
                 HeldGap::Char { .. } => {
                     self.frag.and_then(|n| (g.letter && n < 2).then_some(n + 1))
                 }
+                // MAN-835: no timing record and no word event before it.
+                HeldGap::Hard if !self.word_start => None,
                 _ => g.letter.then_some(1),
             };
             self.prev_gap = g.gap;
+            self.word_start = word_ev;
         }
         self.since = self.held.front().map_or(self.hops, |g| g.arrived);
     }
@@ -2785,10 +2815,13 @@ impl ShortBreaks {
     /// letter. A lone letter never joins: under fading a misread first
     /// letter (`N4UMU` read `I 4UMU`) would become a bogus call (`I4UMU`,
     /// SPEC §7 V8w).
-    /// Every gap from the first letter through the gap after the digit is
-    /// a character gap or a word gap with room, and at least one is a word
-    /// gap. `5NN`-style reports (`N` after the digit, then `N`) never join.
-    /// The word's start may already be released (`frag`).
+    /// The gap between the two letters is a character gap, and the gaps
+    /// after the second letter and after the digit are character gaps or
+    /// word gaps with room, at least one a word gap. MAN-835: a word break
+    /// between the letters stays, so a stray letter never joins a call
+    /// (`C N8OO`). `5NN`-style reports (`N` after the digit, then `N`)
+    /// never join. The word's start may already be released (`frag`); a
+    /// gap with no timing record and no word event is not a word start.
     fn join_status(&self) -> Join {
         if !self.joins {
             return Join::No;
@@ -2798,6 +2831,7 @@ impl ShortBreaks {
                 Some(n) => n,
                 None => return Join::No,
             },
+            HeldGap::Hard if !self.word_start => return Join::No,
             _ => 0,
         };
         let mut digit = false;
@@ -2834,7 +2868,8 @@ impl ShortBreaks {
             }
             match g.gap {
                 HeldGap::Char { .. } => {}
-                HeldGap::Word { join: Some(_) } => word = true,
+                // MAN-835: never a word break after the first letter.
+                HeldGap::Word { join: Some(_) } if !(g.letter && letters == 1) => word = true,
                 _ => return Join::No,
             }
         }
@@ -3883,7 +3918,6 @@ mod tests {
     fn prefix_join_keeps_a_call_whole_before_its_digit() {
         for (parts, want) in [
             (&[("NZ", 6.0), ("0T", 10.0)][..], "NZ0T"),
-            (&[("N", 6.0), ("Z", 6.0), ("0T", 10.0)][..], "NZ0T"),
             // `NZ` 6 `0` 6 `T` needs the sender's real word gap learned
             // first: alone, its 6-dit `NZ|0` is the only learned word gap,
             // and MAN-738's cap (0.9 x 6 = 5.4 dits) leaves `0|T` no room.
@@ -3939,6 +3973,13 @@ mod tests {
             (&[("S", 6.0), ("9A", 10.0)][..], "S 9A"),
             (&[("K", 6.0), ("4X", 10.0)][..], "K 4X"),
             (&[("I", 6.0), ("4UMU", 10.0)][..], "I 4UMU"),
+            // MAN-835: a word break between the two letters stays, so a
+            // stray letter never joins a good call (owner replay, FT8-gap
+            // capture), and `N Z 0T` stays split (track 16534's miss).
+            (&[("C", 6.0), ("N8OO", 10.0)][..], "C N8OO"),
+            (&[("T", 6.0), ("N7HRK", 10.0)][..], "T N7HRK"),
+            (&[("N", 6.0), ("W5T", 10.0)][..], "N W5T"),
+            (&[("N", 6.0), ("Z", 6.0), ("0T", 10.0)][..], "N Z 0T"),
             // The cut-number report.
             (&[("TU", 6.0), ("5NN", 10.0)][..], "TU 5NN"),
             (&[("R", 6.0), ("5NN", 10.0)][..], "R 5NN"),
@@ -4051,6 +4092,70 @@ mod tests {
                 [(Some('N'), 0), (Some('Z'), 1000), (None, 1000)],
                 "{cut}"
             );
+        }
+    }
+
+    /// MAN-835: a letter after a gap with no timing record and no word
+    /// event may be inside a word, so it cannot start a prefix join (the
+    /// owner replay read `CQ W1AW/1` as `CQW1AW/1`). After a word event
+    /// it can.
+    #[test]
+    fn prefix_join_needs_a_known_word_start() {
+        let room = Some((6.0, true, true));
+        let char_gap = Some((3.0, false, false));
+        for (flush, gaps, want) in [
+            // `C`, no record, `QW` 6 `1A`: three letters before the digit.
+            (false, [char_gap, room], "CQW 1A"),
+            // `C`, no record, `Q` 6 `W1A`: the replay's shape.
+            (false, [room, char_gap], "CQ W1A"),
+            // A flushed word event after `C` starts the word at `Q`.
+            (true, [char_gap, room], "C QW1A"),
+        ] {
+            let mut sb = ShortBreaks::new(1);
+            let mut out = Vec::new();
+            feed_stage(&mut sb, &mut out, 0, 'C', None);
+            if flush {
+                sb.push_word(DecoderEvent::word_boundary(1, 0), 0, &mut out);
+            }
+            feed_stage(&mut sb, &mut out, 1, 'Q', gaps[0]);
+            feed_stage(&mut sb, &mut out, 2, 'W', gaps[1]);
+            feed_stage(&mut sb, &mut out, 3, '1', char_gap);
+            feed_stage(&mut sb, &mut out, 4, 'A', char_gap);
+            sb.release_all(&mut out);
+            assert_eq!(events_to_text(&out), want, "flush {flush}");
+        }
+    }
+
+    /// MAN-835: a garbled character ends the word as a hard boundary. A
+    /// word event after it starts the next word, so a call there still
+    /// joins; with no word event it does not.
+    #[test]
+    fn prefix_join_after_a_garble_needs_its_word_event() {
+        let room = Some((6.0, true, true));
+        let char_gap = Some((3.0, false, false));
+        for (word_ev, want) in [(true, "NZ0T"), (false, "NZ 0T")] {
+            let mut dec = TrackDecoder::new(1, DecodeConfig::default());
+            let mut out = Vec::new();
+            let start = out.len();
+            if word_ev {
+                out.push(DecoderEvent::word_boundary(1, 1000));
+            }
+            dec.gap_notes.push(GapNote {
+                ts: 1000,
+                ms: 6.0,
+                unit: 1.0,
+                word: word_ev,
+                protected: false,
+                room: false,
+            });
+            dec.deliver_text(&mut out, start, false);
+            assert_eq!(dec.short_breaks.prev_gap, HeldGap::Hard, "{word_ev}");
+            feed_stage(&mut dec.short_breaks, &mut out, 2, 'N', char_gap);
+            feed_stage(&mut dec.short_breaks, &mut out, 3, 'Z', room);
+            feed_stage(&mut dec.short_breaks, &mut out, 4, '0', char_gap);
+            feed_stage(&mut dec.short_breaks, &mut out, 5, 'T', char_gap);
+            dec.short_breaks.release_all(&mut out);
+            assert_eq!(events_to_text(&out), want, "word event {word_ev}");
         }
     }
 
@@ -6919,9 +7024,9 @@ mod tests {
 
     /// MAN-755: with the recheck off, a qualifying pause never arms a
     /// fresh tracker, and both directions read the answer with the first
-    /// sender's timing: MAN-612's documented "before" readings. MAN-698:
-    /// the prefix join reads the call `TO1P` whole even with the learned
-    /// timing; row 2 (`L1P`) still shows the learned timing.
+    /// sender's timing: MAN-612's documented "before" readings. MAN-835:
+    /// the prefix join keeps the word break inside `T O1P`, between the
+    /// two letters before the digit.
     #[test]
     fn turn_recheck_off_reads_the_answer_with_the_learned_timing() {
         for (a_hops, answer, b_hops, expected) in [
@@ -6929,7 +7034,7 @@ mod tests {
                 18,
                 "TO1P DE ED1P ED1P K",
                 28,
-                "CQ CQ CQ DE ED1P ED1P K TO1P DE ED1P ED1P K",
+                "CQ CQ CQ DE ED1P ED1P K T O1P DE ED1P ED1P K",
             ),
             (
                 28,

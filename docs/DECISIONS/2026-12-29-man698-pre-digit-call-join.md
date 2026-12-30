@@ -62,8 +62,13 @@ gets a second decision next to pairing: the prefix join.
 
 - **Shape.** A word starts with exactly two letters, then one digit, then a
   letter. A lone letter before the digit never joins (see D3).
-- **Gaps.** Every gap from the first letter through the gap after the digit
-  is a character gap or a word gap with room. At least one is a word gap.
+- **Gaps.** The gap between the two letters is a character gap. The gaps
+  after the second letter and after the digit are character gaps or word
+  gaps with room. At least one is a word gap. A word break between the two
+  letters always stays (D10).
+- **Word start.** The first letter follows a word event or the start of
+  the stream. A letter after a gap with no timing record, a garble or a
+  prosign, with no word event after it, does not start a word (D10).
 - **Room.** A word gap has room when it is shorter than the threshold the
   MAN-653 raise would select for it. That is `1.5` times the selected word
   threshold, capped at the flush limit and at `0.9` times the sender's
@@ -109,9 +114,10 @@ They never join.
 
 ### D3. The shape
 
-The first letter starts a word when the gap before it is a word break or a
-hard boundary. A garble or the start of the stream counts as a fresh start,
-as it does for MAN-653's word tail.
+The first letter starts a word when the gap before it is a classified
+word break, or when a word event or the start of the stream comes before
+it. After MAN-835 a hard boundary with no word event (a gap with no timing
+record, a garble or a prosign) is not a word start (D10).
 
 The plan allowed a lone letter from MAN-653's list (`B F G I K M N R W`).
 The full workspace gate showed why it must not join. In the SPEC §7 V8w
@@ -121,8 +127,8 @@ read `DE I 4UMU`, and the join spotted the bogus call `I4UMU`
 `man490_v8w_recovers_n3nxi_without_bogus` and
 `v8w_with_repetition_fusion_on_stays_at_zero_bogus` failed). A lone letter
 is the shape a misread first letter leaves, so the join needs exactly two
-letters before the digit. Every ticket target (`NZ 0 T`, `N Z 0T`) has
-two. With this rule `golden_v8w` passes again. The `N` then `N` exception follows the spot grammar, which
+letters before the digit. The ticket targets `NZ 0 T` have two. With this
+rule `golden_v8w` passes again. The `N` then `N` exception follows the spot grammar, which
 leaves `TU5NN` to word segmentation (`crates/manta-spot/src/grammar.rs`).
 
 A joined word gap becomes a protected character gap with no word event.
@@ -218,6 +224,53 @@ The fixtures stay key timings only. A track 16534 `.keys` export
 (`manta decode <capture> --json --key-transitions`) is an optional owner
 follow-up. Until then a synthetic test keys its shape.
 
+### D10. Owner replay and the MAN-835 fix
+
+The owner replayed main `b2baa556` against `418688f8` on the capture host
+on 2026-12-30 (PR #831). Tracks 290 and 10828 read `NZ0T`, and
+`VU 2 GSM`, `KR 4NJB` and `NQ 5A` became whole. No whole NZ0T copy split,
+WB5NHH and K4EWG matched main, and B2 kept the same four false calls. The
+replay also found side effects. Tony's decision on MAN-835: fix them and
+accept track 16534 as a known miss.
+
+**Known miss: track 16534.** At 798 s it still reads `N Z 0T`. Its `N | Z`
+and `Z | 0` gaps measure about 8.0 and 7.8 dits, and a join takes only gaps
+with room, under about 7 dits. The limit is not widened to reach it. Since
+this fix a word break between the two letters never joins either, so
+`N Z 0T` stays split at any gap length. This replaces the ticket's
+requirement that track 16534 read as one word.
+
+**A stray letter joined a good call.** On the FT8-gap capture `C N8OO`,
+`T N7HRK`, `B N8OZ` and `N W5T` became `CN8OO`, `TN7HRK`, `BN8OZ` and
+`NW5T`. The join counted two letters before the digit even when a word
+break separated them. Now the gap between the two letters must be a
+character gap. Every repair the replay showed keeps its two letters
+together (`NZ 0 T`, `VU 2 GSM`, `KR 4NJB`, `NQ 5A`).
+
+**A real word break was removed.** On the clean capture `CQ W1AW/1` became
+`CQW1AW/1`. Cause, from the code: the `C | Q` gap had no timing record
+(no gap note), so `C` was held with a hard gap. The stage then counted
+`Q` as the first letter of a new word, and `Q`, a word gap with room,
+`W1A` matched the shape. Two rules now stop it. The stray-letter rule
+keeps the `Q | W` break. And a letter after a gap with no timing record, a
+garble or a prosign starts a word only when a word event came first, so
+`C`, no record, `QW` 6 `1A` reads `CQW 1A` instead of `CQW1A`.
+
+**Track 22592 stayed open longer.** On the FT8-gap capture this track
+decoded 150 more characters with the join. Read from the code and not
+traced on the capture: the engine's track lifetime rules react to text
+events when they reach the engine, not to their sample counters
+(`crates/manta-engine/src/track.rs`, the `CharDecoded` arm of the event
+loop). The silent close (`note_char_decoded`, about 30 s) and the unkeyed
+close (`last_char_hop`, about 10 s) both restart when a held glyph is
+released, so a 6 s join hold moves them later. A joined word can also pass
+the spot grammar's `is_plausible`, which latches `callsign_read` and turns
+the unkeyed close off for the rest of the track. Either can carry a track
+into the next over. So the claim that only text events change holds for the
+decoder's output, not for the engine's track lifetimes. The stray-letter
+joins this fix removes were on the same capture, so the next owner replay
+reports whether track 22592 still differs.
+
 ## Measured on the replay fixtures
 
 `cargo test -p manta-decode --locked --test man608_gap_replay` passes 9
@@ -252,12 +305,19 @@ Every `CharDecoded` keeps its sample counter.
 Unit tests in `crates/manta-decode/src/decoder.rs`:
 
 - `prefix_join_keeps_a_call_whole_before_its_digit`: `NZ` 6 `0T`,
-  `N` 6 `Z` 6 `0T`, `CQ` 7 `NZ` 6 `0` 6 `T`, `NZ` 6 `0` 5.2 `T`,
-  `KC` 6 `4X` and `NZ` 6 `5N` 10 `NA` (gaps in dits) read `NZ0T`, `NZ0T`,
-  `CQ NZ0T`, `NZ0T`, `KC4X` and `NZ5N NA`.
+  `CQ` 7 `NZ` 6 `0` 6 `T`, `NZ` 6 `0` 5.2 `T`, `KC` 6 `4X` and
+  `NZ` 6 `5N` 10 `NA` (gaps in dits) read `NZ0T`, `CQ NZ0T`, `NZ0T`,
+  `KC4X` and `NZ5N NA`.
 - `prefix_join_leaves_other_word_breaks`: `NZ` 7 `0T` (MAN-738 cap),
-  `DE` 6 `NZ0T`, `ES` 6 `73`, `UR` 6 `599`, `S` 6 `9A`, `K` 6 `4X`, `I` 6 `4UMU`, `TU` 6 `5NN`,
-  `R` 6 `5NN` and `NZ` 10 `0T` (flush) stay split.
+  `DE` 6 `NZ0T`, `ES` 6 `73`, `UR` 6 `599`, `S` 6 `9A`, `K` 6 `4X`,
+  `I` 6 `4UMU`, `C` 6 `N8OO`, `T` 6 `N7HRK`, `N` 6 `W5T`, `N` 6 `Z` 6 `0T`,
+  `TU` 6 `5NN`, `R` 6 `5NN` and `NZ` 10 `0T` (flush) stay split.
+- `prefix_join_needs_a_known_word_start`: `C`, a gap with no timing record,
+  then `QW` 6 `1A` reads `CQW 1A`, and `Q` 6 `W1A` reads `CQ W1A`. With a
+  flushed word event after `C`, `QW` 6 `1A` reads `C QW1A`.
+- `prefix_join_after_a_garble_needs_its_word_event`: after a garbled
+  character, `NZ` 6 `0T` reads `NZ0T` when a word event follows the garble
+  and `NZ 0T` when none does.
 - `prefix_join_releases_original_events_when_unconfirmed` and
   `prefix_join_resolves_before_a_turn_pause`, fed one hop at a time.
 - `prefix_join_changes_text_events_only`.
@@ -277,20 +337,22 @@ call after `DE` or `CQ`, it reads `CQ NZ0T`. Under the 5.4-dit cap
 (`NZ` 6 `0` 5.2 `T`) it reads `NZ0T`. The fixture copies have real word
 gaps before the call and join.
 
-### One changed expectation
+### No changed expectation
 
-`turn_recheck_off_reads_the_answer_with_the_learned_timing` row 1 now reads
-`... K TO1P DE ED1P ED1P K` instead of `... K T O1P DE ED1P ED1P K`. The
-call sent is `TO1P`, so the join reads it whole even with the learned
-timing. Row 2 (`L1P`) still shows the learned timing.
+`turn_recheck_off_reads_the_answer_with_the_learned_timing` row 1 reads
+`... K T O1P DE ED1P ED1P K`, as on main. The first version of this change
+read it `TO1P`. Since MAN-835 the break between `T` and `O` is between the
+two letters before the digit, so it stays.
 
 ## Pending owner verification
 
 The December 16 clean and FT8-gap captures and the B2 WAV are not in the
 repository. These checks run on the capture host and stay pending until
-the PR carries their results:
+the PR carries their results for the current head (MAN-835: another owner
+replay is due after the D10 fix):
 
-1. Tracks 290, 10828 and 16534 each decode NZ0T as one word.
+1. Tracks 290 and 10828 each decode NZ0T as one word. Track 16534 is a
+   known miss (D10) and is reported, not required.
 2. No NZ0T copy that main decodes whole is split, and the WB5NHH and K4EWG
    controls match main.
 3. The B2 false-call list is no longer than main's.

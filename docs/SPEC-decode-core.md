@@ -1568,13 +1568,17 @@ stage still runs for the callsign prefix join below unless `prefix_gap` is
 off too.
 
 **Callsign prefix join** — **[DEVIATION]** (MAN-698). The same stage also
-joins a call split before its digit (`NZ | 0T`, `N | Z | 0T`). The shape is
+joins a call split before its digit (`NZ | 0T`, `NZ | 0 | T`). The shape is
 a word that starts with exactly two letters, then a digit, then a letter.
 A lone letter never joins: a faded call's misread first letter (`N4UMU`
 read `I 4UMU`) would otherwise become a bogus call (V8w). A word
-starts after a word break, at the start of the stream or after a garble.
-Every gap from the first letter through the gap after the digit must be a
-character gap or a word gap with room, and at least one must be a word gap.
+starts after a classified word break, a word event or the start of the
+stream. A letter after a gap with no timing record, a garble or a prosign,
+with no word event after it, does not start a word. The gap between the
+two letters must be a character gap, so a stray letter never joins a call
+(`C | N8OO`, `N | Z | 0T` stay split). The gaps after the second letter
+and after the digit must each be a character gap or a word gap with room,
+and at least one must be a word gap.
 A word gap has room when it is shorter than the threshold the callsign
 prefix raise above would select for it: `1.5` times the selected word
 threshold, capped at the flush limit and at `0.9` times the sender's
