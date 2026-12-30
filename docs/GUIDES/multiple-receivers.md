@@ -309,7 +309,7 @@ for implementation evidence and optional hardware checks.
 
 Named HPSDR inputs can retune without restarting the radio when they share
 a protocol-1 radio, or a lone member uses `protocol = "1"`. The daemon
-requires at least two inputs for this path. A `[[band_set]]` names one daily
+uses the scheduled runner for one or more inputs. A `[[band_set]]` names one daily
 UTC transition and maps input names to whole-Hz frequencies. Before the
 first transition of a day, the previous day's last set remains active.
 An input omitted from a set uses its own `freq_hz`.

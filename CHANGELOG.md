@@ -52,6 +52,19 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-674: `manta dataset export RECORDING --rbn CSV --out DIR` cuts
+  labelled clips for a learned reader from one station recording and the
+  RBN reports for its time: one clip per RBN-spotted call whose reports
+  agree within 50 Hz, labelled `decoded`, `misread` or `missed` from
+  manta's own reading of it, plus one 30 s `quiet` clip from empty
+  passband per spotted clip. Each clip is a 1500 Hz manta IQ recording
+  (`manta decode` reads it) and a 3000 Hz mono WAV, listed in a JSON Lines
+  manifest. Once the dataset holds three UTC days, whole days go to train
+  or test in `split.json`; an assigned day never moves, and `--test-day`
+  pins a day to test. The output folder is refused inside a git work tree.
+- `scripts/analysis-host.py check` and `audit` keep grading, the nightly gate and A/B runs off the recording host and prove it (MAN-678). See `docs/RUNBOOKS/analysis-host.md`.
+
+- MAN-771: scheduled recording now pauses below `[recording] min_free_gb` (default 25 GB), narrowing the old free-disk-space cap; `0` restores it.
 - MAN-825: `manta decode --without` takes eight more values, one per
   default-on decoder output change since the live build: `trailer-split`
   (MAN-638), `prefix-gap` and `short-breaks` (MAN-653), `exact-pairs`
@@ -68,6 +81,12 @@ the git history and `docs/DECISIONS/`.
   issue on one main build; ensemble members follow it. Default decodes are
   unchanged. See
   [the decision record](docs/DECISIONS/2026-12-27-man765-distinct-track-verdict.md).
+
+### Fixed
+
+- MAN-770: a server that accepts manta's login and then hangs up is no longer retried once a second forever. Every reconnect loop reset its wait to 1 s as soon as a session reached login, its first spot line, its first sample or its first valid packet, so such a server got up to 86,400 logins and WARN lines a day. Now only a session that stayed up for at least 60 s restarts the wait at 1 s; a shorter one grows it like a failed connect (1, 2, 4 ... 60 s). The rule is shared by the `[[rbn_uplink]]` uplink, the `[rbn_compare]` feed, the skimmer relay, live input reconnects and the HPSDR group. A connection that had been healthy for a minute is still retried after 1 s. See [the decision record](docs/DECISIONS/2026-12-28-man770-reconnect-stable-uptime.md).
+- MAN-794: a long gap in an input's stream no longer costs work in proportion to its length. With `digital_modes` on, the FT8/FT4 tap built one record per slot a gap spanned, so a claimed gap of ten million slots meant ten million records; it now reports the run as one record and adds all of its slots to `manta_ftx_cycles_total{outcome="incomplete"}` at once. With the live-state stream on, the band tick stepped one stream second at a time across a gap, so a recording's 2^53-sample gap held the decode thread for about half a minute at 96 kS/s, and a stream clock near 2^64 never returned; it now finds the next tick by division with checked arithmetic. For a stream that ran to completion before, spots, metric values and live-state records are unchanged. See [the decision record](docs/DECISIONS/2026-12-28-man794-long-gaps-cost-constant-work.md).
+- MAN-797: with `[spot].refresh_lists` on, a downloaded `cty.dat` can no longer exhaust memory or put arbitrary text into every JSON spot. A download is now rejected, and the list in use stays, if it is over 8 times the built-in copy's size, has over 8 times its prefix count in aliases, or has a header field that is too long or out of range. Out of range means a continent other than `AF`, `AN`, `AS`, `EU`, `NA`, `OC` or `SA`, a CQ zone outside 1 to 40, a latitude outside -90 to 90 or a longitude outside -180 to 180. The `warning: list refresh: cty download rejected:` line names the field. The parser also stores each entity's details once instead of once per alias, so an explicit `--cty` file no longer costs memory per alias either. Spots from a valid file are unchanged. See [the decision record](docs/DECISIONS/2026-12-28-man797-cty-download-plausibility.md).
 
 ## [0.2.0] - 2026-12-25
 

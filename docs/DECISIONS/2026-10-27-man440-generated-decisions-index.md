@@ -77,6 +77,8 @@ conflicts and the merge queue ejects it.
    `CODEX_REVIEW_PAT`, then opens `docs(decisions): refresh the
    decision-record index`. That PR touches only the README, which no other
    PR touches, so it never conflicts with a record PR.
+   **Amended (MAN-769):** the workflow no longer runs on a push to main.
+   It runs daily at 05:23 UTC and on demand. See the addendum below.
 8. **The PAT author takes the existing trusted path.** A PR opened through
    `CODEX_REVIEW_PAT` is authored by `thagale`, so
    `auto-merge-trigger.yml` arms it and `wait-for-codex.yml` dispatches its
@@ -88,6 +90,8 @@ conflicts and the merge queue ejects it.
    and drops it from the queue. The push its merge makes re-runs the
    workflow, which adds whatever landed meanwhile. A `CONFLICTING` one is
    closed and replaced by one built from the current main.
+   **Amended (MAN-769):** with no push trigger, the next daily or manual
+   run adds whatever landed meanwhile.
 10. **Exit codes:** `0` ok, `1` the index is wrong (or, under `--strict`,
     incomplete or stale), `2` a record or the README is malformed.
 
@@ -98,6 +102,8 @@ conflicts and the merge queue ejects it.
   line 2 blank.
 - Your record appears in the index once the refresh PR after yours lands.
   The directory listing is complete at all times.
+  **Amended (MAN-769):** the record appears once the next daily refresh
+  PR lands, usually within a day.
 - A PR that renames or deletes a record must run
   `python3 scripts/decisions-index.py --write` in the same change, because
   the dangling-row checks fail otherwise.
@@ -141,6 +147,10 @@ conflicts and the merge queue ejects it.
 - Main's index lags a new record by one refresh PR: a Codex review, a
   dispatched CI run and a queue run, roughly one to two hours (not
   measured).
+  **Amended (MAN-769):** the index now lags by up to a day until the next
+  05:23 UTC run, plus the refresh PR's own merge time (a median of 22
+  minutes over the first 59 refresh PRs). A late cron stretches this: the
+  longest gap between two scheduled runs so far was 30.9 hours.
 - A record PR opened before this landed that still adds a row conflicts
   once on the README. Resolve it with
   `git checkout origin/main -- docs/DECISIONS/README.md`.
@@ -149,6 +159,8 @@ conflicts and the merge queue ejects it.
   `main is red: Decisions Index`.
 - A refresh PR stalls, for example on a Codex findings review: close it, and
   the next run (push, schedule or `workflow_dispatch`) opens a fresh one.
+  **Amended (MAN-769):** the next run is the daily one. Run the workflow
+  by hand to get a fresh PR at once.
 - A record deleted or renamed while an open refresh PR still lists it
   leaves that PR failing CI on a dangling row without conflicting, so the
   workflow leaves it alone: close it, and the next run replaces it.
@@ -166,3 +178,30 @@ conflicts and the merge queue ejects it.
 
 Not filed by this change: `wiki/INDEX.md` (18 of the same 57 commits) and
 `CHANGELOG.md` (8 of 57) collide the same way.
+
+## Addendum: MAN-769, one refresh a day (2026-12-29)
+
+The `push` trigger is gone. The workflow runs daily at 05:23 UTC and on
+`workflow_dispatch`. A refresh PR merged in a median of 22 minutes, so
+item 9's open-PR rule almost never batched records: a push run opened 58 of
+the first 59 refresh PRs.
+
+From 2026-12-10 to 2026-12-24, 36 of the 109 commits on main were index
+refreshes. Each ran the 38-job CI workflow three times, about 260 job-minutes
+a run including 11 macOS jobs. A replay of that window with only the daily
+run gives 9 refresh PRs instead of 36. Nothing needs the table fresh within
+minutes. Item 6's checks pass a PR while the index lags, and they name
+records it does not list yet.
+
+The schedule fired on 60 of 60 days from 2026-10-30 to 2026-12-28. Until
+2026-12-01 it often started hours late, up to 18.6 hours. Since 2026-12-02
+it has started within 11 minutes of 05:23 UTC. A manual run opens a refresh
+PR at once, unless a refresh PR that does not conflict is already open.
+
+`main-alert.yml` counts only `push`, `schedule` and `workflow_run` runs.
+Thus a `main is red: Decisions Index` issue closes on the next green
+scheduled run, not on a green manual run. That file is an inlined copy of
+credenza's and stays unchanged.
+
+Refresh PRs keep the trusted path (item 8), the full CI and the merge queue
+(MAN-243). The saving is fewer refresh PRs, not cheaper ones.

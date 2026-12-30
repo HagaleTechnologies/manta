@@ -104,6 +104,33 @@ impl LiveTrack {
     }
 }
 
+/// The once-per-stream-second band tick, advanced by division.
+#[derive(Debug, Clone, Copy)]
+struct TickClock {
+    next: Option<u64>,
+    period: u64,
+}
+impl TickClock {
+    fn new(fs: f64) -> Self {
+        let period = (fs.round() as u64).max(1);
+        Self {
+            next: Some(period),
+            period,
+        }
+    }
+    fn cross(&mut self, ts: u64) -> bool {
+        let Some(next) = self.next else {
+            return false;
+        };
+        if ts < next {
+            return false;
+        }
+        let k = (ts - next) / self.period + 1;
+        self.next = k.checked_mul(self.period).and_then(|d| next.checked_add(d));
+        true
+    }
+}
+
 /// The decode loop's side of the live-state stream.
 pub(crate) struct LiveTap {
     sink: Arc<dyn LiveStateSink>,
@@ -114,8 +141,7 @@ pub(crate) struct LiveTap {
     /// candidate.
     pending_decisions: Vec<Decision>,
     /// Stream sample timestamp of the next band sample.
-    next_tick: u64,
-    tick_samples: u64,
+    clock: TickClock,
     factor: f64,
     /// The newest event sample timestamp seen.
     now_ts: u64,
@@ -130,14 +156,12 @@ impl LiveTap {
     /// `factor` is the frequency calibration applied to band and track
     /// frequencies from the track manager.
     pub(crate) fn new(sink: Arc<dyn LiveStateSink>, fs: f64, factor: f64) -> Self {
-        let tick_samples = (fs.round() as u64).max(1);
         Self {
             sink,
             tracks: BTreeMap::new(),
             dirty: BTreeSet::new(),
             pending_decisions: Vec::new(),
-            next_tick: tick_samples,
-            tick_samples,
+            clock: TickClock::new(fs),
             factor,
             now_ts: 0,
             closure_ts: None,
@@ -317,11 +341,8 @@ impl LiveTap {
         // retire them, including after an input discontinuity. Run even
         // before a band tick and without subscribers.
         self.tracks.retain(|id, _| tm.contains_track(*id));
-        if stream_ts < self.next_tick {
+        if !self.clock.cross(stream_ts) {
             return;
-        }
-        while self.next_tick <= stream_ts {
-            self.next_tick += self.tick_samples;
         }
         let mut channels = tm.take_channel_levels();
         if !self.sink.wants_records() {
@@ -349,19 +370,16 @@ impl LiveTap {
 /// input's stream time, as [`LiveTap::maybe_tick`] ticks with one input.
 pub(crate) struct BandTicker {
     input: usize,
-    next_tick: u64,
-    tick_samples: u64,
+    clock: TickClock,
     factor: f64,
 }
 
 impl BandTicker {
     /// `fs` is the input's own rate; `factor` its calibration.
     pub(crate) fn new(input: usize, fs: f64, factor: f64) -> Self {
-        let tick_samples = (fs.round() as u64).max(1);
         Self {
             input,
-            next_tick: tick_samples,
-            tick_samples,
+            clock: TickClock::new(fs),
             factor,
         }
     }
@@ -369,11 +387,8 @@ impl BandTicker {
     /// The input's band sample when `local_ts` crosses a stream second,
     /// stamped with `local_ts` (the caller maps it to the common clock).
     pub(crate) fn tick(&mut self, tm: &mut TrackManager, local_ts: u64) -> Option<BandSample> {
-        if local_ts < self.next_tick {
+        if !self.clock.cross(local_ts) {
             return None;
-        }
-        while self.next_tick <= local_ts {
-            self.next_tick += self.tick_samples;
         }
         let mut channels = tm.take_channel_levels();
         for c in &mut channels {
@@ -398,6 +413,68 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+
+        pub struct Tracking;
+
+        fn note(size: usize) {
+            let _ = BYTES.try_with(|bytes| {
+                if let Some(total) = bytes.get() {
+                    bytes.set(Some(total.saturating_add(size)));
+                }
+            });
+        }
+
+        // SAFETY: allocation calls keep System's arguments and contract.
+        // The counter touches only a const-initialized thread-local cell.
+        unsafe impl GlobalAlloc for Tracking {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                note(new_size);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        /// Count bytes requested on this thread, including reallocations.
+        /// Frees cannot hide allocations made during the measured call.
+        pub fn allocated_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+            BYTES.set(Some(0));
+            let result = f();
+            (result, BYTES.replace(None).unwrap_or(0))
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: heap::Tracking = heap::Tracking;
+
+    /// Bound the wall time and calling-thread allocations of a test tick.
+    fn bounded<R>(f: impl FnOnce() -> R) -> R {
+        let now = std::time::Instant::now();
+        let (r, bytes) = heap::allocated_during(f);
+        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        assert!(bytes <= 65_536, "{bytes}");
+        r
+    }
 
     /// Records every published record; `wants` toggles subscription.
     #[derive(Default)]
@@ -427,6 +504,77 @@ pub(crate) mod tests {
     }
 
     const FS: f64 = 96_000.0;
+
+    #[test]
+    fn tick_clock_finds_the_next_tick_by_division() {
+        let mut c = TickClock::new(FS);
+        assert!(!c.cross(95_999));
+        assert!(c.cross(96_000));
+        assert_eq!(c.next, Some(192_000));
+        assert!(c.cross(288_000));
+        let mut c = TickClock::new(FS);
+        assert!(c.cross(1 << 53));
+        assert_eq!(c.next, Some(9_007_199_254_752_000));
+    }
+
+    #[test]
+    fn tick_clock_stops_when_no_later_tick_fits() {
+        let mut c = TickClock {
+            next: Some(u64::MAX - 10),
+            period: 96_000,
+        };
+        assert!(c.cross(u64::MAX));
+        assert_eq!(c.next, None);
+        assert!(!c.cross(u64::MAX));
+        let mut c = TickClock::new(FS);
+        assert!(c.cross(u64::MAX - 5));
+        assert_eq!(c.next, None);
+    }
+
+    #[test]
+    fn band_tick_crosses_a_2_pow_53_jump_in_one_step() {
+        let sink = RecordingSink::wanting();
+        let mut tap = LiveTap::new(sink.clone(), FS, 1.0);
+        let mut tm = TrackManager::new(
+            64,
+            FS,
+            14_000_000.0,
+            crate::DetectorConfig::default(),
+            manta_decode::decoder::DecodeConfig::default(),
+        );
+        bounded(|| tap.maybe_tick(&mut tm, 1 << 53));
+        assert!(matches!(&sink.take()[..], [LiveRecord::Bands(b)] if b.sample_ts == 1 << 53));
+        let mut ticker = BandTicker::new(0, FS, 1.0);
+        let sample = bounded(|| ticker.tick(&mut tm, 1 << 53));
+        assert_eq!(sample.unwrap().sample_ts, 1 << 53);
+        assert!(ticker.tick(&mut tm, 9_007_199_254_751_999).is_none());
+        assert!(ticker.tick(&mut tm, 9_007_199_254_752_000).is_some());
+        let v = validator();
+        let mut ts = (1 << 53) + 1;
+        chars(&mut tap, &v, 1, "W1AW", &mut ts);
+        tap.end_batch(&v);
+        assert_eq!(tracks(&sink.take()).len(), 1);
+    }
+
+    #[test]
+    fn band_tick_at_the_top_of_the_clock_stops_without_overflow() {
+        let sink = RecordingSink::wanting();
+        let mut tap = LiveTap::new(sink.clone(), FS, 1.0);
+        let mut tm = TrackManager::new(
+            64,
+            FS,
+            14_000_000.0,
+            crate::DetectorConfig::default(),
+            manta_decode::decoder::DecodeConfig::default(),
+        );
+        bounded(|| tap.maybe_tick(&mut tm, u64::MAX - 5));
+        assert_eq!(sink.take().len(), 1);
+        bounded(|| tap.maybe_tick(&mut tm, u64::MAX));
+        assert!(sink.take().is_empty());
+        let mut ticker = BandTicker::new(0, FS, 1.0);
+        assert!(bounded(|| ticker.tick(&mut tm, u64::MAX - 5)).is_some());
+        assert!(bounded(|| ticker.tick(&mut tm, u64::MAX)).is_none());
+    }
 
     fn validator() -> Validator {
         Validator::bundled(FS)

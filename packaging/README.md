@@ -558,8 +558,8 @@ refresh_lists = true
 
 and restart the service. `cty.dat` is then checked every 7 days and
 `MASTER.SCP` every day. A download replaces the list in use, without a
-restart, only after it parses and looks complete. A failed or rejected one
-is logged as a `warning: list refresh:` line, counted in
+restart, only after it parses, looks complete and has plausible fields.
+A failed or rejected one is logged as a `warning: list refresh:` line, counted in
 `manta_list_refresh_total{outcome="failed"}` and retried an hour later; the
 copy already in use stays. Without network access manta runs on the
 built-in copies. File replay never downloads. Refresh is off by default.

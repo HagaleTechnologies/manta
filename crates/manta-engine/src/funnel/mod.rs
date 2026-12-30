@@ -33,6 +33,7 @@ pub use bypass::{
 pub use collect::{run_funnel, FunnelReport};
 pub use trace::{FunnelTrace, SpawnVeto, TraceLog, TrackCloseReason, TrackTraceRecord, VetoKey};
 pub use weak::{
-    attribute_station, band_totals, chars_copied, run_weak_report, snr_band_lower_db, TrackFound,
-    WeakBand, WeakEvidence, WeakReport, WeakRow, WeakStation, WeakStep, WeakTolerances, WeakTrack,
+    attribute_station, band_totals, chars_copied, collect_weak_evidence, matching_tracks,
+    run_weak_report, snr_band_lower_db, window_text, TrackFound, WeakBand, WeakEvidence,
+    WeakReport, WeakRow, WeakStation, WeakStep, WeakTolerances, WeakTrack,
 };

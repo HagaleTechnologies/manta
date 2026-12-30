@@ -115,6 +115,7 @@ Then:
 | [m2-pi4-cpu-budget.md](RUNBOOKS/m2-pi4-cpu-budget.md) | Contributors | Running the M2 Raspberry Pi 4 CPU-budget gate. |
 | [aggregator-rbn-capture.md](RUNBOOKS/aggregator-rbn-capture.md) | Contributors | Checking the experimental RBN uplink against a consenting Aggregator operator's recorded RBN traffic (MAN-90). |
 | [real-audio-corpus.md](RUNBOOKS/real-audio-corpus.md) | Contributors | Using, pinning, hosting and scoring the real-audio corpus, and transcribing VP8GEO (MAN-119). |
+| [analysis-host.md](RUNBOOKS/analysis-host.md) | Contributors | Running grading, the nightly gate and A/B runs on a machine other than the recording host, and proving it (MAN-678). |
 | [release.md](RUNBOOKS/release.md) | Maintainers | Cutting a release. |
 | [ci-trust-boundary.md](RUNBOOKS/ci-trust-boundary.md) | Maintainers | Changing CI or the repository's one-time trust settings. |
 | [fleet-checkout-rename.md](RUNBOOKS/fleet-checkout-rename.md) | Maintainers | Moving an old `skimmer` checkout to `manta` (MAN-27). |

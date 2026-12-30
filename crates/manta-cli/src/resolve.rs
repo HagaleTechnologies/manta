@@ -495,6 +495,17 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
                 loaded.origin
             ));
             let spec = cli.into_spec();
+            if let LiveSourceSpec::Soapy(soapy) = &spec {
+                if let Some(rate) = soapy.rate {
+                    crate::cli_parse::check_soapy_rate_hz(
+                        "--soapy-rate-hz",
+                        rate,
+                        "--capture-rate-hz",
+                        capture_rate_hz,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                }
+            }
             let replay = resolve_replay_mode(cli_realtime, cli_loop, None, &spec)?;
             return Ok(Resolved {
                 cw_policy: Default::default(),
@@ -568,6 +579,7 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
         (None, Some(source)) => Some(source),
         _ => None,
     };
+    let soapy_from_flag = cli.source_selector() == Some("--soapy-driver");
     let spec = match (cli.source_selector(), &loaded.input.source) {
         (Some(flag), Some(file_source)) => {
             replaced_file_source = Some(flag);
@@ -589,6 +601,27 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
     // flag that replaced a typed [input] reset `shared` above, so the floor
     // follows the same `digital_modes` run_cmd plans FT8/FT4 from.
     let spec = spec.with_kiwi_rate_floor(&shared.digital_modes);
+    let capture_from_flag = capture_rate_hz.is_some();
+    let capture_rate_hz = capture_rate_hz.or(shared.capture_rate_hz);
+    if let LiveSourceSpec::Soapy(soapy) = &spec {
+        if let Some(rate) = soapy.rate {
+            crate::cli_parse::check_soapy_rate_hz(
+                if soapy_from_flag {
+                    "--soapy-rate-hz"
+                } else {
+                    "input.rate_hz"
+                },
+                rate,
+                if capture_from_flag {
+                    "--capture-rate-hz"
+                } else {
+                    "input.capture_rate_hz"
+                },
+                capture_rate_hz,
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
+    }
     let replay = resolve_replay_mode(cli_realtime, cli_loop, file_replay, &spec)?;
     // MAN-733 D7: the radio program owns a TCI input's centre.
     if matches!(spec, LiveSourceSpec::Tci(_)) && dial_freq_hz.is_some() {
@@ -605,7 +638,7 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
             .or(shared.freq_correction_ppm)
             .unwrap_or(0.0),
         dial_freq_hz: dial_freq_hz.or(shared.center_freq_hz),
-        capture_rate_hz: capture_rate_hz.or(shared.capture_rate_hz),
+        capture_rate_hz,
         replay_epoch: replay_epoch.or(shared.replay_epoch),
         spot,
         rbn_compare,

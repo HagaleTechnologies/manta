@@ -54,6 +54,7 @@ pub use soak_metrics::{
     soak_metrics_passed, soak_with_metrics, SoakCloseCounts, SoakMetricsReport, SoakMetricsSample,
 };
 
+pub mod dataset;
 mod digital_windows;
 pub mod ftx;
 pub mod funnel;

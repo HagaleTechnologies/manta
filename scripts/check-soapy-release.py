@@ -65,7 +65,7 @@ NO_MATCH = "SoapySDR::Device::make() no match"
 # MAN-539: the device modules the Docker image installs. With no device attached each must load
 # and fail with its own error; a missing module makes SoapySDR answer NO_MATCH instead.
 MODULE_DRIVERS = ("rtlsdr", "airspy", "hackrf")
-MODULE_ARGS = ("--soapy-freq-hz", "14025000", "--soapy-rate-hz", "1024000")
+MODULE_ARGS = ("--soapy-freq-hz", "14025000", "--soapy-rate-hz", "1536000")
 OPEN_FAILED = "cannot open source"
 MISSING_LIBRARY = "libSoapySDR.so.0.8: cannot open shared object file"
 LOADER_FAILURE = 127

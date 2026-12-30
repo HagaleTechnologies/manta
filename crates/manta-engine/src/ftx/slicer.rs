@@ -10,7 +10,7 @@
 //! from the Unix epoch, and indices are integers, so the cut is
 //! reproducible. The slot in progress at startup is reported
 //! [`SlotOutcome::Incomplete`] and never decoded; a discontinuity drops the
-//! slot it breaks and advances the clock by the gap; missing samples
+//! slot it breaks and every spanned slot as one counted incomplete run; missing samples
 //! (MAN-305) are zero-filled inside the slot.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +35,8 @@ pub struct Slot {
     /// `mode.slot_samples()` samples when complete, empty otherwise.
     pub audio: Vec<f32>,
     pub outcome: SlotOutcome,
+    /// Number of consecutive slots represented by this record.
+    pub count: u64,
 }
 
 /// Slices one window's audio stream into UTC-aligned slots.
@@ -56,6 +58,7 @@ pub struct CycleSlicer {
     /// rounding never accumulates across gaps (as `GapScaler` does for
     /// decimated sources).
     gap_carry: u64,
+    exhausted: bool,
 }
 
 impl CycleSlicer {
@@ -77,6 +80,7 @@ impl CycleSlicer {
             whole: true,
             buf: Vec::new(),
             gap_carry: 0,
+            exhausted: false,
         };
         // The first boundary whose first sample the stream delivers.
         let slot = mode.slot_ms();
@@ -116,6 +120,37 @@ impl CycleSlicer {
         self.pos
     }
 
+    /// Whether this window has passed the representable clock range.
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn advanced(&self, n: u64) -> Option<(i64, i64)> {
+        let n = i64::try_from(n).ok()?;
+        let first = self
+            .cur_first
+            .checked_add(n.checked_mul(self.mode.slot_samples() as i64)?)?;
+        let start = self
+            .cur_start_ms
+            .checked_add(n.checked_mul(self.mode.slot_ms())?)?;
+        first.checked_add(self.mode.slot_samples() as i64)?;
+        Some((first, start))
+    }
+
+    fn exhaust(&mut self) {
+        self.exhausted = true;
+        self.buf = Vec::new();
+    }
+
+    fn incomplete(&self, count: u64) -> Slot {
+        Slot {
+            start_ms: self.cur_start_ms,
+            audio: Vec::new(),
+            outcome: SlotOutcome::Incomplete,
+            count,
+        }
+    }
+
     fn end(&self) -> i64 {
         self.cur_first + self.mode.slot_samples() as i64
     }
@@ -130,15 +165,20 @@ impl CycleSlicer {
                 self.buf.clear();
                 Vec::new()
             },
+            count: 1,
             outcome: if complete {
                 SlotOutcome::Complete
             } else {
                 SlotOutcome::Incomplete
             },
         };
-        self.cur_start_ms += self.mode.slot_ms();
-        self.cur_first += self.mode.slot_samples() as i64;
-        self.whole = true;
+        if let Some((first, start)) = self.advanced(1) {
+            self.cur_first = first;
+            self.cur_start_ms = start;
+            self.whole = true;
+        } else {
+            self.exhaust();
+        }
         on_slot(slot);
     }
 
@@ -146,7 +186,7 @@ impl CycleSlicer {
     /// as soon as the slot's last sample arrives.
     pub fn push(&mut self, audio: &[f32], mut on_slot: impl FnMut(Slot)) {
         let mut i = 0;
-        while i < audio.len() {
+        while i < audio.len() && !self.exhausted {
             let take = ((self.end() - self.pos) as usize).min(audio.len() - i);
             if self.whole {
                 self.buf.extend_from_slice(&audio[i..i + take]);
@@ -159,23 +199,37 @@ impl CycleSlicer {
         }
     }
 
-    /// A stream discontinuity of `input_samples` samples at `fs` S/s: the
-    /// slot it breaks is reported incomplete (as is every slot the gap
-    /// spans), and the clock advances by the gap so later slots stay on
-    /// their boundaries.
+    /// A gap reports its broken and spanned slots as one incomplete run.
+    /// A gap past the clock range ends this window.
     pub fn gap(&mut self, input_samples: u64, fs: f64, mut on_slot: impl FnMut(Slot)) {
-        // fs is a multiple of 24 000 S/s, so each audio sample is a whole
-        // number of input samples; the remainder carries to the next gap.
-        let per_audio = ((fs / f64::from(AUDIO_RATE_HZ)).round() as u64).max(1);
-        let total = self.gap_carry + input_samples;
-        self.gap_carry = total % per_audio;
-        let gap = (total / per_audio) as i64;
+        if self.exhausted {
+            return;
+        }
+        let per_audio = u128::from(((fs / f64::from(AUDIO_RATE_HZ)).round() as u64).max(1));
+        let total = u128::from(self.gap_carry) + u128::from(input_samples);
+        self.gap_carry = (total % per_audio) as u64;
         self.whole = false;
         self.buf.clear();
-        self.pos += gap;
-        while self.pos >= self.end() {
-            self.emit(&mut on_slot);
+        let pos = i64::try_from(total / per_audio)
+            .ok()
+            .and_then(|g| self.pos.checked_add(g));
+        let Some(pos) = pos else {
+            on_slot(self.incomplete(1));
+            self.exhaust();
+            return;
+        };
+        let n = pos.abs_diff(self.cur_first) / self.mode.slot_samples() as u64;
+        if n > 0 {
+            let Some((first, start)) = self.advanced(n) else {
+                on_slot(self.incomplete(1));
+                self.exhaust();
+                return;
+            };
+            on_slot(self.incomplete(n));
+            self.cur_first = first;
+            self.cur_start_ms = start;
         }
+        self.pos = pos;
         self.whole = self.pos == self.cur_first;
     }
 
@@ -184,13 +238,16 @@ impl CycleSlicer {
     /// The tap instead runs zero IQ through its demodulator, which keeps the
     /// demodulator's decimation phase in step; this is the audio-side form.
     pub fn missing(&mut self, input_samples: u64, fs: f64, on_slot: impl FnMut(Slot)) {
+        if self.exhausted {
+            return;
+        }
         let n = (input_samples as f64 * f64::from(AUDIO_RATE_HZ) / fs).round() as usize;
         self.push(&vec![0.0; n], on_slot);
     }
 
     /// The stream ended: a slot it delivered part of is reported incomplete.
     pub fn finish(&mut self, mut on_slot: impl FnMut(Slot)) {
-        if self.pos > self.cur_first {
+        if !self.exhausted && self.pos > self.cur_first {
             self.whole = false;
             self.emit(&mut on_slot);
         }
@@ -310,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_spanning_whole_slots_reports_each_one() {
+    fn a_gap_spanning_whole_slots_reports_them_as_one_run() {
         let fs = 48_000.0;
         let mut s = CycleSlicer::new(FtxMode::Ft4, at_ms(BOUNDARY_S * 1000), 0.0);
         let mut slots = Vec::new();
@@ -320,15 +377,76 @@ mod tests {
             .iter()
             .map(|s| s.start_ms - (BOUNDARY_S * 1000) as i64)
             .collect();
-        assert_eq!(starts, vec![0, 7_500]);
+        assert_eq!(starts, vec![0]);
+        assert_eq!(slots[0].count, 2);
         assert!(slots.iter().all(|s| s.outcome == SlotOutcome::Incomplete));
         // 21 s in, the 15 s slot is partial; the 22.5 s slot is whole.
         s.push(&vec![0.1; 9 * 12_000], |slot| slots.push(slot));
-        assert_eq!(slots.len(), 4);
-        assert_eq!(slots[2].start_ms - (BOUNDARY_S * 1000) as i64, 15_000);
-        assert_eq!(slots[2].outcome, SlotOutcome::Incomplete);
-        assert_eq!(slots[3].start_ms - (BOUNDARY_S * 1000) as i64, 22_500);
-        assert_eq!(slots[3].outcome, SlotOutcome::Complete);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[1].start_ms - (BOUNDARY_S * 1000) as i64, 15_000);
+        assert_eq!(slots[1].outcome, SlotOutcome::Incomplete);
+        assert_eq!(slots[2].start_ms - (BOUNDARY_S * 1000) as i64, 22_500);
+        assert_eq!(slots[2].outcome, SlotOutcome::Complete);
+    }
+
+    #[test]
+    fn a_ten_million_slot_gap_keeps_later_slots_on_their_boundaries() {
+        for mode in FtxMode::ALL {
+            let b = (BOUNDARY_S * 1000) as i64;
+            let mut slicer = CycleSlicer::new(mode, at_ms(BOUNDARY_S * 1000), 0.0);
+            let mut slots = Vec::new();
+            slicer.push(&vec![0.0; 12_000], |s| slots.push(s));
+            slicer.gap(10_000_000 * mode.slot_ms() as u64 * 24, 24_000.0, |s| {
+                slots.push(s)
+            });
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0].count, 10_000_000);
+            slicer.push(&vec![0.0; mode.slot_samples() - 12_000], |s| slots.push(s));
+            assert_eq!(slots[1].start_ms, b + 10_000_000 * mode.slot_ms());
+            assert_eq!(slots[1].count, 1);
+            assert_eq!(slots[1].outcome, SlotOutcome::Incomplete);
+            slicer.push(&vec![0.0; mode.slot_samples()], |s| slots.push(s));
+            assert_eq!(slots[2].start_ms, b + 10_000_001 * mode.slot_ms());
+            assert_eq!(slots[2].outcome, SlotOutcome::Complete);
+        }
+    }
+
+    #[test]
+    fn a_gap_past_the_clock_limit_ends_the_window_without_overflow() {
+        let mut s = CycleSlicer::new(FtxMode::Ft8, at_ms(BOUNDARY_S * 1000), 0.0);
+        s.push(&vec![0.0; 12_000], |_| {});
+        let mut slots = Vec::new();
+        s.gap(u64::MAX, 24_000.0, |slot| slots.push(slot));
+        assert!(s.exhausted());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].count, 1);
+        s.push(&vec![0.0; 400_000], |slot| slots.push(slot));
+        s.gap(100, 24_000.0, |slot| slots.push(slot));
+        s.missing(100, 24_000.0, |slot| slots.push(slot));
+        s.finish(|slot| slots.push(slot));
+        assert_eq!(slots.len(), 1);
+    }
+
+    #[test]
+    fn the_gap_carry_survives_a_u64_max_gap() {
+        let mut s = CycleSlicer::new(FtxMode::Ft8, at_ms(BOUNDARY_S * 1000), 0.0);
+        let mut slots = Vec::new();
+        s.gap(1, 96_000.0, |slot| slots.push(slot));
+        s.gap(u64::MAX, 96_000.0, |slot| slots.push(slot));
+        assert_eq!(s.position(), 1 << 61);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].count, (1u64 << 61) / 180_000);
+    }
+
+    #[test]
+    fn repeated_maximum_gaps_exhaust_the_clock_without_overflow() {
+        let mut s = CycleSlicer::new(FtxMode::Ft8, at_ms(BOUNDARY_S * 1000), 0.0);
+        for _ in 0..9 {
+            let mut count = 0;
+            s.gap(u64::MAX, 96_000.0, |_| count += 1);
+            assert!(count <= 1);
+        }
+        assert!(s.exhausted());
     }
 
     #[test]

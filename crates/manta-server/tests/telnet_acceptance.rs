@@ -1655,6 +1655,55 @@ async fn rows_for(
         .collect()
 }
 
+/// MAN-791: at 1 Hz, a u64 sample time passes every platform's clock ceiling.
+#[tokio::test]
+async fn an_unrepresentable_heard_time_does_not_stop_history_or_later_spots() {
+    let bus = Arc::new(SpotBus::new(1.0, fixed_epoch(), 0));
+    let metrics = Arc::new(Metrics::new());
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let tasks = manta_server::tasks::new_client_tasks();
+    let addr = spawn_listener_on(
+        bus.clone(),
+        metrics,
+        shutdown_rx,
+        tasks,
+        manta_server::tasks::CLIENT_DRAIN_DEADLINE,
+        rbn::LineFormat::Rbn,
+        SpotMode::Cw,
+    )
+    .await;
+    let (mut a, _aw) = connect_and_login(addr).await;
+    let mut far = spot_on("K1FAR", 14_027_100.0);
+    far.sample_ts = u64::MAX;
+    bus.publish(far.clone());
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), a.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line.trim_end(), rbn_row(&bus, &far));
+    let (mut b, mut bw) = connect_and_login(addr).await;
+    assert!(rows_for(&mut b, &mut bw, "sh/dx 20m").await.is_empty());
+    let later = spot_on("K2NEW", 14_030_000.0);
+    bus.publish(later.clone());
+    for reader in [&mut a, &mut b] {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim_end(), rbn_row(&bus, &later));
+    }
+    let (mut c, mut cw) = connect_and_login(addr).await;
+    assert_eq!(
+        rows_for(&mut c, &mut cw, "sh/dx").await,
+        [
+            rbn_row(&bus, &far).trim_end().to_string(),
+            rbn_row(&bus, &later).trim_end().to_string()
+        ]
+    );
+}
+
 fn metric(metrics: &Metrics, name: &str) -> u64 {
     metrics
         .render_prometheus_text()

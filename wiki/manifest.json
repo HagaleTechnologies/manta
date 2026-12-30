@@ -66,7 +66,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:1196a62aee0b0e861a80f97eb78d06af1fcc8cf424a5ddf004bee7c5349de6cc",
+      "hash": "sha256:4ecea5620409ec39971f3544caeeb4f86dc2c415cf50d2e3009a90c6d727943d",
       "id": "detector-tracks",
       "kind": "subsystem",
       "links": [
@@ -267,7 +267,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:dc3a854d09bdb2746d51c39aa97997bad16975bc92f426fb4d3b885cac79a53c",
+      "hash": "sha256:a11eca4da0693c6c182d4d96ab45e67f866e28a559793078e7ce860a1c4d37e3",
       "id": "source-reconnect",
       "kind": "gotcha",
       "links": [
@@ -278,6 +278,7 @@
       "path": "pages/source-reconnect.md",
       "sources": [
         "docs/DECISIONS/2026-10-05-man73-source-reconnect.md",
+        "docs/DECISIONS/2026-12-28-man770-reconnect-stable-uptime.md",
         "docs/DECISIONS/2026-10-16-man259-acquisition-anchored-outage.md",
         "docs/DECISIONS/2026-11-03-man407-ka9q-stash-stamps-a-lower-bound-on-arrival.md",
         "crates/manta-cli/src/reconnect.rs",

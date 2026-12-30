@@ -172,6 +172,51 @@ impl Downconverter {
     }
 }
 
+/// MAN-674: renders complex baseband `z` as real audio at twice its rate:
+/// interpolate by 2 with the halfband taps, shift up by a quarter of the new
+/// rate, keep the real part. A tone at `f` Hz in `z` (sampled at `fs`)
+/// reads at `fs/2 + f` Hz in the `2·z.len()` samples returned (sampled at
+/// `2·fs`), so a 1500 Hz clip becomes 3000 Hz audio with its centre at
+/// 750 Hz. Content within the halfband's passband (about `±0.45·fs/2`) stays
+/// on its own side of the audio's centre; the zero-stuffing image is
+/// filtered out. Output sample `m` is aligned with input sample `m/2` (the
+/// filter is applied centred, with zeros past either end). Unscaled: the
+/// caller chooses the audio's gain. Sequential f64 sums, so two calls give
+/// identical output.
+pub fn to_real_audio(z: &[Complex32]) -> Vec<f32> {
+    let taps = design_halfband(HALFBAND_TAPS);
+    let centre = (taps.len() - 1) / 2;
+    let n_out = 2 * z.len();
+    let mut out = Vec::with_capacity(n_out);
+    for m in 0..n_out {
+        // Interpolated sample m: 2·Σ_j h[j]·u[m + centre - j], where the
+        // zero-stuffed u holds z[k] at 2k and zero at odd indices.
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (j, &h) in taps.iter().enumerate() {
+            let Some(idx) = (m + centre).checked_sub(j) else {
+                break;
+            };
+            if idx % 2 != 0 {
+                continue;
+            }
+            if let Some(x) = z.get(idx / 2) {
+                re += f64::from(h) * f64::from(x.re);
+                im += f64::from(h) * f64::from(x.im);
+            }
+        }
+        let (re, im) = (2.0 * re, 2.0 * im);
+        // Multiply by e^{jπm/2} (= j^m) and keep the real part.
+        let v = match m % 4 {
+            0 => re,
+            1 => -im,
+            2 => -re,
+            _ => im,
+        };
+        out.push(v as f32);
+    }
+    out
+}
+
 /// One window's strongest tone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToneReading {
@@ -400,5 +445,68 @@ mod tests {
         // inside ±150 Hz.
         let x = tone(300.0, 10.0, 30, 1.0);
         assert!(m.reading(&x, 300.0, 0.0, 100.0).is_none());
+    }
+
+    /// A fixed linear congruential noise sequence, uniform in ±`amp`, so
+    /// the tests need no random number generator.
+    fn lcg_noise(n: usize, amp: f32, seed: u64) -> Vec<Complex32> {
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as f64 / (1u64 << 31) as f64 * 2.0 - 1.0) as f32 * amp
+        };
+        (0..n).map(|_| Complex32::new(next(), next())).collect()
+    }
+
+    fn clip_with_tone(hz: f64) -> Vec<Complex32> {
+        let fs = 1500.0;
+        let n = 60 * 1500;
+        tone(fs, hz, n, 1.0)
+            .into_iter()
+            .zip(lcg_noise(n, 0.01, 7))
+            .map(|(a, b)| a + b)
+            .collect()
+    }
+
+    fn as_complex(x: &[f32]) -> Vec<Complex32> {
+        x.iter().map(|&v| Complex32::new(v, 0.0)).collect()
+    }
+
+    #[test]
+    fn real_audio_puts_dc_at_a_quarter_of_the_doubled_rate() {
+        let z = clip_with_tone(0.0);
+        let audio = to_real_audio(&z);
+        assert_eq!(audio.len(), 2 * z.len());
+        assert_eq!(audio, to_real_audio(&z), "two calls differ");
+        let r = ToneMeter::new()
+            .reading(&as_complex(&audio), 3000.0, 750.0, 300.0)
+            .expect("a reading");
+        assert!(
+            (r.offset_hz - 750.0).abs() < 1.0,
+            "peak at {} Hz",
+            r.offset_hz
+        );
+        assert!(r.peak_over_noise_db > 40.0, "{} dB", r.peak_over_noise_db);
+    }
+
+    #[test]
+    fn real_audio_keeps_the_other_side_out_of_the_tone() {
+        let audio = as_complex(&to_real_audio(&clip_with_tone(200.0)));
+        let mut meter = ToneMeter::new();
+        let on = meter.reading(&audio, 3000.0, 950.0, 20.0).expect("tone");
+        assert!(
+            (on.offset_hz - 950.0).abs() < 1.0,
+            "peak at {} Hz",
+            on.offset_hz
+        );
+        let image = meter.reading(&audio, 3000.0, 550.0, 20.0).expect("image");
+        assert!(
+            on.peak_over_noise_db - image.peak_over_noise_db >= 40.0,
+            "tone {} dB, image {} dB",
+            on.peak_over_noise_db,
+            image.peak_over_noise_db
+        );
     }
 }

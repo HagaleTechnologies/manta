@@ -21,7 +21,8 @@
 //!
 //! Connection handling follows `uplink.rs`: the same bounded connect
 //! (`connect_first_reachable_bounded` with uplink's timeouts), the shared
-//! `backoff.rs` ladder, and every await raced against shutdown.
+//! `backoff.rs` ladder (a session must stay up `STABLE_UPTIME` to restart
+//! it, MAN-770), and every await raced against shutdown.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -35,7 +36,7 @@ use tokio::time::Instant;
 use super::ak1a::{self, LineKind};
 use super::grade::RbnReport;
 use super::Clock;
-use crate::backoff::{next_backoff, AttemptOutcome, INITIAL_BACKOFF};
+use crate::backoff::{sleep_then_climb, AttemptOutcome, INITIAL_BACKOFF};
 use crate::bounded_io::{read_line_bounded, Utf8Tail, MAX_LINE_BYTES};
 use crate::metrics::Metrics;
 use crate::uplink::{connect_first_reachable_bounded, CONNECT_TIMEOUT, OVERALL_CONNECT_TIMEOUT};
@@ -127,7 +128,7 @@ pub async fn run(
         if *shutdown.borrow() {
             return;
         }
-        let mut up = false;
+        let mut up_since: Option<Instant> = None;
         let mut last_line_at = 0;
         let end = session(
             &cfg,
@@ -136,13 +137,13 @@ pub async fn run(
             &metrics,
             &mut shutdown,
             &resolver_slot,
-            &mut up,
+            &mut up_since,
             &mut last_line_at,
         )
         .await;
         let lost = match end {
             SessionEnd::Shutdown => {
-                if up {
+                if up_since.is_some() {
                     metrics.set_rbn_feed_connected(false);
                 }
                 return;
@@ -150,20 +151,14 @@ pub async fn run(
             SessionEnd::Lost(lost) => lost,
         };
         metrics.inc_rbn_feed_reconnects();
-        // `uplink.rs`'s ordering: after a session that reached Up, retry
-        // on the reset 1 s rung; a never-up attempt sleeps its current
-        // rung, then grows it (1 s, 2 s, 4 s ... 60 s).
-        let outcome = if up {
-            AttemptOutcome::Disconnected
-        } else {
-            AttemptOutcome::NeverConnected
-        };
-        let sleep_for = match outcome {
-            AttemptOutcome::Disconnected => INITIAL_BACKOFF,
-            AttemptOutcome::NeverConnected => backoff,
-        };
-        backoff = next_backoff(sleep_for, &outcome);
-        if up {
+        // `uplink.rs`'s ordering: after a session that stayed Up for
+        // `STABLE_UPTIME`, retry on the reset 1 s rung; a never-up attempt,
+        // or a session that went Up and dropped sooner (a server that takes
+        // the login, sends a line and hangs up), sleeps its current rung,
+        // then grows it (1 s, 2 s, 4 s ... 60 s, MAN-770).
+        let outcome = AttemptOutcome::from_uptime(up_since.map(|t| t.elapsed()));
+        let sleep_for = sleep_then_climb(&mut backoff, &outcome);
+        if up_since.is_some() {
             // Stamped at the last line received, not now: an idle timeout
             // fires a whole minute after the feed went quiet, and that
             // minute delivered no reports, so it must not count as covered.
@@ -204,8 +199,9 @@ pub(crate) async fn shutdown_signalled(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-/// One connection: connect, log in, read lines until lost. Sets `*up` at
-/// the first `DX de` line so the caller knows whether to send `Down`, and
+/// One connection: connect, log in, read lines until lost. Sets `*up_since`
+/// at the first `DX de` line so the caller knows whether to send `Down` and
+/// how long the session was up (MAN-770), and
 /// `*last_line_at` at every line so `Down` can be stamped with it.
 #[allow(clippy::too_many_arguments)]
 async fn session(
@@ -215,7 +211,7 @@ async fn session(
     metrics: &Metrics,
     shutdown: &mut watch::Receiver<bool>,
     resolver_slot: &Arc<Semaphore>,
-    up: &mut bool,
+    up_since: &mut Option<Instant>,
     last_line_at: &mut i64,
 ) -> SessionEnd {
     let stream = tokio::select! {
@@ -300,8 +296,8 @@ async fn session(
         match ak1a::classify(&line) {
             LineKind::NotSpot => {}
             kind => {
-                if !*up {
-                    *up = true;
+                if up_since.is_none() {
+                    *up_since = Some(Instant::now());
                     metrics.set_rbn_feed_connected(true);
                     sink(FeedEvent::Up { at: *last_line_at });
                     tracing::info!(

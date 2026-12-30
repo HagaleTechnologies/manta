@@ -135,6 +135,21 @@ Order statistics rather than a mean floor is the load-bearing choice: CW is burs
   old code used `.iter().sum()`, `0.0` for the explicit loops,
   `NEG_INFINITY` for the peak), or the decode output moves. See the
   [decision record](../../docs/DECISIONS/2026-12-25-man749-hop-major-detector-histories.md).
+- MAN-751: `ChannelFloor` keeps a quartile cursor (`q_bin`, the bin the
+  last read's rank fell in, and `below`, the ring entries under it) and a
+  sorted copy of that bin's exact values (`members`, at most 32) when
+  cached. `push` maintains the count and the valid cache. A typical read
+  stays in the same bin or moves a bin or two. A valid cache lets it read
+  the value directly. Any new write to a ring or histogram must preserve
+  these invariants. Debug builds check every read against
+  `quantile_db_scan`, the old scan. See the
+  [decision record](../../docs/DECISIONS/2026-12-27-man751-quartile-cursor.md).
+
+- MAN-750: the speech-band DFT shares one runtime coefficient table across
+  bands. Build each sine and cosine pair from the original, unreduced angle
+  expression on the decoding host. Keep the DFT accumulation order and starting
+  values, or marked speech bands can change. See the
+  [decision record](../../docs/DECISIONS/2026-12-27-man750-speech-dft-table.md).
 
 - MAN-524: ownership, spawn admission and merge read track centres through
   a per-pass `CenterIndex` (`track/neighbours.rs`), never cached. A test

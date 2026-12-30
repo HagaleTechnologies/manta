@@ -393,6 +393,109 @@ async fn reconnects_after_the_remote_end_closes_the_connection() {
     let _ = harness.shutdown_tx.send(true);
 }
 
+/// MAN-770: polls the uplink's connected gauge every 5 ms for up to 5 s.
+async fn wait_until_uplink_connected(harness: &Harness) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !harness.metrics.uplink_connected() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the uplink never reported connected"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// MAN-770: accepts and logs in one session, waits until the uplink reports
+/// it connected, then hangs up. Returns when the socket was dropped.
+async fn login_then_hang_up(listener: &TcpListener, harness: &Harness) -> std::time::Instant {
+    let (_login, reader, wr) =
+        tokio::time::timeout(Duration::from_secs(5), mock_rbn_accept_and_login(listener))
+            .await
+            .expect("uplink did not connect in time");
+    wait_until_uplink_connected(harness).await;
+    drop(reader);
+    drop(wr);
+    std::time::Instant::now()
+}
+
+/// MAN-770, ticket scenario 2: a target that completes the login exchange
+/// and closes the connection climbs the backoff ladder (1 s, then 2 s ...)
+/// instead of being retried once a second forever. A realistic trigger: a
+/// cluster server that drops an existing session when the same callsign logs
+/// in again, so two programs on one callsign evict each other.
+#[tokio::test]
+async fn a_target_that_hangs_up_after_login_is_retried_on_a_growing_ladder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let harness = spawn_uplink(listener.local_addr().unwrap().port(), true);
+
+    let mut dropped_at = login_then_hang_up(&listener, &harness).await;
+    let mut gaps = Vec::new();
+    for _ in 0..2 {
+        let (_login, reader, wr) =
+            tokio::time::timeout(Duration::from_secs(5), mock_rbn_accept_and_login(&listener))
+                .await
+                .expect("uplink did not reconnect in time");
+        gaps.push(dropped_at.elapsed());
+        wait_until_uplink_connected(&harness).await;
+        drop(reader);
+        drop(wr);
+        dropped_at = std::time::Instant::now();
+    }
+    assert!(
+        gaps[0] >= Duration::from_secs(1) && gaps[0] < Duration::from_secs(2),
+        "first wait after a login-and-hang-up should be the 1 s rung, got {:?}",
+        gaps
+    );
+    assert!(
+        gaps[1] >= Duration::from_secs(2) && gaps[1] < Duration::from_secs(3),
+        "a session shorter than STABLE_UPTIME climbs the ladder (MAN-770), got {:?}",
+        gaps
+    );
+
+    let _ = harness.shutdown_tx.send(true);
+}
+
+/// MAN-770, ticket scenario 3: a session that stayed logged in for 10
+/// minutes and then drops is retried at once, even after two short
+/// sessions had grown the ladder to 4 s.
+#[tokio::test]
+async fn a_session_that_stayed_up_restarts_the_ladder_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let harness = spawn_uplink(listener.local_addr().unwrap().port(), true);
+
+    // Two short sessions: waits 1 s and 2 s, the rung is now 4 s.
+    login_then_hang_up(&listener, &harness).await;
+    login_then_hang_up(&listener, &harness).await;
+
+    let (_login, reader, wr) =
+        tokio::time::timeout(Duration::from_secs(5), mock_rbn_accept_and_login(&listener))
+            .await
+            .expect("uplink did not reconnect in time");
+    wait_until_uplink_connected(&harness).await;
+    // Ten minutes logged in. Tokio time is paused only while the session
+    // sits idle (no timer in the forward loop, no I/O in flight), so the
+    // jump cannot race a socket operation (MAN-478).
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    tokio::time::resume();
+    assert!(harness.metrics.uplink_connected());
+    drop(reader);
+    drop(wr);
+    let dropped_at = std::time::Instant::now();
+
+    let (_login, _reader, _wr) =
+        tokio::time::timeout(Duration::from_secs(5), mock_rbn_accept_and_login(&listener))
+            .await
+            .expect("uplink did not reconnect in time");
+    let gap = dropped_at.elapsed();
+    assert!(
+        gap < Duration::from_secs(2),
+        "a session up for STABLE_UPTIME or longer restarts the ladder at 1 s, got {gap:?}"
+    );
+
+    let _ = harness.shutdown_tx.send(true);
+}
+
 #[tokio::test]
 async fn shutdown_signal_stops_the_reconnect_loop_without_a_new_attempt() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

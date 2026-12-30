@@ -1,5 +1,7 @@
 # MAN-636: a call two independent receivers hear is "corroborated, not in RBN", not a false spot
 
+> **Partly superseded by MAN-731** (2026-12-29-man731-repeat-spots-between-rbn-reports.md): precision and `tp` also count a strict miss between two RBN reports of its call on its frequency; recall and the truth-bin counts stay strict.
+
 Date: 2026-12-18. Ticket
 [MAN-636](https://linear.app/hagale/issue/MAN-636): on 2026-12-17 W0RH,
 KA3L, KO4LBS and WW9R counted as canonical false spots on both receivers

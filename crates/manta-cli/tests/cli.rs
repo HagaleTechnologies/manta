@@ -51,6 +51,169 @@ fn v1_fixture(dir: &Path) -> PathBuf {
     write_fixture(dir, &short_v1())
 }
 
+#[test]
+fn unscheduled_single_input_replay_matches_legacy_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = v1_fixture(dir.path());
+    let cfg = write_cfg(
+        dir.path(),
+        "manta.toml",
+        "[input]\ntype='file'\npath='v1.wav'\niq=true\n",
+    );
+    let args = [
+        "run",
+        "--json",
+        "--log-level",
+        "off",
+        "--replay-epoch",
+        "1700000000",
+        "--config",
+    ];
+    let current = manta().args(args).arg(&cfg).output().unwrap();
+    assert!(
+        current.status.success(),
+        "{}",
+        String::from_utf8_lossy(&current.stderr)
+    );
+    assert!(!run_spots(&current.stdout).is_empty());
+    assert!(String::from_utf8_lossy(&current.stdout).contains("\"event\""));
+    if let Ok(base) = std::env::var("MANTA_TEST_BASELINE_BIN") {
+        let mut old_cmd = Command::new(base);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"MANTA_") {
+                old_cmd.env_remove(key);
+            }
+        }
+        let old = old_cmd.args(args).arg(&cfg).output().unwrap();
+        assert!(
+            old.status.success(),
+            "{}",
+            String::from_utf8_lossy(&old.stderr)
+        );
+        assert_eq!(current.stdout, old.stdout);
+        assert_eq!(current.stderr, old.stderr);
+    } else {
+        let ad_hoc = manta()
+            .args([
+                "run",
+                "--json",
+                "--log-level",
+                "off",
+                "--replay-epoch",
+                "1700000000",
+                "--source",
+            ])
+            .arg(&wav)
+            .arg("--source-iq")
+            .output()
+            .unwrap();
+        assert_eq!(current.stdout, ad_hoc.stdout);
+        // The single-input readiness event is emitted when a server is active.
+        let ready_cfg = write_cfg(
+            dir.path(),
+            "ready.toml",
+            &format!("{SERVER_TOML}[input]\ntype='file'\npath='v1.wav'\niq=true\n"),
+        );
+        let normal = manta()
+            .args(["run", "--json", "--replay-epoch", "1700000000", "--config"])
+            .arg(&ready_cfg)
+            .output()
+            .unwrap();
+        assert!(normal.status.success());
+        assert!(String::from_utf8_lossy(&normal.stderr).contains("ready"));
+    }
+}
+
+#[test]
+fn single_input_schedules_refuse_conflicting_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("captures")).unwrap();
+    let base = "[input]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n";
+    let set = "[[band_set]]\nname='night'\nat_utc='23:00'\nreceivers={rx1=7050000}\n";
+    let rec = "[recording]\ndir='captures'\nmax_bands=1\n";
+    for (suffix, flag, value, reason) in [
+        (
+            rec,
+            "--record-iq",
+            Some("out.cf32"),
+            "cannot be combined with [recording]",
+        ),
+        (
+            rec,
+            "--record-required",
+            None,
+            "cannot be combined with [recording]",
+        ),
+        (
+            set,
+            "--dial-freq-hz",
+            Some("14050000"),
+            "cannot be combined with [[band_set]]",
+        ),
+        (
+            set,
+            "--record-iq",
+            Some("out.cf32"),
+            "cannot be combined with [[band_set]]",
+        ),
+        (
+            set,
+            "--record-required",
+            None,
+            "cannot be combined with [[band_set]]",
+        ),
+    ] {
+        let cfg = write_cfg(dir.path(), "manta.toml", &format!("{base}{suffix}"));
+        let mut cmd = manta();
+        cmd.args(["run", "--config"]).arg(&cfg).arg(flag);
+        if let Some(value) = value {
+            cmd.arg(value);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn source_flag_bypasses_single_input_schedules() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = v1_fixture(dir.path());
+    std::fs::create_dir(dir.path().join("captures")).unwrap();
+    let cfg = write_cfg(dir.path(), "manta.toml", "[input]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nprotocol='1'\nfreq_hz=14050000.0\nrate_hz=48000.0\n[[band_set]]\nname='night'\nat_utc='23:00'\nreceivers={rx1=7050000}\n[recording]\ndir='captures'\nmax_bands=1\n");
+    let out = manta()
+        .args(["run", "--json", "--log-level", "off", "--config"])
+        .arg(&cfg)
+        .arg("--source")
+        .arg(&wav)
+        .arg("--source-iq")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!run_spots(&out.stdout).is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("ignoring configured band sets and scheduled recording"));
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("captures"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
 /// The spot objects from `run --json`'s stdout: each spot is printed as a
 /// `{"spot": {...}}` line, interleaved with `DecoderEvent` lines.
 fn run_spots(stdout: &[u8]) -> Vec<serde_json::Value> {

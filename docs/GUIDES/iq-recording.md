@@ -132,8 +132,9 @@ $ echo $?
 
 The payload is 8 bytes per complex sample: 1.38 GB per hour at 48 kS/s,
 2.76 GB at 96 kS/s and 5.53 GB at 192 kS/s. The metadata is a few hundred
-bytes plus one short line per input gap. No length cap applies; the free
-disk space does.
+bytes plus one short line per input gap. `record_iq` has no length cap; the
+free disk space is its limit. Scheduled `[recording]` stops earlier at its
+`min_free_gb` floor.
 
 ### If storage cannot keep up
 
@@ -197,7 +198,33 @@ recording still appear after the warning.
 
 ## Scheduled recording with `[recording]`
 
-For a multi-input daemon, `[recording]` selects up to `max_bands` live inputs
+For one receiver, create the capture directory and use a scheduled recording:
+
+```sh
+mkdir -p captures
+```
+
+```toml
+[input]
+name = "rx1"
+type = "hpsdr"
+host = "192.168.1.40"
+protocol = "1"
+freq_hz = 14050000.0
+rate_hz = 48000.0
+
+[recording]
+dir = "captures"
+max_bands = 1
+chunk_minutes = 60
+```
+
+The relative directory is beside the config. The first chunk starts at the
+startup minute; later chunks start on UTC boundaries, including date rollover.
+The sole receiver has selection reason `all`. A collision gets a numeric
+suffix without overwriting the prior pair. Recordings remain until removed.
+
+For any live-input daemon, `[recording]` selects up to `max_bands` live inputs
 at each UTC chunk boundary. `contest_bands` rank first, followed by spots
 heard during the previous chunk, least recorded time over `history_days`, and
 config order. Contest bands count against the cap. `chunk_minutes` defaults
@@ -211,7 +238,23 @@ max_bands = 4
 contest_bands = ["40m"]
 chunk_minutes = 60
 history_days = 7
+min_free_gb = 20
 ```
+
+`min_free_gb` defaults to `25` whole decimal GB. Free space is checked at each
+chunk boundary and every 30 s while recording. Below the floor, no new chunk
+starts, open chunks close with replayable metadata, and one warning names the
+directory, free space and floor. Each skipped `selection_HHMM.json` gains a
+`paused` field. Recording resumes at the first chunk boundary with enough
+space, with one `recording resumed` line. Decoding and spots continue.
+
+Size the floor for `max_bands` times GB per hour per input times
+`chunk_minutes / 60`, plus room for other writers. The 25 GB default covers
+one hour of four inputs at 192 kS/s or eight at 96 kS/s. The 30 s check
+interval permits about 0.37 GB of additional data for 16 inputs at 96 kS/s,
+plus about 17 MiB per input of queued data at close. Set `min_free_gb = 0`
+to disable the check. If the free-space read fails, recording keeps its
+current state and logs one warning until the next successful read.
 
 The directory must already exist. manta creates a `YYYYMMDD` folder and
 writes `<input>_<HHMM>.cf32` with its `.meta.jsonl` sidecar. A name that
@@ -250,8 +293,19 @@ differently, so their outputs are not compared with each other.
 
 Under `run --config` with a `[server]` table, spot timestamps start at
 the recorded start time, not the file's modification time, so a copied
-pair keeps its timestamps. `--replay-epoch` still overrides it. The spot
-ids' session nonce covers the samples and the metadata's header, gaps
+pair keeps its timestamps. With no explicit replay epoch, `manta run`
+refuses a recording whose whole Unix seconds exceed the cutoff at
+2100-01-01T00:00:00Z, even without a `[server]` table. When the recording
+supplies a replay epoch, its start must also be at or after
+1970-01-01T00:00:00Z. The error names the declared start time. Use
+`--replay-epoch` to override the date range for a recording whose metadata
+is otherwise valid.
+
+```text
+error: far.cf32 records a start time of 9999-12-31T23:59:59Z (Unix 253402300799), outside 1970-01-01T00:00:00Z through 2100-01-01T00:00:00Z, which can't be used as a replay epoch -- pass --replay-epoch explicitly instead
+```
+
+The spot ids' session nonce covers the samples and the metadata's header, gaps
 and sample count, not the file's name, how the capture ended (`reason`)
 or how the metadata lines are formatted.
 
@@ -391,6 +445,60 @@ temperature-compensated oscillator. `--json` prints one object, described
 in [CLI-JSON.md](../CLI-JSON.md). The command needs a recording made with
 `manta run --record-iq`: a WAV or headerless file has no start time, and is
 refused.
+
+## Export labelled clips for a learned reader
+
+A learned decoder needs labelled examples, and a station that records its
+passband and is graded against RBN already has them: every call RBN
+spotted, at a known time and frequency. `manta dataset export` turns one
+recording and the RBN reports for its time into labelled clips:
+
+```sh
+manta dataset export 20261217/rx1_1300.cf32 --rbn rbn-20261217.csv \
+    --out /srv/station/dataset --exclude-spotter N0DE
+```
+
+`--rbn` takes RBN's daily CSV, or any CSV with its columns (`callsign`,
+`freq`, `dx`, `date`, `mode`, `tx_mode`, and optionally `db` and `speed`).
+Only CW `CQ` and `DX` rows become clips; beacon and other rows still keep
+negative clips away from their frequency. `--exclude-spotter` drops a
+spotter's reports, such as the station's own node.
+
+For each call, the reports that agree within 50 Hz make one transmission.
+Its clip runs from 20 s before the first report to 20 s after the last, at
+most 60 s, centred on the reports' median frequency. The export writes,
+under the output folder:
+
+- `clips/<day>/<id>.cf32` with its `.meta.jsonl`: the clip as a 1500 Hz
+  manta IQ recording, so `manta decode` reads it;
+- `clips/<day>/<id>.wav`: the same clip as 3000 Hz mono audio, the clip
+  frequency at 750 Hz;
+- `manifest/<recording id>.jsonl`: one line per clip with its call, RBN's
+  median speed and SNR (500 Hz), frequency, times and label, between a
+  header line and a summary line ([CLI-JSON.md](../CLI-JSON.md));
+- `split.json`: the train/test side of every UTC day.
+
+Each spotted clip's label comes from one decode of the whole recording
+with the weak-signal report's matching (a track within 50 Hz):
+`decoded` when a track read the call as a whole word, `misread` when a
+decoder read it within two edits, and `missed` otherwise. Each spotted
+clip also brings one 30 s `quiet` clip from passband where manta saw no
+track or rise within 600 Hz and RBN reported nothing within 1 kHz and
+5 minutes. Quiet IQ clips retain a ±400 Hz passband and attenuate offsets
+beyond the 600 Hz guard before conversion to audio.
+
+The split is by UTC day, so one transmission never lands on both sides.
+Until the dataset holds three days, no day has a side. Then each day goes
+to test when a fixed hash of its date says so (about one day in five), at
+least one day is forced to each side, and an assigned day never moves.
+`--test-day 2026-12-19` pins a day to test, now or when its first
+recording arrives; a day already on the train side cannot move to test.
+
+Run the export on a host that mounts the recordings, not on the recorder,
+one recording at a time; a recording already in the dataset is refused.
+The output is derived from station recordings: keep it on station storage.
+It is not published, and the export refuses an output folder inside a git
+work tree.
 
 ## Headerless cf32 and ci16
 
