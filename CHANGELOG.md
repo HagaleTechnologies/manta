@@ -30,8 +30,8 @@ the git history and `docs/DECISIONS/`.
   two letters, a digit and a letter join when every word break
   after the letters is short enough that the prefix rule would have kept it
   inside a call. A cut-number report (`5NN`), a lone letter before the
-  digit (`I 4UMU`) and a word break between the two letters (`C N8OO`,
-  `N Z 0T`) do not join, and a letter after a gap with no timing record
+  digit (`I 4UMU`), a word break between the two letters (`C N8OO`,
+  `N Z 0T`) and a word break after `TU` or `CQ` (`TU 9A7A`) do not join, and a letter after a gap with no timing record
   does not start a call, so `CQ W1AW/1` keeps its word break. Track
   16534's `N Z 0T` is a known miss. Live text that
   may be a split call waits at most 6 s for the rest of it. In the replay

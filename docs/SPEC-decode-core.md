@@ -1584,9 +1584,10 @@ prefix raise above would select for it: `1.5` times the selected word
 threshold, capped at the flush limit and at `0.9` times the sender's
 expected word gap, and never below the unscaled threshold. It is judged on
 the same pre-gap statistics as the gap's class. When the shape completes,
-those word breaks are dropped. One exception: when the letter after the
+those word breaks are dropped. Two exceptions. When the letter after the
 digit is `N` and the next glyph is also `N` (the `5NN` cut-number report),
-nothing joins.
+nothing joins. A word gap after the two letters `TU` or `CQ` always stays, so
+nothing joins there either (`TU | 9A7A`, `CQ | 9A4M`).
 Flushed, added and pause word breaks have no room and never join.
 Classification and timing learning are unchanged, so a joined gap is still
 learned as a word gap. While a join is pending, text is held in order for

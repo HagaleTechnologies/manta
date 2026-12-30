@@ -2577,6 +2577,8 @@ struct ShortBreaks {
     /// while it can still start a call. `None` once released text rules
     /// the shape out. Read only while `prev_gap` is `Char`.
     frag: Option<u8>,
+    /// MAN-698: the first of those letters. Read only while `frag` is `Some`.
+    frag_first: u8,
     /// MAN-835: whether a word event was the last text emitted (or none
     /// yet). Read only while `prev_gap` is `Hard`: a glyph after a gap
     /// with no timing record and no word event may be inside a word
@@ -2598,6 +2600,7 @@ impl ShortBreaks {
             since: 0,
             regime: 0,
             frag: None,
+            frag_first: 0,
             word_start: true,
             pairs: true,
             joins: true,
@@ -2698,6 +2701,9 @@ impl ShortBreaks {
                 HeldGap::Hard if !self.word_start => None,
                 _ => g.letter.then_some(1),
             };
+            if self.frag == Some(1) {
+                self.frag_first = g.ch;
+            }
             self.prev_gap = g.gap;
             self.word_start = word_ev;
         }
@@ -2819,7 +2825,9 @@ impl ShortBreaks {
     /// word gaps with room, at least one a word gap. MAN-835: a word break
     /// between the letters stays, so a stray letter never joins a call
     /// (`C N8OO`). `5NN`-style reports (`N` after the digit, then `N`)
-    /// never join. The word's start may already be released (`frag`); a
+    /// never join, and a word break after `TU` or `CQ` stays: the token
+    /// after it is a call of its own (`TU 9A7A`, `CQ 9A4M`).
+    /// The word's start may already be released (`frag`); a
     /// gap with no timing record and no word event is not a word start.
     fn join_status(&self) -> Join {
         if !self.joins {
@@ -2833,6 +2841,7 @@ impl ShortBreaks {
             HeldGap::Hard if !self.word_start => return Join::No,
             _ => 0,
         };
+        let mut first = self.frag_first;
         let mut digit = false;
         let mut word = false;
         for (i, g) in self.held.iter().enumerate() {
@@ -2857,6 +2866,13 @@ impl ShortBreaks {
                     return Join::No;
                 }
                 letters += 1;
+                if letters == 1 {
+                    first = g.ch;
+                } else if matches!((first, g.ch), (b'T', b'U') | (b'C', b'Q'))
+                    && matches!(g.gap, HeldGap::Word { .. })
+                {
+                    return Join::No;
+                }
             } else if g.ch.is_ascii_digit() {
                 if letters != 2 {
                     return Join::No;
@@ -3926,6 +3942,13 @@ mod tests {
             ),
             (&[("NZ", 6.0), ("0", 5.2), ("T", 10.0)][..], "NZ0T"),
             (&[("KC", 6.0), ("4X", 10.0)][..], "KC4X"),
+            // Only the break after `TU` or `CQ` stays: a call with that
+            // prefix keyed close still joins after its digit.
+            (&[("TU2", 6.0), ("CI", 10.0)][..], "TU2CI"),
+            (&[("CQ7", 6.0), ("AA", 10.0)][..], "CQ7AA"),
+            // One letter of either word is not enough.
+            (&[("TA", 6.0), ("2X", 10.0)][..], "TA2X"),
+            (&[("CU", 6.0), ("2X", 10.0)][..], "CU2X"),
             // A word break after the suffix `N` ends the call: the next
             // word's `N` is not a `5NN` report.
             (&[("NZ", 6.0), ("5N", 10.0), ("NA", 10.0)][..], "NZ5N NA"),
@@ -3980,8 +4003,14 @@ mod tests {
             (&[("N", 6.0), ("W5T", 10.0)][..], "N W5T"),
             (&[("N", 6.0), ("Z", 6.0), ("0T", 10.0)][..], "N Z 0T"),
             // The cut-number report.
+            (&[("UR", 6.0), ("5NN", 10.0)][..], "UR 5NN"),
             (&[("TU", 6.0), ("5NN", 10.0)][..], "TU 5NN"),
             (&[("R", 6.0), ("5NN", 10.0)][..], "R 5NN"),
+            // `TU` and `CQ` never join the call after them (owner replay,
+            // B2), wherever else that call has a word gap.
+            (&[("TU", 6.0), ("9A7A", 10.0)][..], "TU 9A7A"),
+            (&[("CQ", 6.0), ("9A4M", 10.0)][..], "CQ 9A4M"),
+            (&[("TU", 6.0), ("4", 5.2), ("Z5LA", 10.0)][..], "TU 4 Z5LA"),
             // A flushed word break.
             (&[("NZ", 10.0), ("0T", 10.0)][..], "NZ 0T"),
         ] {

@@ -65,7 +65,8 @@ gets a second decision next to pairing: the prefix join.
 - **Gaps.** The gap between the two letters is a character gap. The gaps
   after the second letter and after the digit are character gaps or word
   gaps with room. At least one is a word gap. A word break between the two
-  letters always stays (D10).
+  letters always stays (D10). A word break after `TU` or `CQ` always stays
+  (D11).
 - **Word start.** The first letter follows a word event or the start of
   the stream. A letter after a gap with no timing record, a garble or a
   prosign, with no word event after it, does not start a word (D10).
@@ -208,9 +209,9 @@ and `short_breaks` or `prefix_gap` is on. `short_breaks` gates pairing.
 
 A two-letter word followed by a digit-letter token joins when every
 gap between them is under the raised threshold. Examples from an irregular
-hand sender: `IS 5W`, `HR 5W`, `AT 5PM`, and Field Day exchanges such as
-`TU 2A`. There is no stop list. Only the cut-number report is
-excluded. Other cut-number forms (`5NT`) are not excluded either.
+hand sender: `IS 5W`, `HR 5W` and `AT 5PM`. Only the cut-number report and
+a word break after `TU` or `CQ` (D11) are excluded. Other cut-number forms
+(`5NT`) are not excluded.
 
 A keyer's 7-dit word gap (or a 6-dit contest gap) is above the cap of `0.9`
 times the sender's word gap, so it does not join.
@@ -270,6 +271,23 @@ into the next over. So the claim that only text events change holds for the
 decoder's output, not for the engine's track lifetimes. The stray-letter
 joins this fix removes were on the same capture, so the next owner replay
 reports whether track 22592 still differs.
+
+### D11. `TU` and `CQ` keep their word break
+
+The second owner replay (main `24958817` against `f4119f5d`, 2026-12-30,
+PR #831) passed the three checks below. On B2 it also counted `TU`, `CQ`,
+`CO` or `EU` stuck to a following call that starts with a digit 25 times,
+against 6 on main (`TU9A7A`, `CQ9A4M`, `TU4Z5LA`). On B2 9A4M was spotted
+204 s later, near two copies that became `CQ9A4M`; that link was not traced.
+
+Tony's decision on PR #831, 2026-12-30: fix it in this PR. A word break after
+a word that is exactly `TU` or `CQ` always stays, and the text is released at
+once instead of waiting for the shape. The two words are a fixed list. `CO`
+and `EU` are not on it.
+
+Cost: a call whose own prefix is `TU` or `CQ` (`TU2`, `CQ7`) and that is keyed
+with a word gap before its digit stays split, as on main. With a character
+gap there, a later word gap after the digit still joins (`TU2 CI`).
 
 ## Measured on the replay fixtures
 
