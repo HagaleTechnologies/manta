@@ -3313,8 +3313,11 @@ mod tests {
             + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1_000_000.0
     }
 
+    #[cfg(unix)]
+    type ThreadCpuTicks = Vec<(String, u64)>;
+
     #[cfg(target_os = "linux")]
-    fn thread_cpu_ticks() -> Vec<(String, u64)> {
+    fn thread_cpu_ticks() -> ThreadCpuTicks {
         let mut groups = std::collections::BTreeMap::new();
         for entry in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
             let path = entry.path();
@@ -3461,7 +3464,7 @@ mod tests {
                     #[cfg(target_os = "linux")]
                     let stats = (first, second);
                     #[cfg(not(target_os = "linux"))]
-                    let stats: (Vec<(String, u64)>, Vec<(String, u64)>) = (Vec::new(), Vec::new());
+                    let stats: (ThreadCpuTicks, ThreadCpuTicks) = (Vec::new(), Vec::new());
                     stats
                 })
                 .unwrap();
