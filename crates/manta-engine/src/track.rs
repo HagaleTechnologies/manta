@@ -1274,6 +1274,19 @@ fn floor_power(floor_db: f64) -> f32 {
     10f64.powf(floor_db / 10.0) as f32
 }
 
+/// Selection's empty three-channel window still rules out a peer
+/// within 1.35 channels after a move of at most one channel.
+fn adjacent_peer_may_exist(
+    center: f64,
+    centers: &CenterIndex,
+    n: usize,
+    isolated_at: Option<f64>,
+) -> bool {
+    !isolated_at.is_some_and(|old| {
+        centers.supports_bounds(center) && channel_distance(center, old, n) <= 1.0
+    })
+}
+
 /// MAN-627: the largest home-channel power among the tracks that sit one
 /// channel from the target: `ADJ_LIMIT_MIN_CH..=ADJ_LIMIT_MAX_CH` from both
 /// its `guard` and live `center`, on a different rounded channel. Reads
@@ -1314,28 +1327,81 @@ fn adjacent_peer_power(
 /// same when the channel moved by `NEIGHBOUR_EDGE_DB` or more over the
 /// lookback (a keying edge), else negative infinity. `past` is oldest
 /// first.
+#[cfg(test)]
 fn neighbour_edge_peaks(now: &[f64], past: &VecDeque<Vec<f64>>, out: &mut Vec<(f64, f64)>) {
     out.clear();
-    out.extend(now.iter().enumerate().map(|(j, &db)| {
-        let mut edge = f64::NEG_INFINITY;
-        let mut recent = db;
-        for old in past {
-            if let Some(&o) = old.get(j) {
-                recent = recent.max(o);
-                if (db - o).abs() >= NEIGHBOUR_EDGE_DB {
-                    edge = edge.max(db.max(o));
-                }
+    out.extend((0..now.len()).map(|j| neighbour_edge_peak(now, past, j)));
+}
+
+/// `neighbour_edge_peaks` for channel `j` alone: its largest keying edge
+/// (or `-inf`) and its recent peak, folding `past` oldest first.
+fn neighbour_edge_peak(now: &[f64], past: &VecDeque<Vec<f64>>, j: usize) -> (f64, f64) {
+    let db = now[j];
+    let mut edge = f64::NEG_INFINITY;
+    let mut recent = db;
+    for old in past {
+        if let Some(&o) = old.get(j) {
+            recent = recent.max(o);
+            if (db - o).abs() >= NEIGHBOUR_EDGE_DB {
+                edge = edge.max(db.max(o));
             }
         }
-        (edge, recent)
-    }));
+    }
+    (edge, recent)
+}
+
+/// MAN-752: this hop's `neighbour_edge_peaks`, computed per channel on its
+/// first read instead of across the band. Only the channels around a
+/// decoder channel are ever read. A channel is valid while its stamp equals
+/// `hop`; `begin_hop` invalidates every channel at once.
+#[derive(Default)]
+struct EdgePeakCache {
+    peaks: Vec<(f64, f64)>,
+    stamp: Vec<u32>,
+    hop: u32,
+}
+
+impl EdgePeakCache {
+    fn begin_hop(&mut self, n: usize) {
+        self.peaks.resize(n, (f64::NEG_INFINITY, f64::NEG_INFINITY));
+        self.stamp.resize(n, 0);
+        self.hop = self.hop.wrapping_add(1);
+        if self.hop == 0 {
+            // A wrapped stamp could match a channel computed 2^32 hops ago.
+            self.stamp.fill(0);
+            self.hop = 1;
+        }
+    }
+
+    fn get(&mut self, now: &[f64], past: &VecDeque<Vec<f64>>, j: usize) -> (f64, f64) {
+        if self.stamp[j] != self.hop {
+            self.peaks[j] = neighbour_edge_peak(now, past, j);
+            self.stamp[j] = self.hop;
+        }
+        self.peaks[j]
+    }
+
+    /// `neighbour_edge_near` over this hop's peaks. `past` must still be
+    /// the lookback `now` is compared against (rotated after the last read).
+    fn near(&mut self, now: &[f64], past: &VecDeque<Vec<f64>>, k: usize) -> bool {
+        let n = now.len();
+        if n == 0 || k >= n {
+            return false;
+        }
+        let floor = self.get(now, past, k).1 + NEIGHBOUR_EDGE_MARGIN_DB;
+        (1..=NEIGHBOUR_EDGE_CH.min(n / 2)).any(|d| {
+            self.get(now, past, (k + d) % n).0 >= floor
+                || self.get(now, past, (k + n - d) % n).0 >= floor
+        })
+    }
 }
 
 /// MAN-613: whether a channel within `NEIGHBOUR_EDGE_CH` of `k` (not `k`)
 /// has a keying edge peaking `NEIGHBOUR_EDGE_MARGIN_DB` above `k`'s own
 /// recent peak. Against the recent peak, not the current power, so a
 /// track's own falling edge (its skirt channels' past exceeding its fallen
-/// present) never holds it.
+/// present) never holds it. MAN-752: production reads `EdgePeakCache::near`.
+#[cfg(test)]
 fn neighbour_edge_near(edge_peaks: &[(f64, f64)], k: usize) -> bool {
     let n = edge_peaks.len();
     if n == 0 || k >= n {
@@ -2117,12 +2183,22 @@ impl Track {
         power: &[f32],
         hop_index: u64,
         held: bool,
+        isolated_at: Option<f64>,
         floor_power: impl Fn() -> f32,
     ) {
         let Some(guard) = self.adj_limit.guard else {
             return;
         };
-        let peer = adjacent_peer_power(id, self.center, guard, centers, power);
+        let peer = if adjacent_peer_may_exist(self.center, centers, power.len(), isolated_at) {
+            adjacent_peer_power(id, self.center, guard, centers, power)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        assert_eq!(
+            peer.map(f32::to_bits),
+            adjacent_peer_power(id, self.center, guard, centers, power).map(f32::to_bits),
+        );
         self.adj_limit.update(hop_index, peer, held);
         if power.is_empty() {
             return;
@@ -2237,7 +2313,8 @@ impl Track {
     /// phase-lag outlier check needs the complex hop, which `HopHistory`
     /// does not keep, so it is not applied here. With no other track this
     /// is `select_live_channel`.
-    fn lead_in_channel(
+    #[cfg(test)]
+    fn lead_in_channel_old(
         &self,
         power: &[f32],
         centers: &CenterIndex,
@@ -2292,12 +2369,23 @@ impl Track {
         if let Some(reason) = short {
             self.lead_in_cut = LeadInCut::NotRecorded(reason);
         }
+        let mut selection = None;
         for h in hops {
             if fed.is_some_and(|f| h.m <= f) {
                 self.lead_in_cut = LeadInCut::AlreadyFed(fed.unwrap_or(0));
                 continue;
             }
-            let k = self.lead_in_channel(&h.power, centers, channel_cooldown_until, hop_counter, n);
+            let (geometry, straddle, decoder) = selection.get_or_insert_with(|| {
+                let geometry = self.channel_geometry(centers, n);
+                let straddle = geometry.straddle_override(channel_cooldown_until, hop_counter);
+                let decoder = geometry.decoder_override(channel_cooldown_until, hop_counter);
+                (geometry, straddle, decoder)
+            });
+            let selected =
+                geometry.select_exclusive(self, &h.power, channel_cooldown_until, hop_counter, n);
+            let k = straddle.unwrap_or(selected);
+            let k = decoder.unwrap_or(k);
+            let k = straddle.unwrap_or(k);
             let raw_power = h.power[k];
             let (amp, raw_power) = self.hold_crash(raw_power.sqrt(), raw_power, h.hold);
             self.lead_in.push((amp, raw_power, h.sample_ts));
@@ -2524,6 +2612,7 @@ impl Track {
         })
     }
 
+    #[cfg(test)]
     fn select_exclusive(
         &self,
         centers: &CenterIndex,
@@ -2541,6 +2630,7 @@ impl Track {
 
     /// F1: isolated tracks retain the drift/fading-tolerant selected input.
     /// Use the home channel only when a neighboring track can contaminate it.
+    #[cfg(test)]
     fn decoder_channel(
         &self,
         selected: usize,
@@ -2550,10 +2640,7 @@ impl Track {
         n: usize,
     ) -> usize {
         let home = (self.center.round() as i64).rem_euclid(n as i64) as usize;
-        let neighbor = centers.any_near(self.center, 2.5, |id, c| {
-            note_near_read(NearPass::Ownership);
-            id != self.id && channel_distance(c, self.center, n) < 2.5
-        });
+        let neighbor = self.has_decoder_neighbor(centers, n);
         if neighbor && cooldown[home] <= now && self.channel_exclusive(home, centers, n) {
             home
         } else {
@@ -2564,6 +2651,7 @@ impl Track {
     /// A straddle channel facing a close neighbor carries its keying
     /// sidebands. Select the opposite straddle channel consistently across
     /// key-up and key-down, retaining exclusivity and cooldown checks.
+    #[cfg(test)]
     fn select_straddle_channel(
         &self,
         selected: usize,
@@ -2572,36 +2660,110 @@ impl Track {
         now: u64,
         n: usize,
     ) -> usize {
-        if (self.center - self.center.round()).abs() < 0.40 {
+        if !self.is_straddled() {
             return selected;
         }
-        let mut nearest = STRADDLE_NEIGHBOR_CH;
-        let mut best: Option<u32> = None;
-        let mut candidate = selected;
-        centers.any_near(self.center, STRADDLE_NEIGHBOR_CH, |id, center| {
-            note_near_read(NearPass::Ownership);
-            let distance = channel_distance(center, self.center, n);
-            // MAN-524: old rule, in id order: skip when `distance >= nearest`.
-            // Position order also needs equal distance to keep the lower id.
-            let skip = distance > nearest || (distance == nearest && best.is_none_or(|b| id > b));
-            if id != self.id && !skip {
-                nearest = distance;
-                best = Some(id);
-                let direction =
-                    (center - self.center + n as f64 / 2.0).rem_euclid(n as f64) - n as f64 / 2.0;
-                let away = if direction > 0.0 {
-                    self.center.floor()
-                } else {
-                    self.center.ceil()
-                };
-                candidate = (away as i64).rem_euclid(n as i64) as usize;
-            }
-            false
-        });
+        let candidate = self.straddle_candidate(centers, n).unwrap_or(selected);
         if cooldown[candidate] <= now && self.channel_exclusive(candidate, centers, n) {
             candidate
         } else {
             selected
+        }
+    }
+
+    fn has_decoder_neighbor(&self, centers: &CenterIndex, n: usize) -> bool {
+        centers.any_near(self.center, 2.5, |id, c| {
+            note_near_read(NearPass::Ownership);
+            id != self.id && channel_distance(c, self.center, n) < 2.5
+        })
+    }
+
+    fn straddle_candidate(&self, centers: &CenterIndex, n: usize) -> Option<usize> {
+        if !self.is_straddled() {
+            return None;
+        }
+        let mut nearest = StraddleNeighbor::default();
+        centers.any_near(self.center, STRADDLE_NEIGHBOR_CH, |id, center| {
+            note_near_read(NearPass::Ownership);
+            if id != self.id {
+                nearest.consider(id, center, channel_distance(center, self.center, n));
+            }
+            false
+        });
+        nearest.channel_away(self.center, n)
+    }
+
+    fn is_straddled(&self) -> bool {
+        // Preserve the old fall-through for unordered (non-finite) centres.
+        !matches!(
+            (self.center - self.center.round()).abs().partial_cmp(&0.40),
+            Some(std::cmp::Ordering::Less)
+        )
+    }
+
+    /// Share one bounded visit across the three owned channels and both
+    /// decoder overrides. A competitor that ties or beats an owned channel
+    /// (at most 1.5 channels away) is within 3.0 channels by the circular
+    /// triangle inequality. Include slack for both legacy window edges.
+    fn channel_geometry(&self, centers: &CenterIndex, n: usize) -> ChannelGeometry {
+        let owned = self.owned(n);
+        if !centers.supports_bounds(self.center) {
+            let exclusive = owned.map(|k| self.channel_exclusive(k, centers, n));
+            return ChannelGeometry {
+                owned,
+                exclusive,
+                neighbor: self.has_decoder_neighbor(centers, n),
+                straddle: self.straddle_candidate(centers, n).filter(|&k| {
+                    match owned.iter().position(|&ch| ch == k) {
+                        Some(i) => exclusive[i],
+                        None => self.channel_exclusive(k, centers, n),
+                    }
+                }),
+                isolated_at: None,
+            };
+        }
+
+        let mut own_distances = None;
+        let mut exclusive = [true; 3];
+        let mut neighbor = false;
+        let mut nearest = StraddleNeighbor::default();
+        let straddled = self.is_straddled();
+        centers.any_near(
+            self.center,
+            3.0 + 2.0 * neighbours::NEAR_SLACK_CH,
+            |id, center| {
+                note_near_read(NearPass::Ownership);
+                if id == self.id {
+                    return false;
+                }
+                let own = own_distances.get_or_insert_with(|| {
+                    owned.map(|k| channel_distance(k as f64, self.center, n))
+                });
+                for (i, &k) in owned.iter().enumerate() {
+                    if exclusive[i] {
+                        let other = channel_distance(k as f64, center, n);
+                        exclusive[i] = own[i] < other || (own[i] == other && self.id < id);
+                    }
+                }
+                let distance = channel_distance(center, self.center, n);
+                neighbor |= distance < 2.5;
+                if straddled {
+                    nearest.consider(id, center, distance);
+                }
+                false
+            },
+        );
+        ChannelGeometry {
+            owned,
+            exclusive,
+            neighbor,
+            straddle: nearest.channel_away(self.center, n).filter(|&candidate| {
+                owned
+                    .iter()
+                    .zip(exclusive)
+                    .any(|(&k, exclusive)| k == candidate && exclusive)
+            }),
+            isolated_at: own_distances.is_none().then_some(self.center),
         }
     }
 
@@ -2727,6 +2889,87 @@ impl Track {
     }
 }
 
+/// Centre-only facts for one selection snapshot. Power, phase and cooldown
+/// remain inputs to the selection that uses these facts.
+struct ChannelGeometry {
+    owned: [usize; 3],
+    exclusive: [bool; 3],
+    neighbor: bool,
+    straddle: Option<usize>,
+    isolated_at: Option<f64>,
+}
+
+impl ChannelGeometry {
+    fn eligible<'a>(&self, cooldown: &'a [u64], now: u64) -> impl Iterator<Item = usize> + use<'a> {
+        self.owned
+            .into_iter()
+            .zip(self.exclusive)
+            .filter_map(move |(k, exclusive)| (exclusive && cooldown[k] <= now).then_some(k))
+    }
+
+    fn select_exclusive(
+        &self,
+        track: &Track,
+        power: &[f32],
+        cooldown: &[u64],
+        now: u64,
+        n: usize,
+    ) -> usize {
+        self.eligible(cooldown, now)
+            .max_by(|&a, &b| power[a].total_cmp(&power[b]))
+            .unwrap_or_else(|| track.select_live_channel(power, n, cooldown, now))
+    }
+
+    fn straddle_override(&self, cooldown: &[u64], now: u64) -> Option<usize> {
+        self.straddle
+            .filter(|&candidate| cooldown[candidate] <= now)
+    }
+
+    fn decoder_override(&self, cooldown: &[u64], now: u64) -> Option<usize> {
+        let home = self.owned[1];
+        (self.neighbor && self.exclusive[1] && cooldown[home] <= now).then_some(home)
+    }
+}
+
+struct StraddleNeighbor {
+    distance: f64,
+    peer: Option<(u32, f64)>,
+}
+
+impl Default for StraddleNeighbor {
+    fn default() -> Self {
+        Self {
+            distance: STRADDLE_NEIGHBOR_CH,
+            peer: None,
+        }
+    }
+}
+
+impl StraddleNeighbor {
+    fn consider(&mut self, id: u32, center: f64, distance: f64) {
+        // At equal distance the lower id wins. A first peer exactly at
+        // STRADDLE_NEIGHBOR_CH is outside the strict threshold.
+        let skip = distance > self.distance
+            || (distance == self.distance && self.peer.is_none_or(|(best, _)| id > best));
+        if !skip {
+            self.distance = distance;
+            self.peer = Some((id, center));
+        }
+    }
+
+    fn channel_away(&self, center: f64, n: usize) -> Option<usize> {
+        let (_, peer) = self.peer?;
+        let span = n as f64;
+        let direction = (peer - center + span / 2.0).rem_euclid(span) - span / 2.0;
+        let away = if direction > 0.0 {
+            center.floor()
+        } else {
+            center.ceil()
+        };
+        Some((away as i64).rem_euclid(n as i64) as usize)
+    }
+}
+
 /// MAN-524: what one hop's per-track channel selection
 /// (`TrackManager::select_channels`) reads besides the track itself: the
 /// pre-loop centre snapshot, this hop and its lag partner, the floor and
@@ -2777,6 +3020,23 @@ pub struct TrackManager {
     tracks: BTreeMap<u32, Track>,
     /// channel -> owning track_id, recomputed each hop. SPEC §2.5.
     owner_of: Vec<Option<u32>>,
+    /// MAN-752: `(id, owned channels)` of every track, ascending id, as of
+    /// the last `recompute_ownership`: the table `owner_of` was last made
+    /// equal to. The next call repairs only the channels whose claimants
+    /// differ from it.
+    owner_claims: Vec<(u32, [usize; 3])>,
+    /// MAN-752: channels `spawn` wrote since the last `recompute_ownership`.
+    owner_overlay: Vec<usize>,
+    /// MAN-752: `recompute_ownership` scratch: the next `owner_claims`,
+    /// the channels to repair, and a per-channel mark (all false between
+    /// calls).
+    owner_claims_next: Vec<(u32, [usize; 3])>,
+    owner_touched: Vec<usize>,
+    owner_mark: Vec<bool>,
+    /// MAN-752: the neighbour index's buffers, refreshed per pass instead
+    /// of rebuilt. Its contents never outlive the pass that refreshed it.
+    center_scratch: CenterIndex,
+    merge_pairs: neighbours::MergePairs,
     next_id: u32,
     /// MAN-13 (D3): the first id this manager's input owns and the step
     /// between its ids (`crate::multi::TrackIdSpace`). `1`/`1` with one
@@ -2883,6 +3143,18 @@ pub struct TrackManager {
     /// metric).
     #[cfg(test)]
     spawns_by_channel: Vec<u64>,
+    /// MAN-752: channels `recompute_ownership` repaired since construction
+    /// (test builds only; the steady-hop test asserts none).
+    #[cfg(test)]
+    owner_repairs: u64,
+    /// MAN-752 (test builds only): run the spawn scan without its
+    /// rise/local-peak screen, as before MAN-752, for differential tests.
+    #[cfg(test)]
+    spawn_scan_unscreened: bool,
+    /// MAN-752: neighbour-mask reads checked against the whole-band pass
+    /// (test builds only).
+    #[cfg(test)]
+    edge_reads_checked: u64,
     total_spawns: u64,
     /// MAN-312 (SPEC §2.7): the band-wide static-crash detector. Every
     /// channel is live until `set_rf_passband_hz` narrows it to the
@@ -2911,8 +3183,10 @@ pub struct TrackManager {
     /// MAN-613: the last `NEIGHBOUR_EDGE_LOOKBACK` hops' per-channel power
     /// in dB, oldest first, and this hop's edge peaks
     /// (`neighbour_edge_peaks`). Empty unless the experiment is on.
+    /// MAN-752: the peaks are computed per channel on first read, and the
+    /// lookback rotates after the drive's last read.
     edge_past_db: VecDeque<Vec<f64>>,
-    edge_peaks: Vec<(f64, f64)>,
+    edge_peaks: EdgePeakCache,
     /// MAN-199: the last `LEAD_IN_HOPS` hops' power spectra, from which a
     /// newly leased decoder's lead-in is built.
     history: HopHistory,
@@ -3049,6 +3323,13 @@ impl TrackManager {
             .with_ema_rise(detector_cfg.on_snr_db.max(EMA_RISE_MIN_SNR_DB)),
             tracks: BTreeMap::new(),
             owner_of: vec![None; n_channels],
+            owner_claims: Vec::new(),
+            owner_overlay: Vec::new(),
+            owner_claims_next: Vec::new(),
+            owner_touched: Vec::new(),
+            owner_mark: vec![false; n_channels],
+            center_scratch: CenterIndex::default(),
+            merge_pairs: neighbours::MergePairs::default(),
             next_id: 1,
             id_first: 1,
             id_stride: 1,
@@ -3097,6 +3378,12 @@ impl TrackManager {
             mirror_image_guard: false,
             #[cfg(test)]
             spawns_by_channel: vec![0; n_channels],
+            #[cfg(test)]
+            owner_repairs: 0,
+            #[cfg(test)]
+            spawn_scan_unscreened: false,
+            #[cfg(test)]
+            edge_reads_checked: 0,
             total_spawns: 0,
             crash: CrashDetector::new(n_channels),
             dormant_flush: Vec::new(),
@@ -3106,7 +3393,7 @@ impl TrackManager {
             reacquisitions: 0,
             prev_hop: None,
             edge_past_db: VecDeque::new(),
-            edge_peaks: Vec::new(),
+            edge_peaks: EdgePeakCache::default(),
             history: HopHistory::new(LEAD_IN_HOPS),
             lead_in_hops: LEAD_IN_HOPS,
             last_fed_hop: vec![None; n_channels],
@@ -3575,15 +3862,102 @@ impl TrackManager {
         self.reacquisitions
     }
 
-    /// Rebuild `owner_of` from scratch against the current `tracks` map.
+    /// Make `owner_of` what clearing it and writing every track's owned
+    /// channels in ascending id gives: each channel's highest-id claimant.
     /// SPEC §2.5.
+    ///
+    /// MAN-752: that table depends only on each track's id and owned
+    /// channels, so only channels whose claimants changed since the last
+    /// call (a birth, a close, a centre rounding to a new bin) or that
+    /// `spawn` overwrote since then can differ. Those are cleared and
+    /// refilled from every claimant in ascending id; every other channel
+    /// already holds its answer. A hop that changed no claim writes nothing.
     fn recompute_ownership(&mut self) {
-        self.owner_of.iter_mut().for_each(|o| *o = None);
-        for (&id, track) in &self.tracks {
-            for ch in track.owned(self.n_channels()) {
-                self.owner_of[ch] = Some(id);
+        let n = self.n_channels();
+        let mut next = std::mem::take(&mut self.owner_claims_next);
+        next.clear();
+        next.extend(self.tracks.iter().map(|(&id, t)| (id, t.owned(n))));
+        let mut touched = std::mem::take(&mut self.owner_touched);
+        let mut mark = std::mem::take(&mut self.owner_mark);
+        touched.clear();
+        let mut touch = |chs: &[usize]| {
+            for &ch in chs {
+                if !mark[ch] {
+                    mark[ch] = true;
+                    touched.push(ch);
+                }
+            }
+        };
+        touch(&self.owner_overlay);
+        self.owner_overlay.clear();
+        // Both lists ascend by id: one merge walk finds every changed claim.
+        let old = &self.owner_claims;
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() || j < next.len() {
+            match (old.get(i), next.get(j)) {
+                (Some((a, was)), Some((b, now))) if a == b => {
+                    if was != now {
+                        touch(was);
+                        touch(now);
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                (Some((a, was)), Some((b, _))) if a < b => {
+                    touch(was);
+                    i += 1;
+                }
+                (Some((_, was)), None) => {
+                    touch(was);
+                    i += 1;
+                }
+                (_, Some((_, now))) => {
+                    touch(now);
+                    j += 1;
+                }
+                (None, None) => unreachable!(),
             }
         }
+        if !touched.is_empty() {
+            #[cfg(test)]
+            {
+                self.owner_repairs += touched.len() as u64;
+            }
+            for &ch in &touched {
+                self.owner_of[ch] = None;
+            }
+            for &(id, owned) in &next {
+                for ch in owned {
+                    if mark[ch] {
+                        self.owner_of[ch] = Some(id);
+                    }
+                }
+            }
+            for &ch in &touched {
+                mark[ch] = false;
+            }
+        }
+        self.owner_claims_next = std::mem::replace(&mut self.owner_claims, next);
+        self.owner_touched = touched;
+        self.owner_mark = mark;
+    }
+
+    /// MAN-752: the neighbour index of every open track's centre now, in the
+    /// manager's reused buffers. Hand it back with `self.center_scratch =`
+    /// once the pass is over.
+    fn take_center_index(&mut self) -> CenterIndex {
+        let mut index = std::mem::take(&mut self.center_scratch);
+        index.refresh(
+            self.tracks.iter().map(|(&id, t)| (id, t.center)),
+            self.n_channels(),
+        );
+        // MAN-752: every test hop checks the refresh against a fresh build.
+        #[cfg(test)]
+        index.assert_fresh(
+            self.tracks.iter().map(|(&id, t)| (id, t.center)),
+            "refreshed centre index",
+        );
+        index
     }
 
     /// One hop: update floor/gate, drive every track's lifecycle, spawn new
@@ -3643,17 +4017,20 @@ impl TrackManager {
         let neighbour_hold = self.cfg.neighbour_mask;
         let hop_samples = (self.cw_fs * manta_decode::HOP_MS / 1000.0).round() as u64;
         if neighbour_hold {
-            neighbour_edge_peaks(&power_db_vals, &self.edge_past_db, &mut self.edge_peaks);
-            if self.edge_past_db.len() == NEIGHBOUR_EDGE_LOOKBACK {
-                if let Some(mut oldest) = self.edge_past_db.pop_front() {
-                    oldest.clear();
-                    oldest.extend_from_slice(&power_db_vals);
-                    self.edge_past_db.push_back(oldest);
-                }
-            } else {
-                self.edge_past_db.push_back(power_db_vals.clone());
-            }
+            // MAN-752: computed on demand against the lookback as it stands
+            // now; the lookback rotates after the drive's last read.
+            self.edge_peaks.begin_hop(power_db_vals.len());
         }
+        // MAN-752 (test builds): the old whole-band pass, against which
+        // every on-demand read below is checked.
+        #[cfg(test)]
+        let edge_oracle: Vec<(f64, f64)> = {
+            let mut v = Vec::new();
+            if neighbour_hold {
+                neighbour_edge_peaks(&power_db_vals, &self.edge_past_db, &mut v);
+            }
+            v
+        };
         self.floor
             .update_holding_reference(&power_db_vals, &hop.power, hold);
         let (rise, drop) = if suppress {
@@ -3750,7 +4127,7 @@ impl TrackManager {
         let dormant_quality = self.quality.clone();
         let ids: Vec<u32> = self.tracks.keys().copied().collect();
         // MAN-524: the pre-loop snapshot of every centre, as a neighbour index.
-        let centers = self.center_index();
+        let centers = self.take_center_index();
         for id in ids {
             let n = self.n_channels();
             let track = self.tracks.get_mut(&id).unwrap();
@@ -3764,7 +4141,8 @@ impl TrackManager {
                 now: self.hop_counter,
                 n,
             };
-            let (k, k_dec) = Self::select_channels(track, &sel);
+            let geometry = track.channel_geometry(sel.centers, sel.n);
+            let (k, k_dec) = Self::select_channels(track, &sel, &geometry);
             let prev_state = track.lifecycle.state();
             // MAN-312: a crash's energy would drag the centroid toward
             // wherever the smear happens to peak this hop. MAN-108: a
@@ -4035,11 +4413,20 @@ impl TrackManager {
                             &hop.power,
                             self.hop_counter,
                             hold,
+                            geometry.isolated_at,
                             || floor_power(floor.effective_floor_db(k_dec)),
                         );
                     }
                     if neighbour_hold {
-                        track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec), sample_ts);
+                        let held = self
+                            .edge_peaks
+                            .near(&power_db_vals, &self.edge_past_db, k_dec);
+                        #[cfg(test)]
+                        {
+                            assert_eq!(held, neighbour_edge_near(&edge_oracle, k_dec));
+                            self.edge_reads_checked += 1;
+                        }
+                        track.nh_mark(held, sample_ts);
                         for e in burst {
                             track.nh_push(e, hop_samples);
                         }
@@ -4119,11 +4506,20 @@ impl TrackManager {
                                 &hop.power,
                                 self.hop_counter,
                                 hold,
+                                geometry.isolated_at,
                                 || floor_power(floor.effective_floor_db(k_dec)),
                             );
                         }
                         if neighbour_hold {
-                            track.nh_mark(neighbour_edge_near(&self.edge_peaks, k_dec), sample_ts);
+                            let held =
+                                self.edge_peaks
+                                    .near(&power_db_vals, &self.edge_past_db, k_dec);
+                            #[cfg(test)]
+                            {
+                                assert_eq!(held, neighbour_edge_near(&edge_oracle, k_dec));
+                                self.edge_reads_checked += 1;
+                            }
+                            track.nh_mark(held, sample_ts);
                             for e in burst {
                                 track.nh_push(e, hop_samples);
                             }
@@ -4149,6 +4545,19 @@ impl TrackManager {
                         }
                     }
                 }
+            }
+        }
+        self.center_scratch = centers;
+        // MAN-613: this hop joins the lookback once the drive has read it.
+        if neighbour_hold {
+            if self.edge_past_db.len() == NEIGHBOUR_EDGE_LOOKBACK {
+                if let Some(mut oldest) = self.edge_past_db.pop_front() {
+                    oldest.clear();
+                    oldest.extend_from_slice(&power_db_vals);
+                    self.edge_past_db.push_back(oldest);
+                }
+            } else {
+                self.edge_past_db.push_back(power_db_vals.clone());
             }
         }
         // MAN-19: only report a close as `TrackClosed`-worthy if the track
@@ -4331,7 +4740,7 @@ impl TrackManager {
             closed_with_kind.extend(kind);
         }
         self.recompute_ownership();
-        self.spawn_pass(
+        let near = self.spawn_pass(
             &rise,
             hop,
             prev_hop.as_ref(),
@@ -4342,7 +4751,9 @@ impl TrackManager {
         self.recompute_ownership();
         // MAN-199: `close_track` maps each reason to its `ClosureKind`
         // (round 10: only HangExpired is `SignalEnded`).
-        let (merged_ids, merged_flush) = self.merge_converged();
+        // MAN-752: the spawn pass's index already holds every centre after
+        // its births, the snapshot merge would build.
+        let (merged_ids, merged_flush) = self.merge_converged_with(near);
         closed_with_kind.extend(merged_ids);
         closure_flush_events.extend(merged_flush);
         let (evicted_ids, evicted_flush) = self.evict_over_cap();
@@ -4368,7 +4779,32 @@ impl TrackManager {
     /// One track's tracking channel `k` and decoder channel `k_dec` for
     /// this hop, read against the pre-loop centre snapshot `sel.centers`.
     /// MAN-524: moved out of `step_hop`.
-    fn select_channels(track: &Track, sel: &HopSelection<'_>) -> (usize, usize) {
+    fn select_channels(
+        track: &Track,
+        sel: &HopSelection<'_>,
+        geometry: &ChannelGeometry,
+    ) -> (usize, usize) {
+        let power = &sel.hop.power;
+        let k = geometry.select_exclusive(track, power, sel.cooldown, sel.now, sel.n);
+        let k = if sel.phase_matches(track, k) {
+            k
+        } else {
+            geometry
+                .eligible(sel.cooldown, sel.now)
+                .filter(|&ch| sel.phase_matches(track, ch))
+                .max_by(|&a, &b| power[a].total_cmp(&power[b]))
+                .unwrap_or(k)
+        };
+        let straddle = geometry.straddle_override(sel.cooldown, sel.now);
+        let k = straddle.unwrap_or(k);
+        let k_dec = geometry
+            .decoder_override(sel.cooldown, sel.now)
+            .unwrap_or(k);
+        (k, straddle.unwrap_or(k_dec))
+    }
+
+    #[cfg(test)]
+    fn select_channels_old(track: &Track, sel: &HopSelection<'_>) -> (usize, usize) {
         let n = sel.n;
         // MAN-197: selection skips channels still serving a post-Silent
         // cooldown, so a track whose window drifted onto a silenced
@@ -4406,7 +4842,7 @@ impl TrackManager {
         past_warmup: bool,
         suppress: bool,
         sample_ts: u64,
-    ) {
+    ) -> CenterIndex {
         // SPEC §2.5 / MAN-172: scan rising, unowned local maxima of the
         // gate's smoothed power. Falling leakage skirts cannot start a
         // spawn decision. Preserve the same-hop adjacent-rise arbitration.
@@ -4423,8 +4859,8 @@ impl TrackManager {
         // for a rising one, taken before this hop's spawns move ownership.
         // Only with a trace.
         // MAN-524: the spawn pass's neighbour index, kept in step with each
-        // spawn by `spawn_positioned`.
-        let mut near = self.center_index();
+        // spawn by `spawn_positioned`. MAN-752: returned for the merge pass.
+        let mut near = self.take_center_index();
         let before: Option<Vec<(Option<u32>, Option<crate::funnel::SpawnVeto>)>> =
             self.funnel.as_ref().map(|_| {
                 (0..self.n_channels())
@@ -4446,6 +4882,18 @@ impl TrackManager {
             let n = self.n_channels();
             let mut k = 0;
             while k < n {
+                // MAN-752: every condition below is pure, so testing the
+                // cheap rise and local-peak ones first changes no verdict;
+                // any other channel skips the phase position and admission.
+                // Test builds can turn this off to replay the old scan.
+                #[cfg(test)]
+                let screen = !self.spawn_scan_unscreened;
+                #[cfg(not(test))]
+                let screen = true;
+                if screen && !(rise[k] && self.is_local_peak(k)) {
+                    k += 1;
+                    continue;
+                }
                 // MAN-524: the phase position is pure; evaluate it once.
                 let pos_k = if rise[k] {
                     self.spawn_phase_position(k, hop, prev_hop)
@@ -4503,6 +4951,7 @@ impl TrackManager {
         if let Some(before) = before {
             self.trace_spawn_vetoes(rise, &before, past_warmup, suppress, &hop.power, sample_ts);
         }
+        near
     }
 
     /// MAN-172 / SPEC §2.5: a rising channel must be a local maximum of
@@ -4604,8 +5053,10 @@ impl TrackManager {
     }
 
     /// MAN-524: every open track's centre now, ascending id, as a
-    /// neighbour index. Built per pass, never cached: centres move every
-    /// hop, and tests set them directly.
+    /// neighbour index, built fresh. MAN-752: production passes refresh the
+    /// manager's reused index (`take_center_index`); tests compare against
+    /// this.
+    #[cfg(test)]
     fn center_index(&self) -> CenterIndex {
         CenterIndex::new(
             self.tracks.iter().map(|(&id, t)| (id, t.center)),
@@ -4689,8 +5140,11 @@ impl TrackManager {
         // ever read/updated by `drain_pool`, which `.max()`s it against the
         // first queued `current_snr_db` the moment this track's decoder
         // exists -- nothing reads it before then.
+        // MAN-752: the next `recompute_ownership` repairs these, since
+        // `id` may lose them or be gone by then.
         for ch in track.owned(self.n_channels()) {
             self.owner_of[ch] = Some(id);
+            self.owner_overlay.push(ch);
         }
         self.tracks.insert(id, track);
         id
@@ -4879,20 +5333,48 @@ impl TrackManager {
     /// holding deferred per-identity evidence must migrate it rather than
     /// judge it now) plus any final `finish()` events their decoders
     /// produced (round 5 -- see `step_hop`'s matching comment).
+    #[cfg(test)]
     fn merge_converged(&mut self) -> (Vec<(u32, ClosureKind)>, Vec<DecoderEvent>) {
+        let near = self.take_center_index();
+        self.merge_converged_with(near)
+    }
+
+    /// `merge_converged` with `near` already holding every open track's
+    /// current centre (MAN-752: the spawn pass's index). Merge reads only
+    /// the candidate set, which is sorted and checked against exact
+    /// distances, so the index's internal order cannot change the result.
+    fn merge_converged_with(
+        &mut self,
+        near: CenterIndex,
+    ) -> (Vec<(u32, ClosureKind)>, Vec<DecoderEvent>) {
         let had_tracks = !self.tracks.is_empty();
         let mut to_close: Vec<(u32, u32)> = Vec::new(); // (loser, survivor)
         {
             // MAN-524: only pairs closer than one channel; every other pair
             // had `distance >= 1.0` and hit no branch in the all-pairs loop.
-            let near = self.center_index();
-            for (a, b) in self.merge_candidates(&near) {
+            debug_assert_eq!(near.by_id().len(), self.tracks.len());
+            // MAN-752: every test merge checks the spawn pass's index holds
+            // exactly the centres a fresh snapshot would.
+            #[cfg(test)]
+            assert!(
+                near.by_id()
+                    .iter()
+                    .map(|&(id, c)| (id, c.to_bits()))
+                    .eq(self.tracks.iter().map(|(&id, t)| (id, t.center.to_bits()))),
+                "merge index differs from the post-spawn centres"
+            );
+            let n = self.n_channels();
+            let mut fallback = Vec::new();
+            let candidates =
+                Self::potential_merge_pairs(&mut self.merge_pairs, &near, n, &mut fallback);
+            for (a, b) in candidates {
+                note_near_read(NearPass::Merge);
                 if to_close.iter().any(|&(loser, _)| loser == a || loser == b) {
                     continue;
                 }
                 let (ca, cb) = (self.tracks[&a].center, self.tracks[&b].center);
                 // Correlation is O(750), only for pairs closer than one channel.
-                let distance = channel_distance(ca, cb, self.n_channels());
+                let distance = channel_distance(ca, cb, n);
                 if distance < MERGE_ALWAYS_CH
                     || (distance < 1.0
                         && envelope_correlation(
@@ -4922,6 +5404,7 @@ impl TrackManager {
                 }
             }
         }
+        self.center_scratch = near;
         // MAN-19/MAN-199: a merge loser is `TrackClosed`-worthy only if it
         // emitted a real event, its close's own flush included (a track
         // promoted this same batch can be merged away before ever getting
@@ -4940,23 +5423,45 @@ impl TrackManager {
         (ever_emitted_closed, flush_events)
     }
 
-    /// MAN-524: pairs closer than one channel, ascending `(a, b)` with
-    /// `a < b`, the only pairs `merge_converged` can merge.
-    fn merge_candidates(&self, near: &CenterIndex) -> Vec<(u32, u32)> {
-        let n = self.n_channels();
-        let mut pairs = Vec::new();
-        for &(a, ca) in near.by_id() {
-            near.any_near(ca, 1.0, |b, cb| {
-                note_near_read(NearPass::Merge);
-                if b > a && channel_distance(ca, cb, n) < 1.0 {
-                    pairs.push((a, b));
-                }
-                false
-            });
+    /// Visit potential pairs in ascending id order. Unbounded snapshots use
+    /// the original exact scan. `near` is the post-spawn snapshot, so only
+    /// the bin changes visible at this merge boundary need to be applied.
+    fn potential_merge_pairs<'a>(
+        merge_pairs: &'a mut neighbours::MergePairs,
+        near: &CenterIndex,
+        n: usize,
+        fallback: &'a mut Vec<(u32, u32)>,
+    ) -> impl Iterator<Item = (u32, u32)> + use<'a> {
+        let maintained = merge_pairs.refresh(near);
+        if maintained.is_none() {
+            for &(a, ca) in near.by_id() {
+                near.any_near(ca, 1.0, |b, cb| {
+                    note_near_read(NearPass::Merge);
+                    if b > a && channel_distance(ca, cb, n) < 1.0 {
+                        fallback.push((a, b));
+                    }
+                    false
+                });
+            }
+            fallback.sort_unstable();
+            fallback.dedup();
         }
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs
+        maintained
+            .into_iter()
+            .flatten()
+            .chain(fallback.iter())
+            .copied()
+    }
+
+    #[cfg(test)]
+    fn merge_candidates(&mut self, near: &CenterIndex) -> Vec<(u32, u32)> {
+        let n = self.n_channels();
+        let mut fallback = Vec::new();
+        Self::potential_merge_pairs(&mut self.merge_pairs, near, n, &mut fallback)
+            .filter(|&(a, b)| {
+                channel_distance(self.tracks[&a].center, self.tracks[&b].center, n) < 1.0
+            })
+            .collect()
     }
 
     /// SPEC §2.4/ARCHITECTURE §4: track cap with lowest-current-SNR
@@ -6406,7 +6911,7 @@ mod tests {
             power[peer_k] = peer;
             let mut b = burst;
             let held = b.iter().any(|e| e.6);
-            t.limit_adjacent_leakage(1, &mut b, centers, &power, hop, held, floor);
+            t.limit_adjacent_leakage(1, &mut b, centers, &power, hop, held, None, floor);
             b
         };
         let leak = 50.0f32;
@@ -6518,7 +7023,7 @@ mod tests {
             power[10] = home;
             power[11] = peer;
             let mut b = vec![(home.sqrt(), home, None, hop * 256, 0.0, 0.0, crash)];
-            t.limit_adjacent_leakage(1, &mut b, &pair, &power, hop, crash, floor);
+            t.limit_adjacent_leakage(1, &mut b, &pair, &power, hop, crash, None, floor);
             b[0].0
         };
         let peer = 1_000.0f32;
@@ -7245,6 +7750,11 @@ mod tests {
         );
         assert_linear("ownership (integer centres)", p150[0], p300[0], 16, 300);
         assert_linear("ownership (straddled)", s150[0], s300[0], 16, 300);
+        assert_eq!(
+            (p300[0], s300[0]),
+            (300, 300),
+            "one geometry walk per isolated track"
+        );
     }
 
     #[test]
@@ -7275,7 +7785,649 @@ mod tests {
         let (p150, _) = hop_reads(150);
         let (p300, _) = hop_reads(300);
         eprintln!("MAN-524 merge reads: {} -> {}", p150[2], p300[2]);
-        assert_linear("merge", p150[2], p300[2], 4, 300);
+        assert_linear("merge", p150[2], p300[2], 4, 0);
+        assert_eq!(
+            (p150[2], p300[2]),
+            (0, 0),
+            "separated tracks have no potential pairs"
+        );
+    }
+
+    /// MAN-752 AC3: compare live selection and the actual replay buffer
+    /// against the per-query chain, using frozen peer centres in both.
+    #[test]
+    fn channel_choices_match_the_old_chain() {
+        use num_complex::Complex32;
+
+        type Scene = (usize, f64, f64, &'static [(u32, f64)]);
+        let scenes: &[Scene] = &[
+            (64, 10.49, 10.49, &[(3, 12.98)]),
+            (64, 10.49, 10.49, &[(3, 12.995)]),
+            (64, 0.40, 0.40, &[(3, 2.399_999)]),
+            (64, 0.40, 0.40, &[(3, 2.4)]),
+            (64, 63.51, 63.51, &[(3, 0.49), (1, 62.53)]),
+            (64, 0.5, 0.5, &[(1, 63.5), (3, 1.5)]),
+            (64, 10.5, 10.5, &[(1, 10.5), (3, 10.5)]),
+            (64, 10.49, 10.60, &[(1, 11.50), (3, 9.00)]),
+            (64, 10.0, 9.60, &[(1, 7.62), (3, 12.1)]),
+            (64, 10.3, 10.3, &[(3, f64::NAN), (1, 9.25)]),
+            (64, 10.45, 10.45, &[(3, 330.75), (1, 9.25)]),
+            (4, 3.50, 3.50, &[(1, 0.50), (3, 2.50)]),
+            (2, -0.50, -0.50, &[(3, 1.00)]),
+            (64, 30.0, 30.0, &[]),
+        ];
+        let mut rejected_phase = false;
+        for &(n, frozen, live, peers) in scenes {
+            let mut entries = peers.to_vec();
+            entries.push((2, frozen));
+            entries.sort_by_key(|&(id, _)| id);
+            let centers = CenterIndex::new(entries, n);
+            let mut track = Track::new(2, 0, &cfg());
+            track.center = live;
+            let tm = TrackManager::new(n, 48_000.0, 14_000_000.0, cfg(), DecodeConfig::default());
+            let spectrum = |m| {
+                let x = (0..n)
+                    .map(|k| {
+                        Complex32::from_polar(100.0 + k as f32, m as f32 * 1.30)
+                            * odd_channel_sign_correction(m, k)
+                    })
+                    .collect();
+                hop_with_x(m, x)
+            };
+            let prev = spectrum(0);
+            let current = spectrum(1);
+            let db: Vec<_> = current.power.iter().map(|&p| power_db(p)).collect();
+            let mut history = HopHistory::new(4);
+            for m in 0..4 {
+                let power: Vec<_> = (0..n).map(|k| (1 + (k + m as usize) % n) as f32).collect();
+                history.record(m, m, &power, false);
+            }
+
+            for cooldown in [
+                vec![0; n],
+                (0..n).map(|k| (k % 2) as u64 + 1).collect(),
+                vec![3; n],
+            ] {
+                for now in 0..=3 {
+                    let geometry = track.channel_geometry(&centers, n);
+                    // Compare geometry itself so tests catch stale predicates
+                    // even on inputs whose final channel happens to coincide.
+                    assert_eq!(
+                        geometry.exclusive,
+                        track
+                            .owned(n)
+                            .map(|k| track.channel_exclusive(k, &centers, n))
+                    );
+                    assert_eq!(geometry.neighbor, track.has_decoder_neighbor(&centers, n));
+                    for hop in [&current, &hop(1, vec![current.power[0]; n])] {
+                        let sel = HopSelection {
+                            centers: &centers,
+                            hop,
+                            prev_hop: Some(&prev),
+                            power_db: &db,
+                            floor: &tm.floor,
+                            cooldown: &cooldown,
+                            now,
+                            n,
+                        };
+                        rejected_phase |= track
+                            .owned(n)
+                            .into_iter()
+                            .any(|k| !sel.phase_matches(&track, k));
+                        assert_eq!(
+                            TrackManager::select_channels(&track, &sel, &geometry),
+                            TrackManager::select_channels_old(&track, &sel),
+                            "live centre {live}, peers {peers:?}, now {now}",
+                        );
+                    }
+                    let expected: Vec<_> = history
+                        .before(4, 4)
+                        .0
+                        .map(|h| {
+                            let k =
+                                track.lead_in_channel_old(&h.power, &centers, &cooldown, now, n);
+                            (h.power[k], h.sample_ts)
+                        })
+                        .collect();
+                    track.build_lead_in(
+                        &history,
+                        &centers,
+                        &vec![None; n],
+                        &cooldown,
+                        now,
+                        4,
+                        4,
+                        n,
+                    );
+                    assert_eq!(
+                        track
+                            .lead_in
+                            .iter()
+                            .map(|&(_, power, ts)| (power, ts))
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "replay centre {live}, peers {peers:?}, now {now}",
+                    );
+                }
+            }
+        }
+        assert!(rejected_phase, "fixture must exercise phase rejection");
+    }
+
+    /// MAN-752: the old `recompute_ownership`: clear the table, then write
+    /// every track's owned channels in ascending id, the last write winning.
+    fn old_owner_table(tm: &TrackManager) -> Vec<Option<u32>> {
+        let n = tm.n_channels();
+        let mut owner = vec![None; n];
+        for (&id, t) in &tm.tracks {
+            for ch in t.owned(n) {
+                owner[ch] = Some(id);
+            }
+        }
+        owner
+    }
+
+    /// MAN-752 AC1: the repaired table equals the old one at every read:
+    /// after each integer birth (the old overlay, old-only slots of a
+    /// replaced live id kept), after each phased birth (the old full
+    /// rebuild, restoring earlier overlays too), and after every rebuild
+    /// point, through centre moves across the FFT seam, closes of winning
+    /// and non-winning claimants, id wraps onto live and unused ids, and
+    /// clears.
+    #[test]
+    fn incremental_owners_match_the_old_spawn_pass() {
+        const N: usize = 64;
+        let mut tm = TrackManager::new(
+            N,
+            48_000.0,
+            14_000_000.0,
+            DetectorConfig::default(),
+            DecodeConfig::default(),
+        );
+        tm.recompute_ownership();
+        assert_eq!(tm.owner_of, old_owner_table(&tm), "empty manager");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut overlays, mut phased, mut wraps) = (0, 0, 0);
+        for round in 0..20_000 {
+            let r = next();
+            let live: Vec<u32> = tm.tracks.keys().copied().collect();
+            let pick = |r: u64| live[(r >> 8) as usize % live.len()];
+            match r % 10 {
+                0 | 1 => {
+                    let mut expected = tm.owner_of.clone();
+                    if r % 7 == 0 && !live.is_empty() {
+                        // A MAN-13 wrap onto a live id; `spawn` replaces it.
+                        tm.next_id = pick(r);
+                        wraps += 1;
+                    } else if r % 11 == 0 {
+                        tm.next_id = 1 + (r >> 20) as u32 % 4;
+                    }
+                    let id = tm.spawn((next() % N as u64) as usize);
+                    for ch in tm.tracks[&id].owned(N) {
+                        expected[ch] = Some(id);
+                    }
+                    overlays += 1;
+                    assert_eq!(tm.owner_of, expected, "round {round}: integer birth");
+                }
+                2 => {
+                    let k = (next() % N as u64) as usize;
+                    let phase = k as f64 + ((next() % 1000) as f64 / 1000.0 - 0.5) * 1.4;
+                    let mut near = tm.center_index();
+                    let isolated = tm.birth_isolated(k, &near);
+                    let mut expected = tm.owner_of.clone();
+                    let id = tm.spawn_positioned(k, Some(phase), &mut near);
+                    if isolated {
+                        for ch in tm.tracks[&id].owned(N) {
+                            expected[ch] = Some(id);
+                        }
+                    } else {
+                        // The old path rebuilt the whole table here, even
+                        // when the phase centre kept the home bin.
+                        expected = old_owner_table(&tm);
+                        phased += 1;
+                    }
+                    assert_eq!(tm.owner_of, expected, "round {round}: phased birth");
+                }
+                3..=5 if !live.is_empty() => {
+                    let id = pick(r);
+                    let c = tm.tracks[&id].center;
+                    let moved = match next() % 6 {
+                        0 => c + 0.003,
+                        1 => c.round() + 0.5,
+                        2 => -0.4 - (next() % 100) as f64 / 1000.0,
+                        3 => N as f64 - 0.5 + (next() % 100) as f64 / 100.0,
+                        4 => (next() % (3 * N as u64)) as f64 / 3.0 - N as f64 / 2.0,
+                        _ => -1e-17,
+                    };
+                    tm.tracks.get_mut(&id).unwrap().center = moved;
+                }
+                6 if !live.is_empty() => {
+                    tm.tracks.remove(&pick(r));
+                }
+                7 if r % 50 == 7 => tm.tracks.clear(),
+                _ => {}
+            }
+            if r % 3 != 0 {
+                tm.recompute_ownership();
+                assert_eq!(tm.owner_of, old_owner_table(&tm), "round {round}: rebuild");
+            }
+        }
+        assert!(
+            overlays > 1000 && phased > 100 && wraps > 50,
+            "{overlays} {phased} {wraps}"
+        );
+    }
+
+    /// MAN-752: a busy scene through the real hop: tones that start, move a
+    /// bin, cross the FFT seam, converge to merge, and stop. `check` runs
+    /// after every hop.
+    fn churn_scene(mut check: impl FnMut(&TrackManager, u64)) -> TrackManager {
+        let n = 512;
+        let cfg = DetectorConfig {
+            digital_window_filter: false,
+            ..DetectorConfig::default()
+        };
+        let mut tm = TrackManager::new(n, 48_000.0, 14_000_000.0, cfg, DecodeConfig::default());
+        feed_warmup(&mut tm, n);
+        let start = 250u64 * 15;
+        for step in 0..900u64 {
+            let mut tones: Vec<(usize, f32)> = Vec::new();
+            for (i, base) in [40usize, 41, 120, 300, 511, 0, 200].into_iter().enumerate() {
+                let on = !(step / (60 + 17 * i as u64) + i as u64).is_multiple_of(3);
+                if on {
+                    let shift = if (step / 90) % 2 == 1 && i % 2 == 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    tones.push(((base + shift) % n, 22.0 + i as f32));
+                }
+            }
+            // A pair converging inside one channel, for merges.
+            if (step / 150) % 2 == 0 {
+                tones.push((260, 20.0));
+                tones.push((261, 19.0));
+            }
+            let m = start + step;
+            tm.step_hop(&hop(m, strong_on_all(n, &tones)), m);
+            check(&tm, m);
+        }
+        tm
+    }
+
+    /// MAN-752 AC1 through the real hop: the table at the end of every hop
+    /// is the old full rebuild.
+    #[test]
+    fn hop_owner_table_matches_the_old_rebuild() {
+        let mut births = 0;
+        let tm = churn_scene(|tm, m| {
+            assert_eq!(tm.owner_of, old_owner_table(tm), "hop {m}");
+            births = births.max(tm.total_spawns);
+        });
+        assert!(births > 5, "the scene should churn tracks: {births} births");
+        assert!(tm.owner_repairs > 0);
+    }
+
+    /// MAN-752 AC2: each pass of a churning hop reads the centres a fresh
+    /// index would hold: `take_center_index` and the merge pass check that
+    /// on every test hop, so this scene (closes, centroid moves, births,
+    /// merges) exercises it. The drive still reads the pre-drive snapshot.
+    #[test]
+    fn hop_uses_the_same_centres_at_each_pass() {
+        let mut changed_hops = 0u64;
+        let mut last: Vec<(u32, u64)> = Vec::new();
+        churn_scene(|tm, _| {
+            let now: Vec<(u32, u64)> = tm
+                .tracks
+                .iter()
+                .map(|(&id, t)| (id, t.center.to_bits()))
+                .collect();
+            if now != last {
+                changed_hops += 1;
+            }
+            last = now;
+        });
+        assert!(changed_hops > 20, "{changed_hops} hops changed a centre");
+        // A later track still sees an earlier track's pre-drive centre:
+        // the drive reads one snapshot taken before any track moves.
+        let mut tm = TrackManager::new(
+            1024,
+            96_000.0,
+            14_000_000.0,
+            DetectorConfig::default(),
+            DecodeConfig::default(),
+        );
+        let a = tm.spawn(100);
+        let b = tm.spawn(103);
+        tm.recompute_ownership();
+        let centers = tm.take_center_index();
+        tm.tracks.get_mut(&a).unwrap().center = 102.9;
+        assert!(centers.any_near(103.0, 3.5, |id, c| id == a && c == 100.0));
+        assert!(!centers.any_near(103.0, 3.5, |id, c| id == a && c == 102.9));
+        assert!(centers.any_near(103.0, 0.0, |id, _| id == b));
+    }
+
+    /// MAN-752 AC7: a steady hop (no birth, close or bin change) repairs no
+    /// owner channel and runs no centre sort; a real membership change
+    /// repairs only the channels it touched.
+    #[test]
+    fn steady_hops_skip_bookkeeping_rebuilds() {
+        let (mut tm, power, m) = linear_work_scene(150);
+        let repairs = tm.owner_repairs;
+        let sorts = neighbours::sorts();
+        let merge_builds = tm.merge_pairs.builds;
+        let merge_repairs = tm.merge_pairs.member_repairs;
+        assert!(merge_builds > 0);
+        assert!(merge_repairs >= 150);
+        for i in 0..20 {
+            tm.step_hop(&hop(m + i, power.clone()), m + i);
+        }
+        assert_eq!(tm.tracks.len(), 150);
+        assert_eq!(tm.owner_repairs, repairs, "steady hops repaired owners");
+        assert_eq!(neighbours::sorts(), sorts, "steady hops sorted centres");
+        assert_eq!(tm.owner_of, old_owner_table(&tm));
+        // Same-bin drift moves raw centres without reordering them.
+        for t in tm.tracks.values_mut() {
+            t.center += 0.01;
+        }
+        tm.step_hop(&hop(m + 20, power.clone()), m + 20);
+        assert_eq!(tm.owner_repairs, repairs, "same-bin drift repaired owners");
+        assert_eq!(neighbours::sorts(), sorts, "same-bin drift sorted centres");
+        assert_eq!(tm.merge_pairs.builds, merge_builds);
+        assert_eq!(tm.merge_pairs.member_repairs, merge_repairs);
+        // One close repairs that track's three channels and nothing else.
+        let gone = *tm.tracks.keys().nth(70).unwrap();
+        tm.tracks.remove(&gone);
+        tm.recompute_ownership();
+        assert_eq!(tm.owner_repairs, repairs + 3);
+        assert_eq!(tm.owner_of, old_owner_table(&tm));
+        let near = tm.take_center_index();
+        tm.merge_converged_with(near);
+        assert_eq!(tm.merge_pairs.builds, merge_builds);
+        assert_eq!(tm.merge_pairs.member_repairs, merge_repairs + 1);
+    }
+
+    /// MAN-752 AC6: the screened spawn scan births the same tracks, in the
+    /// same order, at the same centres, as the old unscreened one. Two
+    /// managers take identical complex hops (fractional carriers, so phase
+    /// positions and split admission run; adjacent rises, so the k+1 slot
+    /// arbitrates; skirts that rise without being a local maximum).
+    #[test]
+    fn spawn_arbitration_matches_the_old_scan() {
+        use num_complex::Complex32;
+        let n = 256;
+        // A short hang closes tracks between key-ups, so channels re-spawn.
+        let cfg = DetectorConfig {
+            digital_window_filter: false,
+            hang_hops: 30,
+            ..DetectorConfig::default()
+        };
+        let make = |unscreened: bool| {
+            let mut tm = TrackManager::new(n, 48_000.0, 14_000_000.0, cfg, DecodeConfig::default());
+            tm.spawn_scan_unscreened = unscreened;
+            tm
+        };
+        let (mut new, mut old) = (make(false), make(true));
+        let mut state = 0x0123_4567_89AB_CDEFu64;
+        let mut noise = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32
+        };
+        let mut checked_births = 0;
+        for m in 0..(250u64 * 15 + 2400) {
+            let warm = m >= 250 * 15;
+            let step = m.saturating_sub(250 * 15);
+            let mut x: Vec<Complex32> = (0..n)
+                .map(|_| Complex32::from_polar(3e-5, noise() * std::f32::consts::TAU))
+                .collect();
+            if warm {
+                // (channel, fractional offset, amplitude, on-period)
+                for (i, &(k, frac, amp, period)) in [
+                    (30usize, 0.0f32, 0.05f32, 70u64),
+                    (31, 0.3, 0.04, 90),
+                    (80, 0.45, 0.06, 110),
+                    (81, -0.2, 0.07, 110),
+                    (150, 0.1, 0.05, 130),
+                    (152, -0.4, 0.03, 60),
+                    (255, 0.2, 0.05, 80),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if (step / period + i as u64).is_multiple_of(3) {
+                        continue;
+                    }
+                    let phase = std::f32::consts::TAU * frac * step as f32 / 4.0;
+                    x[k] += Complex32::from_polar(amp, phase);
+                    // A skirt that rises with the tone without peaking.
+                    x[(k + 2) % n] += Complex32::from_polar(amp * 0.3, phase);
+                }
+                // Fading triplets that key on together: the middle channel
+                // rises without being a local maximum, and its raw power
+                // sometimes beats the left one's, so the k+1 slot pairs and
+                // can win.
+                for (j, base) in [190usize, 210, 230].into_iter().enumerate() {
+                    if step % (160 + 20 * j as u64) >= 40 {
+                        continue;
+                    }
+                    for (d, amp) in [(0usize, 0.05f32), (1, 0.035), (2, 0.06)] {
+                        let fade = 0.4 + 1.2 * noise();
+                        x[base + d] += Complex32::from_polar(amp * fade, noise() * 0.1);
+                    }
+                }
+            }
+            let h = hop_with_x(m, x);
+            new.step_hop(&h, m);
+            old.step_hop(&h, m);
+            let tracks = |tm: &TrackManager| -> Vec<(u32, u64, LifecycleState)> {
+                tm.tracks
+                    .iter()
+                    .map(|(&id, t)| (id, t.center.to_bits(), t.lifecycle.state()))
+                    .collect()
+            };
+            assert_eq!(tracks(&new), tracks(&old), "hop {m}");
+            assert_eq!(new.owner_of, old.owner_of, "hop {m}");
+            assert_eq!(new.total_spawns, old.total_spawns, "hop {m}");
+            assert_eq!(new.spawns_by_channel, old.spawns_by_channel, "hop {m}");
+            checked_births = new.total_spawns;
+        }
+        assert!(checked_births > 5, "{checked_births} births");
+    }
+
+    /// MAN-752 AC5: per-channel on-demand edge peaks give every hold
+    /// decision the whole-band pass gave: zero to three previous buffers,
+    /// edges exactly at the threshold, repeated reads and several decoder
+    /// channels in one hop, wrapped neighbours, tiny spans, and a stamp
+    /// wrap. Then a keyed scene through `step_hop` with the mask on checks
+    /// every production read against the whole-band pass taken before the
+    /// lookback rotates.
+    #[test]
+    fn on_demand_neighbour_edges_match_the_full_band_pass() {
+        let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut cache = EdgePeakCache::default();
+        let mut held = 0;
+        for round in 0..3000 {
+            let n = [1usize, 2, 3, 5, 9, 64][(next() % 6) as usize];
+            // Multiples of 5 dB, so differences land exactly on the 10 dB
+            // edge and 15 dB margin thresholds.
+            let level = |r: u64| -90.0 + 5.0 * (r % 16) as f64;
+            let now: Vec<f64> = (0..n).map(|_| level(next())).collect();
+            let depth = next() % 4;
+            let past: VecDeque<Vec<f64>> = (0..depth)
+                .map(|_| (0..n).map(|_| level(next())).collect())
+                .collect();
+            let mut full = Vec::new();
+            neighbour_edge_peaks(&now, &past, &mut full);
+            if round % 500 == 0 {
+                cache.hop = u32::MAX;
+                cache.stamp.iter_mut().for_each(|s| *s = 0);
+            }
+            cache.begin_hop(n);
+            for _ in 0..(1 + next() % (2 * n as u64)) {
+                let k = (next() % (n as u64 + 1)) as usize;
+                let want = neighbour_edge_near(&full, k);
+                held += usize::from(want);
+                assert_eq!(cache.near(&now, &past, k), want, "round {round} k {k}");
+            }
+            for (j, &(edge, recent)) in full.iter().enumerate() {
+                let (a, b) = cache.get(&now, &past, j);
+                assert_eq!(
+                    (a.to_bits(), b.to_bits()),
+                    (edge.to_bits(), recent.to_bits())
+                );
+            }
+        }
+        assert!(held > 100, "{held} holds");
+
+        let n = 128;
+        let cfg = DetectorConfig {
+            neighbour_mask: true,
+            digital_window_filter: false,
+            ..DetectorConfig::default()
+        };
+        let mut tm = TrackManager::new(n, 48_000.0, 14_000_000.0, cfg, DecodeConfig::default());
+        feed_warmup(&mut tm, n);
+        let start = 250u64 * 15;
+        for step in 0..1500u64 {
+            let mut tones = vec![(40usize, 22.0f32), (70, 24.0), (127, 22.0)];
+            // Keyed neighbours one and two channels away.
+            if (step / 7) % 2 == 0 {
+                tones.push((41, 40.0));
+                tones.push((72, 42.0));
+                tones.push((1, 40.0));
+            }
+            let m = start + step;
+            tm.step_hop(&hop(m, strong_on_all(n, &tones)), m);
+        }
+        assert!(
+            tm.edge_reads_checked > 500,
+            "{} reads",
+            tm.edge_reads_checked
+        );
+    }
+
+    /// MAN-752 AC4: merge candidates read from the reused indexes (the
+    /// spawn pass's, grown by `spawn_positioned`, and one refreshed after
+    /// centres move) are the old all-pairs scan's pairs, ascending, through
+    /// motion across 1.0 within a bin, exact ties, seam pairs, id wraps and
+    /// three-way clusters.
+    #[test]
+    fn incremental_merge_candidates_match_the_old_scan() {
+        const N: usize = 64;
+        let old_scan = |tm: &TrackManager| -> Vec<(u32, u32)> {
+            let centers: Vec<(u32, f64)> =
+                tm.tracks.iter().map(|(&id, t)| (id, t.center)).collect();
+            let mut pairs = Vec::new();
+            for (i, &(a, ca)) in centers.iter().enumerate() {
+                for &(b, cb) in &centers[i + 1..] {
+                    if channel_distance(ca, cb, N) < 1.0 {
+                        pairs.push((a.min(b), a.max(b)));
+                    }
+                }
+            }
+            pairs.sort_unstable();
+            pairs
+        };
+        let mut state = 0x5151_7A7A_0F0F_3C3Cu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut tm = TrackManager::new(
+            N,
+            48_000.0,
+            14_000_000.0,
+            DetectorConfig::default(),
+            DecodeConfig::default(),
+        );
+        let mut pairs_seen = 0;
+        for round in 0..2000 {
+            if round % 40 == 0 {
+                tm.tracks.clear();
+            }
+            if next() % 9 == 0 {
+                tm.next_id = 1 + (next() % 6) as u32;
+            }
+            let mut near = tm.take_center_index();
+            for _ in 0..(next() % 4) {
+                let k = (next() % N as u64) as usize;
+                let phase = k as f64 + ((next() % 9) as f64 - 4.0) / 8.0;
+                tm.spawn_positioned(k, Some(phase), &mut near);
+            }
+            let found = tm.merge_candidates(&near);
+            assert_eq!(found, old_scan(&tm), "round {round}: spawn index");
+            pairs_seen += found.len();
+            tm.center_scratch = near;
+            // Move some centres: across 1.0 inside a bin, onto exact ties,
+            // across the seam.
+            let ids: Vec<u32> = tm.tracks.keys().copied().collect();
+            for id in ids {
+                let c = tm.tracks[&id].center;
+                tm.tracks.get_mut(&id).unwrap().center = match next() % 6 {
+                    0 => c + 0.02,
+                    1 => c - 0.02,
+                    2 => c.floor() + 0.999,
+                    3 => (c + N as f64 - 0.3).rem_euclid(N as f64) - 0.5,
+                    _ => c,
+                };
+            }
+            let near = tm.take_center_index();
+            assert_eq!(
+                tm.merge_candidates(&near),
+                old_scan(&tm),
+                "round {round}: refreshed"
+            );
+            tm.center_scratch = near;
+        }
+        assert!(pairs_seen > 200, "{pairs_seen} candidate pairs");
+    }
+
+    #[test]
+    fn merge_pairs_survive_same_bin_drift_and_only_repair_changed_members() {
+        let mut tm = TrackManager::new(64, 48_000.0, 14_000_000.0, cfg(), DecodeConfig::default());
+        tm.spawn(63);
+        tm.spawn(0);
+        tm.spawn(27);
+        tm.tracks.get_mut(&1).unwrap().center = 63.49;
+        tm.tracks.get_mut(&2).unwrap().center = 0.5;
+        let near = tm.take_center_index();
+        assert!(tm.merge_candidates(&near).is_empty());
+        let repairs = tm.merge_pairs.member_repairs;
+        tm.center_scratch = near;
+
+        tm.tracks.get_mut(&1).unwrap().center = 63.51;
+        let near = tm.take_center_index();
+        assert_eq!(tm.merge_candidates(&near), [(1, 2)]);
+        let counters = near_reads(|| {
+            let track = &tm.tracks[&2];
+            let geometry = track.channel_geometry(&near, 64);
+            assert!(geometry.straddle.is_some());
+            tm.merge_converged_with(near);
+        });
+        assert_eq!(counters[0], 2, "one geometry visit per nearby track");
+        assert_eq!(counters[2], 1, "one potential pair visited");
+        assert_eq!(tm.merge_pairs.member_repairs, repairs);
+
+        tm.tracks.get_mut(&1).unwrap().center = 15.0;
+        let near = tm.take_center_index();
+        assert!(tm.merge_candidates(&near).is_empty());
+        assert_eq!(tm.merge_pairs.member_repairs, repairs + 1);
     }
 
     #[test]

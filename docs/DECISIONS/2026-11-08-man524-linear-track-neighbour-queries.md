@@ -7,6 +7,12 @@ checks from a per-pass neighbour index, `CenterIndex`
 (`crates/manta-engine/src/track/neighbours.rs`), instead of scanning every
 track for every track or rising channel. Decoded output does not change.
 
+Superseded in part by MAN-752
+([record](2026-12-30-man752-incremental-track-bookkeeping.md)): the index is
+no longer built fresh per pass. The manager keeps one, refreshes it in place
+at the start of the drive and of the spawn pass, and merge reuses the spawn
+pass's index. The queries and radii below are unchanged.
+
 - The index holds one moment's track centres twice: in ascending id (the
   old `centers` slice and `BTreeMap` order) and sorted by circular channel
   position `c.rem_euclid(n)`, ties by id. `any_near(x, r, f)` hands `f`

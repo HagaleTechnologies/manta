@@ -5,13 +5,18 @@
 //! original float comparison on each candidate. See
 //! docs/DECISIONS/2026-11-08-man524-linear-track-neighbour-queries.md.
 
+use std::collections::BTreeSet;
+
 /// MAN-524: added to every window radius. 0.0 gave 1 mismatch in 3,888,308
 /// randomized checks against the full scans (float rounding at the window
 /// edge after `rem_euclid`); 1e-6 gave none.
 pub(super) const NEAR_SLACK_CH: f64 = 1e-6;
 
 /// MAN-524: the track centres of one pass, for checks that only care about
-/// tracks a few channels away.
+/// tracks a few channels away. MAN-752: the manager keeps one and
+/// [`CenterIndex::refresh`]es it per pass, so a pass whose tracks barely moved
+/// costs a linear walk instead of an allocation and a sort.
+#[derive(Default)]
 pub(super) struct CenterIndex {
     n: usize,
     /// Ascending id: the old `centers` slice, also the full-scan order.
@@ -21,6 +26,10 @@ pub(super) struct CenterIndex {
     by_pos: Vec<(f64, u32, f64)>,
     /// False once any centre is NaN or infinite.
     all_finite: bool,
+    /// The coordinate range in which the geometry and merge bounds apply.
+    bounded: bool,
+    /// MAN-752: `refresh` scratch, one flag per `by_id` entry.
+    seen: Vec<bool>,
 }
 
 #[cfg(test)]
@@ -38,6 +47,32 @@ fn note_walk() {
 #[inline(always)]
 fn note_walk() {}
 
+#[cfg(test)]
+thread_local! {
+    /// MAN-752: position sorts `refresh` ran (steady-hop test only).
+    static SORTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_sort() {
+    SORTS.with(|s| s.set(s.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_sort() {}
+
+/// MAN-752: position sorts `refresh` has run on this thread (tests only).
+#[cfg(test)]
+pub(super) fn sorts() -> u64 {
+    SORTS.with(|s| s.get())
+}
+
+/// The `by_pos` order: circular position, then id.
+fn pos_cmp(a: &(f64, u32, f64), b: &(f64, u32, f64)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+}
+
 /// Circular position of `c` in `[0, n)`. `rem_euclid` can return `n` for a
 /// tiny negative `c`; that is position 0.
 fn position(c: f64, n: usize) -> f64 {
@@ -51,25 +86,68 @@ fn position(c: f64, n: usize) -> f64 {
 }
 
 impl CenterIndex {
-    /// `centers` in ascending id (BTreeMap order).
+    /// `centers` in ascending id (BTreeMap order). MAN-752: production
+    /// refreshes a kept index; tests build fresh ones to compare against.
+    #[cfg(test)]
     pub(super) fn new(centers: impl IntoIterator<Item = (u32, f64)>, n: usize) -> Self {
-        let by_id: Vec<(u32, f64)> = centers.into_iter().collect();
-        debug_assert!(by_id.windows(2).all(|w| w[0].0 < w[1].0));
-        let all_finite = by_id.iter().all(|&(_, c)| c.is_finite());
-        let mut by_pos: Vec<(f64, u32, f64)> = if all_finite {
-            by_id
-                .iter()
-                .map(|&(id, c)| (position(c, n), id, c))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        by_pos.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        Self {
-            n,
-            by_id,
-            by_pos,
-            all_finite,
+        let mut index = Self::default();
+        index.refresh(centers, n);
+        index
+    }
+
+    /// MAN-752: become `CenterIndex::new(centers, n)` in place. `centers` is
+    /// in ascending id. Entries whose id was already here keep their
+    /// previous position order and take their new centre; ids that left
+    /// are dropped and new ids appended; one sort then restores
+    /// `(position, id)` order, skipped when it already holds. A hop whose
+    /// tracks moved without crossing each other therefore needs no sort.
+    /// `(position, id)` is a total order over distinct ids, so the result is
+    /// the one `new` builds whatever order the entries started in.
+    pub(super) fn refresh(&mut self, centers: impl IntoIterator<Item = (u32, f64)>, n: usize) {
+        let reuse = self.all_finite && self.n == n;
+        self.n = n;
+        self.by_id.clear();
+        self.by_id.extend(centers);
+        debug_assert!(self.by_id.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut bounded = (8..=(1 << 24)).contains(&n);
+        self.all_finite = self.by_id.iter().all(|&(_, c)| {
+            bounded &= c.abs() <= 4.0 * n as f64;
+            c.is_finite()
+        });
+        self.bounded = bounded && self.all_finite;
+        if !self.all_finite || !reuse {
+            self.by_pos.clear();
+        }
+        if !self.all_finite {
+            return;
+        }
+        let by_id = &self.by_id;
+        let seen = &mut self.seen;
+        seen.clear();
+        seen.resize(by_id.len(), false);
+        self.by_pos.retain_mut(
+            |entry| match by_id.binary_search_by_key(&entry.1, |&(id, _)| id) {
+                Ok(i) => {
+                    seen[i] = true;
+                    let c = by_id[i].1;
+                    *entry = (position(c, n), entry.1, c);
+                    true
+                }
+                Err(_) => false,
+            },
+        );
+        if self.by_pos.len() < by_id.len() {
+            self.by_pos.extend(
+                by_id
+                    .iter()
+                    .zip(seen.iter())
+                    .filter(|&(_, &found)| !found)
+                    .map(|(&(id, c), _)| (position(c, n), id, c)),
+            );
+        }
+        if !self.by_pos.is_sorted_by(|a, b| pos_cmp(a, b).is_le()) {
+            note_sort();
+            self.by_pos.sort_by(pos_cmp);
         }
     }
 
@@ -83,6 +161,7 @@ impl CenterIndex {
             self.by_pos.retain(|&(_, other, _)| other != id);
         }
         self.by_id.insert(i, (id, center));
+        self.bounded = self.supports_bounds(center);
         if !center.is_finite() {
             self.all_finite = false;
             self.by_pos.clear();
@@ -128,9 +207,138 @@ impl CenterIndex {
         }
     }
 
+    /// A few unwrapped spans keep float error well within the window
+    /// slack. Short spans use the exact per-query scans.
+    pub(super) fn supports_bounds(&self, center: f64) -> bool {
+        self.bounded && center.abs() <= 4.0 * self.n as f64
+    }
+
     /// The id-ordered entries (merge sweep, tests).
     pub(super) fn by_id(&self) -> &[(u32, f64)] {
         &self.by_id
+    }
+
+    /// MAN-752 (test builds): panics unless this index is, bit for bit,
+    /// the one `new` builds from `centers` (ascending id).
+    #[cfg(test)]
+    pub(super) fn assert_fresh(&self, centers: impl IntoIterator<Item = (u32, f64)>, what: &str) {
+        let fresh = Self::new(centers, self.n);
+        let pos_bits = |v: &[(f64, u32, f64)]| -> Vec<(u64, u32, u64)> {
+            v.iter()
+                .map(|&(p, id, c)| (p.to_bits(), id, c.to_bits()))
+                .collect()
+        };
+        let id_bits = |v: &[(u32, f64)]| -> Vec<(u32, u64)> {
+            v.iter().map(|&(id, c)| (id, c.to_bits())).collect()
+        };
+        assert_eq!(id_bits(&self.by_id), id_bits(&fresh.by_id), "{what}");
+        assert_eq!(pos_bits(&self.by_pos), pos_bits(&fresh.by_pos), "{what}");
+        assert_eq!(self.all_finite, fresh.all_finite, "{what}");
+    }
+}
+
+/// Potential merge pairs at the last merge snapshot. Membership changes
+/// repair only pairs incident to the changed id in its old and new bins.
+#[derive(Default)]
+pub(super) struct MergePairs {
+    bins: Vec<Vec<u32>>,
+    members: Vec<(u32, usize)>,
+    next: Vec<(u32, usize)>,
+    pairs: BTreeSet<(u32, u32)>,
+    #[cfg(test)]
+    pub(super) builds: u64,
+    #[cfg(test)]
+    pub(super) member_repairs: u64,
+}
+
+impl MergePairs {
+    /// For finite, bounded centres less than one channel apart, their
+    /// circular floor bins differ by at most two (allowing for rounding).
+    /// The caller still checks exact distance on every visit.
+    pub(super) fn refresh(&mut self, near: &CenterIndex) -> Option<&BTreeSet<(u32, u32)>> {
+        if !near.bounded {
+            return None;
+        }
+        let n = near.n;
+        if self.bins.len() != n {
+            self.bins.clear();
+            self.bins.resize_with(n, Vec::new);
+            self.members.clear();
+            self.pairs.clear();
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
+        self.next.clear();
+        self.next.extend(near.by_id.iter().map(|&(id, c)| {
+            // Only centres outside the canonical span need a remainder.
+            let bin = if (0.0..n as f64).contains(&c) {
+                c as usize
+            } else {
+                position(c, n) as usize
+            };
+            (id, bin)
+        }));
+
+        if self.members == self.next {
+            return Some(&self.pairs);
+        }
+
+        let old = std::mem::take(&mut self.members);
+        let new = std::mem::take(&mut self.next);
+        let mut before = old.iter().copied().peekable();
+        let mut after = new.iter().copied().peekable();
+        while let Some(id) = before
+            .peek()
+            .map(|&(id, _)| id)
+            .into_iter()
+            .chain(after.peek().map(|&(id, _)| id))
+            .min()
+        {
+            let old_bin = before
+                .next_if(|&(other, _)| other == id)
+                .map(|(_, bin)| bin);
+            let new_bin = after.next_if(|&(other, _)| other == id).map(|(_, bin)| bin);
+            if old_bin == new_bin {
+                continue;
+            }
+            if let Some(bin) = old_bin {
+                self.edit(id, bin, false);
+            }
+            if let Some(bin) = new_bin {
+                self.edit(id, bin, true);
+            }
+            #[cfg(test)]
+            {
+                self.member_repairs += 1;
+            }
+        }
+        self.members = new;
+        self.next = old;
+        Some(&self.pairs)
+    }
+
+    fn edit(&mut self, id: u32, bin: usize, insert: bool) {
+        let n = self.bins.len();
+        if !insert {
+            let ids = &mut self.bins[bin];
+            ids.swap_remove(ids.iter().position(|&other| other == id).unwrap());
+        }
+        // n >= 8 on the maintained path, so the wrapped bins are distinct.
+        for b in bin + n - 2..=bin + n + 2 {
+            for &other in &self.bins[b % n] {
+                let pair = (id.min(other), id.max(other));
+                if insert {
+                    self.pairs.insert(pair);
+                } else {
+                    self.pairs.remove(&pair);
+                }
+            }
+        }
+        if insert {
+            self.bins[bin].push(id);
+        }
     }
 }
 
@@ -460,6 +668,148 @@ mod tests {
         grown.insert(2, f64::NAN);
         grown.insert(3, 10.0);
         assert_eq!(order(&grown, 10.0, 1.0), [1, 2, 3]);
+    }
+
+    /// MAN-752: every entry's bits and every visit list `any_near` makes.
+    fn assert_same_index(kept: &CenterIndex, fresh: &CenterIndex, rng: &mut Rng, what: &str) {
+        let bits = |v: &[(f64, u32, f64)]| -> Vec<(u64, u32, u64)> {
+            v.iter()
+                .map(|&(p, id, c)| (p.to_bits(), id, c.to_bits()))
+                .collect()
+        };
+        let id_bits = |v: &[(u32, f64)]| -> Vec<(u32, u64)> {
+            v.iter().map(|&(id, c)| (id, c.to_bits())).collect()
+        };
+        assert_eq!(kept.n, fresh.n, "{what}");
+        assert_eq!(id_bits(&kept.by_id), id_bits(&fresh.by_id), "{what}");
+        assert_eq!(bits(&kept.by_pos), bits(&fresh.by_pos), "{what}");
+        assert_eq!(kept.all_finite, fresh.all_finite, "{what}");
+        let span = kept.n as f64;
+        let visits = |near: &CenterIndex, x: f64, r: f64| {
+            let mut seen = Vec::new();
+            near.any_near(x, r, |id, c| {
+                seen.push((id, c.to_bits()));
+                false
+            });
+            seen
+        };
+        let mut queries: Vec<(f64, f64)> = vec![
+            (0.0, 1.0),
+            (span - 0.5, 2.0),
+            (-1e-17, 3.0),
+            (span, 1.5),
+            (f64::NAN, 1.0),
+            (5.0, span),
+        ];
+        queries.extend(kept.by_id.iter().map(|&(_, c)| (c, 2.5)));
+        for _ in 0..40 {
+            queries.push((rng.unit() * span * 1.2 - 0.1 * span, rng.unit() * 4.0));
+        }
+        for (x, r) in queries {
+            assert_eq!(
+                visits(kept, x, r),
+                visits(fresh, x, r),
+                "{what}: x={x} r={r}"
+            );
+        }
+    }
+
+    /// MAN-752 AC2: an index refreshed pass after pass (drift inside a
+    /// bin, bin and seam crossings, duplicate positions, births with
+    /// wrapped ids, closes down to empty, tiny negative and non-finite
+    /// centres) equals one built fresh from the same centres.
+    #[test]
+    fn incremental_index_matches_a_fresh_snapshot() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let before = sorts();
+        for _ in 0..300 {
+            let n = [16, 64, 1024][rng.below(3) as usize];
+            let span = n as f64;
+            let (mut centers, _) = draw_centers(&mut rng, n);
+            let mut kept = CenterIndex::default();
+            for pass in 0..30 {
+                match rng.below(9) {
+                    // Same-bin drift.
+                    0 | 1 => {
+                        for e in centers.iter_mut() {
+                            if e.1.is_finite() {
+                                e.1 += (rng.unit() - 0.5) * 0.01;
+                            }
+                        }
+                    }
+                    // Bin and seam crossings.
+                    2 => {
+                        for e in centers.iter_mut() {
+                            if rng.below(3) == 0 {
+                                e.1 = (rng.unit() * span * 1.1) - 0.05 * span;
+                            }
+                        }
+                    }
+                    // Duplicates and exact seam positions.
+                    3 => {
+                        if let Some(&(_, c)) = centers.first() {
+                            for e in centers.iter_mut().step_by(2) {
+                                e.1 = c;
+                            }
+                        }
+                        if let Some(e) = centers.last_mut() {
+                            e.1 = [0.0, -0.0, span, -1e-17, span - 1e-12][rng.below(5) as usize];
+                        }
+                    }
+                    // Closes, sometimes down to empty.
+                    4 => {
+                        centers.retain(|_| rng.below(3) != 0);
+                        if rng.below(10) == 0 {
+                            centers.clear();
+                        }
+                    }
+                    // Births, including a wrapped id below the others and a
+                    // replacement of a live id.
+                    5 => {
+                        let id = if rng.below(2) == 0 {
+                            1 + rng.below(4) as u32
+                        } else {
+                            centers.last().map_or(1, |&(id, _)| id + 1)
+                        };
+                        let c = rng.unit() * span;
+                        match centers.binary_search_by_key(&id, |&(i, _)| i) {
+                            Ok(i) => centers[i].1 = c,
+                            Err(i) => centers.insert(i, (id, c)),
+                        }
+                    }
+                    // A non-finite centre comes and goes.
+                    6 => {
+                        if let Some(e) = centers.first_mut() {
+                            e.1 = if e.1.is_finite() {
+                                [f64::NAN, f64::INFINITY][rng.below(2) as usize]
+                            } else {
+                                rng.unit() * span
+                            };
+                        }
+                    }
+                    // Unchanged.
+                    _ => {}
+                }
+                kept.refresh(centers.iter().copied(), n);
+                let fresh = CenterIndex::new(centers.iter().copied(), n);
+                assert_same_index(&kept, &fresh, &mut rng, &format!("pass {pass}, n {n}"));
+                // A spawn pass's inserts carry over into the next refresh.
+                if pass % 7 == 3 {
+                    let id = centers.last().map_or(1, |&(id, _)| id + 1);
+                    let c = rng.unit() * span;
+                    kept.insert(id, c);
+                    centers.push((id, c));
+                }
+            }
+        }
+        // Unchanged centres take no sort.
+        let centers = [(1, 10.25), (2, 1000.5), (7, 3.0)];
+        let mut kept = CenterIndex::new(centers, 1024);
+        let sorted = sorts();
+        assert!(sorted > before);
+        kept.refresh(centers, 1024);
+        kept.refresh(centers.map(|(id, c)| (id, c + 0.001)), 1024);
+        assert_eq!(sorts(), sorted);
     }
 
     #[test]
