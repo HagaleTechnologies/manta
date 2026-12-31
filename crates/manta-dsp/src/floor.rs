@@ -36,10 +36,13 @@ const SEED_OFFSET_DB: f64 = 3.8;
 /// alpha = 1 - e^(-2.667/40).
 pub(crate) const GATE_EMA_ALPHA: f64 = 0.0645;
 
-/// MAN-751: the most entries of one bin the quartile cursor keeps sorted.
-/// Stationary noise puts about 6 to 8 of a 250-entry ring in the quartile's
-/// 0.5 dB bin; a fuller bin falls back to the scan.
+/// MAN-751: the most entries the quartile cursor keeps sorted. Stationary
+/// noise puts about 6 to 8 of a 250-entry ring in the quartile's 0.5 dB
+/// bin; a fuller bin falls back to the scan.
 const MEMBER_CAP: usize = 32;
+/// MAN-831: a rebuilt cache takes neighbouring bins while it holds at most
+/// this many entries, leaving room for pushes before it overflows.
+const MEMBER_FILL: usize = 24;
 
 fn bin_index(power_db: f64) -> usize {
     (((power_db - HIST_MIN_DB) / BIN_WIDTH_DB).floor() as isize).clamp(0, HIST_BINS as isize - 1)
@@ -50,59 +53,80 @@ fn bin_index(power_db: f64) -> usize {
 /// by a 280-bin histogram that locates the quantile's bin without sorting;
 /// the quantile itself is the exact ring value of that rank. SPEC §2.1.
 ///
-/// MAN-751: a read keeps the cursor (`q_bin`, `below`) where it found the
-/// rank. `push` keeps `below` current and maintains the sorted `members`
-/// cache when it is valid. A typical read stays in the same bin or moves
-/// a bin or two. A valid cache lets the read index it without scanning
-/// the ring.
+/// MAN-751: a read keeps the cursor (`lo_bin`, `below`) where it found the
+/// rank. `push_at` keeps `below` current and maintains the sorted `members`
+/// cache when it is valid. A valid cache lets the read index it without
+/// scanning the ring.
+///
+/// MAN-831: the cache covers the bin range `lo_bin..=hi_bin`, so a read
+/// whose rank stays inside the range neither walks the histogram nor
+/// rescans the ring. The layout is `repr(C, align(64))` and its field
+/// order is load-bearing on the Pi 4: every scalar a push or read touches
+/// and the head of `members` share the record's first cache line, so a
+/// push waits on one dependent miss instead of three
+/// (docs/DECISIONS/2026-12-31-man831-floor-miss-chain.md).
+#[repr(C, align(64))]
 struct ChannelFloor {
+    ring_pos: usize,
+    filled: usize,
+    /// MAN-751: the lowest bin of the cursor (bin 0 before the first read,
+    /// where the old walk started). MAN-831: the low end of the cached
+    /// range.
+    lo_bin: u16,
+    /// MAN-831: the high end of the cached range, `lo_bin <= hi_bin`.
+    hi_bin: u16,
+    /// MAN-751: ring entries in bins below `lo_bin`, kept current by
+    /// `push_at`.
+    below: u16,
+    /// MAN-115: bottom-bin entries pushed before the block's first
+    /// non-silent push (a source opening with digital silence) still in
+    /// the ring. The ring is FIFO, so they are always its oldest entries.
+    lead_silent: u16,
+    /// MAN-831: while `members_valid`, `members[..members_len]` are exactly
+    /// the ring entries of bins `lo_bin..=hi_bin`, sorted by
+    /// `f64::total_cmp`, with `1 <= lo_bin`. For bins 1 and up that order
+    /// is the order of (bin, value): NaN and -inf sit in bin 0, and both
+    /// zeros and +inf share bin 279.
+    members_valid: bool,
+    members_len: u8,
+    members: [f64; MEMBER_CAP],
+    hist: [u8; HIST_BINS],
     ring: [u16; RING_LEN],
     /// MAN-633: the exact dB value of each ring entry, so the floor is a
     /// measured power rather than a bin centre. A bin centre sits on a
     /// fixed absolute grid, so scaling the input moved the floor by a
     /// different amount than the input and flipped threshold detections.
     vals: [f64; RING_LEN],
-    hist: [u8; HIST_BINS],
-    ring_pos: usize,
-    filled: usize,
-    /// MAN-115: bottom-bin entries pushed before the block's first
-    /// non-silent push (a source opening with digital silence) still in
-    /// the ring. The ring is FIFO, so they are always its oldest entries.
-    lead_silent: u16,
-    /// MAN-751: the bin the last read's rank fell in (bin 0 before the
-    /// first read, where the old walk started).
-    q_bin: u16,
-    /// MAN-751: ring entries in bins below `q_bin`, kept current by `push`.
-    below: u16,
-    /// MAN-751: `members[..members_len]` are `q_bin`'s entries sorted by
-    /// `f64::total_cmp` while `members_valid`.
-    members_valid: bool,
-    members_len: u8,
-    members: [f64; MEMBER_CAP],
 }
 
 impl ChannelFloor {
     fn new() -> Self {
         ChannelFloor {
-            ring: [0; RING_LEN],
-            vals: [0.0; RING_LEN],
-            hist: [0; HIST_BINS],
             ring_pos: 0,
             filled: 0,
-            lead_silent: 0,
-            q_bin: 0,
+            lo_bin: 0,
+            hi_bin: 0,
             below: 0,
+            lead_silent: 0,
             members_valid: false,
             members_len: 0,
             members: [0.0; MEMBER_CAP],
+            hist: [0; HIST_BINS],
+            ring: [0; RING_LEN],
+            vals: [0.0; RING_LEN],
         }
     }
 
-    fn push(&mut self, power_db: f64) {
+    /// One decimated push into ring slot `pos`, which must be `ring_pos`.
+    /// MAN-831: `FloorBank` passes the slot it computed once for every
+    /// channel, so `vals[pos]` and `ring[pos]` do not wait on this record's
+    /// `ring_pos` arriving from memory.
+    fn push_at(&mut self, pos: usize, power_db: f64) {
+        debug_assert_eq!(pos, self.ring_pos, "MAN-831: bank slot != ring_pos");
         let bin = bin_index(power_db);
         if self.filled == RING_LEN {
-            let evict_bin = self.ring[self.ring_pos] as usize;
-            let evict_val = self.vals[self.ring_pos];
+            let evict_bin = self.ring[pos] as usize;
+            let evict_val = self.vals[pos];
             self.hist[evict_bin] = self.hist[evict_bin].saturating_sub(1);
             // While any leading silence is left it is the oldest entry.
             if evict_bin == 0 {
@@ -112,20 +136,25 @@ impl ChannelFloor {
         } else {
             self.filled += 1;
         }
-        self.ring[self.ring_pos] = bin as u16;
-        self.vals[self.ring_pos] = power_db;
+        self.ring[pos] = bin as u16;
+        self.vals[pos] = power_db;
         self.hist[bin] = self.hist[bin].saturating_add(1);
         self.cursor_enter(bin, power_db);
-        self.ring_pos = (self.ring_pos + 1) % RING_LEN;
+        self.ring_pos = (pos + 1) % RING_LEN;
+    }
+
+    /// A push into the record's own next slot.
+    #[cfg(test)]
+    fn push(&mut self, power_db: f64) {
+        self.push_at(self.ring_pos, power_db)
     }
 
     /// MAN-751: an entry left the ring.
     #[inline]
     fn cursor_leave(&mut self, bin: usize, v: f64) {
-        let q = self.q_bin as usize;
-        if bin < q {
+        if bin < self.lo_bin as usize {
             self.below -= 1;
-        } else if bin == q && self.members_valid {
+        } else if bin <= self.hi_bin as usize && self.members_valid {
             let m = self.members_len as usize;
             let i = self.members[..m].partition_point(|x| x.total_cmp(&v).is_lt());
             debug_assert_eq!(self.members[i].to_bits(), v.to_bits());
@@ -137,10 +166,9 @@ impl ChannelFloor {
     /// MAN-751: an entry joined the ring.
     #[inline]
     fn cursor_enter(&mut self, bin: usize, v: f64) {
-        let q = self.q_bin as usize;
-        if bin < q {
+        if bin < self.lo_bin as usize {
             self.below += 1;
-        } else if bin == q && self.members_valid {
+        } else if bin <= self.hi_bin as usize && self.members_valid {
             let m = self.members_len as usize;
             if m == MEMBER_CAP {
                 self.members_valid = false;
@@ -162,7 +190,9 @@ impl ChannelFloor {
     ///
     /// MAN-751: leaving out `skip` bottom-bin entries makes the target the
     /// `(target + skip)`-th smallest of the whole ring, so one cursor
-    /// serves both reads. It starts from the bin the last read found.
+    /// serves both reads. MAN-831: a rank inside the cached range
+    /// `lo_bin..=hi_bin` indexes `members` directly; any other rank
+    /// repositions the range from where the last read left it.
     fn quantile_db(&mut self, q: f64, skip: usize) -> f64 {
         let n = self.filled - skip;
         if n == 0 {
@@ -170,33 +200,11 @@ impl ChannelFloor {
         }
         let target = ((q * n as f64).ceil() as usize).max(1);
         let r = target + skip;
-        let start = self.q_bin as usize;
-        let (mut b, mut below) = (start, self.below as usize);
-        while r <= below {
-            b -= 1;
-            below -= self.hist[b] as usize;
-        }
-        while r > below + self.hist[b] as usize {
-            below += self.hist[b] as usize;
-            b += 1;
-        }
-        if b != start {
-            self.members_valid = false;
-        }
-        self.q_bin = b as u16;
-        self.below = below as u16;
-        let out = if b == 0 {
-            HIST_MIN_DB + 0.5 * BIN_WIDTH_DB
+        let below = self.below as usize;
+        let out = if self.members_valid && r > below && r <= below + self.members_len as usize {
+            self.members[r - below - 1]
         } else {
-            let rank = r - below;
-            if !self.members_valid && (self.hist[b] as usize) <= MEMBER_CAP {
-                self.rebuild_members();
-            }
-            if self.members_valid {
-                self.members[rank - 1]
-            } else {
-                self.nth_in_bin(b as u16, rank)
-            }
+            self.reposition(r)
         };
         debug_assert_eq!(
             out.to_bits(),
@@ -206,15 +214,70 @@ impl ChannelFloor {
         out
     }
 
-    /// MAN-751: `q_bin`'s entries, sorted, from one pass over the ring.
+    /// MAN-831: the whole-ring rank `r` (1-based) lies outside the cached
+    /// range. Walk the histogram from `lo_bin` to the bin holding it. Bin 0
+    /// reads as its centre. A bin over `MEMBER_CAP` selects among its
+    /// entries with the cache left invalid. Otherwise the range grows
+    /// alternately up and down from that bin while it holds at most
+    /// `MEMBER_FILL` entries, and the rebuilt cache answers the read.
+    #[cold]
+    fn reposition(&mut self, r: usize) -> f64 {
+        let (mut b, mut below) = (self.lo_bin as usize, self.below as usize);
+        while r <= below {
+            b -= 1;
+            below -= self.hist[b] as usize;
+        }
+        while r > below + self.hist[b] as usize {
+            below += self.hist[b] as usize;
+            b += 1;
+        }
+        self.members_valid = false;
+        let count = self.hist[b] as usize;
+        if b == 0 || count > MEMBER_CAP {
+            self.lo_bin = b as u16;
+            self.hi_bin = b as u16;
+            self.below = below as u16;
+            return if b == 0 {
+                HIST_MIN_DB + 0.5 * BIN_WIDTH_DB
+            } else {
+                self.nth_in_bin(b as u16, r - below)
+            };
+        }
+        let (mut lo, mut hi, mut count) = (b, b, count);
+        loop {
+            let mut grew = false;
+            if hi + 1 < HIST_BINS && count + self.hist[hi + 1] as usize <= MEMBER_FILL {
+                hi += 1;
+                count += self.hist[hi] as usize;
+                grew = true;
+            }
+            if lo > 1 && count + self.hist[lo - 1] as usize <= MEMBER_FILL {
+                lo -= 1;
+                count += self.hist[lo] as usize;
+                below -= self.hist[lo] as usize;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        self.lo_bin = lo as u16;
+        self.hi_bin = hi as u16;
+        self.below = below as u16;
+        self.rebuild_members();
+        self.members[r - below - 1]
+    }
+
+    /// MAN-751: the cached range's entries, sorted, from one pass over the
+    /// ring. MAN-831: every bin of `lo_bin..=hi_bin`, not one.
     fn rebuild_members(&mut self) {
-        let bin = self.q_bin;
+        let (lo, hi) = (self.lo_bin, self.hi_bin);
         let mut m = 0;
         for (&b, &v) in self.ring[..self.filled]
             .iter()
             .zip(&self.vals[..self.filled])
         {
-            if b == bin {
+            if lo <= b && b <= hi {
                 self.members[m] = v;
                 m += 1;
             }
@@ -295,7 +358,35 @@ impl ChannelFloor {
 }
 
 fn median(vals: &[f64]) -> f64 {
-    median_by_sort(vals)
+    // MAN-831: the same order statistics the stable sort puts at n/2 - 1
+    // and n/2, found by selection with the same comparator. Values equal
+    // under `partial_cmp` have equal bits except -0.0 and +0.0, whose order
+    // only the stable sort fixes, so a zero result takes that path.
+    let n = vals.len();
+    if n == 0 {
+        return HIST_MIN_DB;
+    }
+    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap();
+    let mut buf = [0.0f64; BLOCK_CHANNELS];
+    let v = &mut buf[..n];
+    v.copy_from_slice(vals);
+    let (lower, upper, _) = v.select_nth_unstable_by(n / 2, cmp);
+    let upper = *upper;
+    let out = if n % 2 == 1 {
+        upper
+    } else {
+        let low = lower
+            .iter()
+            .copied()
+            .max_by(cmp)
+            .expect("an even block has a lower half");
+        0.5 * (low + upper)
+    };
+    if out == 0.0 {
+        median_by_sort(vals)
+    } else {
+        out
+    }
 }
 
 /// The pre-MAN-831 block median: a stable sort of a stack copy.
@@ -458,11 +549,14 @@ impl FloorBank {
                     self.seed_pushes[b] += 1;
                 }
             }
+            // MAN-831: every channel has pushed on every earlier decimated
+            // hop since `FloorBank::new`, so all rings share this slot.
+            let pos = ((self.hop_counter / DECIMATION_HOPS) % RING_LEN as u64) as usize;
             // MAN-751: one pass per channel: push, then read. Each channel's
             // reads depend only on its own ring and its block's seed count,
             // which the loop above has already settled.
             for (k, (ch, &p)) in self.channels.iter_mut().zip(power_db).enumerate() {
-                ch.push(p);
+                ch.push_at(pos, p);
                 // A block with no seed push yet is still in leading silence.
                 if bin_index(p) == 0 && self.seed_pushes[k / BLOCK_CHANNELS] == 0 {
                     ch.lead_silent += 1;
