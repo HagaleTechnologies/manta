@@ -295,6 +295,11 @@ impl ChannelFloor {
 }
 
 fn median(vals: &[f64]) -> f64 {
+    median_by_sort(vals)
+}
+
+/// The pre-MAN-831 block median: a stable sort of a stack copy.
+fn median_by_sort(vals: &[f64]) -> f64 {
     // MAN-751: a stack copy, sorted by the same stable sort and comparator
     // as before, so the same bits come out without a heap allocation.
     // Both callers pass one block, at most `BLOCK_CHANNELS` long.
@@ -2081,5 +2086,52 @@ mod tests {
                 assert!(reads > 300_000, "{reads} sparse reads");
             }
         }
+    }
+
+    /// MAN-831: the selection median returns the stable sort's bits for
+    /// every block length, with repeated values, both signed zeros and
+    /// infinities in the blocks.
+    #[test]
+    fn selection_median_matches_the_sort_bit_for_bit() {
+        let pool = [
+            -0.0,
+            0.0,
+            -0.0,
+            0.0,
+            1.5,
+            -1.5,
+            -97.25,
+            -97.25,
+            -96.75,
+            -140.0,
+            -200.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            3.0,
+            -3.0,
+            -0.5,
+            0.5,
+        ];
+        let mut st = 0x5eed_u64;
+        let (mut zero_results, mut blocks) = (0usize, 0usize);
+        for n in 1..=BLOCK_CHANNELS {
+            for _ in 0..4000 {
+                let v: Vec<f64> = (0..n)
+                    .map(|_| {
+                        let x = xorshift64(&mut st);
+                        if x.is_multiple_of(3) {
+                            -100.0 + 10.0 * exp1(&mut st).log10()
+                        } else {
+                            pool[(x >> 8) as usize % pool.len()]
+                        }
+                    })
+                    .collect();
+                let (a, b) = (median(&v), median_by_sort(&v));
+                assert_eq!(a.to_bits(), b.to_bits(), "n {n} block {v:?}");
+                zero_results += usize::from(b == 0.0);
+                blocks += 1;
+            }
+        }
+        assert!(zero_results > 1000, "{zero_results} zero medians of {blocks}");
     }
 }
