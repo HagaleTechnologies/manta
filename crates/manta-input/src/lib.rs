@@ -16,6 +16,11 @@ pub use sdrconnect::{SdrconnectConfig, SdrconnectIqSource};
 pub mod tci;
 pub use tci::{TciConfig, TciIqSource};
 
+pub mod resample;
+
+pub mod rtl_tcp;
+pub use rtl_tcp::{RtlTcpConfig, RtlTcpIqSource};
+
 pub mod kiwi;
 pub use kiwi::KiwiIqSource;
 

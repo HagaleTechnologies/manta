@@ -2446,13 +2446,14 @@ flush_gap_dits = 7.0
 #   ka9q:  group*, port, ssrc, interface
 #   sdrconnect: host*, freq_hz*, port, lna_state
 #   tci: host*, port, rate_hz
+#   rtl_tcp: host*, freq_hz*, rate_hz*, port, gain_db, direct_sampling, freq_offset_hz
 # Any source flag on the command line (--device, --source, --kiwi-host,
 # --soapy-driver, --hpsdr-host, --ka9q-group) replaces a typed [input]
 # table whole, its shared keys below included. Example:
-# type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | ka9q | sdrconnect | tci
+# type = "kiwi"               # audio | file | kiwi | soapy | hpsdr | ka9q | sdrconnect | tci | rtl_tcp
 # host = "<your-kiwi-host>"   # kiwi required; hpsdr optional (omit host and mac to discover)
 # mac = "02:11:22:33:44:55"   # hpsdr: pin by MAC instead of host; never set both
-# port = 8073                 # kiwi (default 8073), hpsdr (default 1024), ka9q (default 5004)
+# port = 8073                 # kiwi (default 8073), hpsdr (default 1024), ka9q (default 5004), rtl_tcp (default 1234)
 # protocol = "auto"           # hpsdr: "auto" (default) asks the radio; "1" (Hermes-Lite 2) or "2" (ANAN) skips asking (--hpsdr-protocol)
 # auto_attenuation = false    # hpsdr protocol 2: raise the step attenuator on ADC overload, lower it after 10 min quiet
 # freq_hz = 7030000.0         # kiwi, soapy, hpsdr: RF center frequency, Hz
@@ -2470,6 +2471,8 @@ flush_gap_dits = 7.0
 # group = "239.101.6.1"       # ka9q: the radiod channel's multicast data group, IPv4 address or host name (--ka9q-group)
 # ssrc = 14100000             # ka9q: the channel's SSRC, 0 to 4294967295; omit when the group carries one channel (--ka9q-ssrc)
 # interface = "192.168.1.20"  # ka9q: local IPv4 address to join the group on; omit for the kernel's choice (127.0.0.1 is always joined too) (--ka9q-interface)
+# direct_sampling = "off"    # rtl_tcp: "off" (default), "i" or "q" to sample HF on the RTL2832U's I or Q ADC
+# freq_offset_hz = 0          # rtl_tcp: an upconverter's shift, Hz; the tuner is set to freq_hz + freq_offset_hz
 
 # Shared keys, valid with any type or none:
 

@@ -3080,6 +3080,10 @@ fn receiver_desc(spec: &LiveSourceSpec) -> doctor_checks::ReceiverDesc {
             ReceiverKind::Tci,
             format!("TCI server {}:{}", opts.host, opts.port),
         ),
+        LiveSourceSpec::RtlTcp(opts) => (
+            ReceiverKind::RtlTcp,
+            format!("rtl_tcp server {}:{}", opts.host, opts.port),
+        ),
         LiveSourceSpec::Ka9q(ka9q) => (
             ReceiverKind::Ka9q,
             format!(

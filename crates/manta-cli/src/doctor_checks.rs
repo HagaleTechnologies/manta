@@ -813,6 +813,7 @@ pub(crate) enum ReceiverKind {
     Ka9q,
     Sdrconnect,
     Tci,
+    RtlTcp,
 }
 
 impl ReceiverKind {
@@ -827,6 +828,7 @@ impl ReceiverKind {
             ReceiverKind::Ka9q => "ka9q-radio",
             ReceiverKind::Sdrconnect => "SDRconnect",
             ReceiverKind::Tci => "TCI",
+            ReceiverKind::RtlTcp => "rtl_tcp",
         }
     }
 
@@ -853,6 +855,7 @@ impl ReceiverKind {
             }
             ReceiverKind::Sdrconnect => "Check that SDRconnect is running with its WebSocket server enabled on HOST:PORT and the RSP selected",
             ReceiverKind::Tci => "Check that the radio program's TCI server is enabled on HOST:PORT and that it streams IQ",
+            ReceiverKind::RtlTcp => "Check that rtl_tcp is running on HOST:PORT, started with -a set to an address this machine can reach, and that no other client is connected (rtl_tcp serves one at a time)",
             ReceiverKind::Ka9q => {
                 "check --ka9q-group/input.group and --ka9q-ssrc/input.ssrc against the radiod \
                  channel section, that radiod is running, and that its ttl is at least 1 when \
@@ -901,6 +904,31 @@ mod tests {
     use crate::config::{self, Env};
     use crate::test_ports::free_port;
     use std::net::TcpListener;
+
+    /// MAN-732 AC9: doctor names an rtl_tcp receiver and a fix that names
+    /// `rtl_tcp -a`, the port and the one-client rule.
+    #[test]
+    fn rtl_tcp_receiver_kind_names_the_server_and_its_fix() {
+        let desc = ReceiverDesc {
+            kind: ReceiverKind::RtlTcp,
+            description: "rtl_tcp server 127.0.0.1:1234".into(),
+        };
+        assert_eq!(desc.kind.label(), "rtl_tcp");
+        let err = anyhow::anyhow!("TCP connect to 127.0.0.1:1234: Connection refused");
+        let check = receiver_check(&desc, Err(&err));
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check
+                .detail
+                .contains("could not open rtl_tcp server 127.0.0.1:1234"),
+            "{}",
+            check.detail
+        );
+        let fix = check.fix.expect("a fix");
+        for phrase in ["rtl_tcp", "-a", "HOST:PORT", "one at a time"] {
+            assert!(fix.contains(phrase), "{fix}");
+        }
+    }
 
     fn loaded(body: &str) -> (tempfile::TempDir, std::path::PathBuf, Loaded) {
         let dir = tempfile::tempdir().unwrap();

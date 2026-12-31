@@ -888,6 +888,20 @@ fn input_summary(file: &crate::config::InputFile) -> String {
             "input: type=tci host={host} port={port} rate_hz={}",
             rate_hz.map_or("unchanged".to_string(), |n| n.to_string())
         ),
+        Some(SourceFromFile::RtlTcp {
+            host,
+            port,
+            freq_hz,
+            rate_hz,
+            gain_db,
+            direct_sampling,
+            freq_offset_hz,
+        }) => format!(
+            "input: type=rtl_tcp host={host} port={port} freq_hz={freq_hz} rate_hz={rate_hz} \
+             gain_db={} direct_sampling={} freq_offset_hz={freq_offset_hz}",
+            gain_db.map_or("unchanged".to_string(), |g| g.to_string()),
+            direct_sampling.as_str()
+        ),
         Some(SourceFromFile::Ka9q {
             group,
             port,
@@ -2710,6 +2724,10 @@ mod tests {
                 "[input]\ntype = \"hpsdr\"\nhost = \"h\"\nfreq_hz = 7030000.0\nrate_hz = 192000.0\n"
                     .to_string()
             }
+            // MAN-732: rtl_tcp's own keys need a valid rtl_tcp table.
+            ("input", "direct_sampling" | "freq_offset_hz") => "[input]\ntype = \"rtl_tcp\"\n\
+                 host = \"h\"\nfreq_hz = 14050000\nrate_hz = 240000\n"
+                .to_string(),
             // MAN-310: a band plan needs a receiver; the range needs a plan.
             ("input", "bands") => "[input]\ntype = \"kiwi\"\nhost = \"h\"\n".to_string(),
             ("input", "tuning_range_hz") => {
@@ -2940,10 +2958,14 @@ mod tests {
             InputKind::Ka9q,
             InputKind::Sdrconnect,
             InputKind::Tci,
+            InputKind::RtlTcp,
         ] {
             // MAN-310: `bands` replaces `freq_hz`, so each is tried alone.
             // MAN-309: the headerless-IQ keys need `iq = true`; checked below.
-            for &skip in if matches!(kind, InputKind::Sdrconnect | InputKind::Tci) {
+            for &skip in if matches!(
+                kind,
+                InputKind::Sdrconnect | InputKind::Tci | InputKind::RtlTcp
+            ) {
                 &["bands"][..]
             } else {
                 &["bands", "freq_hz"][..]
@@ -2957,6 +2979,15 @@ mod tests {
                         && !(skip == "bands" && k == "tuning_range_hz")
                         && !RAW_IQ.contains(&k))
                 );
+                // MAN-732: the shared `rate_hz` example is below the
+                // dongle's lowest rate, so rtl_tcp takes a dongle rate.
+                let body = if kind == InputKind::RtlTcp {
+                    let line = scaffold_setting("input", "rate_hz");
+                    assert!(body.contains(&line), "{body}");
+                    body.replace(&line, "rate_hz = 240000")
+                } else {
+                    body
+                };
                 let l = loaded(&body);
                 assert_eq!(l.input.source.map(|s| s.kind()), Some(kind), "{body}");
             }

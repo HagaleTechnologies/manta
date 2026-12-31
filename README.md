@@ -109,7 +109,7 @@ config, the man pages (see [Tab completion and man pages](#tab-completion-and-ma
 and the kit for running manta as a service
 ([packaging/README.md](packaging/README.md)). The standard release
 archives support every input except SoapySDR: KiwiSDR, OpenHPSDR,
-ka9q-radio, SDRconnect, TCI, sound card, and WAV or raw IQ files. There is
+ka9q-radio, SDRconnect, TCI, rtl_tcp, sound card, and WAV or raw IQ files. There is
 no Windows SoapySDR build. For SoapySDR on
 Ubuntu 24.04 x86_64, download `manta-linux-x86_64-soapy.tar.gz`. On
 64-bit Raspberry Pi OS (bookworm or later), download
@@ -169,8 +169,8 @@ The package installs `/usr/bin/manta`, its man pages, the systemd unit
 `manta config init` scaffold. Set your callsign and receiver in that file
 before you start the service. Upgrading to a newer `.deb` never replaces
 your edited config. The package supports every input except SoapySDR:
-KiwiSDR, OpenHPSDR, ka9q-radio, SDRconnect, TCI, sound card, and WAV or raw
-IQ files; for SoapySDR use the archives below. Upgrading, moving from
+KiwiSDR, OpenHPSDR, ka9q-radio, SDRconnect, TCI, rtl_tcp, sound card, and WAV
+or raw IQ files; for SoapySDR use the archives below. Upgrading, moving from
 an archive install and removal are in
 [packaging/README.md](packaging/README.md#debian-ubuntu-and-raspberry-pi-os-the-package).
 
@@ -845,6 +845,7 @@ Which receivers have run on real hardware is in [Supported receivers](#supported
 | RTL-SDR, Airspy, SDRplay, HackRF, anything SoapySDR drives | `listen --soapy-driver`, feature `soapy` — in the `manta-linux-x86_64-soapy.tar.gz` and `manta-linux-arm64-soapy.tar.gz` release archives ([SoapySDR on Linux x86_64](#soapysdr-on-linux-x86_64), [on Raspberry Pi OS](#soapysdr-on-raspberry-pi-os-arm64)) and the Docker image, **not** in the other archives, the Debian packages or the install line above, and there is no Windows SoapySDR build; from source, needs the SoapySDR system library, then `--features soapy` | SoapySDR needs a rate supported by the receiver that equals 93.75 Hz times a power of two of at least 4. Use `capture_rate_hz` to decimate to a lower channelizer rate. Needs hardware soak |
 | SDRplay RSPs through SDRconnect headless or GUI | `[input] type = "sdrconnect"` in a config file; no build feature | Resamples to the next channelizer rate below the server's; built from SDRplay's published WebSocket API |
 | Radio programs with a TCI server: ExpertSDR, AetherSDR and others | `[input] type = "tci"` in a config file; no build feature | Listen only; follows the program's dial; built from the published TCI specification |
+| RTL-SDR dongles shared by an rtl_tcp server | `[input] type = "rtl_tcp"` in a config file; no build feature | Resamples to the next channelizer rate below the dongle's; built from the rtl-sdr documentation |
 | ka9q-radio (radiod) multicast IQ channel: RX-888, Airspy, anything radiod drives | `listen --ka9q-group`; no build feature | Protocol checked against ka9q-radio's docs and headers, not yet against a live radiod |
 
 The source frequency and rate flags end in `-hz`: `--kiwi-freq-hz`,
@@ -870,6 +871,7 @@ run. If you run manta on an untested receiver,
 | ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | Untested on hardware | Checked against ka9q-radio's docs and headers, not a live radiod. [Send a report][hardware-report] |
 | SDRconnect headless, SDRplay RSPs (`type = "sdrconnect"`) | Untested on hardware | Built from SDRplay's published WebSocket API and tested against a simulated server only. [Send a report][hardware-report] |
 | TCI radio programs, ExpertSDR and AetherSDR (`type = "tci"`) | Untested on hardware | Built from the published TCI 1.6 and 2.1 specifications and tested against a simulated server only. [Send a report][hardware-report] |
+| rtl_tcp server, RTL-SDR dongles (`type = "rtl_tcp"`) | Untested on hardware | Built from the rtl-sdr documentation and tested against a simulated server only. [Send a report][hardware-report] |
 | KiwiSDR over the network (`--kiwi-host`) | Untested on hardware | Streams from public receivers; no on-air decode run recorded yet. [Send a report][hardware-report] |
 | Sound card, rig audio (`--device`) | Untested on hardware | The live W1AW copy through rig audio is still outstanding. [Send a report][hardware-report] |
 | SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | Untested on hardware | An SDRplay RSP1B decoded four callsigns within 6 to 40 Hz of simultaneous RBN spots. Recurring stream failures at 192 kS/s leave stability unproven. [Send a report][hardware-report] |
@@ -1112,7 +1114,7 @@ configuration keys and output formats can change between releases before
 - **Shipped:** the full wideband pipeline — polyphase channelizer,
   noise-floor detector, track manager, decoder pool — with every input
   in [Inputs](#inputs) (files, named pipes, sound card, KiwiSDR, OpenHPSDR,
-  SoapySDR, ka9q-radio, SDRconnect, TCI), callsign validation (cty.dat,
+  SoapySDR, ka9q-radio, SDRconnect, TCI, rtl_tcp), callsign validation (cty.dat,
   SCP, CQ/DE parsing, dedupe), and
   every output surface above.
 - **Not yet measured:** the RBN parity benchmark (recall vs. RBN on
@@ -1181,6 +1183,7 @@ criteria.
 
 - [SDRconnect headless setup](docs/GUIDES/sdrconnect.md): run an SDRplay RSP directly through SDRconnect.
 - [TCI radio program setup](docs/GUIDES/tci.md): read IQ from ExpertSDR, AetherSDR or another program with a TCI server.
+- [rtl_tcp setup](docs/GUIDES/rtl_tcp.md): read an RTL-SDR dongle shared by an rtl_tcp server on another machine.
 
 [docs/README.md](docs/README.md) says where operators, contributors and
 researchers each start, and lists every runbook.

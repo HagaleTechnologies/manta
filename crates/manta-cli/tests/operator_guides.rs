@@ -15,6 +15,7 @@ const GUIDES: &[&str] = &[
     "docs/GUIDES/pskreporter-and-lan-loggers.md",
     "docs/GUIDES/sdrconnect.md",
     "docs/GUIDES/tci.md",
+    "docs/GUIDES/rtl_tcp.md",
 ];
 
 fn repo_root() -> PathBuf {
@@ -535,6 +536,24 @@ fn ka9q_guide_states_ttl_rmem_and_host_networking() {
         "agc = off",
     ] {
         assert!(text.contains(phrase), "ka9q-radio guide omits {phrase}");
+    }
+}
+
+/// MAN-732: the rtl_tcp guide says that rtl_tcp confirms no setting and has
+/// no login, and names the keys and the port an operator needs for HF.
+#[test]
+fn rtl_tcp_guide_states_unconfirmed_settings_and_trusted_network() {
+    let text = squash_whitespace(&doc("docs/GUIDES/rtl_tcp.md"));
+    for needle in [
+        "never confirms",
+        "cannot be detected",
+        "trusted network",
+        "one client at a time",
+        "`direct_sampling`",
+        "`freq_offset_hz`",
+        "1234",
+    ] {
+        assert!(text.contains(needle), "rtl_tcp guide omits {needle:?}");
     }
 }
 

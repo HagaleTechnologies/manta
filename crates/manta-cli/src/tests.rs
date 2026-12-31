@@ -3139,6 +3139,23 @@ fn receiver_desc_names_the_sdrconnect_server() {
 }
 
 #[test]
+fn receiver_desc_names_the_rtl_tcp_server() {
+    let opts = crate::source_spec::RtlTcpOpts {
+        host: "192.168.1.30".into(),
+        port: 1234,
+        freq: 14_050_000.0,
+        rate_hz: 240_000,
+        gain_db: None,
+        direct_sampling: manta_input::rtl_tcp::DirectSampling::Off,
+        freq_offset_hz: 0,
+    };
+    let d = receiver_desc(&LiveSourceSpec::RtlTcp(opts));
+    assert_eq!(d.kind, doctor_checks::ReceiverKind::RtlTcp);
+    assert_eq!(d.kind.label(), "rtl_tcp");
+    assert_eq!(d.description, "rtl_tcp server 192.168.1.30:1234");
+}
+
+#[test]
 fn receiver_desc_names_the_tci_server() {
     let opts = crate::source_spec::TciOpts {
         host: "127.0.0.1".into(),

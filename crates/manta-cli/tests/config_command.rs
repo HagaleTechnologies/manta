@@ -2108,6 +2108,232 @@ fn a_band_set_naming_a_tci_input_is_refused() {
     );
 }
 
+// ---- MAN-732: the rtl_tcp input.
+
+const RTL_TCP: &str =
+    "[input]\ntype = \"rtl_tcp\"\nhost = \"192.168.1.30\"\nfreq_hz = 14050000\nrate_hz = 240000\n";
+
+/// The config-check error for `body`, after its `[input]: ` prefix.
+fn rtl_tcp_error(body: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(dir.path(), "station.toml", body);
+    let err = fails(&check_file(&path));
+    let line = err.lines().next().unwrap_or_default().to_string();
+    match line.split_once("[input]: ") {
+        Some((_, rest)) => rest.to_string(),
+        None => line,
+    }
+}
+
+#[test]
+fn config_check_summarises_an_rtl_tcp_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "station.toml",
+        &format!("[server]\nstation_callsign = \"W1AW\"\n{RTL_TCP}port = 1234\ngain_db = 30.0\n"),
+    );
+    assert!(succeeds(&check_file(&path)).contains(
+        "input: type=rtl_tcp host=192.168.1.30 port=1234 freq_hz=14050000 rate_hz=240000 gain_db=30 direct_sampling=off freq_offset_hz=0\n"
+    ));
+    let path = write_cfg(dir.path(), "plain.toml", RTL_TCP);
+    assert!(succeeds(&check_file(&path)).contains(
+        "input: type=rtl_tcp host=192.168.1.30 port=1234 freq_hz=14050000 rate_hz=240000 gain_db=unchanged direct_sampling=off freq_offset_hz=0\n"
+    ));
+    let path = write_cfg(
+        dir.path(),
+        "array.toml",
+        "[[input]]\nname = \"rx1\"\ntype = \"rtl_tcp\"\nhost = \"127.0.0.1\"\nfreq_hz = 14050000\nrate_hz = 2048000\nfreq_offset_hz = 125000000\n",
+    );
+    succeeds(&check_file(&path));
+    // MANTA_INPUT_TYPE and MANTA_INPUT_DIRECT_SAMPLING load as strings.
+    let path = write_cfg(
+        dir.path(),
+        "env.toml",
+        "[server]\nstation_callsign = \"W1AW\"\n",
+    );
+    let out = manta()
+        .current_dir(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&path)
+        .env("MANTA_INPUT_TYPE", "rtl_tcp")
+        .env("MANTA_INPUT_HOST", "127.0.0.1")
+        .env("MANTA_INPUT_FREQ_HZ", "7030000")
+        .env("MANTA_INPUT_RATE_HZ", "1536000")
+        .env("MANTA_INPUT_DIRECT_SAMPLING", "q")
+        .output()
+        .unwrap();
+    assert!(succeeds(&out).contains(
+        "input: type=rtl_tcp host=127.0.0.1 port=1234 freq_hz=7030000 rate_hz=1536000 gain_db=unchanged direct_sampling=q freq_offset_hz=0\n"
+    ));
+}
+#[test]
+fn rtl_tcp_requires_host_freq_hz_and_rate_hz() {
+    let t = "[input]\ntype = \"rtl_tcp\"\n";
+    assert_eq!(
+        rtl_tcp_error(&format!("{t}freq_hz = 14050000\nrate_hz = 240000\n")),
+        "input.host is required when input.type = \"rtl_tcp\""
+    );
+    assert_eq!(
+        rtl_tcp_error(&format!("{t}host = \"h\"\nrate_hz = 240000\n")),
+        "input.freq_hz is required when input.type = \"rtl_tcp\""
+    );
+    assert_eq!(
+        rtl_tcp_error(&format!("{t}host = \"h\"\nfreq_hz = 14050000\n")),
+        "input.rate_hz is required when input.type = \"rtl_tcp\""
+    );
+}
+#[test]
+fn bands_on_an_rtl_tcp_input_does_not_apply() {
+    assert_eq!(
+        rtl_tcp_error(&format!("{RTL_TCP}bands = [\"20m\"]\n")),
+        "input.bands does not apply to input.type = \"rtl_tcp\" (rtl_tcp takes host, port, freq_hz, rate_hz, gain_db, direct_sampling, freq_offset_hz)"
+    );
+}
+#[test]
+fn rtl_tcp_rate_hz_must_be_a_dongle_rate_with_a_small_ratio() {
+    let t = "[input]\ntype = \"rtl_tcp\"\nhost = \"h\"\nfreq_hz = 14050000\n";
+    for bad in ["500000", "225000", "3200001", "240000.5"] {
+        let err = rtl_tcp_error(&format!("{t}rate_hz = {bad}\n"));
+        assert!(
+            err.starts_with("input.rate_hz must be a whole number from 225001 to 300000 or from 900001 to 3200000 when input.type = \"rtl_tcp\" (the rates an RTL2832U takes), got "),
+            "{bad}: {err}"
+        );
+    }
+    assert_eq!(
+        rtl_tcp_error(&format!("{t}rate_hz = 500000\n")),
+        "input.rate_hz must be a whole number from 225001 to 300000 or from 900001 to 3200000 when input.type = \"rtl_tcp\" (the rates an RTL2832U takes), got 500000"
+    );
+    assert_eq!(
+        rtl_tcp_error(&format!("{t}rate_hz = 225001\n")),
+        "input.rate_hz 225001 has no small ratio to the 192000 S/s manta decodes it at; choose a round rate such as 240000, 1024000 or 2048000"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for good in ["240000", "1024000", "1536000", "2048000", "3200000"] {
+        let path = write_cfg(dir.path(), "ok.toml", &format!("{t}rate_hz = {good}\n"));
+        succeeds(&check_file(&path));
+    }
+}
+#[test]
+fn rtl_tcp_gain_db_must_be_from_0_to_50() {
+    assert_eq!(
+        rtl_tcp_error(&format!("{RTL_TCP}gain_db = 55\n")),
+        "input.gain_db must be from 0 to 50 dB when input.type = \"rtl_tcp\", got 55"
+    );
+    assert_eq!(
+        rtl_tcp_error(&format!("{RTL_TCP}gain_db = -1\n")),
+        "input.gain_db must be from 0 to 50 dB when input.type = \"rtl_tcp\", got -1"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for good in ["0", "49.6", "50"] {
+        let path = write_cfg(
+            dir.path(),
+            "ok.toml",
+            &format!("{RTL_TCP}gain_db = {good}\n"),
+        );
+        succeeds(&check_file(&path));
+    }
+}
+#[test]
+fn direct_sampling_must_be_off_i_or_q() {
+    assert_eq!(
+        rtl_tcp_error(&format!("{RTL_TCP}direct_sampling = \"on\"\n")),
+        "input.direct_sampling must be \"off\", \"i\" or \"q\", got \"on\""
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for (mode, shown) in [("off", "off"), ("i", "i"), ("q", "q")] {
+        let path = write_cfg(
+            dir.path(),
+            "ok.toml",
+            &format!("{RTL_TCP}direct_sampling = \"{mode}\"\n"),
+        );
+        assert!(succeeds(&check_file(&path)).contains(&format!("direct_sampling={shown} ")));
+    }
+}
+#[test]
+fn direct_sampling_refuses_an_offset_and_a_gain() {
+    assert_eq!(
+        rtl_tcp_error(&format!(
+            "{RTL_TCP}direct_sampling = \"q\"\nfreq_offset_hz = 125000000\n"
+        )),
+        "input.freq_offset_hz does not apply with direct_sampling = \"q\": direct sampling bypasses the tuner, so freq_hz is the frequency sampled"
+    );
+    assert_eq!(
+        rtl_tcp_error(&format!("{RTL_TCP}direct_sampling = \"q\"\ngain_db = 30.0\n")),
+        "input.gain_db does not apply with direct_sampling = \"q\": direct sampling bypasses the tuner whose gain it sets"
+    );
+    // Off takes both.
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "ok.toml",
+        &format!(
+            "{RTL_TCP}direct_sampling = \"off\"\ngain_db = 30.0\nfreq_offset_hz = 125000000\n"
+        ),
+    );
+    succeeds(&check_file(&path));
+}
+#[test]
+fn the_tuner_frequency_must_fit_32_bits() {
+    let t = "[input]\ntype = \"rtl_tcp\"\nhost = \"h\"\nrate_hz = 240000\n";
+    assert_eq!(
+        rtl_tcp_error(&format!("{t}freq_hz = 4300000000\n")),
+        "input.freq_hz + input.freq_offset_hz must be from 1 to 4294967295 Hz, the tuner frequency rtl_tcp takes, got 4300000000"
+    );
+    assert_eq!(
+        rtl_tcp_error(&format!("{t}freq_hz = 14050000\nfreq_offset_hz = -14050000\n")),
+        "input.freq_hz + input.freq_offset_hz must be from 1 to 4294967295 Hz, the tuner frequency rtl_tcp takes, got 0"
+    );
+}
+#[test]
+fn rtl_tcp_capture_rate_must_divide_the_decoded_rate() {
+    assert_eq!(
+        rtl_tcp_error(&format!("{RTL_TCP}capture_rate_hz = 100000\n")),
+        "input.capture_rate_hz 100000 is not 192000 S/s divided by a power of two (rtl_tcp rate_hz 240000 is decoded at 192000 S/s)"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for good in ["192000", "96000", "48000"] {
+        let path = write_cfg(
+            dir.path(),
+            "ok.toml",
+            &format!("{RTL_TCP}capture_rate_hz = {good}\n"),
+        );
+        succeeds(&check_file(&path));
+    }
+}
+#[test]
+fn direct_sampling_and_freq_offset_apply_only_to_rtl_tcp() {
+    let soapy = "[input]\ntype = \"soapy\"\ndriver = \"driver=rtlsdr\"\nfreq_hz = 14050000\nrate_hz = 1536000\n";
+    assert_eq!(
+        rtl_tcp_error(&format!("{soapy}direct_sampling = \"q\"\n")),
+        "input.direct_sampling does not apply to input.type = \"soapy\" (soapy takes driver, freq_hz, rate_hz, gain_db, bands, tuning_range_hz)"
+    );
+    assert_eq!(
+        rtl_tcp_error(&format!("{soapy}freq_offset_hz = 125000000\n")),
+        "input.freq_offset_hz does not apply to input.type = \"soapy\" (soapy takes driver, freq_hz, rate_hz, gain_db, bands, tuning_range_hz)"
+    );
+    assert_eq!(
+        rtl_tcp_error("[input]\ndirect_sampling = \"q\"\n"),
+        "input.direct_sampling needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect, tci, rtl_tcp)"
+    );
+}
+#[test]
+fn a_band_set_naming_an_rtl_tcp_input_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_cfg(
+        dir.path(),
+        "rtl.toml",
+        "[[input]]\nname = \"rx1\"\ntype = \"rtl_tcp\"\nhost = \"127.0.0.1\"\nfreq_hz = 14050000\nrate_hz = 240000\n\
+         [[input]]\nname = \"rx2\"\ntype = \"rtl_tcp\"\nhost = \"127.0.0.2\"\nfreq_hz = 7030000\nrate_hz = 240000\n\
+         [[band_set]]\nname = \"night\"\nat_utc = \"21:00\"\nreceivers = { rx1 = 3525000 }\n",
+    );
+    let err = fails(&check_file(&path));
+    assert!(
+        err.contains("input \"rx1\" cannot be retuned while running"),
+        "{err}"
+    );
+}
+
 // ---- MAN-729: [ensemble]
 
 const ENSEMBLE_TWO_HPSDR: &str = "[[input]]\nname='rx1'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=14025000.0\nrate_hz=96000.0\n[[input]]\nname='rx2'\ntype='hpsdr'\nhost='127.0.0.1'\nfreq_hz=7025000.0\nrate_hz=96000.0\n";

@@ -1272,6 +1272,53 @@ fn an_input_array_entry_maps_an_sdrconnect_input() {
     );
 }
 
+#[test]
+fn spec_from_file_maps_an_rtl_tcp_input() {
+    let loaded = loaded_from(
+        "[input]\ntype = \"rtl_tcp\"\nhost = \"127.0.0.1\"\nport = 1235\nfreq_hz = 14050000\nrate_hz = 240000\ngain_db = 30.0\nfreq_offset_hz = 125000000\n",
+    );
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    let LiveSourceSpec::RtlTcp(opts) = &r.spec else {
+        panic!("expected rtl_tcp")
+    };
+    assert_eq!(opts.host, "127.0.0.1");
+    assert_eq!(opts.port, 1235);
+    assert_eq!(opts.freq, 14_050_000.0);
+    assert_eq!(opts.rate_hz, 240_000);
+    assert_eq!(opts.gain_db, Some(30.0));
+    assert_eq!(
+        opts.direct_sampling,
+        manta_input::rtl_tcp::DirectSampling::Off
+    );
+    assert_eq!(opts.freq_offset_hz, 125_000_000);
+    assert_eq!(r.spec.name(), "rtl_tcp");
+    // A capture rate from the flag must divide the decoded 192000 S/s by a
+    // power of two, as the file key must.
+    let mut cli = cli_overrides();
+    cli.capture_rate_hz = Some(100_000.0);
+    let err = resolve(cli, &loaded).err().expect("refused").to_string();
+    assert_eq!(
+        err,
+        "--capture-rate-hz 100000 is not 192000 S/s divided by a power of two (rtl_tcp rate_hz 240000 is decoded at 192000 S/s)"
+    );
+    let mut cli = cli_overrides();
+    cli.capture_rate_hz = Some(48_000.0);
+    assert!(resolve(cli, &loaded).is_ok());
+}
+
+#[test]
+fn an_input_array_entry_maps_an_rtl_tcp_input() {
+    let loaded = loaded_from(
+        "[[input]]\nname = \"twenty\"\ntype = \"rtl_tcp\"\nhost = \"127.0.0.1\"\nfreq_hz = 14050000\nrate_hz = 1536000\ndirect_sampling = \"q\"\n",
+    );
+    let r = resolve(cli_overrides(), &loaded).unwrap();
+    assert!(
+        matches!(&r.spec, LiveSourceSpec::RtlTcp(opts) if opts.port == 1234
+            && opts.gain_db.is_none()
+            && opts.direct_sampling == manta_input::rtl_tcp::DirectSampling::Q)
+    );
+}
+
 // ---- MAN-758: a KiwiSDR input that decodes FT8/FT4 streams at 24 kS/s
 
 fn kiwi_rate_floor(spec: &LiveSourceSpec) -> u32 {

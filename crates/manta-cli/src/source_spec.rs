@@ -176,6 +176,19 @@ pub(crate) struct TciOpts {
     pub(crate) rate_hz: Option<u32>,
 }
 
+/// MAN-732: an RTL-SDR dongle behind an rtl_tcp server. `freq` is the true
+/// RF centre; the tuner is set to `freq + freq_offset_hz`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RtlTcpOpts {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) freq: f64,
+    pub(crate) rate_hz: u32,
+    pub(crate) gain_db: Option<f64>,
+    pub(crate) direct_sampling: manta_input::rtl_tcp::DirectSampling,
+    pub(crate) freq_offset_hz: i64,
+}
+
 /// Everything needed to (re)open the configured live input. MAN-73: a
 /// reconnectable kind (every variant but `File`) is re-opened by
 /// `ReconnectingSource` after a loss; `File` (deterministic replay) never
@@ -189,6 +202,7 @@ pub(crate) enum LiveSourceSpec {
     Ka9q(Ka9qOpts),
     Sdrconnect(SdrconnectOpts),
     Tci(TciOpts),
+    RtlTcp(RtlTcpOpts),
     AudioDevice(Option<String>),
     /// `source_iq` selects `WavIqSource` over `AudioIqSource`; see
     /// `open_audio_source`.
@@ -228,7 +242,7 @@ impl LiveSourceSpec {
     }
 
     pub(crate) fn max_backoff(&self) -> Option<std::time::Duration> {
-        if matches!(self, Self::Sdrconnect(_) | Self::Tci(_)) {
+        if matches!(self, Self::Sdrconnect(_) | Self::Tci(_) | Self::RtlTcp(_)) {
             Some(std::time::Duration::from_secs(5))
         } else {
             None
@@ -249,6 +263,7 @@ impl LiveSourceSpec {
             LiveSourceSpec::Ka9q(_) => "ka9q",
             LiveSourceSpec::Sdrconnect(_) => "sdrconnect",
             LiveSourceSpec::Tci(_) => "tci",
+            LiveSourceSpec::RtlTcp(_) => "rtl_tcp",
             LiveSourceSpec::AudioDevice(_) => "audio",
             LiveSourceSpec::File { .. } => "file",
         }
@@ -387,6 +402,7 @@ impl LiveSourceSpec {
                 Box::new(src)
             }
             LiveSourceSpec::Tci(opts) => open_tci(opts)?,
+            LiveSourceSpec::RtlTcp(opts) => open_rtl_tcp(opts)?,
             LiveSourceSpec::Soapy(soapy) => crate::soapy_opts::open(soapy)?,
             LiveSourceSpec::Hpsdr(hpsdr) => {
                 let freq = hpsdr
@@ -526,6 +542,7 @@ impl LiveSourceSpec {
             LiveSourceSpec::Ka9q(_)
             | LiveSourceSpec::Sdrconnect(_)
             | LiveSourceSpec::Tci(_)
+            | LiveSourceSpec::RtlTcp(_)
             | LiveSourceSpec::File { .. } => return None,
         };
         let passband = match decimation_target(rate_hz, capture_rate_hz) {
@@ -1144,6 +1161,76 @@ fn open_tci(opts: &TciOpts) -> Result<Box<dyn IqSource + Send>> {
         escape_for_terminal(&opts.host),
         opts.port,
         src.center_freq_hz().round() as u64,
+        src.sample_rate().round() as u64,
+    ));
+    Ok(Box::new(src))
+}
+
+/// MAN-732: the rtl_tcp server's configuration, built from the spec.
+fn rtl_tcp_config(opts: &RtlTcpOpts) -> manta_input::RtlTcpConfig {
+    let mut cfg =
+        manta_input::RtlTcpConfig::new(&opts.host, opts.freq.round() as u64, opts.rate_hz);
+    cfg.port = opts.port;
+    cfg.freq_offset_hz = opts.freq_offset_hz;
+    cfg.gain_tenths_db = opts.gain_db.map(|g| (g * 10.0).round() as u32);
+    cfg.direct_sampling = opts.direct_sampling;
+    cfg
+}
+
+/// MAN-732: the Design §3 note line printed on every (re)connect.
+fn rtl_tcp_note(opts: &RtlTcpOpts, tuner: &str, gain_count: u32, output_rate: u64) -> String {
+    use manta_server::status_doc::escape_for_terminal;
+    let freq = opts.freq.round() as i64;
+    let tuned = if opts.freq_offset_hz == 0 {
+        format!("tuned to {freq} Hz")
+    } else {
+        format!(
+            "tuner at {} Hz for {freq} Hz (freq_offset_hz {})",
+            freq + opts.freq_offset_hz,
+            opts.freq_offset_hz
+        )
+    };
+    let rate_note = if u64::from(opts.rate_hz) == output_rate {
+        String::new()
+    } else {
+        format!(", resampled to {output_rate} S/s")
+    };
+    let gain = opts
+        .gain_db
+        .map_or("gain not sent".to_string(), |g| format!("gain {g:.1} dB"));
+    format!(
+        "rtl_tcp {}:{} ({tuner}, {gain_count} gain steps): {tuned}; IQ at {} S/s{rate_note}; {gain}; direct sampling {}; rtl_tcp confirms no setting",
+        escape_for_terminal(&opts.host),
+        opts.port,
+        opts.rate_hz,
+        opts.direct_sampling.label(),
+    )
+}
+
+/// MAN-732: connect to an rtl_tcp server, log its slow-IQ notice (Design
+/// §4) and print the note line on every (re)connect (Design §3).
+fn open_rtl_tcp(opts: &RtlTcpOpts) -> Result<Box<dyn IqSource + Send>> {
+    use manta_input::rtl_tcp::RtlTcpNotice;
+    use manta_server::status_doc::escape_for_terminal;
+    let server = format!("{}:{}", escape_for_terminal(&opts.host), opts.port);
+    let src = manta_input::RtlTcpIqSource::connect(rtl_tcp_config(opts))?.with_notice(Box::new(
+        move |notice| match notice {
+            RtlTcpNotice::SlowIq {
+                measured_sps,
+                declared_sps,
+            } => logging::warning(&format!(
+                "rtl_tcp {server}: IQ arrives at about {measured_sps:.0} S/s, below the {declared_sps:.0} S/s set by rate_hz; rtl_tcp drops samples when the network or this machine cannot keep up, and a rate the dongle did not take looks the same. Spots may be missed, and their frequencies and times may be wrong"
+            )),
+        },
+    ));
+    let tuner = match src.tuner_name() {
+        Some(name) => format!("tuner {name}"),
+        None => format!("tuner type {}", src.tuner_type()),
+    };
+    logging::note(&rtl_tcp_note(
+        opts,
+        &tuner,
+        src.gain_count(),
         src.sample_rate().round() as u64,
     ));
     Ok(Box::new(src))

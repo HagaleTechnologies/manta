@@ -67,6 +67,19 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-732: `[input] type = "rtl_tcp"` reads an RTL-SDR dongle from an
+  rtl_tcp server on another machine, with no SoapySDR. Set `host`,
+  `freq_hz` and `rate_hz` (`port` defaults to 1234); `gain_db` sets a
+  manual tuner gain, `direct_sampling = "i"` or `"q"` samples HF on a V3
+  dongle, and `freq_offset_hz` tunes behind an upconverter while spots keep
+  the true RF frequency. A dongle rate the channelizer cannot take, such as
+  240000 S/s, is resampled to the next channelizer rate below it. manta
+  checks the server's `RTL0` header before it sends anything, reconnects
+  and configures the dongle again when the server restarts, and warns when
+  IQ arrives slower than `rate_hz`. rtl_tcp confirms no setting and has no
+  login. Untested on hardware. See
+  [docs/GUIDES/rtl_tcp.md](docs/GUIDES/rtl_tcp.md) and
+  [docs/DECISIONS/2026-12-31-man732-rtl-tcp-input.md](docs/DECISIONS/2026-12-31-man732-rtl-tcp-input.md).
 - MAN-674: `manta dataset export RECORDING --rbn CSV --out DIR` cuts
   labelled clips for a learned reader from one station recording and the
   RBN reports for its time: one clip per RBN-spotted call whose reports

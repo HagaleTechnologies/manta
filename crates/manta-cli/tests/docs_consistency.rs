@@ -523,6 +523,7 @@ fn readme_supported_receivers_mark_each_input_proven_or_untested() {
         ("Sound card", "Untested on hardware"),
         ("SoapySDR", "Untested on hardware"),
         ("TCI", "Untested on hardware"),
+        ("rtl_tcp", "Untested on hardware"),
     ];
     let rows: Vec<_> = receivers
         .lines()
@@ -1653,6 +1654,8 @@ fn spec_documents_every_input_and_spot_key() {
                 "center_freq_hz",
                 "capture_rate_hz",
                 "replay_epoch",
+                "direct_sampling",
+                "freq_offset_hz",
             ],
         ),
         (
@@ -4788,6 +4791,24 @@ fn tci_decision_record_names_its_sources_and_open_facts() {
         "14f16adc05df13db06926bc68b718f9796d0a05080c3b3f5075e0132e9fd5548",
         "A1",
         "A2",
+        "Untested on hardware",
+        "## Consequences",
+    ] {
+        assert!(record.contains(want), "{want}");
+    }
+}
+
+/// MAN-732: the rtl_tcp record names the API headers it was built from, with
+/// their checksums, and the facts a hardware run still has to confirm.
+#[test]
+fn rtl_tcp_decision_record_names_its_sources_and_open_facts() {
+    let record = doc("docs/DECISIONS/2026-12-31-man732-rtl-tcp-input.md");
+    for want in [
+        "https://raw.githubusercontent.com/osmocom/rtl-sdr/master/include/rtl-sdr.h",
+        "e97437079f7de47414b565b75ccf48a59f51e2d61709ee21980f93a35ea630c6",
+        "A1",
+        "A2",
+        "A6",
         "Untested on hardware",
         "## Consequences",
     ] {

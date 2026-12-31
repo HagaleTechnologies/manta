@@ -1,14 +1,16 @@
 //! SDRconnect headless WebSocket IQ input (API 1.0.4).
 pub mod wire;
 
+use crate::resample::{channelizer_rate, ToChannelizerRate, TRUSTED_FRACTION};
 use crate::stall::{
     NoUsableSamples, StallEpisode, UsableSampleBudget, NO_USABLE_SAMPLES_AFTER, SOFT_STALL_AFTER,
 };
 use crate::{InputHealthCounters, IqSource};
 use anyhow::{anyhow, bail, Context, Result};
 use num_complex::Complex32;
-use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+// The unchanged resample tests run their own copy of the rubato loop.
+#[cfg(test)]
+use rubato::{audioadapter_buffers::direct::InterleavedSlice, Fft, FixedSync, Resampler};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -66,10 +68,8 @@ pub struct SdrconnectIqSource {
     generation: u64,
     rate_in: usize,
     rate_out: usize,
-    resampler: Option<Fft<f32>>,
-    raw: Vec<f32>,
+    resampler: Option<ToChannelizerRate>,
     pending: VecDeque<Complex32>,
-    trim: usize,
     api_version: Option<String>,
     lna_state: Option<u32>,
     lna_range: Option<(u32, u32)>,
@@ -271,20 +271,10 @@ fn output_rate(rate: usize) -> Result<usize> {
     if !(8_000..=20_000_000).contains(&rate) {
         bail!("SDRconnect reports an implausible sample rate of {rate} Hz")
     }
-    let mut out = 375usize;
-    while out.saturating_mul(2) <= rate {
-        out *= 2;
-    }
-    let gcd = |mut a: usize, mut b: usize| {
-        while b != 0 {
-            (a, b) = (b, a % b)
-        }
-        a
-    };
-    if rate / gcd(rate, out) > 16_384 {
-        bail!("SDRconnect reports a sample rate of {rate} Hz, which has no small ratio to {out} Hz; set a round sample rate in SDRconnect")
-    }
-    Ok(out)
+    channelizer_rate(rate).map_err(|e| {
+        let out = e.out;
+        anyhow!("SDRconnect reports a sample rate of {rate} Hz, which has no small ratio to {out} Hz; set a round sample rate in SDRconnect")
+    })
 }
 impl SdrconnectIqSource {
     pub fn connect(cfg: SdrconnectConfig) -> Result<Self> {
@@ -378,15 +368,8 @@ impl SdrconnectIqSource {
         // value read above, so the resampler is built from the last one.
         let rate_in = parse_rate(props.get("device_sample_rate").unwrap_or(&rate_text))?;
         let rate_out = output_rate(rate_in)?;
-        let resampler = if rate_in == rate_out {
-            None
-        } else {
-            Some(
-                Fft::<f32>::new(rate_in, rate_out, 16_384, 2, FixedSync::Input)
-                    .map_err(|e| anyhow!("SDRconnect resampler: {e}"))?,
-            )
-        };
-        let trim = resampler.as_ref().map_or(0, |r| r.output_delay());
+        let resampler =
+            ToChannelizerRate::new(rate_in, rate_out).context("SDRconnect resampler")?;
         let acquisition_offset = entered.elapsed();
         send(&mut socket, wire::stream_enable("iq_stream_enable", true))?;
         let generation = cfg.settings_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -397,9 +380,7 @@ impl SdrconnectIqSource {
             rate_in,
             rate_out,
             resampler,
-            raw: vec![],
             pending: VecDeque::new(),
-            trim,
             api_version: props.get("api_version").cloned(),
             lna_state,
             lna_range,
@@ -462,13 +443,9 @@ impl SdrconnectIqSource {
                     self.received_pairs += decoded.len() as u64;
                     self.last_iq = Instant::now();
                     self.stall.note_delivery();
-                    if self.resampler.is_some() {
-                        for sample in decoded {
-                            self.raw.extend([sample.re, sample.im]);
-                        }
-                        self.drain_resampler()?;
-                    } else {
-                        self.pending.extend(decoded);
+                    match &mut self.resampler {
+                        Some(r) => r.push(&decoded, &mut self.pending)?,
+                        None => self.pending.extend(decoded),
                     }
                     if !self.rate_warned {
                         if let Some(first) = self.first_iq {
@@ -536,36 +513,6 @@ impl SdrconnectIqSource {
         }
         Ok(())
     }
-    fn drain_resampler(&mut self) -> Result<()> {
-        let Some(r) = &mut self.resampler else {
-            return Ok(());
-        };
-        loop {
-            let need = r.input_frames_next();
-            if self.raw.len() < need * 2 {
-                break;
-            }
-            let frames = r.output_frames_next();
-            let mut output = vec![0f32; frames * 2];
-            let input = InterleavedSlice::new(&self.raw[..need * 2], 2, need)
-                .map_err(|e| anyhow!("resampler input: {e}"))?;
-            let mut target = InterleavedSlice::new_mut(&mut output, 2, frames)
-                .map_err(|e| anyhow!("resampler output: {e}"))?;
-            let (used, produced) = r
-                .process_into_buffer(&input, &mut target, None)
-                .map_err(|e| anyhow!("resampler: {e}"))?;
-            self.raw.drain(..used * 2);
-            for i in 0..produced {
-                if self.trim > 0 {
-                    self.trim -= 1;
-                } else {
-                    self.pending
-                        .push_back(Complex32::new(output[2 * i], output[2 * i + 1]));
-                }
-            }
-        }
-        Ok(())
-    }
 }
 impl IqSource for SdrconnectIqSource {
     fn sample_rate(&self) -> f64 {
@@ -591,7 +538,7 @@ impl IqSource for SdrconnectIqSource {
         if self.rate_in == self.rate_out {
             None
         } else {
-            let edge = 0.4526 * self.rate_out as f64;
+            let edge = TRUSTED_FRACTION * self.rate_out as f64;
             Some((-edge, edge))
         }
     }
