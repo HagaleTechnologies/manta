@@ -14,8 +14,10 @@ release archive is validated on both (MAN-665,
 (4 GB) replayed a 96 kS/s recording 3.4 times faster than real time, and a Pi 4
 and a Pi 5 each streamed a live KiwiSDR channel for an hour with no input loss
 or throttling. A single KiwiSDR channel is a light load. A Pi 4 does not yet keep
-up with the full 8-band, 300-track CPU budget: its CPU-budget run took 1.55
-times real time against a limit of 1, while a Pi 5 took 0.60. That work was
+up with the full 8-band, 300-track CPU budget. The Pi 4 CPU-budget run used
+1.55 core-seconds per second of audio against a limit of 1.0. It sustained
+286 of the scene's 300 tracks. The previously reported Pi 5 ratio was 0.60.
+The full 300-track workload still needs a hardware rerun. That work was
 paused in
 [D6 of the 2026-09-06 broad review](../DECISIONS/2026-09-06-broad-review-decisions.md#d6--pi4-cpu-budget-story-paused);
 [docs/RUNBOOKS/m2-pi4-cpu-budget.md](../RUNBOOKS/m2-pi4-cpu-budget.md) is how to

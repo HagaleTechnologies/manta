@@ -365,9 +365,11 @@ validated on both
 Pi 4 (4 GB) replayed a 96 kS/s recording 3.4 times faster than real time,
 and a Pi 4 and a Pi 5 each streamed a live KiwiSDR channel for an hour with
 no input loss or throttling. A single KiwiSDR channel is a light load:
-a Pi 4 does not yet keep up with the full 8-band, 300-track budget (its
-CPU-budget run took 1.55 times real time against a limit of 1; a Pi 5 took
-0.60; [ROADMAP.md](ROADMAP.md) M2). A Pi 5 remains the board to use. A Pi with a
+a Pi 4 does not yet keep up with the full 8-band, 300-track budget. The Pi 4
+CPU-budget run used 1.55 core-seconds per second of audio against a limit of
+1.0. It sustained 286 of the scene's 300 tracks. The previously reported Pi 5
+ratio was 0.60. The full 300-track workload still needs a hardware rerun
+([ROADMAP.md](ROADMAP.md) M2). A Pi 5 remains the board to use. A Pi with a
 USB receiver plugged in has not been measured.
 
 Not supported: 32-bit Raspberry Pi OS, and Pi Zero and Pi Zero W boards,

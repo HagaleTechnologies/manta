@@ -17,7 +17,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FS: f64 = 192_000.0;
-const CENTER_FREQ_HZ: f64 = 14_000_000.0;
+const CENTER_FREQ_HZ: f64 = 14_200_000.0;
 /// Input samples per channelizer hop at 192 kS/s (N/4, N = 2048).
 const HOP: usize = 512;
 
@@ -104,7 +104,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// The `cpu_budget` scene (`tests/cpu_budget.rs::cpu_budget_scene`): 300
-/// looped 20 WPM signals at 15 dB across 14.000 MHz +/- 90 kHz, same seed.
+/// looped 20 WPM signals at 15 dB across 14.200 MHz +/- 90 kHz, same seed.
 fn scene(duration_s: f64) -> Vec<Complex32> {
     const N_SIGNALS: usize = 300;
     let signals: Vec<SignalSpec> = (0..N_SIGNALS)

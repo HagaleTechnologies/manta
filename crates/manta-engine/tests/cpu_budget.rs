@@ -14,6 +14,7 @@ use manta_engine::PipelineConfig;
 use manta_testkit::scene::{render_scene, SignalSpec};
 use num_complex::Complex32;
 use std::collections::HashMap;
+use std::fmt;
 
 /// `(user + sys)` CPU seconds consumed by this process so far, per
 /// `getrusage(RUSAGE_SELF)`. Wall clock alone can't distinguish "cheap,
@@ -145,19 +146,10 @@ fn sustained_track_count(
 
 fn cpu_budget_scene() -> (Vec<Complex32>, f64, f64, PipelineConfig) {
     const FS: f64 = 192_000.0;
-    const CENTER_FREQ_HZ: f64 = 14_000_000.0;
-    // 60s, not the original 15s: the 2s detector warmup isn't the only cost
-    // excluded from steady_state_s's denominator below -- the channelizer/
-    // PFB decomposition runs at a constant per-sample rate for the WHOLE
-    // call, warmup included, so "subtract warmup duration from the
-    // denominator" alone still leaves 2s of real (non-decoder-pool, but
-    // non-zero) channelizer cost sitting in the numerator, which a short
-    // scene can't average away (Codex review, this PR: could turn a real
-    // sub-budget result into a false failure). Lengthening the scene
-    // shrinks warmup's share of the total from 13% (2s of 15s) to ~3.3%
-    // (2s of 60s), shrinking that residual error proportionally without
-    // needing a new engine API to time only the post-warmup portion of a
-    // single `decode_samples` call (out of scope -- see the pins doc).
+    // MAN-746: clear of the 20 m digital windows so all 300 tones can spawn.
+    const CENTER_FREQ_HZ: f64 = 14_200_000.0;
+    // The 60s scene amortizes startup and exercises sustained decoding.
+    // The current nine-hop detector warmup is 0.024s at 375 hops/s.
     const DURATION_S: f64 = 60.0;
     const N_SIGNALS: usize = 300;
 
@@ -219,13 +211,85 @@ fn warmup_s(cfg: &PipelineConfig) -> f64 {
     cfg.detector.warmup_hops as f64 / manta_decode::FO_HZ
 }
 
+fn report_and_check_gate(
+    sustained: usize,
+    audio_duration_s: f64,
+    warmup: f64,
+    elapsed: f64,
+    cpu_elapsed: f64,
+    mut emit: impl FnMut(fmt::Arguments<'_>),
+) {
+    let steady_state_s = audio_duration_s - warmup;
+    let wall_ratio = elapsed / steady_state_s;
+    let cpu_ratio = cpu_elapsed / steady_state_s;
+    emit(format_args!(
+        "cpu_budget: {sustained} tracks sustained across most of the run (scene has 300 signals)"
+    ));
+    emit(format_args!(
+        "cpu_budget: {elapsed:.2}s wall / {steady_state_s:.2}s steady-state audio ({audio_duration_s:.2}s scene minus {warmup:.1}s detector warmup) = {wall_ratio:.3}x realtime wall-clock (Mac budget: < 0.5x)"
+    ));
+    if cfg!(unix) {
+        emit(format_args!(
+            "cpu_budget: {cpu_elapsed:.2}s (user+sys) CPU / {steady_state_s:.2}s steady-state audio = {cpu_ratio:.3}x core-seconds (Pi4 budget: < 1.0x; Mac budget: < 0.5x)"
+        ));
+    } else {
+        emit(format_args!(
+            "cpu_budget: (user+sys) CPU-time ratio not measured on this platform (Unix-only, see cpu_seconds' doc comment)"
+        ));
+    }
+
+    assert_eq!(
+        sustained, 300,
+        "expected 300 sustained tracks, got {sustained}. The ratios above describe the measured workload. M2 requires 300 sustained tracks."
+    );
+    assert!(
+        wall_ratio < 0.5,
+        "192 kS/s / 300-track pipeline used {wall_ratio:.3}x realtime, Mac budget is < 0.5x (< 50% of one core)"
+    );
+    if cfg!(unix) {
+        assert!(
+            cpu_ratio < 0.5,
+            "192 kS/s / 300-track pipeline used {cpu_ratio:.3}x (user+sys) core-seconds per \
+             audio-second, Mac budget is < 0.5x (< 50% of one core) -- a run can pass on \
+             wall-clock alone by spreading the same work across more cores than the budget allows"
+        );
+    }
+}
+
+#[test]
+fn cpu_budget_reports_ratios_before_rejecting_short_count() {
+    let mut lines = Vec::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        report_and_check_gate(286, 60.0, 0.024, 36.0, 42.0, |line| {
+            lines.push(line.to_string());
+        });
+    }));
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[0],
+        "cpu_budget: 286 tracks sustained across most of the run (scene has 300 signals)"
+    );
+    assert_eq!(lines[1], "cpu_budget: 36.00s wall / 59.98s steady-state audio (60.00s scene minus 0.0s detector warmup) = 0.600x realtime wall-clock (Mac budget: < 0.5x)");
+    if cfg!(unix) {
+        assert_eq!(lines[2], "cpu_budget: 42.00s (user+sys) CPU / 59.98s steady-state audio = 0.700x core-seconds (Pi4 budget: < 1.0x; Mac budget: < 0.5x)");
+    } else {
+        assert_eq!(lines[2], "cpu_budget: (user+sys) CPU-time ratio not measured on this platform (Unix-only, see cpu_seconds' doc comment)");
+    }
+    let payload = result.expect_err("short count must fail");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap();
+    assert!(message.contains("expected 300 sustained tracks, got 286"));
+}
+
 #[test]
 #[ignore]
 fn cpu_budget_mac_under_half_core() {
     let (iq, fs, center_freq_hz, cfg) = cpu_budget_scene();
     let audio_duration_s = iq.len() as f64 / fs;
     let warmup = warmup_s(&cfg);
-    let steady_state_s = audio_duration_s - warmup;
     let cpu_before = cpu_seconds();
     let start = std::time::Instant::now();
     let report = manta_engine::decode_samples(&iq, fs, center_freq_hz, &cfg);
@@ -244,73 +308,16 @@ fn cpu_budget_mac_under_half_core() {
     let total_samples = iq.len() as u64;
     let steady_state_start = (warmup * fs) as u64;
     let sustained = sustained_track_count(&report.events, steady_state_start, total_samples, fs);
-    println!(
-        "cpu_budget: {sustained} tracks sustained across most of the run (scene has 300 signals)"
+    report_and_check_gate(
+        sustained,
+        audio_duration_s,
+        warmup,
+        elapsed,
+        cpu_elapsed,
+        |line| {
+            println!("{line}");
+        },
     );
-    // Exact 300, not a tolerance band: this scene is fully deterministic
-    // (fixed seed, uniform 15 dB SNR, no fading/QSB, every signal
-    // continuous for the whole 15s) and has produced exactly 300 on every
-    // run measured so far -- a tolerance band here would let a workload up
-    // to several percent cheaper than ROADMAP.md's 300-active-track
-    // criterion silently pass, which matters given the Mac CPU-time margin
-    // is only ~6-9% (see the decision doc).
-    assert_eq!(
-        sustained, 300,
-        "only {sustained} of 300 scene signals produced a track sustained across most of the \
-         run -- detector/config regression (fewer tracks held concurrently, or churn through \
-         more than 300 short-lived track IDs) would silently cheapen this benchmark"
-    );
-
-    // Both ratios divide by steady_state_s (audio_duration_s minus the
-    // detector warmup), not raw audio_duration_s -- see warmup_s's doc
-    // comment above for why.
-    let wall_ratio = elapsed / steady_state_s;
-    // (user + sys) / audio_duration is the criterion ROADMAP.md actually
-    // states ("< 1 full core" / "< 50% of one core") -- wall-clock alone
-    // only equals it when the pipeline is single-core-bound. Measured
-    // 2026-09-02: it isn't, quite -- decode_samples shows ~1.2x-1.25x
-    // parallelism on this hardware (cpu_ratio > wall_ratio below), so both
-    // ratios are asserted, not just wall-clock; a run that's fast in wall
-    // time by spreading work across more cores than the budget allows
-    // must still fail.
-    let cpu_ratio = cpu_elapsed / steady_state_s;
-
-    // Print BOTH ratios before either assert!. A Pi4 run failing the Mac
-    // wall-clock bar (expected -- Pi4's own budget is a different, looser
-    // number, < 1.0x) would otherwise panic on the wall_ratio assert below
-    // before the CPU-time line ever printed, leaving the runbook's
-    // instructed "read the core-seconds line" step with nothing to read
-    // in exactly the slow-Pi scenario it exists for.
-    println!(
-        "cpu_budget: {elapsed:.2}s wall / {steady_state_s:.2}s steady-state audio ({audio_duration_s:.2}s scene minus {warmup:.1}s detector warmup) = {wall_ratio:.3}x realtime wall-clock (Mac budget: < 0.5x)"
-    );
-    // Unix-only -- see cpu_seconds' doc comment. cfg!(unix) rather than
-    // #[cfg(unix)] on the block: both branches are ordinary std macro
-    // calls (no platform-specific API), so gating at runtime keeps this
-    // one block's control flow visible instead of duplicating the whole
-    // tail of the function behind two #[cfg] copies.
-    if cfg!(unix) {
-        println!(
-            "cpu_budget: {cpu_elapsed:.2}s (user+sys) CPU / {steady_state_s:.2}s steady-state audio = {cpu_ratio:.3}x core-seconds (Pi4 budget: < 1.0x; Mac budget: < 0.5x)"
-        );
-    } else {
-        println!(
-            "cpu_budget: (user+sys) CPU-time ratio not measured on this platform (Unix-only, see cpu_seconds' doc comment)"
-        );
-    }
-
-    assert!(
-        wall_ratio < 0.5,
-        "192 kS/s / 300-track pipeline used {wall_ratio:.3}x realtime, Mac budget is < 0.5x (< 50% of one core)"
-    );
-    if cfg!(unix) {
-        assert!(
-            cpu_ratio < 0.5,
-            "192 kS/s / 300-track pipeline used {cpu_ratio:.3}x (user+sys) core-seconds per \
-             audio-second, Mac budget is < 0.5x (< 50% of one core) -- a run can pass on \
-             wall-clock alone by spreading the same work across more cores than the budget allows"
-        );
-    }
 }
 
 /// MAN-528: writes this harness's scene (`cpu_budget_scene`) to
