@@ -561,7 +561,7 @@ use manta_decode::decoder::{DecodeConfig, Engine, TrackDecoder};
 use manta_decode::events::{ClosureKind, DecoderEvent};
 use manta_dsp::channelizer::{
     interpolate_offset, odd_channel_sign_correction, phase_lag_product, phase_position, power_db,
-    HopOutput,
+    power_linear, HopOutput,
 };
 use manta_dsp::comod::CoModDetector;
 use manta_dsp::crash::{CrashDetector, CRASH_MIN_HOPS};
@@ -1272,6 +1272,82 @@ impl AdjacentLimiter {
 /// MAN-627: a floor in dB as linear power (the inverse of `power_db`).
 fn floor_power(floor_db: f64) -> f32 {
     10f64.powf(floor_db / 10.0) as f32
+}
+
+/// MAN-753: `10*log10(e)`, the dB value of one neper of `ln`.
+const DB_PER_NEPER: f64 = 10.0 * std::f64::consts::LOG10_E;
+/// MAN-753: `10*log10(2)`, the dB value of one binary octave of power.
+const DB_PER_OCTAVE: f64 = 10.0 * std::f64::consts::LOG10_2;
+/// MAN-753: the 52 fraction bits of an f64.
+const F64_FRACTION_MASK: u64 = (1 << 52) - 1;
+/// MAN-753: the top seven fraction bits, which pick `HOP_DB_TABLE`'s anchor.
+const HOP_DB_ANCHOR_MASK: u64 = 0x7f << 45;
+/// MAN-753: the bits of `1.0`; or-ed onto a fraction, a value in `[1, 2)`.
+const F64_ONE_BITS: u64 = 1023 << 52;
+
+/// MAN-753: `(1/c, 10*log10(c))` for the 128 binary anchors
+/// `c = 1 + i/128` that `hop_power_db` reduces a mantissa to. Built at
+/// compile time from `ln(c) = 2*atanh(z)`, `z = (c - 1)/(c + 1) < 1/3`,
+/// by the odd series through `z^35/35`; the first omitted term is under
+/// `1e-18`, so each entry is the f64 rounding of its exact value to within
+/// a few ulp. No libm call runs at runtime.
+const HOP_DB_TABLE: [(f64, f64); 128] = hop_db_table();
+
+const fn hop_db_table() -> [(f64, f64); 128] {
+    let mut table = [(0.0, 0.0); 128];
+    let mut i = 0;
+    while i < 128 {
+        let c = 1.0 + i as f64 / 128.0;
+        let z = (c - 1.0) / (c + 1.0);
+        let z2 = z * z;
+        // Horner over z + z^3/3 + ... + z^35/35.
+        let mut sum = 0.0;
+        let mut d = 35;
+        while d >= 1 {
+            sum = sum * z2 + 1.0 / d as f64;
+            d -= 2;
+        }
+        table[i] = (1.0 / c, 2.0 * z * sum * DB_PER_NEPER);
+        i += 1;
+    }
+    table
+}
+
+/// MAN-753: SPEC §1.3's `10*log10(P + 1e-20)` (`power_db`) for the
+/// detector's full-band hop sweep, without a libm logarithm on the path
+/// every finite nonnegative power takes. `power_db` cost a quiet 160 m band
+/// ~3.8 of 75 CPU-seconds on a Pi 4 (1,024 channels x 375 hops/s).
+///
+/// `P + 1e-20` (`power_linear`) is a positive normal f64 for every finite
+/// nonnegative f32, zero and subnormals included. It splits exactly into
+/// `2^e * m`, `m` in `[1, 2)`; the top seven fraction bits pick the anchor
+/// `c = 1 + i/128 <= m`, so `r = (m - c)/c` lies in `[0, 1/128)` (`m - c` is
+/// exact). Then `10*log10(P + 1e-20) = e*10*log10(2) + 10*log10(c) +
+/// 10*log10(e)*ln(1 + r)`, with `ln(1 + r)` from its alternating series
+/// through `r^6/6`: the omitted `r^7/7` term is under `2.5e-16`, i.e.
+/// `1.2e-15` dB, before rounding. Measured against `power_db` the result is
+/// within `2e-13` dB everywhere (`hop_power_db_matches_reference`), a few
+/// ulp of the dB value, but not bit-identical to it.
+///
+/// Negative, infinite and NaN powers keep `power_db`'s exact result. Other
+/// `power_db` callers (fine-frequency interpolation, spectrum feeds, gain
+/// setup, diagnostics) stay on the reference.
+#[inline]
+fn hop_power_db(power: f32) -> f64 {
+    if !(power >= 0.0 && power.is_finite()) {
+        return power_db(power);
+    }
+    let bits = power_linear(power).to_bits();
+    // Positive and normal: the sign bit is clear and the biased exponent is
+    // in 1..=2046.
+    let exponent = ((bits >> 52) as i32 - 1023) as f64;
+    let mantissa = f64::from_bits((bits & F64_FRACTION_MASK) | F64_ONE_BITS);
+    let anchor = f64::from_bits((bits & HOP_DB_ANCHOR_MASK) | F64_ONE_BITS);
+    let (inv_anchor, anchor_db) = HOP_DB_TABLE[((bits & HOP_DB_ANCHOR_MASK) >> 45) as usize];
+    let r = (mantissa - anchor) * inv_anchor;
+    let ln_1p = r
+        * (1.0 + r * (-0.5 + r * (1.0 / 3.0 + r * (-0.25 + r * (0.2 + r * (-1.0 / 6.0))))));
+    exponent * DB_PER_OCTAVE + (anchor_db + ln_1p * DB_PER_NEPER)
 }
 
 /// Selection's empty three-channel window still rules out a peer
@@ -3990,7 +4066,9 @@ impl TrackManager {
             hop.power.len(),
             self.n_channels()
         );
-        let power_db_vals: Vec<f64> = hop.power.iter().map(|&p| power_db(p)).collect();
+        // MAN-753: one dB value per channel in FFT order, as `power_db`
+        // to within 2e-13 dB but without a libm logarithm per channel.
+        let power_db_vals: Vec<f64> = hop.power.iter().map(|&p| hop_power_db(p)).collect();
         // MAN-114: the lag partner for this hop's phase products; put back,
         // holding this hop, at the end.
         let prev_hop = self.prev_hop.take();
@@ -6518,6 +6596,117 @@ mod tests {
     }
 
     use super::*;
+
+    /// MAN-753: finite nonnegative powers for `hop_power_db`'s oracle test:
+    /// signed zeros, the subnormal and normal edges, the epsilon's
+    /// neighbourhood, unit and maximum power, both sides of every lookup
+    /// anchor and power of two, half-dB histogram edges, and an evenly
+    /// spaced sweep over every f32 exponent and mantissa.
+    fn hop_power_db_cases() -> Vec<f32> {
+        let mut bits: Vec<u32> = Vec::new();
+        let mut around = |b: u32| {
+            bits.extend([b.saturating_sub(1), b, b.saturating_add(1)]);
+        };
+        for p in [
+            0.0f32,
+            -0.0,
+            f32::from_bits(1),
+            f32::from_bits(0x007f_ffff),
+            f32::MIN_POSITIVE,
+            1e-21,
+            1e-20,
+            1e-19,
+            1e-12,
+            1.0,
+            f32::MAX,
+        ] {
+            around(p.to_bits());
+        }
+        // Every biased exponent: each of the 128 lookup anchors (the top
+        // seven of the 23 fraction bits) and its neighbours, the power of
+        // two among them.
+        for exp in 1u32..=254 {
+            for anchor in 0u32..128 {
+                around((exp << 23) | (anchor << 16));
+            }
+        }
+        // Half-dB floor-histogram edges from -200 dB (the epsilon) to the
+        // top of the f32 range.
+        for step in -400i32..=770 {
+            let p = 10f64.powf(f64::from(step) * 0.05) as f32;
+            if p.is_finite() {
+                around(p.to_bits());
+            }
+        }
+        // An evenly spaced sweep of nonnegative finite bit patterns.
+        let top = f32::MAX.to_bits();
+        let stride = top / 1_000_003;
+        bits.extend((0..=1_000_003u32).map(|i| (i * stride).min(top)));
+        bits.into_iter()
+            .map(f32::from_bits)
+            .filter(|p| p.is_finite() && *p >= 0.0)
+            .collect()
+    }
+
+    /// MAN-753: the detector's table-and-series conversion stays within
+    /// `2e-13` dB of SPEC §1.3's `power_db` for every finite nonnegative
+    /// power, and keeps `power_db_matches_spec_epsilon`'s silence and
+    /// unit-power pins.
+    #[test]
+    fn hop_power_db_matches_reference() {
+        let cases = hop_power_db_cases();
+        assert!(cases.len() > 1_000_000, "only {} cases", cases.len());
+        let mut worst = (0.0f64, 0.0f32);
+        for p in cases {
+            let got = hop_power_db(p);
+            let want = power_db(p);
+            assert!(got.is_finite(), "hop_power_db({p:e}) = {got}");
+            let err = (got - want).abs();
+            assert!(
+                err <= 2e-13,
+                "hop_power_db({p:e}) = {got:.17e}, power_db = {want:.17e}, error {err:e} dB"
+            );
+            if err > worst.0 {
+                worst = (err, p);
+            }
+        }
+        assert!((hop_power_db(0.0) - (-200.0)).abs() < 1e-9);
+        assert!((hop_power_db(-0.0) - (-200.0)).abs() < 1e-9);
+        assert!(hop_power_db(1.0).abs() < 1e-6);
+        eprintln!("hop_power_db max error {:e} dB at {:e}", worst.0, worst.1);
+    }
+
+    /// MAN-753: negative, infinite and NaN powers take `power_db`'s exact
+    /// result: finite where `P + 1e-20` is still positive, NaN past it,
+    /// `+inf` for `+inf`, NaN for `-inf` and NaN.
+    #[test]
+    fn hop_power_db_preserves_exceptional_inputs() {
+        for p in [
+            -1e-21f32,
+            -9.9e-21,
+            -1.01e-20,
+            -1e-19,
+            -1.0,
+            f32::MIN,
+            -f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ] {
+            let got = hop_power_db(p);
+            let want = power_db(p);
+            if want.is_nan() {
+                assert!(got.is_nan(), "hop_power_db({p:e}) = {got}, want NaN");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "hop_power_db({p:e})");
+            }
+        }
+        // Both sides of the zero-argument boundary are exercised.
+        assert!(power_db(-1e-21).is_finite());
+        assert!(power_db(-1e-19).is_nan());
+        assert_eq!(hop_power_db(f32::INFINITY), f64::INFINITY);
+    }
 
     #[test]
     fn close_counts_adds_every_reason() {
