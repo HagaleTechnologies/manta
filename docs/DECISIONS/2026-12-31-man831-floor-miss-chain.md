@@ -171,7 +171,16 @@ main `5d482f1`. Both were release builds (the pinned fat-LTO profile)
 with `cargo build --release -p manta-cli --locked`, each in its own
 worktree and target directory.
 
-AC5. FINGERPRINT_RESULT
+AC5. `crates/manta-cli/tests/decode_fingerprints.rs` ran in its paired
+mode on the same two release binaries
+(`MANTA_FINGERPRINT_BASE_BIN` = Phase 1 base `c76fe30`,
+`MANTA_FINGERPRINT_CANDIDATE_BIN` = this branch, test executable from
+`cargo test --release -p manta-cli --test decode_fingerprints --locked`,
+run with `decode_fingerprints --exact --ignored --nocapture`). Each of the
+23 vectors was rendered once and decoded by both builds with both
+engines. All 46 runs succeeded with byte-identical stdout (`test result:
+ok`, 750 s). The 46 `FINGERPRINT` lines, `LC_ALL=C sort`ed, have SHA-256
+`7b19aeead667f6bd335d03e301730789c60ea3b8bfb9ec2f84f04820b4f1ae32`.
 
 ## Measurements
 
