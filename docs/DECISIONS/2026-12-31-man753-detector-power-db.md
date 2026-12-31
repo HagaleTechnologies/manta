@@ -49,8 +49,9 @@ of a 75 CPU-second `manta decode` of the first 300 s of the 2026-12-20 13Z
   with `power_db` to within a few ulp of the dB value, not bit for bit.
   Threshold and half-dB histogram comparisons can therefore flip on a
   value that lies within `2e-13` dB of an edge. Shipping waits on the
-  frozen-corpus `ab_gate.sh` result (AC2) and the Pi 4 profile (AC1); the
-  fingerprints below become the golden reference once AC2 passes.
+  frozen-corpus `ab_gate.sh` result (AC2) and the Pi 4 profile (AC1). The
+  46 fingerprints in Synthetic decode checks, identical to main's, become
+  the confirmed golden reference once AC2 passes.
 
 The table-free alternative from the plan (reduce `m` into
 `[1/sqrt(2), sqrt(2))` and sum `2*atanh(z)` to `z^17/17`) was not built:
@@ -92,7 +93,74 @@ Both arms were built from the same tree with rustc 1.98.0 and the pinned
 fat-LTO release profile on x86_64 Linux: before is main `4a6f1cc`, after
 is this change.
 
-<!-- MAN753-AB-RESULTS -->
+- **Numerical tests, release profile.** `cargo test --release -p
+  manta-engine --locked --lib hop_power_db` passes both tests with the same
+  measured maximum, `5.684341886080802e-14` dB.
+- **MAN-398 grid (AC4).** The before arm printed 288 `GRID` rows. The
+  after arm, run with `MAN398_GRID_BASELINE` set to them, printed
+  `identical 288 288`, `better 0 0`, `worse 0 0` at 14 s and 30 s, and its
+  288 rows are byte-identical to the before arm's.
+- **Determinism (AC5).** `json_output_is_valid_and_deterministic_across_three_runs`
+  passes on the after arm.
+- **Fingerprints (AC6).** Both arms printed 46 `FINGERPRINT` rows
+  (V1–V10, V8w, V31, V34, V51 and VR1–VR8, both engines). The sorted
+  before and after sets are byte-identical: no vector moved, so no
+  field-level change needs explaining and no exact expected output needs
+  re-pinning. The last-bit differences D5 allows did not reach any
+  threshold or histogram edge on these vectors. The candidate set is:
+
+| Vector | Engine | Exit | Bytes | SHA-256 of stdout |
+| -- | -- | -- | -- | -- |
+| v1 | hsmm | 0 | 207533 | `adc0d2f945555ab341215ce0565468ab55fdc4657aedfe9b6f542ea9f7211cc8` |
+| v1 | legacy | 0 | 80556 | `f8cb7ab5efbd8d4269dfbf81d5068ddc5827b5cae5f744f78e062ea7cca764f5` |
+| v10 | hsmm | 0 | 185518 | `52c0ce4b21bf60c4575dcd56f0e6b3c7cffeb75c40f10c3380a56fc66ce42dfa` |
+| v10 | legacy | 0 | 76251 | `a2310b8463d0fe6189be52d966ca850e5731fe0cb0d63877396c5de2d4c3018e` |
+| v2 | hsmm | 0 | 262796 | `8710f563355b0f6bf2ce80145b52b86d93a76a199c5f5e75dfe93c04ffb43d9a` |
+| v2 | legacy | 0 | 71294 | `96bb412e4066c0eeddc33639a91af6602ff91d18c6232590e0127c968f535298` |
+| v3 | hsmm | 0 | 109460 | `4f2a6379d9febf6ba83387aaa3ef5e0b21aa4125588eb1be58e402daff2af229` |
+| v3 | legacy | 0 | 71799 | `76c04242023ea7796849827e0719159bc7e7f88bb872a0a0df6ded0288914e5d` |
+| v31 | hsmm | 0 | 208683 | `7afa54c20fdec36e275f9f9c4f47ec20dd1d02bbef32b32427266dd3839185cc` |
+| v31 | legacy | 0 | 81911 | `18f5b0c3f1aa32293dbed939dfff643c1f9a8310b8b31b3b80eeadd2e3d22d96` |
+| v34 | hsmm | 0 | 215252 | `4089961854afc80679369347b3e576c8c46509ee660f37e73530bb3a1c205a68` |
+| v34 | legacy | 0 | 76864 | `06b6ce8a7932c1496ae6217de57db7c6aa76000f138e8d7fd084fef9ba3e0f71` |
+| v4 | hsmm | 0 | 254128 | `e39eba2a9de07c57ce30731b74bc9f361805dd79cb4e53887614b3344de98819` |
+| v4 | legacy | 0 | 86199 | `db513be189063ddf98baaa4d9deb6a54a6195ea330d2a56a402ee64e0fa92fb3` |
+| v5 | hsmm | 0 | 244617 | `e49764125cbd95bfa352f45fb245450b43187aaba2c04cceee786bcce47948a2` |
+| v5 | legacy | 0 | 84018 | `2a1e8fb3cdf3634d7ea6341d905cb1fa37fc5c514d615cddadf4f79b499dd68d` |
+| v51 | hsmm | 0 | 218696 | `21229cbbe4238b835f78966974472699fa55dfa9737ef10ece47e3233b9361a2` |
+| v51 | legacy | 0 | 69112 | `67b200b15a5bfd21ebb337e88bf626bf7b79f1f859a089f0b8a6020ae4368024` |
+| v6 | hsmm | 0 | 229005 | `057f3ece7bc07c74a4cb94ad3a9299466000f2c87761b7a12d664e84994426ed` |
+| v6 | legacy | 0 | 80519 | `05c14d810b5273cb9ae98cf292bcce6aa3a24abdb81963adc195a7b9d1de653d` |
+| v7 | hsmm | 0 | 510634 | `d17b1f6160d41e4319c3c0cb47edd0973c9fad3a6343226f35d91f7565c67f47` |
+| v7 | legacy | 0 | 176960 | `2290da11f0337d033c73b98df8d91c0831ba2a23b6dbca19a71521a66b2e86ce` |
+| v8 | hsmm | 0 | 11220249 | `7391fae5dc8d19595359c25bf6149ce8ba7f816929cee936254280af924b2b52` |
+| v8 | legacy | 0 | 4137494 | `f9ad1d9f5447ceae294e14551eb45318a83948e1bb23689e277b88894ae2c794` |
+| v8w | hsmm | 0 | 11539656 | `a1b06fe784fd8873e7012940d0a40f6feaff00b75f23dcb4bd5f5d7bc9752d3a` |
+| v8w | legacy | 0 | 4341817 | `345400cd512a8d874de1808aea9f1f7d4704aef79481ed4f888ec63a14f6f150` |
+| v9 | hsmm | 0 | 219103 | `c041f58cd619e71b496fc8327d488650c37ac9aa54bdcafe806c58c7de1353d9` |
+| v9 | legacy | 0 | 68502 | `aae7b77d716c8e7870c3b1875297b0ab807594638837e2cdb8a7e450f6c5d60e` |
+| vr1 | hsmm | 0 | 368031 | `5e3f8bd057a5f3a1436f150bd9c04d20f8fab50baf38a2936cf58e0a3f0bbf07` |
+| vr1 | legacy | 0 | 113337 | `40b6621df658a59b167845726733bc64a4ec30400be159ed24a0179514fcf5d5` |
+| vr2 | hsmm | 0 | 372882 | `19ae14eb002685ef099859e43f6acee6f75e5755afece1c03e1cc68686b32583` |
+| vr2 | legacy | 0 | 120652 | `8512de9efff8c8c1a0f30ec0e3d9fc8b4264f009ef4d32e6920badbc0e43d71b` |
+| vr3 | hsmm | 0 | 309048 | `5d6bdff1d61d623d573a4c05dc4014640116ba49b7395f4a640debfdee3208cf` |
+| vr3 | legacy | 0 | 90516 | `bdb964ecc1dbbe4170df3b40fac57ace3e44589307d44fe77eb2221c302653ad` |
+| vr4 | hsmm | 0 | 322566 | `0358800ec618672afc7302633c7dd1055a956a3cf28b7acd5e76e6c681d5c240` |
+| vr4 | legacy | 0 | 99099 | `8ed298ce059fe0386087b2685cc28cdf47e5d257d915ae207b1831847e1f25b3` |
+| vr5 | hsmm | 0 | 314773 | `ddb0a2a121c87898ae04321da033cafcee9aface0a6acfd9953a44dd5acd56dc` |
+| vr5 | legacy | 0 | 66830 | `5f5d54c9eb941682067d005fac962037069db9f5a94789eb12e15359215d6e81` |
+| vr6a | hsmm | 0 | 289232 | `0496627af1ebd4d7893996dc88d66724c6a515ab59ccfb5c8c59fd29665995fc` |
+| vr6a | legacy | 0 | 93860 | `f0b038621a7bfe6a097e2e9156ca1dba5883bd3daa1fd39429f20a68cd470d41` |
+| vr6b | hsmm | 0 | 258457 | `180fbff1374e4c25d006848bef53e86bd0284c2bfbfff912afa9441a4ae317a2` |
+| vr6b | legacy | 0 | 91256 | `23c61378d9eb1f332e13ecf207953a57acfa904c99731af574ea3f2384270e59` |
+| vr7 | hsmm | 0 | 368386 | `f7cb2026aba172421d9118413a0099f9f049ad679ac398b92ee015e30a28fe8b` |
+| vr7 | legacy | 0 | 100731 | `d3bc75b783818e6743202f0ae25a35be05ccde49380a9ed6ab32a6eeb264b9cf` |
+| vr8 | hsmm | 0 | 301831 | `34006bb7c9642ace0ed2e264a1992a1d219c2b00457e312d89280ed79553e9bb` |
+| vr8 | legacy | 0 | 95719 | `50dcd4c35f041c15f26a666aff380957efdec95e0033c5b0d0bab3e78a729574` |
+
+Because no vector moved, decoder output on the synthetic vectors is
+unchanged and `CHANGELOG.md` gets no decoder-output entry. If the corpus
+run shows spot changes, that entry is added with the AC2 result.
 
 ## Bench-host status
 
@@ -107,9 +175,10 @@ is this change.
   `/Volumes/data/manta-rec/bench/tools/ab_gate.sh <before> <after>` on
   the analysis host for default, `v10dw` and `v11dw`. It must print
   `GATE PASS`.
-- **AC6 (golden reference): provisional.** The fingerprint set above
-  becomes the golden reference when AC2 passes. Until then it is a
-  candidate.
+- **AC6 (golden reference): provisional.** The 46-row fingerprint set in
+  Synthetic decode checks becomes the golden reference when AC2 passes.
+  Until then it is a candidate. Rerun `decode_fingerprints` on the final
+  build after the bench pass and check it against that table.
 
 ## How to repeat
 

@@ -1345,8 +1345,8 @@ fn hop_power_db(power: f32) -> f64 {
     let anchor = f64::from_bits((bits & HOP_DB_ANCHOR_MASK) | F64_ONE_BITS);
     let (inv_anchor, anchor_db) = HOP_DB_TABLE[((bits & HOP_DB_ANCHOR_MASK) >> 45) as usize];
     let r = (mantissa - anchor) * inv_anchor;
-    let ln_1p = r
-        * (1.0 + r * (-0.5 + r * (1.0 / 3.0 + r * (-0.25 + r * (0.2 + r * (-1.0 / 6.0))))));
+    let ln_1p =
+        r * (1.0 + r * (-0.5 + r * (1.0 / 3.0 + r * (-0.25 + r * (0.2 + r * (-1.0 / 6.0))))));
     exponent * DB_PER_OCTAVE + (anchor_db + ln_1p * DB_PER_NEPER)
 }
 
