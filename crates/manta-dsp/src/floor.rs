@@ -2132,6 +2132,9 @@ mod tests {
                 blocks += 1;
             }
         }
-        assert!(zero_results > 1000, "{zero_results} zero medians of {blocks}");
+        assert!(
+            zero_results > 1000,
+            "{zero_results} zero medians of {blocks}"
+        );
     }
 }
