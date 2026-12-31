@@ -144,6 +144,16 @@ Order statistics rather than a mean floor is the load-bearing choice: CW is burs
   these invariants. Debug builds check every read against
   `quantile_db_scan`, the old scan. See the
   [decision record](../../docs/DECISIONS/2026-12-27-man751-quartile-cursor.md).
+- MAN-831: `ChannelFloor` is `repr(C, align(64))` and its field order is
+  load-bearing for the Pi 4: every scalar a push or read touches and the
+  head of `members` share the record's first cache line. `FloorBank`
+  computes the ring slot once per decimated hop and passes it to
+  `push_at`, which relies on every channel pushing on every decimated hop.
+  `members` now caches the bins `lo_bin..=hi_bin` (MAN-751's `q_bin` is
+  `lo_bin`), and `below` counts the entries under `lo_bin`. Any new write
+  to a ring or histogram must keep those invariants. The block median uses
+  selection and falls back to the stable sort on a zero result. See the
+  [decision record](../../docs/DECISIONS/2026-12-31-man831-floor-miss-chain.md).
 
 - MAN-750: the speech-band DFT shares one runtime coefficient table across
   bands. Build each sine and cosine pair from the original, unreduced angle
