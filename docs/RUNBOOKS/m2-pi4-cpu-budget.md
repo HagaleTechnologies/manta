@@ -66,11 +66,12 @@ MAN-30's fate.
 4. Read the printed output:
    ```
    cpu_budget: 300 tracks sustained across most of the run (scene has 300 signals)
-   cpu_budget: <N>s wall / 58.00s steady-state audio (60.00s scene minus 2.0s detector warmup) = <ratio>x realtime wall-clock (Mac budget: < 0.5x)
-   cpu_budget: <N>s (user+sys) CPU / 58.00s steady-state audio = <ratio>x core-seconds (Pi4 budget: < 1.0x; Mac budget: < 0.5x)
+   cpu_budget: <N>s wall / 59.98s steady-state audio (60.00s scene minus 0.0s detector warmup) = <ratio>x realtime wall-clock (Mac budget: < 0.5x)
+   cpu_budget: <N>s (user+sys) CPU / 59.98s steady-state audio = <ratio>x core-seconds (Pi4 budget: < 1.0x; Mac budget: < 0.5x)
    ```
-   Both ratios divide by 58.0s (the 60s scene minus its 2s detector
-   warmup window, during which no tracks are active yet), not the full
+   Both ratios divide by 59.976s (the 60s scene minus the default nine
+   detector hops at 375 hops/s). The 0.024s warmup displays as 0.0s and
+   the divisor displays as 59.98s. They do not divide by the full
    60s -- dividing by the full scene duration understates the ratio by
    diluting the steady-state cost with warmup's share of near-free time (a
    bug in earlier versions of this bench, including the 0.360x number on
@@ -78,9 +79,8 @@ MAN-30's fate.
    Warmup's share was ~13% (2s of 15s) when the scene was still 15s long;
    the scene was later lengthened to 60s specifically to shrink that share
    to ~3.3% (2s of 60s) and empirically confirm the correction itself was
-   accurate — both the 15s and 60s methodologies are historical at this
-   point, only the current 58.0s-denominator behavior in
-   `tests/cpu_budget.rs` is live; see
+   accurate. That 2s default is historical; the current nine-hop default
+   gives the 59.976s denominator in `tests/cpu_budget.rs`. See
    `docs/DECISIONS/2026-09-02-man18-pi4-cpu-budget-gate.md` for the full
    history.
    - **The "tracks sustained" line must read exactly 300** (the test
@@ -97,7 +97,9 @@ MAN-30's fate.
      function's doc comment in `tests/cpu_budget.rs`). A materially lower
      count than 300 means the run below is benchmarking a cheaper workload
      than ROADMAP.md's criterion — don't trust the timing numbers if this
-     failed.
+     failed. A short count still prints both ratios before failing the
+     workload assertion; those ratios describe the cheaper workload and
+     cannot qualify M2.
    - **The `(user+sys) CPU / audio` line — not the wall-clock line — is
      the number to compare against the Pi4 budget (< 1.0x).** ROADMAP.md's
      criterion is a CPU-time budget ("< 1 full core"), and wall-clock only
@@ -111,10 +113,10 @@ MAN-30's fate.
      answers. If the two ratios diverge noticeably, that divergence *is*
      part of the finding — record both, not just whichever one looks
      better.
-   - The test's own `assert!`s check the Mac budget (< 0.5x, both ratios)
-     and will `panic` on Pi4 even for a passing Pi4 CPU-time result (Pi4's
-     budget is < 1.0x, a different number) — expected; judge Pi4 pass/fail
-     from the printed `core-seconds` line yourself
+   - With all 300 tracks sustained, the test's own `assert!`s check the Mac
+     budget (< 0.5x, both ratios) and will `panic` on Pi4 even for a passing
+     Pi4 CPU-time result (Pi4's budget is < 1.0x, a different number).
+     Judge Pi4 pass/fail from the printed `core-seconds` line yourself
      rather than the test's exit code. (If this becomes a recurring manual
      step, consider adding a Pi4-specific `#[ignore]`d test with its own
      1.0x assertion on the CPU-time ratio instead of overloading this one
@@ -129,7 +131,8 @@ MAN-30's fate.
    one.
    **How the runs decide pass/fail:** record every run's CPU-time ratio,
    not just the best or the last one. The gate is **PASS only if every
-   non-throttled run's CPU-time ratio is < 1.0x**. A single non-throttled
+   non-throttled full-count run's CPU-time ratio is < 1.0x**. A short-count
+   run fails the workload check regardless of its ratio. A single non-throttled
    run at or above 1.0x is a **FAIL**, even if other runs on the same Pi
    came in lower — don't average across runs or report only the most
    favorable one; ROADMAP's criterion is about the pipeline actually

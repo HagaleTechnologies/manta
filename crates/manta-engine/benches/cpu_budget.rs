@@ -23,7 +23,7 @@ use std::time::Duration;
 /// correctness.
 fn cpu_budget_scene() -> (Vec<Complex32>, f64, f64, PipelineConfig) {
     const FS: f64 = 192_000.0;
-    const CENTER_FREQ_HZ: f64 = 14_000_000.0;
+    const CENTER_FREQ_HZ: f64 = 14_200_000.0;
     const DURATION_S: f64 = 15.0;
     const N_SIGNALS: usize = 300;
 
@@ -73,7 +73,13 @@ fn bench_cpu_budget(c: &mut Criterion) {
     });
     let mut restricted = cfg.clone();
     restricted.cw_policy = manta_engine::cw_segments::Policy::new(
-        Some(manta_engine::cw_segments::Ranges::new(vec![(13_990_000.0, 14_010_000.0)]).unwrap()),
+        Some(
+            manta_engine::cw_segments::Ranges::new(vec![(
+                center_freq_hz - 10_000.0,
+                center_freq_hz + 10_000.0,
+            )])
+            .unwrap(),
+        ),
         vec![],
         vec![],
     )
