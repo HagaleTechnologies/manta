@@ -22,7 +22,10 @@ conflicts in a merge, regenerate it:
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-30 | MAN-752 | [MAN-752: track bookkeeping is repaired where tracks changed, not rebuilt every hop](2026-12-30-man752-incremental-track-bookkeeping.md) |
+| 2026-12-30 | MAN-746 | [MAN-746: Move the CPU-budget scene clear of digital windows](2026-12-30-man746-cpu-budget-scene-centre.md) |
 | 2026-12-29 | MAN-731 | [MAN-731: a repeat spot between two RBN reports of its call on its frequency is a true positive](2026-12-29-man731-repeat-spots-between-rbn-reports.md) |
+| 2026-12-29 | MAN-698 | [MAN-698: keep a call whole when the long gap comes before its digit](2026-12-29-man698-pre-digit-call-join.md) |
 | 2026-12-29 | MAN-678 | [MAN-678: Analysis runs off the recording host](2026-12-29-man678-analysis-off-the-recording-host.md) |
 | 2026-12-29 | MAN-674 | [MAN-674: cut labelled clips and a day-based train/test split from graded recordings](2026-12-29-man674-learned-reader-clip-set.md) |
 | 2026-12-28 | MAN-797 | [MAN-797: bound downloaded country files before parsing](2026-12-28-man797-cty-download-plausibility.md) |
@@ -32,6 +35,7 @@ conflicts in a merge, regenerate it:
 | 2026-12-28 | MAN-771 | [MAN-771: scheduled recording pauses below a free-space floor](2026-12-28-man771-recording-free-space-floor.md) |
 | 2026-12-28 | MAN-770 | [MAN-770: a session must stay up a minute to restart the reconnect ladder](2026-12-28-man770-reconnect-stable-uptime.md) |
 | 2026-12-27 | MAN-824 | [MAN-824: a special-event call that signs a call area plus a state, such as W1AW/4FL, is spotted](2026-12-27-man824-call-area-region-suffix.md) |
+| 2026-12-27 | MAN-817 | [MAN-817: protocol-1 live cost](2026-12-27-man817-protocol-1-live-cost.md) |
 | 2026-12-27 | MAN-765 | [MAN-765: a diagnostic switch for the distinct-track rule and a pre-registered keep-or-restore verdict](2026-12-27-man765-distinct-track-verdict.md) |
 | 2026-12-27 | MAN-751 | [MAN-751: each channel's noise-floor quartile is kept current by a cursor instead of a rescan](2026-12-27-man751-quartile-cursor.md) |
 | 2026-12-27 | MAN-750 | [MAN-750: reuse speech-band DFT coefficients](2026-12-27-man750-speech-dft-table.md) |
