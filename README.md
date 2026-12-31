@@ -834,14 +834,14 @@ JSON Lines) is unchanged.
 
 ## Inputs
 
-Which receivers have run on real hardware is in [Supported receivers](#supported-receivers).
+See [Supported receivers](#supported-receivers) for each input's verification level and evidence.
 
 | Source | How | Notes |
 | --- | --- | --- |
 | IQ / audio WAV file | `decode`, `listen --source` (`--dial-freq-hz` sets absolute frequencies for audio files) | `decode` takes IQ; `listen --source` takes 48 kHz mono audio, or raw complex IQ with `--source-iq`. IQ is never resampled: the rate must be one the channelizer supports (`fs / 93.75` a power of two — commonly 12, 24, 48, 96, 192, 384, 768 kS/s, but the rule decides, not that list), and `--capture-rate-hz` only decimates from one of those to a lower one |
 | Sound card (rig audio passband) | `listen --device`, `--dial-freq-hz` for absolute frequencies | 48 kHz input only |
 | KiwiSDR over the network | `listen --kiwi-host` — any receiver from the public directory at <https://kiwisdr.com/public/> | Network input |
-| OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios are expected to answer it, untested on hardware, see [Supported receivers](#supported-receivers)); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | A Red Pitaya SDRlab 122-16 needs its receiver server rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)) and `iq_swap = true` ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)) |
+| OpenHPSDR radios: protocol 1 (Hermes-Lite 2, Red Pitaya, QMTech) and protocol 2 (ANAN-class: Hermes, Angelia, Orion, Orion II, Saturn/G2) | `listen --hpsdr-host` or `--hpsdr-mac`, included in every build, no native radio dependency; radios that answer Metis UDP discovery on the LAN are found automatically when no host is set (Hermes-Lite 2 and ANAN-class radios are expected to answer it, emulator only, see [Supported receivers](#supported-receivers)); a Red Pitaya always needs `--hpsdr-host`, because its avahi/mDNS discovery is not implemented. `--hpsdr-protocol auto` (the default) asks the radio which protocol it speaks | A Red Pitaya SDRlab 122-16 needs its receiver server rebuilt first ([DECISIONS/2026-11-24](docs/DECISIONS/2026-11-24-red-pitaya-shipped-hpsdr-binary.md)) and `iq_swap = true` ([DECISIONS/2026-12-15](docs/DECISIONS/2026-12-15-man606-red-pitaya-iq-mirrored.md)) |
 | RTL-SDR, Airspy, SDRplay, HackRF, anything SoapySDR drives | `listen --soapy-driver`, feature `soapy` — in the `manta-linux-x86_64-soapy.tar.gz` and `manta-linux-arm64-soapy.tar.gz` release archives ([SoapySDR on Linux x86_64](#soapysdr-on-linux-x86_64), [on Raspberry Pi OS](#soapysdr-on-raspberry-pi-os-arm64)) and the Docker image, **not** in the other archives, the Debian packages or the install line above, and there is no Windows SoapySDR build; from source, needs the SoapySDR system library, then `--features soapy` | SoapySDR needs a rate supported by the receiver that equals 93.75 Hz times a power of two of at least 4. Use `capture_rate_hz` to decimate to a lower channelizer rate. Needs hardware soak |
 | SDRplay RSPs through SDRconnect headless or GUI | `[input] type = "sdrconnect"` in a config file; no build feature | Resamples to the next channelizer rate below the server's; built from SDRplay's published WebSocket API |
 | Radio programs with a TCI server: ExpertSDR, AetherSDR and others | `[input] type = "tci"` in a config file; no build feature | Listen only; follows the program's dial; built from the published TCI specification |
@@ -855,26 +855,36 @@ The source frequency and rate flags end in `-hz`: `--kiwi-freq-hz`,
 
 ### Supported receivers
 
-"Proven on hardware" means there is a recorded result for the input path
-using real receiver data. The table says what each run demonstrated.
-"Untested on hardware" includes inputs that still need a stable hardware
-run. If you run manta on an untested receiver,
-[send a hardware report][hardware-report], whether it worked or not.
+"verified on hardware" means a dated run passed using the hardware or
+recording named in the row. The evidence says whether the run checked
+replay, sample delivery or off-air decoding.
+"emulator only" means tests passed with a simulated receiver, server or test signal.
+"untested" means there is no qualifying pass on record. A partial result may be listed.
+If you try an input, [send a hardware report][hardware-report], whether it
+worked or not.
 
-| Input | Hardware status | Proven with, or what is missing |
-|---|---|---|
-| WAV or raw IQ file replay (`decode`, `listen --source`) | Proven on hardware | Recordings made on real receivers, including the Red Pitaya captures behind MAN-648 |
-| Named-pipe IQ (`listen --source <pipe> --source-iq --iq-format`) | Proven on hardware | Live IQ from an SDRplay RSP1B via SDRconnect reached `ready: decoding` within two seconds (MAN-632) |
-| HPSDR protocol 1, Red Pitaya SDRlab 122-16 (`--hpsdr-host`) | Proven on hardware | Off-air spots at the right frequency with `iq_swap = true` (MAN-648); needs the rebuilt receiver server |
-| HPSDR protocol 1, Hermes-Lite 2 and other protocol 1 radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
-| HPSDR protocol 2, ANAN-class radios | Untested on hardware | Tested against reference sources and a simulated radio only. [Send a report][hardware-report] |
-| ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | Untested on hardware | Checked against ka9q-radio's docs and headers, not a live radiod. [Send a report][hardware-report] |
-| SDRconnect headless, SDRplay RSPs (`type = "sdrconnect"`) | Untested on hardware | Built from SDRplay's published WebSocket API and tested against a simulated server only. [Send a report][hardware-report] |
-| TCI radio programs, ExpertSDR and AetherSDR (`type = "tci"`) | Untested on hardware | Built from the published TCI 1.6 and 2.1 specifications and tested against a simulated server only. [Send a report][hardware-report] |
-| rtl_tcp server, RTL-SDR dongles (`type = "rtl_tcp"`) | Untested on hardware | Built from the rtl-sdr documentation and tested against a simulated server only. [Send a report][hardware-report] |
-| KiwiSDR over the network (`--kiwi-host`) | Untested on hardware | Streams from public receivers; no on-air decode run recorded yet. [Send a report][hardware-report] |
-| Sound card, rig audio (`--device`) | Untested on hardware | The live W1AW copy through rig audio is still outstanding. [Send a report][hardware-report] |
-| SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | Untested on hardware | An SDRplay RSP1B decoded four callsigns within 6 to 40 Hz of simultaneous RBN spots. Recurring stream failures at 192 kS/s leave stability unproven. [Send a report][hardware-report] |
+| Input | Verification level | Latest passing hardware run (UTC) | Evidence |
+|---|---|---|---|
+| IQ WAV file replay (`decode`) | verified on hardware | 2026-12-30 [MAN-698 B2 owner replay](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-29-man698-pre-digit-call-join.md) | The owner replay decoded B2, an off-air stereo IQ WAV of 40 m from CQ WW CW 2025, and passed the B2 false-call check. |
+| Audio WAV file replay (`listen --source`) | emulator only | | Generated 48 kHz mono audio WAV fixtures pass. |
+| Raw IQ file replay (`decode`, `listen --source`) | verified on hardware | 2026-12-24 [MAN-760 B1 paired replay](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md) | manta replayed the two recorded Red Pitaya bands on a Raspberry Pi 4. |
+| Named-pipe IQ (`listen --source <pipe> --source-iq --iq-format`) | verified on hardware | 2026-12-17 [MAN-632 FIFO run](https://github.com/HagaleTechnologies/manta/commit/c42b9699dead5f65648991829cbd46befa21ed40) | Live SDRplay RSP1B IQ via SDRconnect reached `ready: decoding` within two seconds. |
+| HPSDR protocol 1, Red Pitaya SDRlab 122-16 (`--hpsdr-host`) | verified on hardware | 2026-12-24 [MAN-760 B1 repeat](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md) | Two 96 kS/s live inputs ran on a Raspberry Pi 4 with zero recorded input loss. Use a rebuilt receiver server and `iq_swap = true`. |
+| HPSDR protocol 1, Hermes-Lite 2 and other protocol 1 radios | emulator only | | Simulated protocol 1 radio. |
+| HPSDR protocol 2, ANAN-class radios and Red Pitaya | emulator only | | Simulated protocol 2 radio. No protocol 2 hardware run is recorded, and whether the Red Pitaya receiver image speaks protocol 2 is unconfirmed. |
+| ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | emulator only | | Fake radiod replayed IQ over loopback. |
+| SDRconnect headless, SDRplay RSPs (`type = "sdrconnect"`) | emulator only | | Simulated SDRconnect server. |
+| TCI radio programs, ExpertSDR and AetherSDR (`type = "tci"`) | emulator only | | Simulated TCI server. |
+| rtl_tcp server, RTL-SDR dongles (`type = "rtl_tcp"`) | emulator only | | Simulated rtl_tcp server. |
+| KiwiSDR over the network (`--kiwi-host`) | verified on hardware | 2026-12-25 [MAN-758 Pi 4 live run](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man758-kiwi-stream-rate.md) | A public KiwiSDR streamed at 12 kS/s during the five-minute CPU measurement. The run reported no spots. |
+| Sound card, rig audio (`--device`) | untested | | Live W1AW copy through 48 kHz rig audio is still outstanding. |
+| SoapySDR: RTL-SDR, Airspy, SDRplay, HackRF (`--soapy-driver`) | untested | | An SDRplay RSP1B decoded four callsigns within 6 to 40 Hz of simultaneous RBN spots. Recurring stream failures at 192 kS/s leave stability unproven. |
+
+Verification level applies to the named input and the result in Evidence.
+The run column gives the UTC date and a link to the latest documented
+passing run for that scope. A blank run cell means the row makes no
+hardware claim. The named-pipe row is an example of verified delivery to
+the decoder: it proves live IQ reached the decoder, not off-air spots.
 
 [hardware-report]: https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md
 

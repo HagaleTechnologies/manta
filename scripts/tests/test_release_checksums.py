@@ -297,16 +297,28 @@ class ReleaseJobTests(unittest.TestCase):
         self.assertIn("https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md", body)
         self.assertLess(body.index(D7_PHRASE.capitalize()), body.index("**Supported:**"))
 
-    def test_release_notes_summarise_receivers_and_unsigned_macos(self):
-        # The notes say which receivers are proven on hardware and how to run the unsigned
-        # macOS build, linking README at the released tag rather than a fixed version.
+    def test_release_notes_link_receiver_verification_and_unsigned_macos(self):
+        # MAN-689: the notes stop restating receiver status and point at the tagged README's
+        # Supported receivers table for each input's verification level and run evidence,
+        # keeping the RBN-uplink sentence, the hardware report link and the unsigned macOS
+        # instructions, linking README at the released tag rather than a fixed version.
         body = " ".join((with_field(publish_step(), "body") or "").split())
-        for needle in ("**Receivers proven on hardware:**", "Red Pitaya SDRlab 122-16", "iq_swap = true",
-                       "**Software-only so far**", "README.md#supported-receivers",
+        # The anchor and the tag ref are one needle: a receiver link to `main` must fail even
+        # while other links in the body carry the tag.
+        for needle in ("**Receivers:**", "verification level and run evidence",
+                       "(https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}"
+                       "/README.md#supported-receivers)",
+                       "RBN uplink is experimental and dry-run by default",
+                       "issues/new?template=hardware_report.md",
                        "not signed or notarized", "xattr -dr com.apple.quarantine",
-                       "README.md#unsigned-macos-download", "gh attestation verify"):
+                       "(https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}"
+                       "/README.md#unsigned-macos-download)", "gh attestation verify"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, body)
+        for stale in ("**Receivers proven on hardware:**", "**Software-only so far**",
+                      "iq_swap = true", "Red Pitaya SDRlab 122-16"):
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, body, "the notes restate receiver status")
         self.assertNotRegex(body, r"\bv\d+\.\d+\.\d+", "the body serves every release: no fixed version")
         self.assertIn("/blob/${{ github.ref_name }}/README.md", body)
 
@@ -314,7 +326,8 @@ class ReleaseJobTests(unittest.TestCase):
         # MAN-82, MAN-539: the notes keep the alpha label, the verification link and the ALSA
         # note, and say which archive SoapySDR users take and what to install first.
         body = " ".join((with_field(publish_step(), "body") or "").split())
-        for needle in (D7_PHRASE, "#verifying-a-downloaded-release", "libasound2", SOAPY_ARCHIVE,
+        for needle in (D7_PHRASE, "/blob/${{ github.ref_name }}/docs/RUNBOOKS/release.md"
+                       "#verifying-a-downloaded-release", "libasound2", SOAPY_ARCHIVE,
                        "Ubuntu 24.04 x86_64", "libsoapysdr0.8", "SoapySDR module", "SDRplay",
                        SOAPY_ARM64_ARCHIVE, "Raspberry Pi OS"):
             with self.subTest(needle=needle):

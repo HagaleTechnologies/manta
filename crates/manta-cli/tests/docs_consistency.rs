@@ -507,73 +507,577 @@ fn readme_install_commands_require_a_successful_checksum() {
     }
 }
 
-#[test]
-fn readme_supported_receivers_mark_each_input_proven_or_untested() {
-    let readme = doc("README.md");
-    let receivers = subsection(&readme, "Supported receivers");
-    let expected = [
-        ("file replay", "Proven on hardware"),
-        ("Named-pipe", "Proven on hardware"),
-        ("Red Pitaya", "Proven on hardware"),
-        ("Hermes-Lite 2", "Untested on hardware"),
-        ("protocol 2", "Untested on hardware"),
-        ("ka9q-radio", "Untested on hardware"),
-        ("KiwiSDR", "Untested on hardware"),
-        ("SDRconnect", "Untested on hardware"),
-        ("Sound card", "Untested on hardware"),
-        ("SoapySDR", "Untested on hardware"),
-        ("TCI", "Untested on hardware"),
-        ("rtl_tcp", "Untested on hardware"),
-    ];
-    let rows: Vec<_> = receivers
-        .lines()
-        .filter(|line| {
-            line.starts_with('|')
-                && !line.starts_with("|---")
-                && !line.starts_with("| Input |")
-                && !line.starts_with("| ---")
-        })
-        .collect();
-    assert_eq!(rows.len(), expected.len());
-    for (key, status) in expected {
-        let row = rows
-            .iter()
-            .find(|row| row.split('|').nth(1).unwrap().contains(key))
-            .unwrap();
-        let cells: Vec<_> = row.split('|').map(str::trim).collect();
-        assert_eq!(cells[2], status, "{key}");
-        if status == "Untested on hardware" {
-            assert!(row.contains("[hardware-report]"), "{key}");
+// ---- MAN-689: the Supported receivers table carries three verification
+// ---- levels, and hardware rows carry dated, linked, fresh run evidence ----
+
+const RECEIVER_LEVEL_VERIFIED: &str = "verified on hardware";
+const RECEIVER_LEVEL_EMULATOR: &str = "emulator only";
+const RECEIVER_LEVEL_UNTESTED: &str = "untested";
+
+/// The input-cell key of every row the Supported receivers table must
+/// carry, each exactly once (AC1). IQ WAV, audio WAV and raw IQ replay are
+/// separate rows: each has its own evidence, which a shared "file replay"
+/// row would blur. Red Pitaya appears under protocol 1 and protocol 2, so its
+/// key names the protocol. The level a row holds is not pinned here: the
+/// README's level is the current claim, which a maintainer upgrades when a
+/// qualifying run is documented or downgrades when its run expires.
+const RECEIVER_INPUTS: &[&str] = &[
+    "IQ WAV file replay",
+    "Audio WAV file replay",
+    "Raw IQ file replay",
+    "Named-pipe",
+    "protocol 1, Red Pitaya",
+    "Hermes-Lite 2",
+    "protocol 2",
+    "ka9q-radio",
+    "SDRconnect",
+    "TCI",
+    "rtl_tcp",
+    "KiwiSDR",
+    "Sound card",
+    "SoapySDR",
+];
+
+const RECEIVER_LEVELS: [&str; 3] = [
+    RECEIVER_LEVEL_VERIFIED,
+    RECEIVER_LEVEL_EMULATOR,
+    RECEIVER_LEVEL_UNTESTED,
+];
+
+/// AC1's row rules for a whole README (or a fixture shaped like one): each
+/// input in `RECEIVER_INPUTS` appears in exactly one row, there are no
+/// other rows, every row carries one of the three levels, and only a
+/// "verified on hardware" row has a run cell. Whether that run cell is
+/// valid and fresh is `hardware_run_problems`'s job.
+fn receiver_table_problems(md: &str) -> Vec<String> {
+    let rows = supported_receiver_rows(md);
+    let mut problems = Vec::new();
+    if rows.len() != RECEIVER_INPUTS.len() {
+        problems.push(format!(
+            "Supported receivers must carry exactly {} input rows, found {}",
+            RECEIVER_INPUTS.len(),
+            rows.len()
+        ));
+    }
+    for key in RECEIVER_INPUTS {
+        let hits = rows.iter().filter(|row| row.input.contains(key)).count();
+        if hits != 1 {
+            problems.push(format!(
+                "`{key}` must appear in exactly one input cell, found {hits}"
+            ));
         }
     }
+    for row in &rows {
+        if !RECEIVER_LEVELS.contains(&row.level.as_str()) {
+            problems.push(format!(
+                "`{}` has level `{}`, not one of {RECEIVER_LEVELS:?}",
+                row.input, row.level
+            ));
+        }
+        if row.level != RECEIVER_LEVEL_VERIFIED && !row.run.is_empty() {
+            problems.push(format!(
+                "`{}` makes no hardware claim, so its run cell must be blank, found `{}`",
+                row.input, row.run
+            ));
+        }
+    }
+    problems
+}
+
+/// One data row of the Supported receivers table. The Evidence cell is
+/// pinned by wording tests (`hardware_status_describes_...`), not parsed.
+struct ReceiverRow {
+    input: String,
+    level: String,
+    run: String,
+}
+
+/// The table's data rows, in file order, read out of a whole README (or a
+/// fixture table shaped like one).
+fn supported_receiver_rows(md: &str) -> Vec<ReceiverRow> {
+    subsection(md, "Supported receivers")
+        .lines()
+        .filter(|line| line.starts_with('|') && !line.starts_with("|---"))
+        .filter(|line| !line.starts_with("| Input |"))
+        .map(|line| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            assert_eq!(
+                cells.len(),
+                6,
+                "Supported receivers row does not have four table cells: {line}"
+            );
+            ReceiverRow {
+                input: cells[1].to_string(),
+                level: cells[2].to_string(),
+                run: cells[3].to_string(),
+            }
+        })
+        .collect()
+}
+
+/// UTC calendar days since the Unix epoch for a `YYYY-MM-DD` date, via
+/// the testkit's validating parser at midnight UTC, so an impossible
+/// calendar date is an error rather than a silent normalisation.
+fn utc_day(date: &str) -> i64 {
+    let stamp = format!("{date}T00:00:00Z");
+    let secs = manta_testkit::oracle::parse_utc_timestamp(&stamp)
+        .unwrap_or_else(|e| panic!("parsing {stamp}: {e:#}"));
+    secs.div_euclid(86_400)
+}
+
+/// Today, as UTC calendar days since the Unix epoch. The README test
+/// derives its reference day from the system clock; fixtures pass a fixed
+/// one.
+fn today_utc_day() -> i64 {
+    (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before the Unix epoch")
+        .as_secs() as i64)
+        .div_euclid(86_400)
+}
+
+/// Whether a run citation is checkable offline and names a run record:
+/// either an https GitHub commit link to this repository pinned to a full
+/// 40-hex commit, or a link (repo-relative, or an https blob link pinned
+/// to a full 40-hex commit) to a decision record under `docs/DECISIONS/`
+/// that this checkout has, since a ticket's outcome goes in its decision
+/// record. Any other file, README's own table included, is not a run
+/// record. Returns the problem, if any.
+fn run_citation_problem(target: &str) -> Option<String> {
+    let names_a_decision_record = |file: &str| {
+        let records = repo_root()
+            .join("docs/DECISIONS")
+            .canonicalize()
+            .expect("docs/DECISIONS exists");
+        !file.is_empty()
+            && repo_root().join(file).canonicalize().is_ok_and(|path| {
+                path.is_file()
+                    && path.starts_with(&records)
+                    && path.extension().is_some_and(|ext| ext == "md")
+            })
+    };
+    if !target.starts_with("https://") {
+        let file = target.split('#').next().unwrap_or(target);
+        return if names_a_decision_record(file) {
+            None
+        } else {
+            Some(format!(
+                "relative run citation `{target}` names no decision record under \
+                 docs/DECISIONS/ in this checkout"
+            ))
+        };
+    }
+    let repo = "https://github.com/HagaleTechnologies/manta/";
+    let Some(rest) = target.strip_prefix(repo) else {
+        return Some(format!("run citation `{target}` is not a {repo} link"));
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let full_sha = |s: &str| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    if let Some(sha) = rest.strip_prefix("commit/") {
+        if full_sha(sha) {
+            None
+        } else {
+            Some(format!(
+                "commit citation `{target}` is not pinned to a full 40-hex commit"
+            ))
+        }
+    } else if let Some(path) = rest.strip_prefix("blob/") {
+        let Some((sha, file)) = path.split_once('/') else {
+            return Some(format!("blob citation `{target}` names no file"));
+        };
+        if !full_sha(sha) {
+            return Some(format!(
+                "blob citation `{target}` is not pinned to a full 40-hex commit"
+            ));
+        }
+        if !names_a_decision_record(file) {
+            return Some(format!(
+                "blob citation `{target}` names no decision record under docs/DECISIONS/ \
+                 in this checkout"
+            ));
+        }
+        None
+    } else {
+        Some(format!(
+            "run citation `{target}` is neither a blob nor a commit link"
+        ))
+    }
+}
+
+/// Every way a "verified on hardware" row's run cell can claim more than
+/// the evidence on record (AC2, AC3): the cell must carry exactly one
+/// `YYYY-MM-DD` date, which opens the cell and is a real UTC calendar
+/// day, followed by exactly one named Markdown link to a run record (a
+/// pinned commit or a decision record); the date must not be in the
+/// future, and must be no more than 90 UTC calendar days before `now_day`
+/// (a row at exactly 90 days passes, 91 fails).
+fn hardware_run_problems(input: &str, run: &str, now_day: i64) -> Vec<String> {
+    let run = run.trim();
+    let mut problems = Vec::new();
+    // Dates inside a citation's URL are file names, not run claims: count
+    // date-shaped tokens outside the link targets.
+    let stripped = {
+        let link = regex::Regex::new(r"\]\([^)]*\)").unwrap();
+        link.replace_all(run, "]").into_owned()
+    };
+    let date_like = regex::Regex::new(r"\d{4}-\d{2}-\d{2}").unwrap();
+    let n_dates = date_like.find_iter(&stripped).count();
+    if n_dates != 1 {
+        problems.push(format!(
+            "{input}: run cell `{run}` must carry exactly one YYYY-MM-DD date, found {n_dates}"
+        ));
+    }
+    let (date, citation) = run.split_once(' ').unwrap_or((run, ""));
+    let citation = citation.trim();
+    let exact_shape = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
+    let day = if exact_shape.is_match(date) {
+        manta_testkit::oracle::parse_utc_timestamp(&format!("{date}T00:00:00Z"))
+            .map(|secs| secs.div_euclid(86_400))
+            .map_err(|e| format!("{input}: run date {date} is not a real UTC calendar date: {e:#}"))
+    } else {
+        Err(format!(
+            "{input}: run cell `{run}` does not open with a YYYY-MM-DD UTC date"
+        ))
+    };
+    let targets = link_targets(run);
+    if targets.is_empty() {
+        problems.push(format!(
+            "{input}: run cell `{run}` names no run citation link"
+        ));
+    }
+    // `link_targets` matches `](target)` alone, so a cell missing its
+    // opening bracket (which Markdown renders as plain text) would pass it:
+    // the citation must be exactly one named Markdown link.
+    let one_named_link = regex::Regex::new(r"^\[[^\[\]]+\]\([^()\s]+\)$").unwrap();
+    if !citation.is_empty() && !one_named_link.is_match(citation) {
+        problems.push(format!(
+            "{input}: run citation `{citation}` must be one Markdown link, `[run name](target)`"
+        ));
+    }
+    if targets.len() > 1 {
+        problems.push(format!(
+            "{input}: run cell `{run}` must cite one run, found {} links",
+            targets.len()
+        ));
+    }
+    for target in &targets {
+        if let Some(problem) = run_citation_problem(target) {
+            problems.push(format!("{input}: {problem}"));
+        }
+    }
+    match day {
+        Ok(day) => {
+            if day > now_day {
+                problems.push(format!(
+                    "{input}: hardware run {citation} on {date} is dated in the future"
+                ));
+            } else if now_day - day > 90 {
+                problems.push(format!(
+                    "{input}: hardware run {citation} on {date} is {} UTC calendar days \
+                     old, over the 90-day limit: cite the latest passing run, or \
+                     downgrade the row to a weaker level",
+                    now_day - day
+                ));
+            }
+        }
+        Err(problem) => problems.push(problem),
+    }
+    problems
+}
+
+/// AC1: the Inputs link opens the Supported receivers table, each of the
+/// 14 named input paths appears exactly once with exactly one of the
+/// three levels, only "verified on hardware" rows carry a run cell, and
+/// the section still invites a hardware report.
+#[test]
+fn readme_supported_receivers_cover_each_input() {
+    let readme = doc("README.md");
+    let receivers = subsection(&readme, "Supported receivers");
+    assert!(
+        section(&readme, "Inputs").contains("[Supported receivers](#supported-receivers)"),
+        "the Inputs section does not link the Supported receivers table"
+    );
+    assert!(
+        receivers.contains(
+            "| Input | Verification level | Latest passing hardware run (UTC) | Evidence |"
+        ),
+        "the table's four columns changed; update the tests that read them"
+    );
+    let problems = receiver_table_problems(&readme);
+    assert!(
+        problems.is_empty(),
+        "Supported receivers rows: {}",
+        problems.join("; ")
+    );
+    for level in RECEIVER_LEVELS {
+        assert!(
+            receivers.contains(&format!("\"{level}\" means")),
+            "the section no longer defines the level \"{level}\""
+        );
+    }
+    assert!(
+        receivers.contains("[send a hardware report][hardware-report]")
+            && squash_whitespace(receivers).contains("whether it worked or not"),
+        "the hardware-report invitation is gone"
+    );
     assert!(receivers.contains("issues/new?template=hardware_report.md"));
     assert!(repo_root()
         .join(".github/ISSUE_TEMPLATE/hardware_report.md")
         .exists());
 }
 
+/// The documented refresh rule: when a hardware row's run expires, a
+/// maintainer downgrades it and clears its run cell, and when a qualifying
+/// run is documented, a row may be upgraded. The row checks accept both
+/// and still reject a level outside the three and a run cell on a row
+/// that makes no hardware claim.
+#[test]
+fn receiver_table_accepts_a_documented_upgrade_or_downgrade() {
+    let readme = doc("README.md");
+    let edit_row = |prefix: &str, level: &str, run: &str| {
+        let mut found = false;
+        let edited: Vec<String> = readme
+            .lines()
+            .map(|line| {
+                if !line.starts_with(prefix) {
+                    return line.to_string();
+                }
+                found = true;
+                let mut cells: Vec<String> = line.split('|').map(str::to_string).collect();
+                cells[2] = format!(" {level} ");
+                cells[3] = format!(" {run} ");
+                cells.join("|")
+            })
+            .collect();
+        assert!(
+            found,
+            "README has no Supported receivers row starting `{prefix}`"
+        );
+        edited.join("\n")
+    };
+    let run = "2026-12-24 [MAN-760 B1 paired replay](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md)";
+    for (prefix, level, run, why) in [
+        (
+            "| Named-pipe",
+            RECEIVER_LEVEL_UNTESTED,
+            "",
+            "a downgrade to untested",
+        ),
+        (
+            "| Named-pipe",
+            RECEIVER_LEVEL_EMULATOR,
+            "",
+            "a downgrade to emulator only",
+        ),
+        (
+            "| Sound card",
+            RECEIVER_LEVEL_VERIFIED,
+            run,
+            "an upgrade with a run cell",
+        ),
+    ] {
+        let problems = receiver_table_problems(&edit_row(prefix, level, run));
+        assert!(
+            problems.is_empty(),
+            "{why} must pass the row checks: {problems:?}"
+        );
+    }
+    for (prefix, level, run, why) in [
+        (
+            "| Named-pipe",
+            "proven on hardware",
+            run,
+            "a level outside the three",
+        ),
+        (
+            "| Named-pipe",
+            RECEIVER_LEVEL_UNTESTED,
+            run,
+            "a run cell on an untested row",
+        ),
+    ] {
+        let problems = receiver_table_problems(&edit_row(prefix, level, run));
+        assert!(!problems.is_empty(), "{why} must fail the row checks");
+    }
+}
+
+/// AC2: every "verified on hardware" row's run cell carries one dated,
+/// linked, offline-checkable citation, and that date is real, in the past,
+/// and no more than 90 UTC calendar days before today. "Today" comes from
+/// the system clock, so a row whose evidence goes stale fails CI until it
+/// is refreshed or downgraded: that is the ticket's second scenario.
+#[test]
+fn readme_supported_receivers_hardware_runs_are_current() {
+    let readme = doc("README.md");
+    let now_day = today_utc_day();
+    let mut problems = Vec::new();
+    for row in supported_receiver_rows(&readme) {
+        if row.level == RECEIVER_LEVEL_VERIFIED {
+            problems.extend(hardware_run_problems(&row.input, &row.run, now_day));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "README's Supported receivers table claims more than its evidence: {}",
+        problems.join("; ")
+    );
+}
+
+/// AC2, fixtures: the same validator rejects a blank run cell, a cell with
+/// no date, a malformed date, an impossible calendar date, a future date,
+/// a date with no citation link, two dates, two citations, a link missing
+/// its opening bracket, a link back to README's own table, and a link to
+/// a file that is not a decision record, and accepts a well-formed cell. The reference day is fixed so the fixtures are
+/// deterministic.
+#[test]
+fn hardware_run_metadata_rejects_invalid_evidence() {
+    let now_day = utc_day("2026-12-31");
+    let blob = "https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md";
+    let commit = "https://github.com/HagaleTechnologies/manta/commit/c42b9699dead5f65648991829cbd46befa21ed40";
+    let row = |run: &str| {
+        let table = format!(
+            "\n### Supported receivers\n\n| Input | Verification level | Latest passing \
+             hardware run (UTC) | Evidence |\n|---|---|---|---|\n| Test receiver | \
+             verified on hardware | {run} | fixture |"
+        );
+        supported_receiver_rows(&table)
+    };
+    let cases: Vec<(String, &str)> = vec![
+        (String::new(), "a blank run cell"),
+        (format!("[MAN-760 B1 paired replay]({blob})"), "no date"),
+        (
+            format!("24-12-2026 [MAN-760]({commit})"),
+            "a malformed date",
+        ),
+        (
+            format!("2026-02-30 [MAN-760]({commit})"),
+            "an impossible calendar date",
+        ),
+        (format!("2027-01-05 [MAN-760]({commit})"), "a future date"),
+        (
+            "2026-12-24 MAN-760 B1 paired replay".to_string(),
+            "no run citation link",
+        ),
+        (
+            format!("2026-12-24 2026-12-17 [MAN-760]({blob})"),
+            "two dates",
+        ),
+        (
+            format!("2026-12-24 [A]({blob}) [B]({blob})"),
+            "two citations",
+        ),
+        (
+            format!("2026-12-24 MAN-760 B1 paired replay]({blob})"),
+            "a link missing its opening bracket, which Markdown renders as plain text",
+        ),
+        (
+            "2026-12-24 [Supported receivers](#supported-receivers)".to_string(),
+            "a link back to the table itself",
+        ),
+        (
+            "2026-12-24 [Supported receivers](README.md#supported-receivers)".to_string(),
+            "a relative link back to the table's own page",
+        ),
+        (
+            "2026-12-24 [Supported receivers](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/README.md#supported-receivers)".to_string(),
+            "a pinned link back to the table's own page",
+        ),
+        (
+            "2026-12-24 [Cargo manifest](Cargo.toml)".to_string(),
+            "a relative link to a file that is not a run record",
+        ),
+        (
+            "2026-12-24 [Cargo manifest](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/Cargo.toml)".to_string(),
+            "a pinned link to a file that is not a run record",
+        ),
+    ];
+    for (cell, why) in &cases {
+        let rows = row(cell);
+        assert_eq!(rows.len(), 1, "the fixture table must yield one row");
+        let problems = hardware_run_problems(&rows[0].input, &rows[0].run, now_day);
+        assert!(
+            !problems.is_empty(),
+            "a hardware row with {why} must be rejected: `{cell}` -> {problems:?}"
+        );
+    }
+    let good = format!("2026-12-24 [MAN-760 B1 paired replay]({blob})");
+    let rows = row(&good);
+    assert!(
+        hardware_run_problems(&rows[0].input, &rows[0].run, now_day).is_empty(),
+        "a well-formed run cell must pass: `{good}`"
+    );
+}
+
+/// AC3: 90 UTC calendar days is the wall. A run at exactly 90 days passes;
+/// 91 days fails, and the diagnostic names the input, the run and the
+/// date. Same validator as the README test, with a fixed reference day.
+#[test]
+fn hardware_run_freshness_uses_utc_calendar_days() {
+    let now_day = utc_day("2026-12-31");
+    assert_eq!(now_day - utc_day("2026-10-02"), 90);
+    assert_eq!(now_day - utc_day("2026-10-01"), 91);
+    let commit = "https://github.com/HagaleTechnologies/manta/commit/c42b9699dead5f65648991829cbd46befa21ed40";
+    let run = |date: &str| format!("{date} [MAN-689 fixture run]({commit})");
+    let at_90 = hardware_run_problems("Fixture receiver", &run("2026-10-02"), now_day);
+    assert!(
+        at_90.is_empty(),
+        "a run exactly 90 UTC calendar days old must pass: {at_90:?}"
+    );
+    let at_91 = hardware_run_problems("Fixture receiver", &run("2026-10-01"), now_day);
+    let diagnostic = at_91.join("; ");
+    assert!(!diagnostic.is_empty());
+    for want in [
+        "Fixture receiver",
+        "MAN-689 fixture run",
+        "2026-10-01",
+        "91 UTC calendar days old",
+    ] {
+        assert!(
+            diagnostic.contains(want),
+            "the stale-run diagnostic must name {want}: {diagnostic}"
+        );
+    }
+}
+
 #[test]
 fn hardware_status_describes_the_recorded_result_for_each_input() {
     let readme = doc("README.md");
+    let receivers = subsection(&readme, "Supported receivers");
+    let pipe = receivers
+        .lines()
+        .find(|line| line.starts_with("| Named-pipe"))
+        .unwrap();
+    assert!(pipe.contains("`ready: decoding` within two seconds"));
+    let soapy = receivers
+        .lines()
+        .find(|line| line.starts_with("| SoapySDR"))
+        .unwrap();
+    assert!(soapy.contains("four callsigns"));
+    assert!(soapy.contains("simultaneous RBN spots"));
+    assert!(soapy.contains("Recurring stream failures at 192 kS/s"));
+}
+
+/// MAN-689 moved the README to the three-level table, so the historical
+/// "Proven on hardware" / "Untested on hardware" wording, and the "still
+/// need a stable hardware run" sentence, live on only in the MAN-662
+/// record that coined them. Records are written once; pin them there.
+#[test]
+fn man662_record_keeps_its_historical_hardware_status_wording() {
     let decision = doc("docs/DECISIONS/2026-12-19-man662-readme-install-paths.md");
-    for section in [
-        subsection(&readme, "Supported receivers"),
-        decision.split_once("## Hardware status").unwrap().1,
-    ] {
-        assert!(squash_whitespace(section).contains("still need a stable hardware run"));
-        let pipe = section
-            .lines()
-            .find(|line| line.starts_with("| Named-pipe"))
-            .unwrap();
-        assert!(pipe.contains("`ready: decoding` within two seconds"));
-        let soapy = section
-            .lines()
-            .find(|line| line.starts_with("| SoapySDR"))
-            .unwrap();
-        assert!(soapy.contains("four callsigns"));
-        assert!(soapy.contains("simultaneous RBN spots"));
-        assert!(soapy.contains("Recurring stream failures at 192 kS/s"));
-    }
+    let status = decision.split_once("## Hardware status").unwrap().1;
+    assert!(squash_whitespace(status).contains("still need a stable hardware run"));
+    let pipe = status
+        .lines()
+        .find(|line| line.starts_with("| Named-pipe"))
+        .unwrap();
+    assert!(pipe.contains("`ready: decoding` within two seconds"));
+    let soapy = status
+        .lines()
+        .find(|line| line.starts_with("| SoapySDR"))
+        .unwrap();
+    assert!(soapy.contains("four callsigns"));
+    assert!(soapy.contains("simultaneous RBN spots"));
+    assert!(soapy.contains("Recurring stream failures at 192 kS/s"));
 }
 
 #[test]
