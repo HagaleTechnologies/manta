@@ -117,7 +117,7 @@ per decimated hop at 1,024 channels.
   `floor_update`, then uses `iter_custom` to sum one byte per 64 bytes of
   a 64 MiB buffer before each decimated hop and times only
   `FloorBank::update`. It is a proxy for a bank that does not fit the
-  Pi 4's 1 MB L2, and the maintainer can also run it on ross in minutes.
+  Pi 4's 1 MB L2, and the maintainer can also run it on the Pi 4 under test in minutes.
 
 `ring` stays (plan Decision 2). Dropping it recomputes each entry's bin
 with `floor` on every rescan. In the plan phase's prototypes that was 27 %
@@ -224,7 +224,7 @@ histogram walk on most reads.
 
 ## Maintainer checks
 
-These need ross, `perf` and `/Volumes/data/manta-rec` on aldebaran. The
+These need the Pi 4 under test, `perf` and the recording archive. The
 merge is not held for them, following MAN-748, MAN-749 and MAN-751: the
 tests above show the output cannot move. If M1 lands at or above 4.0
 CPU-s, file a follow-up with the profile; the first lever is removing
@@ -236,7 +236,7 @@ CPU-s, file a follow-up with the profile; the first lever is removing
   `RUSTFLAGS="-C force-frame-pointers=yes"`. Input: the first 230,400,000
   bytes of `20261220/rp160_13.cf32` (300 s at 96 kS/s), with the original
   centre and rate passed explicitly if the prefix has no sidecar. Config:
-  the bench `v10dw.toml` as `dec.toml`. On idle, stock-clock ross,
+  the bench `v10dw.toml` as `dec.toml`. On the idle, stock-clock Pi 4,
   alternate three runs per arm:
   `perf record -F 199 -e cycles:u -g --user-callchains -o <arm>.perf.data -- /usr/bin/time -f '%U %S %e' -o <arm>.time manta decode <prefix>.cf32 --config dec.toml --json`.
   Cost per run is the inclusive (children) user-cycle share of
