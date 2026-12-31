@@ -3012,8 +3012,8 @@ impl HopSelection<'_> {
 
 /// Orchestrates SPEC §2's real detector across all channels: per-channel
 /// floor + gate (`manta-dsp::floor`), per-channel lifecycle state
-/// machines (`Lifecycle`), and §2.5 adjacent-channel ownership, driving a
-/// rayon-parallel decoder pool (ARCHITECTURE §10) via `process_hops`.
+/// machines (`Lifecycle`), and §2.5 adjacent-channel ownership, driving the
+/// decoder pool (ARCHITECTURE §10) via `process_hops`.
 pub struct TrackManager {
     floor: FloorBank,
     gate: Gate,
@@ -3203,10 +3203,11 @@ pub struct TrackManager {
     /// MAN-208, multi-input front ends: `Some` routes what this manager
     /// would retain to the shared back end instead (`take_refine_feed`).
     refine_export: Option<Vec<crate::refine::RefineFeed>>,
-    /// MAN-760: how often `drain_pool` entered the rayon pool. Tests only:
-    /// it pins that a batch with nothing queued does not wake the pool.
+    /// MAN-760, MAN-754: how many batches `drain_pool` ran a decode pass
+    /// for. Tests only: it pins that a batch with nothing queued does no
+    /// decode work.
     #[cfg(test)]
-    pool_passes: u64,
+    decode_passes: u64,
 }
 
 /// MAN-312 (SPEC §2.7): the channels inside `rf_passband_hz` with one
@@ -3407,7 +3408,7 @@ impl TrackManager {
             refine,
             refine_export: None,
             #[cfg(test)]
-            pool_passes: 0,
+            decode_passes: 0,
         }
     }
 
@@ -5489,14 +5490,6 @@ impl TrackManager {
         (evicted, flush_events)
     }
 
-    /// Process one `Channelizer::process()` slice: sequential per-hop
-    /// state-machine bookkeeping (ownership/promotion/eviction), then a
-    /// single rayon-parallel decode pass across all currently-queued
-    /// ACTIVE tracks (the decoder pool -- ARCHITECTURE §10), then
-    /// resequence by `(sample_ts, track_id)` per SPEC §6 rule 6.
-    /// `hop_to_sample_ts` mirrors the existing `decode_samples`/`listen`
-    /// convention of converting a channelizer hop index to a raw-sample
-    /// timestamp.
     /// Install immutable source coverage and its clock for every segment.
     pub(crate) fn set_cw_policy(&mut self, cfg: &crate::PipelineConfig) {
         self.cw_policy = cfg.cw_policy.clone();
@@ -5520,6 +5513,14 @@ impl TrackManager {
         self.cw_ranges.as_ref().is_none_or(|r| r.contains(hz))
     }
 
+    /// Process one `Channelizer::process()` slice: sequential per-hop
+    /// state-machine bookkeeping (ownership/promotion/eviction), then one
+    /// decode pass across all currently-queued ACTIVE tracks on this thread
+    /// (the decoder pool, ARCHITECTURE §10), then resequence by
+    /// `(sample_ts, track_id)` per SPEC §6 rule 6.
+    /// `hop_to_sample_ts` mirrors the existing `decode_samples`/`listen`
+    /// convention of converting a channelizer hop index to a raw-sample
+    /// timestamp.
     pub fn process_hops(
         &mut self,
         hops: &[HopOutput],
@@ -5864,13 +5865,12 @@ impl TrackManager {
                 }
             }
         }
-        use rayon::prelude::*;
         // MAN-194: end-of-stream is another point where every remaining
         // track's refiner stops receiving new input -- drain each one's
         // backlog into pending before flushing, same as every other
         // closure path (Task 3). Done as a plain sequential pass first
         // (cheap: at most GROUP_DELAY_HOPS entries per track) so the
-        // parallel decode pass below sees a fully-populated `pending`.
+        // decode pass below sees a fully-populated `pending`.
         // MAN-202: a gap noted but not yet reached still applies, after
         // every queued entry, so the flush forces nothing across it.
         if !self.input_gap_hops.is_empty() {
@@ -5892,8 +5892,7 @@ impl TrackManager {
         let flushed: Vec<DecoderEvent> = self
             .tracks
             .values_mut()
-            .par_bridge()
-            .flat_map_iter(|t| t.close(flush, quality))
+            .flat_map(|t| t.close(flush, quality))
             .collect();
         // MAN-108: a DORMANT-entry flush not yet drained by `process_hops`
         // (only possible when `step_hop` ran outside it) goes first.
@@ -5958,21 +5957,23 @@ impl TrackManager {
         events
     }
 
-    /// Drain every track's `pending` queue through its decoder, in
-    /// parallel (ARCHITECTURE §10's decoder pool: tracks are work items,
-    /// decoders are independent `Send` state machines processed in any
-    /// order). Called once per `process_hops` batch, against the *current*
-    /// `self.tracks` map -- after this batch's merges/evictions have
-    /// already removed any tracks whose `pending` would otherwise be
-    /// stale, so there is no path to draining a since-removed track's
-    /// queue. MAN-760: the parallel pass is skipped when no decoding track
-    /// has queued input or lead-in, so an empty batch never wakes the pool.
+    /// Drain every decoding track's lead-in and `pending` queue through its
+    /// decoder, on the calling thread, in `track_id` order (ARCHITECTURE
+    /// §10's decoder pool: tracks are work items). Decoders are independent
+    /// state machines and the `(sample_ts, track_id)` sort below fixes the
+    /// event order, so the order they run in cannot reach the output
+    /// (ARCHITECTURE §10, SPEC §6 rule 6). MAN-754: a batch's decode work
+    /// (tens of microseconds) is smaller than a hand-off to a worker pool
+    /// costs, so it runs inline. Called once per `process_hops` batch,
+    /// against the *current* `self.tracks` map -- after this batch's
+    /// merges/evictions have already removed any tracks whose `pending`
+    /// would otherwise be stale, so there is no path to draining a
+    /// since-removed track's queue.
     fn drain_pool(&mut self) -> Vec<DecoderEvent> {
-        use rayon::prelude::*;
         let quality = self.quality.as_deref();
         // MAN-208: the entries about to reach a decoder are exactly the
         // observations a refinement replay needs -- record them (by
-        // track_id; `values_mut` below loses the key) before the parallel
+        // track_id; `values_mut` below loses the key) before the decode
         // pass consumes them. Retention is off at `lookback_secs == 0`.
         if self.decode_cfg.refine.enabled && self.decode_cfg.refine.lookback_secs > 0.0 {
             // MAN-525: recorded straight from the tracks, in the same
@@ -6000,10 +6001,8 @@ impl TrackManager {
                 }
             }
         }
-        // MAN-760: nothing to decode, so do not wake the pool: `par_bridge`
-        // over an empty iterator still injects a job, wakes the workers and
-        // blocks this thread until they finish. The condition is exactly the
-        // `filter_map` below, so the events cannot change.
+        // MAN-760: nothing to decode, so skip the pass. The condition is
+        // exactly the loop's own filter below, so the events cannot change.
         if !self
             .tracks
             .values()
@@ -6013,43 +6012,32 @@ impl TrackManager {
         }
         #[cfg(test)]
         {
-            self.pool_passes += 1;
+            self.decode_passes += 1;
         }
-        let mut events: Vec<DecoderEvent> = self
-            .tracks
-            .values_mut()
-            .filter_map(|t| {
-                // MAN-313: a track awaiting qualification keeps its queue
-                // until a decoder is leased.
-                // MAN-199: the lead-in goes through first.
-                let decoder = t.decoder.as_mut()?;
-                if t.pending.is_empty() && t.lead_in.is_empty() {
-                    None
-                } else {
-                    let lead_in = std::mem::take(&mut t.lead_in);
-                    // MAN-117: drained in place by `push_pending`, which
-                    // keeps its capacity for the next batch.
-                    Some((
-                        decoder,
-                        &mut t.snr_peak_db,
-                        &mut t.garbles_published,
-                        &mut t.input_gaps,
-                        lead_in,
-                        &mut t.pending,
-                    ))
-                }
-            })
-            .par_bridge()
-            .flat_map_iter(
-                |(decoder, peak, garbles_published, gaps, lead_in, pending)| {
-                    let mut out = Vec::new();
-                    push_lead_in(decoder, lead_in, &mut out);
-                    push_pending(decoder, peak, pending, gaps, quality, &mut out);
-                    publish_garbles(decoder, garbles_published, quality);
-                    out
-                },
-            )
-            .collect();
+        let mut events: Vec<DecoderEvent> = Vec::new();
+        for t in self.tracks.values_mut() {
+            // MAN-313: a track awaiting qualification keeps its queue
+            // until a decoder is leased.
+            let Some(decoder) = t.decoder.as_mut() else {
+                continue;
+            };
+            if t.pending.is_empty() && t.lead_in.is_empty() {
+                continue;
+            }
+            // MAN-199: the lead-in goes through first.
+            push_lead_in(decoder, std::mem::take(&mut t.lead_in), &mut events);
+            // MAN-117: drained in place by `push_pending`, which keeps its
+            // capacity for the next batch.
+            push_pending(
+                decoder,
+                &mut t.snr_peak_db,
+                &mut t.pending,
+                &mut t.input_gaps,
+                quality,
+                &mut events,
+            );
+            publish_garbles(decoder, &mut t.garbles_published, quality);
+        }
         events.sort_by_key(|e| (event_sample_ts(e), event_track_id(e)));
         events
     }
@@ -13213,17 +13201,17 @@ mod tests {
         assert_eq!(tm.tracks[&1].pending.len(), 1);
     }
 
-    /// MAN-760: a batch with nothing queued returns no events and does not
-    /// enter the rayon pool, with or without a decoding track.
+    /// MAN-760: a batch with nothing queued returns no events and runs no
+    /// decode pass, with or without a decoding track.
     #[test]
-    fn drain_pool_does_not_enter_the_pool_without_queued_input() {
+    fn drain_pool_runs_no_decode_pass_without_queued_input() {
         let mut tm = mgr_with_one_decoding_track();
         assert!(tm.drain_pool().is_empty());
-        assert_eq!(tm.pool_passes, 0);
+        assert_eq!(tm.decode_passes, 0);
         let mut bare = nc_mgr(DetectorConfig::default());
         assert!(bare.drain_pool().is_empty());
-        assert_eq!(bare.pool_passes, 0);
-        // A queued track without a decoder is no work for the pool either
+        assert_eq!(bare.decode_passes, 0);
+        // A queued track without a decoder is no decode work either
         // (`drain_pool_skips_queued_tracks_without_a_decoder`).
         let cfg = bare.cfg;
         let mut t = Track::new(2, 10, &cfg);
@@ -13231,20 +13219,20 @@ mod tests {
         t.pending.push((1.0, 1.0, None, 0, 10.0, 0.0));
         bare.tracks.insert(2, t);
         assert!(bare.drain_pool().is_empty());
-        assert_eq!(bare.pool_passes, 0);
+        assert_eq!(bare.decode_passes, 0);
     }
 
     /// MAN-760: a decoding track with queued input takes exactly one pass,
     /// and its decoder sees every queued hop.
     #[test]
-    fn drain_pool_enters_the_pool_once_when_a_decoding_track_has_input() {
+    fn drain_pool_runs_one_decode_pass_when_a_decoding_track_has_input() {
         let mut tm = mgr_with_one_decoding_track();
         queue_and_drain(&mut tm, 0, 8);
-        assert_eq!(tm.pool_passes, 1);
+        assert_eq!(tm.decode_passes, 1);
         assert_eq!(tm.tracks[&1].decoder.as_ref().unwrap().hop_count(), 8);
-        // The next, empty batch does not enter the pool again.
+        // The next, empty batch runs no second pass.
         assert!(tm.drain_pool().is_empty());
-        assert_eq!(tm.pool_passes, 1);
+        assert_eq!(tm.decode_passes, 1);
     }
 
     /// MAN-117: a manager holding one decoding track (track 1, decoder

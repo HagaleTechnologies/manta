@@ -20,7 +20,7 @@ None of these jobs runs on the recording host. The public corpus job already run
 
 Choose a machine other than the recording host with no CI job slots. Do not put long CPU burners on a CI host. It must run macOS or Linux on one of the release targets: `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Install Python 3.9 or later and use a wired link to the recording store. Replaying one hour from eight 96 kS/s inputs in ten minutes needs about 37 MB/s. A slower host is acceptable, but the A/B gate already takes days on the M4 Pro.
 
-On a host that does other work, pass `--jobs` to `manta bench sensitivity` and set `RAYON_NUM_THREADS` for decodes. The sensitivity benchmark otherwise uses every CPU it sees.
+On a host that does other work, pass `--jobs` to `manta bench sensitivity`; it otherwise uses every CPU it sees. A decode uses one thread per input (MAN-754), so it needs no thread limit.
 
 ## Getting manta for the host
 

@@ -6,7 +6,7 @@
 //! `cargo test --release --locked -p manta-engine --test man117_alloc_per_hop -- --ignored --nocapture`
 //!
 //! This binary holds exactly one `#[test]`: the counting allocator below is
-//! process-global (so rayon workers are counted), and a second test running
+//! process-global (so every thread is counted), and a second test running
 //! in parallel would pollute its counters.
 
 use manta_dsp::channelizer::Channelizer;

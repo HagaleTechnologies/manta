@@ -172,11 +172,8 @@ fn decode_runs_in_bounded_memory() {
     let wav = dir.path().join("v1.wav");
 
     // `sh -c 'ulimit -v'` (KiB) rather than an `unsafe` `pre_exec` setrlimit.
-    // Each rayon worker reserves its own stack, so the default one-per-CPU
-    // decoder pool alone can exceed the limit on a many-core machine
-    // (measured: 32 CPUs fail to start the pool, EAGAIN, before any sample
-    // is read). Two workers keep the limit measuring the input's footprint;
-    // the output does not depend on the pool size. `MALLOC_ARENA_MAX=1`
+    // Decoding starts no worker threads (MAN-754), so the limit measures the
+    // input's footprint. `MALLOC_ARENA_MAX=1`
     // pins every thread to glibc's main arena: a per-thread arena reserves
     // 64 MiB of address space each, and whether one gets created depends on
     // malloc lock contention, i.e. on machine load -- under the full
@@ -189,7 +186,6 @@ fn decode_runs_in_bounded_memory() {
         .args(["-c", "ulimit -v 98304 && exec \"$0\" \"$@\""])
         .arg(env!("CARGO_BIN_EXE_manta"))
         .args(["decode", wav.to_str().unwrap(), "--json"])
-        .env("RAYON_NUM_THREADS", "2")
         .env("MALLOC_ARENA_MAX", "1")
         .output()
         .unwrap();

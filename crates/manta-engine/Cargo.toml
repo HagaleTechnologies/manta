@@ -15,7 +15,7 @@ publish = false
 anyhow = { workspace = true }
 libc = { workspace = true }
 num-complex = { workspace = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true }
 # MAN-734: `beacons` reads a recording's gap records from its metadata.
 serde_json = { workspace = true }
@@ -42,7 +42,9 @@ windows-sys = { version = "0.101", features = [
 
 [features]
 # MAN-323: FT8/FT4 decoding through pancetta-ft8 (C ft8_lib; Linux and macOS).
-ftx = ["dep:pancetta-ft8"]
+# rayon is only for the FT8/FT4 tap's one-thread pool (MAN-754: CW decoding
+# runs inline).
+ftx = ["dep:pancetta-ft8", "dep:rayon"]
 
 [dev-dependencies]
 coppa-audio = { workspace = true }

@@ -38,8 +38,8 @@ marked **(research-dependent)** are the only intentionally open questions.
 Data flows one direction. As built, every stage from the source read to the
 validator runs synchronously on one decode thread (live audio's capture
 callback fills coppa-audio's ring on cpal's own thread before that read;
-§10). The decoder pool is a
-rayon pass joined before the next batch, tokio serves sockets only, and the
+§10). The decoder pool runs on that same thread after each batch's per-hop
+work (MAN-754), tokio serves sockets only, and the
 two meet through a non-blocking broadcast send and shared atomics or
 short-held locks, never an await, so IQ never touches the async runtime.
 §10 has the detail, and marks the ring-and-thread design as a target, not
@@ -1334,8 +1334,9 @@ truth with realistic HF impairment already exists.**
 
 ## 10. Concurrency model
 
-**As built:** one decode thread, one rayon pass, tokio for sockets, and a
-non-blocking send plus shared atomics and short locks between them.
+**As built:** one decode thread per input, which also runs its tracks'
+decoders; tokio for sockets, and a non-blocking send plus shared atomics and
+short locks between them.
 
 - **Decode thread.** Every command that decodes runs the pipeline on its
   calling thread; for `run` that is the process's main thread (`main` is not
@@ -1362,15 +1363,18 @@ non-blocking send plus shared atomics and short locks between them.
   input that fails or panics ends only its own thread.
 - **Decoder pool.** Inside `process_hops` the per-hop work (detector,
   ownership, promotion, eviction) is sequential. Then, when at least one
-  decoding track has queued input or lead-in (MAN-760: an empty batch does
-  not wake the pool), one rayon parallel pass on rayon's global pool drains
-  each active track's lead-in (MAN-199: the recorded hops before its
-  promotion, replayed once) and then its `pending` buffer through its
-  decoder: tracks are work items, decoders are independent `Send` state
-  machines with no shared state. The pass is joined before `process_hops`
-  returns and its events are sequenced by `(sample_ts, track_id)` (SPEC §6
-  rule 6), so thread scheduling never reaches the output. `close_all` runs
-  the same pass at end of stream. `pending` is a per-track buffer on the
+  decoding track has queued input or lead-in (MAN-760: an empty batch runs
+  no decode pass), `drain_pool` runs each such track's lead-in (MAN-199: the
+  recorded hops before its promotion, replayed once) and then its `pending`
+  buffer through its decoder, in `track_id` order, on the decode thread:
+  tracks are work items, decoders are independent state machines with no
+  shared state. Its events are sequenced by `(sample_ts, track_id)` (SPEC §6
+  rule 6), so the order the decoders run in never reaches the output.
+  `close_all` does the same at end of stream. Until MAN-754 this was a rayon
+  pass on rayon's global pool; a batch's decoding takes about 20-100 µs,
+  less than waking the pool and waiting for it cost, and the idle workers'
+  spinning cost more CPU than the decoding
+  ([MAN-754](docs/DECISIONS/2026-12-31-man754-decode-tracks-on-the-input-thread.md)). `pending` is a per-track buffer on the
   decode thread, not a cross-thread queue: a decoding track's buffer is
   emptied every batch, and one still awaiting non-CW qualification (MAN-313)
   keeps a bounded backlog until a decoder is leased, with hysteresis — once
@@ -1393,7 +1397,9 @@ non-blocking send plus shared atomics and short locks between them.
   `ListenObservers` every `ACTIVE_TRACKS_POLL_INTERVAL` (MAN-118 D6), and
   `run`'s per-batch progress callback stores into the server's `Metrics`
   directly.
-- **Other threads.** rayon's workers; watchdogs in `soak`, `soak_metrics` and
+- **Other threads.** With the `ftx` feature, the FT8/FT4 tap's `ftx-decode`
+  thread and its one-thread `ftx-decode-pool` (`manta-engine::ftx::tap`);
+  watchdogs in `soak`, `soak_metrics` and
   `doctor`; threads that put a timeout on one blocking call (doctor's checks,
   the KiwiSDR connect, the list refresher's DNS lookup); and two background
   threads that hand the validator new lists: `manta-reload` (SIGHUP, through
