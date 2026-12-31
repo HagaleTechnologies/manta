@@ -622,6 +622,23 @@ pub(crate) fn resolve(cli: CliOverrides, loaded: &config::Loaded) -> Result<Reso
             .map_err(anyhow::Error::msg)?;
         }
     }
+    // MAN-732 D3: an rtl_tcp capture rate must divide the decoded rate by a
+    // power of two; the file's own key was checked at load.
+    if let (LiveSourceSpec::RtlTcp(rtl), Some(capture)) = (&spec, capture_rate_hz) {
+        let decoded =
+            manta_input::rtl_tcp::check_rate(f64::from(rtl.rate_hz)).map_err(anyhow::Error::msg)?;
+        config::check_rtl_tcp_capture_rate_hz(
+            if capture_from_flag {
+                "--capture-rate-hz"
+            } else {
+                "input.capture_rate_hz"
+            },
+            capture,
+            rtl.rate_hz,
+            decoded,
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
     let replay = resolve_replay_mode(cli_realtime, cli_loop, file_replay, &spec)?;
     // MAN-733 D7: the radio program owns a TCI input's centre.
     if matches!(spec, LiveSourceSpec::Tci(_)) && dial_freq_hz.is_some() {
@@ -695,6 +712,23 @@ fn spec_from_file(source: &config::SourceFromFile, cli_source_iq: bool) -> Resul
             host: host.clone(),
             port: *port,
             rate_hz: *rate_hz,
+        }),
+        config::SourceFromFile::RtlTcp {
+            host,
+            port,
+            freq_hz,
+            rate_hz,
+            gain_db,
+            direct_sampling,
+            freq_offset_hz,
+        } => LiveSourceSpec::RtlTcp(crate::source_spec::RtlTcpOpts {
+            host: host.clone(),
+            port: *port,
+            freq: *freq_hz,
+            rate_hz: *rate_hz,
+            gain_db: *gain_db,
+            direct_sampling: *direct_sampling,
+            freq_offset_hz: *freq_offset_hz,
         }),
         config::SourceFromFile::Soapy {
             driver,

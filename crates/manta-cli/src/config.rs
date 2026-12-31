@@ -117,6 +117,8 @@ const STRING_TYPED_ENV_KEYS: &[(&str, &str)] = &[
     ("input", "driver"),
     ("input", "group"),
     ("input", "interface"),
+    // MAN-732: `MANTA_INPUT_DIRECT_SAMPLING=q` is the string "q".
+    ("input", "direct_sampling"),
     ("spot", "blocklist_path"),
     ("spot", "notch_path"),
     ("spot", "cty_path"),
@@ -570,6 +572,9 @@ pub(crate) enum InputKind {
     Ka9q,
     Sdrconnect,
     Tci,
+    /// MAN-732: an RTL-SDR dongle behind an rtl_tcp server.
+    #[serde(rename = "rtl_tcp")]
+    RtlTcp,
 }
 
 impl InputKind {
@@ -583,6 +588,7 @@ impl InputKind {
             InputKind::Ka9q => "ka9q",
             InputKind::Sdrconnect => "sdrconnect",
             InputKind::Tci => "tci",
+            InputKind::RtlTcp => "rtl_tcp",
         }
     }
 
@@ -629,6 +635,15 @@ impl InputKind {
             InputKind::Ka9q => &["group", "port", "ssrc", "interface"],
             InputKind::Sdrconnect => &["host", "port", "freq_hz", "lna_state"],
             InputKind::Tci => &["host", "port", "rate_hz"],
+            InputKind::RtlTcp => &[
+                "host",
+                "port",
+                "freq_hz",
+                "rate_hz",
+                "gain_db",
+                "direct_sampling",
+                "freq_offset_hz",
+            ],
         }
     }
 }
@@ -670,6 +685,10 @@ struct InputToml {
     rate_hz: Option<f64>,
     gain_db: Option<f64>,
     lna_state: Option<u32>,
+    /// MAN-732: rtl_tcp direct sampling, `"off"`, `"i"` or `"q"`.
+    direct_sampling: Option<String>,
+    /// MAN-732: an upconverter's shift, Hz (rtl_tcp).
+    freq_offset_hz: Option<f64>,
     group: Option<String>,
     // i64, not u32, so a negative or too-large value gets the range message
     // rather than serde's.
@@ -1433,6 +1452,17 @@ pub(crate) enum SourceFromFile {
         port: u16,
         rate_hz: Option<u32>,
     },
+    /// MAN-732: an RTL-SDR dongle behind an rtl_tcp server. `freq_hz` is
+    /// the true RF centre; the tuner is set to `freq_hz + freq_offset_hz`.
+    RtlTcp {
+        host: String,
+        port: u16,
+        freq_hz: f64,
+        rate_hz: u32,
+        gain_db: Option<f64>,
+        direct_sampling: manta_input::rtl_tcp::DirectSampling,
+        freq_offset_hz: i64,
+    },
     Soapy {
         driver: String,
         freq_hz: f64,
@@ -1519,6 +1549,24 @@ impl std::fmt::Debug for SourceFromFile {
                 .field("port", port)
                 .field("rate_hz", rate_hz)
                 .finish(),
+            SourceFromFile::RtlTcp {
+                host,
+                port,
+                freq_hz,
+                rate_hz,
+                gain_db,
+                direct_sampling,
+                freq_offset_hz,
+            } => f
+                .debug_struct("RtlTcp")
+                .field("host", host)
+                .field("port", port)
+                .field("freq_hz", freq_hz)
+                .field("rate_hz", rate_hz)
+                .field("gain_db", gain_db)
+                .field("direct_sampling", direct_sampling)
+                .field("freq_offset_hz", freq_offset_hz)
+                .finish(),
             SourceFromFile::Soapy {
                 driver,
                 freq_hz,
@@ -1578,6 +1626,7 @@ impl SourceFromFile {
             SourceFromFile::Ka9q { .. } => InputKind::Ka9q,
             SourceFromFile::Sdrconnect { .. } => InputKind::Sdrconnect,
             SourceFromFile::Tci { .. } => InputKind::Tci,
+            SourceFromFile::RtlTcp { .. } => InputKind::RtlTcp,
         }
     }
 
@@ -1586,6 +1635,7 @@ impl SourceFromFile {
         match self {
             SourceFromFile::Kiwi { freq_hz, .. }
             | SourceFromFile::Sdrconnect { freq_hz, .. }
+            | SourceFromFile::RtlTcp { freq_hz, .. }
             | SourceFromFile::Soapy { freq_hz, .. }
             | SourceFromFile::Hpsdr { freq_hz, .. } => Some(*freq_hz),
             _ => None,
@@ -2914,6 +2964,11 @@ fn validate_input(
             host: req(t.host.clone(), "host", name)?,
             rate_hz: t.rate_hz.map(tci_rate_hz).transpose()?,
         },
+        InputKind::RtlTcp => rtl_tcp_source(
+            &t,
+            port(manta_input::rtl_tcp::DEFAULT_PORT)?,
+            shared.capture_rate_hz,
+        )?,
         InputKind::Kiwi => SourceFromFile::Kiwi {
             port: port(8073)?,
             host: req(t.host.clone(), "host", name)?,
@@ -2999,6 +3054,97 @@ fn validate_input(
     })
 }
 
+/// MAN-732 D3, D4: an rtl_tcp input's keys, checked here because the
+/// server confirms nothing, so manta is the only place a wrong setting is
+/// caught.
+fn rtl_tcp_source(
+    t: &InputToml,
+    port: u16,
+    capture_rate_hz: Option<f64>,
+) -> std::result::Result<SourceFromFile, String> {
+    use manta_input::rtl_tcp::{check_rate, DirectSampling, MAX_GAIN_DB};
+    let req = |v: Option<f64>, key: &str| {
+        v.ok_or_else(|| format!("input.{key} is required when input.type = \"rtl_tcp\""))
+    };
+    let host = t
+        .host
+        .clone()
+        .ok_or_else(|| "input.host is required when input.type = \"rtl_tcp\"".to_string())?;
+    let freq_hz = finite_positive("freq_hz", req(t.freq_hz, "freq_hz")?)?.round();
+    let rate = req(t.rate_hz, "rate_hz")?;
+    let decoded = check_rate(rate)?;
+    let rate_hz = rate as u32;
+    let gain_db = match t.gain_db {
+        Some(g) if !g.is_finite() || !(0.0..=MAX_GAIN_DB).contains(&g) => {
+            return Err(format!(
+                "input.gain_db must be from 0 to 50 dB when input.type = \"rtl_tcp\", got {g}"
+            ));
+        }
+        g => g,
+    };
+    let direct_sampling = match t.direct_sampling.as_deref() {
+        None => DirectSampling::Off,
+        Some(v) => DirectSampling::parse(v).ok_or_else(|| {
+            format!("input.direct_sampling must be \"off\", \"i\" or \"q\", got \"{v}\"")
+        })?,
+    };
+    let freq_offset_hz = match t.freq_offset_hz {
+        Some(o) if !o.is_finite() => {
+            return Err(format!("input.freq_offset_hz must be finite, got {o}"));
+        }
+        o => o.unwrap_or(0.0).round(),
+    };
+    if direct_sampling != DirectSampling::Off {
+        let mode = direct_sampling.as_str();
+        if freq_offset_hz != 0.0 {
+            return Err(format!("input.freq_offset_hz does not apply with direct_sampling = \"{mode}\": direct sampling bypasses the tuner, so freq_hz is the frequency sampled"));
+        }
+        if gain_db.is_some() {
+            return Err(format!("input.gain_db does not apply with direct_sampling = \"{mode}\": direct sampling bypasses the tuner whose gain it sets"));
+        }
+    }
+    let tuner = freq_hz + freq_offset_hz;
+    if !(1.0..=f64::from(u32::MAX)).contains(&tuner) {
+        return Err(format!("input.freq_hz + input.freq_offset_hz must be from 1 to 4294967295 Hz, the tuner frequency rtl_tcp takes, got {tuner}"));
+    }
+    if let Some(capture) = capture_rate_hz {
+        check_rtl_tcp_capture_rate_hz("input.capture_rate_hz", capture, rate_hz, decoded)?;
+    }
+    Ok(SourceFromFile::RtlTcp {
+        host,
+        port,
+        freq_hz,
+        rate_hz,
+        gain_db,
+        direct_sampling,
+        freq_offset_hz: freq_offset_hz as i64,
+    })
+}
+
+/// MAN-732 D3: an rtl_tcp `capture_rate_hz` (`name` is the file key or the
+/// flag) must be the decoded rate divided by a power of two, so the
+/// decimator can take it.
+pub(crate) fn check_rtl_tcp_capture_rate_hz(
+    name: &str,
+    capture: f64,
+    rate_hz: u32,
+    decoded: u32,
+) -> std::result::Result<(), String> {
+    let decoded_f = f64::from(decoded);
+    let ratio = decoded_f / capture;
+    let ok = capture.is_finite()
+        && capture > 0.0
+        && ratio >= 1.0
+        && ratio == ratio.trunc()
+        && (ratio as u64).is_power_of_two()
+        && crate::cli_parse::check_capture_rate_hz(name, capture).is_ok();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{name} {capture} is not {decoded} S/s divided by a power of two (rtl_tcp rate_hz {rate_hz} is decoded at {decoded} S/s)"))
+    }
+}
+
 /// D5: every source key set belongs to `input.type`, and a source key
 /// needs a type.
 /// MAN-733: a TCI `rate_hz` is a whole number in the TCI IQ rate list.
@@ -3038,7 +3184,7 @@ fn check_tci_shared_keys(t: &InputToml) -> std::result::Result<(), String> {
 }
 
 fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
-    let set: [(&str, bool); 24] = [
+    let set: [(&str, bool); 26] = [
         ("receivers", t.receivers.is_some()),
         ("device", t.device.is_some()),
         ("path", t.path.is_some()),
@@ -3063,11 +3209,13 @@ fn check_input_keys(t: &InputToml) -> std::result::Result<(), String> {
         ("bands", t.bands.is_some()),
         ("tuning_range_hz", t.tuning_range_hz.is_some()),
         ("auto_attenuation", t.auto_attenuation.is_some()),
+        ("direct_sampling", t.direct_sampling.is_some()),
+        ("freq_offset_hz", t.freq_offset_hz.is_some()),
     ];
     let Some(kind) = t.kind else {
         if let Some((key, _)) = set.iter().find(|(_, is_set)| *is_set) {
             return Err(format!(
-                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect, tci)"
+                "input.{key} needs input.type (one of audio, file, kiwi, soapy, hpsdr, ka9q, sdrconnect, tci, rtl_tcp)"
             ));
         }
         return Ok(());
@@ -6291,10 +6439,41 @@ mod tests {
         assert!(
             err.ends_with(
                 "[input]: input.group needs input.type (one of audio, file, kiwi, soapy, hpsdr, \
-                 ka9q, sdrconnect, tci)"
+                 ka9q, sdrconnect, tci, rtl_tcp)"
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn rtl_tcp_keys_load_from_the_environment() {
+        // `q` is not a TOML value and `rtl_tcp` must not be probed either:
+        // both are taken verbatim.
+        let loaded = load_env(
+            None,
+            &[
+                ("MANTA_INPUT_TYPE", "rtl_tcp"),
+                ("MANTA_INPUT_HOST", "127.0.0.1"),
+                ("MANTA_INPUT_FREQ_HZ", "7030000"),
+                ("MANTA_INPUT_RATE_HZ", "1536000"),
+                ("MANTA_INPUT_DIRECT_SAMPLING", "q"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.input.source,
+            Some(SourceFromFile::RtlTcp {
+                host: "127.0.0.1".into(),
+                port: 1234,
+                freq_hz: 7_030_000.0,
+                rate_hz: 1_536_000,
+                gain_db: None,
+                direct_sampling: manta_input::rtl_tcp::DirectSampling::Q,
+                freq_offset_hz: 0,
+            })
+        );
+        assert!(STRING_TYPED_ENV_KEYS.contains(&("input", "type")));
+        assert!(STRING_TYPED_ENV_KEYS.contains(&("input", "direct_sampling")));
     }
 
     #[test]

@@ -1053,8 +1053,8 @@ jobs:
             receiver server rebuilt from upstream source). **Run live, not yet stable or
             decode-checked:** SoapySDR (an SDRplay RSP1B) and KiwiSDR. **Software-only so far**
             (reference sources or a simulated radio): other protocol 1 radios, protocol 2,
-            ka9q-radio, SDRconnect, TCI and sound-card input. The outbound RBN uplink is
-            experimental and dry-run by default. Details:
+            ka9q-radio, SDRconnect, TCI, rtl_tcp and sound-card input. The outbound RBN
+            uplink is experimental and dry-run by default. Details:
             [Supported receivers](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#supported-receivers).
             Running an untested receiver?
             [Report your results](https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md),

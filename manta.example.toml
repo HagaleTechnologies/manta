@@ -257,7 +257,7 @@ station_callsign = "N0CALL"
 
 [input]
 
-# Receiver type: "audio", "file", "kiwi", "soapy", "hpsdr", "ka9q", "sdrconnect" or "tci". No default.
+# Receiver type: "audio", "file", "kiwi", "soapy", "hpsdr", "ka9q", "sdrconnect", "tci" or "rtl_tcp". No default.
 # Each type reads only its own settings below; "required" ones must be set.
 #type = "kiwi"
 
@@ -279,9 +279,9 @@ station_callsign = "N0CALL"
 
 # type = "kiwi", a KiwiSDR web receiver, and type = "hpsdr", an
 # HPSDR/Hermes radio (both inputs are included in every build):
-#host = "<your-receiver-host>"       # required for kiwi, sdrconnect and tci; optional for hpsdr (omit to discover)
+#host = "<your-receiver-host>"       # required for kiwi, sdrconnect, tci and rtl_tcp; optional for hpsdr (omit to discover)
 #mac = "02:11:22:33:44:55"           # hpsdr only: pin a discovered radio; cannot be combined with host
-#port = 8073                         # default 8073 for kiwi, 1024 for hpsdr, 5004 for ka9q, 5454 for sdrconnect, 40001 for tci
+#port = 8073                         # default 8073 for kiwi, 1024 for hpsdr, 5004 for ka9q, 5454 for sdrconnect, 40001 for tci, 1234 for rtl_tcp
 #protocol = "auto"                   # hpsdr: "auto" asks the radio; "1" (Hermes-Lite 2) or "2" (ANAN) skips asking
 #auto_attenuation = false            # hpsdr protocol 2: raise the radio's attenuator on ADC overload, lower it after 10 min quiet
 #lna_state = 4                     # sdrconnect only; no default: leave the radio's LNA state as found
@@ -289,21 +289,25 @@ station_callsign = "N0CALL"
 
 # type = "soapy", a SoapySDR device (needs a manta built with soapy support):
 #driver = "driver=rtlsdr"            # required: SoapySDR device arguments
-#gain_db = 30.0                      # no default: the device's automatic gain
+#gain_db = 30.0                      # no default: the device's automatic gain; rtl_tcp: 0 to 50 dB, unset sends no gain command
 # On an SDRplay, gain_db is an attenuation scale: a higher value is less sensitive; 0 is the most sensitive.
 
-# Shared by kiwi, soapy, hpsdr and sdrconnect:
-#freq_hz = 7030000.0                 # required for sdrconnect; other receivers may use bands instead
+# Shared by kiwi, soapy, hpsdr, sdrconnect and rtl_tcp:
+#freq_hz = 7030000.0                 # required for sdrconnect and rtl_tcp; other receivers may use bands instead
 #bands = ["40m"]                     # instead of freq_hz: "all", bands such as "40m", or centres in kHz such as "7030"
 #tuning_range_hz = [0.0, 30000000.0] # with bands: the receiver's tuning range, Hz; bands outside it are skipped
 # Optional HPSDR capacity declaration, only on the first input for a radio.
 # Shared HL2 receivers are probed at startup; other gateware needs this fallback.
 #receivers = 4
 # For soapy, choose a receiver rate equal to 93.75 Hz times a power of two of at least 4.
-#rate_hz = 192000.0                  # required for soapy and hpsdr: sample rate, Hz; optional for tci (24000 to 384000; omit to keep the radio program's rate)
+#rate_hz = 192000.0                  # required for soapy, hpsdr and rtl_tcp: sample rate, Hz; optional for tci (24000 to 384000; omit to keep the radio program's rate)
+# For rtl_tcp, rate_hz is the dongle's rate: 225001 to 300000 or 900001 to 3200000, such as 240000 or 2048000.
 
 # type = "sdrconnect", SDRconnect headless: host and freq_hz required.
 # type = "tci", a TCI radio program (ExpertSDR, AetherSDR): host required; the program owns the centre frequency.
+# type = "rtl_tcp", an RTL-SDR dongle behind an rtl_tcp server: host, freq_hz and rate_hz required.
+#direct_sampling = "off"             # rtl_tcp only: "i" or "q" samples HF directly on that ADC (an RTL-SDR Blog V3 uses "q")
+#freq_offset_hz = 0                  # rtl_tcp only: an upconverter's shift, Hz; the tuner is set to freq_hz + freq_offset_hz
 # type = "ka9q", a ka9q-radio (radiod) IQ channel over multicast. It reads
 # the channel's rate and frequency from radiod; port above is its RTP data port:
 #group = "239.101.6.1"               # required: the channel's data group, an IPv4 multicast address or the name in radiod's `data =` line

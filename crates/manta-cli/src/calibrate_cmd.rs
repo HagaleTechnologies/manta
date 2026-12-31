@@ -113,6 +113,8 @@ pub(crate) fn apply_tune_hz(resolved: &mut Resolved, tune_hz: f64) -> Result<()>
     match &mut resolved.spec {
         LiveSourceSpec::Kiwi(kiwi) => kiwi.freq = Some(tune_hz),
         LiveSourceSpec::Sdrconnect(opts) => opts.freq = Some(tune_hz),
+        // MAN-732 D11: rtl_tcp retunes by its configured RF centre.
+        LiveSourceSpec::RtlTcp(opts) => opts.freq = tune_hz,
         LiveSourceSpec::Soapy(soapy) => soapy.freq = Some(tune_hz),
         LiveSourceSpec::Hpsdr(hpsdr) => {
             hpsdr.freq = Some(
@@ -1069,6 +1071,25 @@ mod tests {
         let mut r = resolved_with(LiveSourceSpec::Sdrconnect(opts));
         apply_tune_hz(&mut r, 14_100_000.0).unwrap();
         assert!(matches!(r.spec,LiveSourceSpec::Sdrconnect(opts) if opts.freq==Some(14_100_000.0)));
+    }
+
+    #[test]
+    fn apply_tune_hz_retunes_an_rtl_tcp_input() {
+        let opts = crate::source_spec::RtlTcpOpts {
+            host: "127.0.0.1".into(),
+            port: 1234,
+            freq: 14_050_000.0,
+            rate_hz: 240_000,
+            gain_db: Some(30.0),
+            direct_sampling: manta_input::rtl_tcp::DirectSampling::Off,
+            freq_offset_hz: 125_000_000,
+        };
+        let mut r = resolved_with(LiveSourceSpec::RtlTcp(opts));
+        apply_tune_hz(&mut r, 14_100_000.0).unwrap();
+        assert!(
+            matches!(r.spec, LiveSourceSpec::RtlTcp(opts) if opts.freq == 14_100_000.0
+                && opts.freq_offset_hz == 125_000_000)
+        );
     }
 
     /// MAN-140 D17: a radiod channel is retuned in radiod, never by manta.

@@ -831,3 +831,62 @@ fn tci_has_no_configured_passband_before_connecting() {
         .configured_center_and_passband(None, None)
         .is_none());
 }
+
+fn rtl_tcp_opts() -> RtlTcpOpts {
+    RtlTcpOpts {
+        host: "192.168.1.30".into(),
+        port: 1234,
+        freq: 14_050_000.0,
+        rate_hz: 240_000,
+        gain_db: Some(30.0),
+        direct_sampling: manta_input::rtl_tcp::DirectSampling::Off,
+        freq_offset_hz: 0,
+    }
+}
+/// MAN-732 D11: rtl_tcp reconnects as SDRconnect does, capped at 5 s, and
+/// its centre is the configured one for the whole run.
+#[test]
+fn rtl_tcp_caps_reconnect_backoff_at_5_s_and_keeps_its_centre() {
+    let spec = LiveSourceSpec::RtlTcp(rtl_tcp_opts());
+    assert_eq!(spec.max_backoff(), Some(std::time::Duration::from_secs(5)));
+    assert!(!spec.centre_moves());
+    assert_eq!(spec.name(), "rtl_tcp");
+    assert!(spec.is_reconnectable());
+}
+#[test]
+fn rtl_tcp_has_no_configured_passband_before_connecting() {
+    assert!(LiveSourceSpec::RtlTcp(rtl_tcp_opts())
+        .configured_center_and_passband(None, None)
+        .is_none());
+}
+/// MAN-732 Design §3: the note line and its variants, and the config the
+/// source is opened with.
+#[test]
+fn rtl_tcp_note_line_names_the_tuning_rate_gain_and_mode() {
+    let opts = rtl_tcp_opts();
+    assert_eq!(
+        rtl_tcp_note(&opts, "tuner R820T", 29, 192_000),
+        "rtl_tcp 192.168.1.30:1234 (tuner R820T, 29 gain steps): tuned to 14050000 Hz; IQ at 240000 S/s, resampled to 192000 S/s; gain 30.0 dB; direct sampling off; rtl_tcp confirms no setting"
+    );
+    let upconverted = RtlTcpOpts {
+        freq_offset_hz: 125_000_000,
+        gain_db: None,
+        rate_hz: 1_536_000,
+        ..rtl_tcp_opts()
+    };
+    assert_eq!(
+        rtl_tcp_note(&upconverted, "tuner type 9", 0, 1_536_000),
+        "rtl_tcp 192.168.1.30:1234 (tuner type 9, 0 gain steps): tuner at 139050000 Hz for 14050000 Hz (freq_offset_hz 125000000); IQ at 1536000 S/s; gain not sent; direct sampling off; rtl_tcp confirms no setting"
+    );
+    let direct = RtlTcpOpts {
+        direct_sampling: manta_input::rtl_tcp::DirectSampling::Q,
+        gain_db: None,
+        ..rtl_tcp_opts()
+    };
+    assert!(rtl_tcp_note(&direct, "tuner R820T", 29, 192_000).contains("direct sampling Q"));
+    let cfg = rtl_tcp_config(&upconverted);
+    assert_eq!(cfg.freq_hz, 14_050_000);
+    assert_eq!(cfg.tuner_hz(), 139_050_000);
+    assert_eq!(cfg.gain_tenths_db, None);
+    assert_eq!(rtl_tcp_config(&rtl_tcp_opts()).gain_tenths_db, Some(300));
+}

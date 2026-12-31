@@ -23,6 +23,7 @@ Then:
   and Prometheus alerts.
 - [GUIDES/sdrconnect.md](GUIDES/sdrconnect.md): receiving SDRplay RSP IQ from SDRconnect headless.
 - [GUIDES/tci.md](GUIDES/tci.md): receiving IQ from a radio program's TCI server (ExpertSDR, AetherSDR).
+- [GUIDES/rtl_tcp.md](GUIDES/rtl_tcp.md): receiving an RTL-SDR dongle's IQ from an rtl_tcp server on another machine (MAN-732).
 - [GUIDES/ka9q-radio.md](GUIDES/ka9q-radio.md): feeding manta one
   ka9q-radio (radiod) channel over multicast.
 - [GUIDES/multiple-receivers.md](GUIDES/multiple-receivers.md): one daemon
