@@ -865,12 +865,13 @@ worked or not.
 
 | Input | Verification level | Latest passing hardware run (UTC) | Evidence |
 |---|---|---|---|
-| WAV file replay (`decode`, `listen --source`) | emulator only | | Generated IQ and audio WAV fixtures pass. |
+| IQ WAV file replay (`decode`) | verified on hardware | 2026-12-30 [MAN-698 B2 owner replay](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-29-man698-pre-digit-call-join.md) | The owner replay decoded B2, an off-air stereo IQ WAV of 40 m from CQ WW CW 2025, and passed the B2 false-call check. |
+| Audio WAV file replay (`listen --source`) | emulator only | | Generated 48 kHz mono audio WAV fixtures pass. |
 | Raw IQ file replay (`decode`, `listen --source`) | verified on hardware | 2026-12-24 [MAN-760 B1 paired replay](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md) | manta replayed the two recorded Red Pitaya bands on a Raspberry Pi 4. |
 | Named-pipe IQ (`listen --source <pipe> --source-iq --iq-format`) | verified on hardware | 2026-12-17 [MAN-632 FIFO run](https://github.com/HagaleTechnologies/manta/commit/c42b9699dead5f65648991829cbd46befa21ed40) | Live SDRplay RSP1B IQ via SDRconnect reached `ready: decoding` within two seconds. |
 | HPSDR protocol 1, Red Pitaya SDRlab 122-16 (`--hpsdr-host`) | verified on hardware | 2026-12-24 [MAN-760 B1 repeat](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md) | Two 96 kS/s live inputs ran on a Raspberry Pi 4 with zero recorded input loss. Use a rebuilt receiver server and `iq_swap = true`. |
 | HPSDR protocol 1, Hermes-Lite 2 and other protocol 1 radios | emulator only | | Simulated protocol 1 radio. |
-| HPSDR protocol 2, ANAN-class radios | emulator only | | Simulated protocol 2 radio. |
+| HPSDR protocol 2, ANAN-class radios and Red Pitaya | emulator only | | Simulated protocol 2 radio. No protocol 2 hardware run is recorded, and whether the Red Pitaya receiver image speaks protocol 2 is unconfirmed. |
 | ka9q-radio (radiod): RX-888 and others (`--ka9q-group`) | emulator only | | Fake radiod replayed IQ over loopback. |
 | SDRconnect headless, SDRplay RSPs (`type = "sdrconnect"`) | emulator only | | Simulated SDRconnect server. |
 | TCI radio programs, ExpertSDR and AetherSDR (`type = "tci"`) | emulator only | | Simulated TCI server. |

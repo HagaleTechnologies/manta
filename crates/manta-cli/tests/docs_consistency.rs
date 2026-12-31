@@ -514,25 +514,75 @@ const RECEIVER_LEVEL_VERIFIED: &str = "verified on hardware";
 const RECEIVER_LEVEL_EMULATOR: &str = "emulator only";
 const RECEIVER_LEVEL_UNTESTED: &str = "untested";
 
-/// The input-cell key and verification level of every row the Supported
-/// receivers table must carry, each exactly once (AC1). WAV and raw IQ
-/// replay are separate rows: the raw capture's hardware run has a scope a
-/// shared "file replay" row would blur.
-const RECEIVER_TABLE: &[(&str, &str)] = &[
-    ("WAV file replay", RECEIVER_LEVEL_EMULATOR),
-    ("Raw IQ file replay", RECEIVER_LEVEL_VERIFIED),
-    ("Named-pipe", RECEIVER_LEVEL_VERIFIED),
-    ("Red Pitaya", RECEIVER_LEVEL_VERIFIED),
-    ("Hermes-Lite 2", RECEIVER_LEVEL_EMULATOR),
-    ("protocol 2", RECEIVER_LEVEL_EMULATOR),
-    ("ka9q-radio", RECEIVER_LEVEL_EMULATOR),
-    ("SDRconnect", RECEIVER_LEVEL_EMULATOR),
-    ("TCI", RECEIVER_LEVEL_EMULATOR),
-    ("rtl_tcp", RECEIVER_LEVEL_EMULATOR),
-    ("KiwiSDR", RECEIVER_LEVEL_VERIFIED),
-    ("Sound card", RECEIVER_LEVEL_UNTESTED),
-    ("SoapySDR", RECEIVER_LEVEL_UNTESTED),
+/// The input-cell key of every row the Supported receivers table must
+/// carry, each exactly once (AC1). IQ WAV, audio WAV and raw IQ replay are
+/// separate rows: each has its own evidence, which a shared "file replay"
+/// row would blur. Red Pitaya appears under protocol 1 and protocol 2, so its
+/// key names the protocol. The level a row holds is not pinned here: the
+/// README's level is the current claim, which a maintainer upgrades when a
+/// qualifying run is documented or downgrades when its run expires.
+const RECEIVER_INPUTS: &[&str] = &[
+    "IQ WAV file replay",
+    "Audio WAV file replay",
+    "Raw IQ file replay",
+    "Named-pipe",
+    "protocol 1, Red Pitaya",
+    "Hermes-Lite 2",
+    "protocol 2",
+    "ka9q-radio",
+    "SDRconnect",
+    "TCI",
+    "rtl_tcp",
+    "KiwiSDR",
+    "Sound card",
+    "SoapySDR",
 ];
+
+const RECEIVER_LEVELS: [&str; 3] = [
+    RECEIVER_LEVEL_VERIFIED,
+    RECEIVER_LEVEL_EMULATOR,
+    RECEIVER_LEVEL_UNTESTED,
+];
+
+/// AC1's row rules for a whole README (or a fixture shaped like one): each
+/// input in `RECEIVER_INPUTS` appears in exactly one row, there are no
+/// other rows, every row carries one of the three levels, and only a
+/// "verified on hardware" row has a run cell. Whether that run cell is
+/// valid and fresh is `hardware_run_problems`'s job.
+fn receiver_table_problems(md: &str) -> Vec<String> {
+    let rows = supported_receiver_rows(md);
+    let mut problems = Vec::new();
+    if rows.len() != RECEIVER_INPUTS.len() {
+        problems.push(format!(
+            "Supported receivers must carry exactly {} input rows, found {}",
+            RECEIVER_INPUTS.len(),
+            rows.len()
+        ));
+    }
+    for key in RECEIVER_INPUTS {
+        let hits = rows.iter().filter(|row| row.input.contains(key)).count();
+        if hits != 1 {
+            problems.push(format!(
+                "`{key}` must appear in exactly one input cell, found {hits}"
+            ));
+        }
+    }
+    for row in &rows {
+        if !RECEIVER_LEVELS.contains(&row.level.as_str()) {
+            problems.push(format!(
+                "`{}` has level `{}`, not one of {RECEIVER_LEVELS:?}",
+                row.input, row.level
+            ));
+        }
+        if row.level != RECEIVER_LEVEL_VERIFIED && !row.run.is_empty() {
+            problems.push(format!(
+                "`{}` makes no hardware claim, so its run cell must be blank, found `{}`",
+                row.input, row.run
+            ));
+        }
+    }
+    problems
+}
 
 /// One data row of the Supported receivers table. The Evidence cell is
 /// pinned by wording tests (`hardware_status_describes_...`), not parsed.
@@ -586,17 +636,34 @@ fn today_utc_day() -> i64 {
         .div_euclid(86_400)
 }
 
-/// Whether a run citation is checkable offline: either a repo-relative
-/// link that resolves in this checkout, or an https GitHub link to this
-/// repository pinned to a full 40-hex commit (a blob link must name a
-/// file the checkout actually has). Returns the problem, if any.
+/// Whether a run citation is checkable offline and names a run record:
+/// either an https GitHub commit link to this repository pinned to a full
+/// 40-hex commit, or a link (repo-relative, or an https blob link pinned
+/// to a full 40-hex commit) to a decision record under `docs/DECISIONS/`
+/// that this checkout has, since a ticket's outcome goes in its decision
+/// record. Any other file, README's own table included, is not a run
+/// record. Returns the problem, if any.
 fn run_citation_problem(target: &str) -> Option<String> {
+    let names_a_decision_record = |file: &str| {
+        let records = repo_root()
+            .join("docs/DECISIONS")
+            .canonicalize()
+            .expect("docs/DECISIONS exists");
+        !file.is_empty()
+            && repo_root().join(file).canonicalize().is_ok_and(|path| {
+                path.is_file()
+                    && path.starts_with(&records)
+                    && path.extension().is_some_and(|ext| ext == "md")
+            })
+    };
     if !target.starts_with("https://") {
-        return if relative_link_resolves("README.md", target) {
+        let file = target.split('#').next().unwrap_or(target);
+        return if names_a_decision_record(file) {
             None
         } else {
             Some(format!(
-                "relative run citation `{target}` does not resolve in this checkout"
+                "relative run citation `{target}` names no decision record under \
+                 docs/DECISIONS/ in this checkout"
             ))
         };
     }
@@ -623,9 +690,10 @@ fn run_citation_problem(target: &str) -> Option<String> {
                 "blob citation `{target}` is not pinned to a full 40-hex commit"
             ));
         }
-        if !repo_root().join(file).is_file() {
+        if !names_a_decision_record(file) {
             return Some(format!(
-                "blob citation `{target}` names no file in this checkout"
+                "blob citation `{target}` names no decision record under docs/DECISIONS/ \
+                 in this checkout"
             ));
         }
         None
@@ -639,7 +707,8 @@ fn run_citation_problem(target: &str) -> Option<String> {
 /// Every way a "verified on hardware" row's run cell can claim more than
 /// the evidence on record (AC2, AC3): the cell must carry exactly one
 /// `YYYY-MM-DD` date, which opens the cell and is a real UTC calendar
-/// day, followed by exactly one run citation; the date must not be in the
+/// day, followed by exactly one named Markdown link to a run record (a
+/// pinned commit or a decision record); the date must not be in the
 /// future, and must be no more than 90 UTC calendar days before `now_day`
 /// (a row at exactly 90 days passes, 91 fails).
 fn hardware_run_problems(input: &str, run: &str, now_day: i64) -> Vec<String> {
@@ -676,6 +745,15 @@ fn hardware_run_problems(input: &str, run: &str, now_day: i64) -> Vec<String> {
             "{input}: run cell `{run}` names no run citation link"
         ));
     }
+    // `link_targets` matches `](target)` alone, so a cell missing its
+    // opening bracket (which Markdown renders as plain text) would pass it:
+    // the citation must be exactly one named Markdown link.
+    let one_named_link = regex::Regex::new(r"^\[[^\[\]]+\]\([^()\s]+\)$").unwrap();
+    if !citation.is_empty() && !one_named_link.is_match(citation) {
+        problems.push(format!(
+            "{input}: run citation `{citation}` must be one Markdown link, `[run name](target)`"
+        ));
+    }
     if targets.len() > 1 {
         problems.push(format!(
             "{input}: run cell `{run}` must cite one run, found {} links",
@@ -708,7 +786,7 @@ fn hardware_run_problems(input: &str, run: &str, now_day: i64) -> Vec<String> {
 }
 
 /// AC1: the Inputs link opens the Supported receivers table, each of the
-/// 13 named input paths appears exactly once with exactly one of the
+/// 14 named input paths appears exactly once with exactly one of the
 /// three levels, only "verified on hardware" rows carry a run cell, and
 /// the section still invites a hardware report.
 #[test]
@@ -725,35 +803,13 @@ fn readme_supported_receivers_cover_each_input() {
         ),
         "the table's four columns changed; update the tests that read them"
     );
-    let rows = supported_receiver_rows(&readme);
-    assert_eq!(
-        rows.len(),
-        RECEIVER_TABLE.len(),
-        "Supported receivers must carry exactly {} input rows",
-        RECEIVER_TABLE.len()
+    let problems = receiver_table_problems(&readme);
+    assert!(
+        problems.is_empty(),
+        "Supported receivers rows: {}",
+        problems.join("; ")
     );
-    for (key, level) in RECEIVER_TABLE {
-        let hits: Vec<&ReceiverRow> = rows.iter().filter(|row| row.input.contains(key)).collect();
-        assert_eq!(
-            hits.len(),
-            1,
-            "`{key}` must appear in exactly one input cell, found {}",
-            hits.len()
-        );
-        assert_eq!(hits[0].level, *level, "`{key}`");
-        if *level != RECEIVER_LEVEL_VERIFIED {
-            assert!(
-                hits[0].run.is_empty(),
-                "`{key}` makes no hardware claim, so its run cell must be blank, found `{}`",
-                hits[0].run
-            );
-        }
-    }
-    for level in [
-        RECEIVER_LEVEL_VERIFIED,
-        RECEIVER_LEVEL_EMULATOR,
-        RECEIVER_LEVEL_UNTESTED,
-    ] {
+    for level in RECEIVER_LEVELS {
         assert!(
             receivers.contains(&format!("\"{level}\" means")),
             "the section no longer defines the level \"{level}\""
@@ -768,6 +824,81 @@ fn readme_supported_receivers_cover_each_input() {
     assert!(repo_root()
         .join(".github/ISSUE_TEMPLATE/hardware_report.md")
         .exists());
+}
+
+/// The documented refresh rule: when a hardware row's run expires, a
+/// maintainer downgrades it and clears its run cell, and when a qualifying
+/// run is documented, a row may be upgraded. The row checks accept both
+/// and still reject a level outside the three and a run cell on a row
+/// that makes no hardware claim.
+#[test]
+fn receiver_table_accepts_a_documented_upgrade_or_downgrade() {
+    let readme = doc("README.md");
+    let edit_row = |prefix: &str, level: &str, run: &str| {
+        let mut found = false;
+        let edited: Vec<String> = readme
+            .lines()
+            .map(|line| {
+                if !line.starts_with(prefix) {
+                    return line.to_string();
+                }
+                found = true;
+                let mut cells: Vec<String> = line.split('|').map(str::to_string).collect();
+                cells[2] = format!(" {level} ");
+                cells[3] = format!(" {run} ");
+                cells.join("|")
+            })
+            .collect();
+        assert!(
+            found,
+            "README has no Supported receivers row starting `{prefix}`"
+        );
+        edited.join("\n")
+    };
+    let run = "2026-12-24 [MAN-760 B1 paired replay](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/docs/DECISIONS/2026-12-24-man760-live-reads-fill-full-blocks.md)";
+    for (prefix, level, run, why) in [
+        (
+            "| Named-pipe",
+            RECEIVER_LEVEL_UNTESTED,
+            "",
+            "a downgrade to untested",
+        ),
+        (
+            "| Named-pipe",
+            RECEIVER_LEVEL_EMULATOR,
+            "",
+            "a downgrade to emulator only",
+        ),
+        (
+            "| Sound card",
+            RECEIVER_LEVEL_VERIFIED,
+            run,
+            "an upgrade with a run cell",
+        ),
+    ] {
+        let problems = receiver_table_problems(&edit_row(prefix, level, run));
+        assert!(
+            problems.is_empty(),
+            "{why} must pass the row checks: {problems:?}"
+        );
+    }
+    for (prefix, level, run, why) in [
+        (
+            "| Named-pipe",
+            "proven on hardware",
+            run,
+            "a level outside the three",
+        ),
+        (
+            "| Named-pipe",
+            RECEIVER_LEVEL_UNTESTED,
+            run,
+            "a run cell on an untested row",
+        ),
+    ] {
+        let problems = receiver_table_problems(&edit_row(prefix, level, run));
+        assert!(!problems.is_empty(), "{why} must fail the row checks");
+    }
 }
 
 /// AC2: every "verified on hardware" row's run cell carries one dated,
@@ -794,8 +925,9 @@ fn readme_supported_receivers_hardware_runs_are_current() {
 
 /// AC2, fixtures: the same validator rejects a blank run cell, a cell with
 /// no date, a malformed date, an impossible calendar date, a future date,
-/// a date with no citation link, two dates, and two citations, and accepts
-/// a well-formed cell. The reference day is fixed so the fixtures are
+/// a date with no citation link, two dates, two citations, a link missing
+/// its opening bracket, a link back to README's own table, and a link to
+/// a file that is not a decision record, and accepts a well-formed cell. The reference day is fixed so the fixtures are
 /// deterministic.
 #[test]
 fn hardware_run_metadata_rejects_invalid_evidence() {
@@ -833,6 +965,30 @@ fn hardware_run_metadata_rejects_invalid_evidence() {
         (
             format!("2026-12-24 [A]({blob}) [B]({blob})"),
             "two citations",
+        ),
+        (
+            format!("2026-12-24 MAN-760 B1 paired replay]({blob})"),
+            "a link missing its opening bracket, which Markdown renders as plain text",
+        ),
+        (
+            "2026-12-24 [Supported receivers](#supported-receivers)".to_string(),
+            "a link back to the table itself",
+        ),
+        (
+            "2026-12-24 [Supported receivers](README.md#supported-receivers)".to_string(),
+            "a relative link back to the table's own page",
+        ),
+        (
+            "2026-12-24 [Supported receivers](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/README.md#supported-receivers)".to_string(),
+            "a pinned link back to the table's own page",
+        ),
+        (
+            "2026-12-24 [Cargo manifest](Cargo.toml)".to_string(),
+            "a relative link to a file that is not a run record",
+        ),
+        (
+            "2026-12-24 [Cargo manifest](https://github.com/HagaleTechnologies/manta/blob/5d482f122b56bb2a89833d970da8d16573821865/Cargo.toml)".to_string(),
+            "a pinned link to a file that is not a run record",
         ),
     ];
     for (cell, why) in &cases {

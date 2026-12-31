@@ -303,12 +303,16 @@ class ReleaseJobTests(unittest.TestCase):
         # keeping the RBN-uplink sentence, the hardware report link and the unsigned macOS
         # instructions, linking README at the released tag rather than a fixed version.
         body = " ".join((with_field(publish_step(), "body") or "").split())
+        # The anchor and the tag ref are one needle: a receiver link to `main` must fail even
+        # while other links in the body carry the tag.
         for needle in ("**Receivers:**", "verification level and run evidence",
-                       "README.md#supported-receivers",
+                       "(https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}"
+                       "/README.md#supported-receivers)",
                        "RBN uplink is experimental and dry-run by default",
                        "issues/new?template=hardware_report.md",
                        "not signed or notarized", "xattr -dr com.apple.quarantine",
-                       "README.md#unsigned-macos-download", "gh attestation verify"):
+                       "(https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}"
+                       "/README.md#unsigned-macos-download)", "gh attestation verify"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, body)
         for stale in ("**Receivers proven on hardware:**", "**Software-only so far**",
@@ -322,7 +326,8 @@ class ReleaseJobTests(unittest.TestCase):
         # MAN-82, MAN-539: the notes keep the alpha label, the verification link and the ALSA
         # note, and say which archive SoapySDR users take and what to install first.
         body = " ".join((with_field(publish_step(), "body") or "").split())
-        for needle in (D7_PHRASE, "#verifying-a-downloaded-release", "libasound2", SOAPY_ARCHIVE,
+        for needle in (D7_PHRASE, "/blob/${{ github.ref_name }}/docs/RUNBOOKS/release.md"
+                       "#verifying-a-downloaded-release", "libasound2", SOAPY_ARCHIVE,
                        "Ubuntu 24.04 x86_64", "libsoapysdr0.8", "SoapySDR module", "SDRplay",
                        SOAPY_ARM64_ARCHIVE, "Raspberry Pi OS"):
             with self.subTest(needle=needle):
