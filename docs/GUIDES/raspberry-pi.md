@@ -182,9 +182,8 @@ It uses the default HPSDR port 1024 and discovers the only available radio.
 When several answer, manta lists their addresses, MACs and board types and
 exits. Set `mac = "02:11:22:33:44:55"` in `[input]` with the MAC from
 `manta devices` to select one. Use `host` instead of `mac` to bypass discovery.
-Protocol 1 is proven on a Red Pitaya SDRlab 122-16 with `iq_swap = true`; a
-Hermes-Lite 2 and protocol 2 radios are untested on hardware
-([Supported receivers](../../README.md#supported-receivers)). Check your edited config:
+See [Supported receivers](../../README.md#supported-receivers) for OpenHPSDR
+verification and Red Pitaya setup notes. Check your edited config:
 
 ```sh
 manta config check --config manta.toml

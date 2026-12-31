@@ -1026,8 +1026,8 @@ jobs:
       # M2/M3 acceptance gates. A SemVer pre-release tag (`v0.2.0-rc.1`) is a GitHub
       # pre-release, so releases/latest -- README's download links -- never serves one, and
       # only the newest stable tag observed by the check above becomes Latest. The platform
-      # and receiver statuses in `body` summarise README's "Download a release" and
-      # "Supported receivers" tables; change them together.
+      # text in `body` summarises README's "Download a release" table, and the receiver
+      # sentence points at README's "Supported receivers" table; change them together.
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*
@@ -1048,15 +1048,10 @@ jobs:
             pending real-hardware validation. The `linux/arm/v7` Docker image is built but untested.
             [Platform status](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#download-a-release).
 
-            **Receivers proven on hardware:** WAV and raw IQ file replay, named-pipe IQ, and
-            OpenHPSDR protocol 1 on a Red Pitaya SDRlab 122-16 (needs `iq_swap = true` and a
-            receiver server rebuilt from upstream source). **Run live, not yet stable or
-            decode-checked:** SoapySDR (an SDRplay RSP1B) and KiwiSDR. **Software-only so far**
-            (reference sources or a simulated radio): other protocol 1 radios, protocol 2,
-            ka9q-radio, SDRconnect, TCI, rtl_tcp and sound-card input. The outbound RBN
-            uplink is experimental and dry-run by default. Details:
-            [Supported receivers](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#supported-receivers).
-            Running an untested receiver?
+            **Receivers:** see
+            [Supported receivers](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#supported-receivers)
+            for each input's verification level and run evidence. The outbound RBN
+            uplink is experimental and dry-run by default. Running an untested receiver?
             [Report your results](https://github.com/HagaleTechnologies/manta/issues/new?template=hardware_report.md),
             whether it worked or not.
 
