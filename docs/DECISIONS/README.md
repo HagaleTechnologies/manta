@@ -22,6 +22,11 @@ conflicts in a merge, regenerate it:
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2026-12-31 | MAN-831 | [MAN-831: each channel's floor push waits on one cache miss instead of three, and the quartile cache covers a bin range](2026-12-31-man831-floor-miss-chain.md) |
+| 2026-12-31 | MAN-754 | [MAN-754: each input decodes its tracks on its own thread, not in a shared pool](2026-12-31-man754-decode-tracks-on-the-input-thread.md) |
+| 2026-12-31 | MAN-753 | [MAN-753: the detector's hop sweep converts channel power to dB without a libm logarithm](2026-12-31-man753-detector-power-db.md) |
+| 2026-12-31 | MAN-732 | [MAN-732 rtl_tcp input](2026-12-31-man732-rtl-tcp-input.md) |
+| 2026-12-31 | MAN-689 | [MAN-689: supported receivers carry a verification level and a dated, fresh hardware run](2026-12-31-man689-supported-receiver-verification.md) |
 | 2026-12-30 | MAN-752 | [MAN-752: track bookkeeping is repaired where tracks changed, not rebuilt every hop](2026-12-30-man752-incremental-track-bookkeeping.md) |
 | 2026-12-30 | MAN-746 | [MAN-746: Move the CPU-budget scene clear of digital windows](2026-12-30-man746-cpu-budget-scene-centre.md) |
 | 2026-12-29 | MAN-731 | [MAN-731: a repeat spot between two RBN reports of its call on its frequency is a true positive](2026-12-29-man731-repeat-spots-between-rbn-reports.md) |
