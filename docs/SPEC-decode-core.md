@@ -2760,7 +2760,8 @@ defaults.
    design put an `rtrb` ring between an input thread and a channelizer
    thread, per-track queues in front of a decoder pool, and a crossbeam
    channel into tokio. The implementation reads, channelizes, detects,
-   decodes and validates synchronously on one thread; the decoder pool is a
-   rayon pass joined every batch, and §6 rule 6 keeps its output independent
-   of scheduling. ARCHITECTURE §10 describes this model and keeps the ring
+   decodes and validates synchronously on one thread; the decoder pool
+   drains each batch's queued tracks on that thread (MAN-754; a rayon pass
+   until then), and §6 rule 6 keeps its output independent of the order the
+   decoders run in. ARCHITECTURE §10 describes this model and keeps the ring
    design as a target with the measurement that would justify building it.

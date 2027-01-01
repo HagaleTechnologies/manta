@@ -1,14 +1,15 @@
 //! MAN-760 AC8: what packet-sized reads cost against full-block reads, in
 //! CPU-seconds, through `listen_inputs` with one input. A profiling harness,
 //! not a CI gate (AGENTS.md, "CPU budget"): `#[ignore]`, Unix only. Run it
-//! once per pool size, release build, and compare builds back to back:
+//! in a release build, and compare builds back to back:
 //!
 //! ```sh
-//! for t in 1 2 4; do
-//!   RAYON_NUM_THREADS=$t cargo test --release -p manta-engine --locked \
-//!     --test read_size_cost -- --ignored --nocapture
-//! done
+//! cargo test --release -p manta-engine --locked --test read_size_cost -- --ignored --nocapture
 //! ```
+//!
+//! Since MAN-754 decoding starts no pool, so `RAYON_NUM_THREADS` changes
+//! nothing; the printed `pool` label stays so output from older builds
+//! still compares.
 //!
 //! It prints the median of three runs per scene and read size, and each
 //! cell's ratio to the 2048-sample cell (the shape a file gives). Results:

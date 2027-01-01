@@ -13,12 +13,16 @@
 //!   is reported [`CycleOutcome::Dropped`]. One `ftx-decode` thread takes
 //!   the oldest pending slot across every mailbox.
 //!
-//! Every decode runs inside one process-wide one-thread rayon pool, so the
-//! decoder's internal parallelism never competes with the CW decoder pool.
+//! With the `ftx` feature, every decode runs inside one process-wide
+//! one-thread rayon pool, so the decoder's internal parallelism never
+//! competes with the CW decode threads (MAN-754: each input decodes its
+//! tracks on its own thread).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+#[cfg(feature = "ftx")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime};
 
 use anyhow::Result;
@@ -133,6 +137,7 @@ pub struct TapSpec {
 }
 
 /// The process-wide one-thread pool every FT8/FT4 decode runs in.
+#[cfg(feature = "ftx")]
 fn decode_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -144,14 +149,20 @@ fn decode_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-/// Decode one slot inside the shared pool, timing it. A decoder error is
+/// Decode one slot (inside the shared pool with `ftx`), timing it. A decoder error is
 /// a slot with no messages and the error's text.
 fn decode_slot(
     decoder: &mut dyn CycleDecode,
     audio: &[f32],
 ) -> (Vec<FtxMessage>, f64, Option<String>) {
     let t0 = Instant::now();
+    #[cfg(feature = "ftx")]
     let decoded = decode_pool().install(|| decoder.decode(audio));
+    // MAN-754: without `ftx` no real decoder is linked (`new_decoder` is
+    // `None`), so there is no internal parallelism to confine and `rayon`
+    // is not a dependency: a stand-in decoder runs on the calling thread.
+    #[cfg(not(feature = "ftx"))]
+    let decoded = decoder.decode(audio);
     let decode_s = t0.elapsed().as_secs_f64();
     match decoded {
         Ok(messages) => (messages, decode_s, None),

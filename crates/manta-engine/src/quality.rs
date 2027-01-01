@@ -3,8 +3,8 @@
 //! the repetition gate's result distribution, and the validator's
 //! decisions by reason and role-skipped call occurrences by role (MAN-207). Shared-atomic for the same
 //! reason `latency.rs` is: the decode loop must never block on whatever is
-//! consuming this. `observe_rail_ratio` runs on `drain_pool`'s rayon
-//! workers, so every method takes `&self` and uses relaxed atomics only.
+//! consuming this. Every input's decode thread shares one observer
+//! (`multi.rs`), so every method takes `&self` and uses relaxed atomics only.
 //!
 //! Write-only from the decode path: nothing here is read back into
 //! decoding, so file replay stays byte-identical with or without it.
