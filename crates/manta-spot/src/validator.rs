@@ -1215,6 +1215,14 @@ pub struct RefinedWord {
 /// absorbed (`CharDecoded::restored`).
 pub const FINAL_ELEMENT_HYPOTHESIS: &str = "final-element";
 
+/// MAN-645: the [`RefinedWord::hypothesis`] of a reading produced by the
+/// learned second reader, not by any classical re-decode. Only this
+/// hypothesis runs the D9 corroboration guard
+/// ([`Validator::learned_verdict`]): a learned reading may replace a word
+/// only when an independent counted copy of the call it reads already
+/// supports it.
+pub const LEARNED_HYPOTHESIS: &str = "learned";
+
 /// MAN-515: what [`Validator::apply_refinement_with_outcome`] did with one
 /// refined reading, for the scheduler's outcome counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1231,6 +1239,11 @@ pub enum RefinementOutcome {
     /// that can never be spotted, so it was refused: the decoded word,
     /// its support and its ledger entry are untouched.
     Rejected,
+    /// MAN-645 (D9): a learned reading no counted copy supports. Nothing
+    /// moved, nothing was recorded -- silent, exactly like MAN-820's
+    /// refused re-read -- so the observation and decision streams are
+    /// unchanged. Never returned for a classical hypothesis.
+    Uncorroborated,
 }
 
 /// MAN-525: the nearest other track's frequency distance from `freq_hz`,
@@ -1292,6 +1305,70 @@ pub struct RefineCandidate<'a> {
 /// speed trigger. `SpeedUpdate` fires only on a >= 1 WPM change (SPEC
 /// §5), so "no update across two whole words" means the estimate held.
 pub const STABLE_SPEED_WORDS: u64 = 2;
+
+/// MAN-645 (D8): one retained occurrence the learned second reader may
+/// re-read (`Validator::learned_candidates`). An owned value, unlike
+/// [`RefineCandidate`]: the engine-side learned pass holds it across the
+/// read, with no borrow of the validator. Deciding anything stays with
+/// the validator.
+#[derive(Debug, Clone)]
+pub struct LearnedCandidate {
+    pub track_id: u32,
+    pub word_seq: u64,
+    /// The occurrence's currently decoded reading, as the reader's
+    /// selection window is matched back to it.
+    pub call: String,
+    /// `(start_ts, end_ts)` of the occurrence.
+    pub span: (u64, u64),
+    /// The track's current speed, for the reader's expected-dit timing.
+    pub wpm: f32,
+    /// The arithmetic mean of the word's per-character decode
+    /// confidences (`Word::confidences`); `0.0` for a word with none.
+    pub mean_confidence: f32,
+    /// Which admission rule let the word in.
+    pub admitted_by: LearnedAdmission,
+}
+
+/// MAN-645 (D8): which of [`Validator::learned_candidates`]'s two
+/// admission rules offered a word to the learned reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LearnedAdmission {
+    /// The same trigger `refine_candidates` uses: the word was withheld
+    /// below its repetition requirement or beaten by a rival
+    /// (`refine_hint`), or the decoder offered per-character
+    /// alternatives it never resolved.
+    Ambiguous,
+    /// The word is call-shaped and its mean per-character confidence is
+    /// below `learned_admit_below` -- a reading `refine_candidates`
+    /// never offers the classical scheduler.
+    LowConfidence,
+}
+
+/// MAN-645 (D8): whether `text` looks like it could be a callsign
+/// without deciding whether it is one: 3 to 10 characters, every one of
+/// `A-Z`, `0-9` or `/`, with at least one letter. Deliberately wider
+/// than `grammar::is_plausible` -- the whole point of the learned reader
+/// is to re-read weak readings the grammar would refuse.
+fn is_call_shaped(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    (3..=10).contains(&chars.len())
+        && chars
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '/')
+        && chars.iter().any(|c| c.is_ascii_alphabetic())
+}
+
+/// MAN-645 (D8): the arithmetic mean of a word's per-character decode
+/// confidences. Not `confidence::geo_mean` (the geometric mean the
+/// confidence score uses): admission here is a weak-signal dial, where
+/// one drowned character must not hide three healthy ones.
+/// `0.0` for a word with no characters.
+fn mean_confidence(confidences: &[f32]) -> f32 {
+    if confidences.is_empty() {
+        return 0.0;
+    }
+    confidences.iter().sum::<f32>() / confidences.len() as f32
+}
 
 impl Validator {
     /// Parses the supplied country and known-callsign tables.
@@ -2113,6 +2190,60 @@ impl Validator {
         out
     }
 
+    /// MAN-645 (D8): retained occurrences the learned second reader may
+    /// re-read, as an owned list ordered by `(track_id, word_seq)`. The
+    /// window is the same one `refine_candidates` walks: attempted words
+    /// whose span ends inside the last `lookback_samples` before
+    /// `now_ts`. A word is admitted when it is ambiguous (the same
+    /// trigger `refine_candidates` uses: `refine_hint` or any non-empty
+    /// `char_alternatives`) OR when it is call-shaped
+    /// ([`is_call_shaped`]) and its mean per-character confidence is
+    /// below `admit_below` -- the low-confidence readings the classical
+    /// scheduler never sees. `RefineCandidate` and `refine_candidates`
+    /// are untouched. Decides nothing and records nothing.
+    pub fn learned_candidates(
+        &self,
+        now_ts: u64,
+        lookback_samples: u64,
+        admit_below: f32,
+    ) -> Vec<LearnedCandidate> {
+        let cutoff = now_ts.saturating_sub(lookback_samples);
+        let mut out = Vec::new();
+        for (&track_id, track) in &self.tracks {
+            for word in &track.words {
+                if !word.attempted {
+                    continue;
+                }
+                if word.end_ts < cutoff {
+                    continue;
+                }
+                let ambiguous =
+                    word.refine_hint || word.char_alternatives.iter().any(|a| !a.is_empty());
+                let mean_confidence = mean_confidence(&word.confidences);
+                let low_confidence = is_call_shaped(&word.text) && mean_confidence < admit_below;
+                // Ambiguity is reported when both rules fire: it is the
+                // trigger the classical scheduler already knows.
+                let admitted_by = if ambiguous {
+                    LearnedAdmission::Ambiguous
+                } else if low_confidence {
+                    LearnedAdmission::LowConfidence
+                } else {
+                    continue;
+                };
+                out.push(LearnedCandidate {
+                    track_id,
+                    word_seq: word.seq,
+                    call: word.text.clone(),
+                    span: (word.start_ts, word.end_ts),
+                    wpm: track.wpm,
+                    mean_confidence,
+                    admitted_by,
+                });
+            }
+        }
+        out
+    }
+
     /// MAN-525: every track's finite frequency with its id, sorted by
     /// `(frequency, track_id)`: the one pass `refine_candidates` reads
     /// neighbour gaps from. Non-finite frequencies are left out; against a
@@ -2185,6 +2316,81 @@ impl Validator {
             || (grammar::is_plausible(call) && self.cty.is_allocated(call))
     }
 
+    /// MAN-645 (D9): what the learned branch of
+    /// [`Validator::apply_refinement_with_outcome`] would decide for
+    /// `refined`, computed READ-ONLY: no clock advance, no gate write, no
+    /// decision record, no observation -- the observe mode runs only this,
+    /// and the apply branch runs it first. Mirrors
+    /// `try_final_element_reread`'s guard, reusing exactly its pieces:
+    ///
+    /// - the occurrence (or its track) is gone -- `Orphaned`;
+    /// - the reading equals the word's decoded text -- `Unchanged`;
+    /// - the current reading is spottable and the reading is not --
+    ///   `Rejected`, exactly as the classical guard refuses it;
+    /// - otherwise the reading applies (`Changed`) only when ALL hold: it
+    ///   is not blocklisted; it is allowlisted, or plausible with an
+    ///   allocated prefix; an independent counted copy of it already
+    ///   exists in the repetition gate's window ending at
+    ///   `decision_sample_ts`, enough that this word's support can
+    ///   complete its repetition (`counted >= 1 && counted + 1 >=
+    ///   required_reps`, counted and required exactly as
+    ///   `try_final_element_reread` computes them); and, when the
+    ///   classical word is itself spottable, the reading is at most
+    ///   `variant::MAX_EDIT_DISTANCE` (2) edits from it
+    ///   (`variant::levenshtein`) -- a learned reading completes a
+    ///   repetition of the same call, it never replaces a different
+    ///   valid call;
+    /// - anything else -- `Uncorroborated`: nothing moves.
+    pub fn learned_verdict(
+        &self,
+        track_id: u32,
+        word_seq: u64,
+        refined: &RefinedWord,
+        decision_sample_ts: u64,
+    ) -> RefinementOutcome {
+        let Some(track) = self.tracks.get(&track_id) else {
+            return RefinementOutcome::Orphaned;
+        };
+        let Some(word) = track.words.iter().find(|w| w.seq == word_seq) else {
+            return RefinementOutcome::Orphaned;
+        };
+        let current = word.text.clone();
+        let current_spottable = self.spottable(&current);
+        if current == refined.call {
+            return RefinementOutcome::Unchanged;
+        }
+        if current_spottable && !self.spottable(&refined.call) {
+            return RefinementOutcome::Rejected;
+        }
+        // The D9 corroboration guard, in MAN-820's order.
+        if self.blocklist.contains(&refined.call) {
+            return RefinementOutcome::Uncorroborated;
+        }
+        if !self.allowlist.contains(&refined.call)
+            && (!grammar::is_plausible(&refined.call) || !self.cty.is_allocated(&refined.call))
+        {
+            return RefinementOutcome::Uncorroborated;
+        }
+        let freq_hz = track.freq_hz * self.freq_calibration;
+        let counted = self
+            .gate
+            .support_snapshot(freq_hz, &refined.call, decision_sample_ts)
+            .map_or(0, |snapshot| snapshot.counted.len()) as u32;
+        // This word joins at most one repetition: a reading that could not
+        // reach its call's repetition bar has no counted copy behind it.
+        let required = self.level.required_reps(self.admission_tier(&refined.call));
+        if counted < 1 || counted + 1 < required {
+            return RefinementOutcome::Uncorroborated;
+        }
+        if current_spottable
+            && crate::variant::levenshtein(&current, &refined.call)
+                > crate::variant::MAX_EDIT_DISTANCE
+        {
+            return RefinementOutcome::Uncorroborated;
+        }
+        RefinementOutcome::Changed
+    }
+
     /// MAN-515: [`Validator::apply_refinement`], also reporting what it did
     /// with the reading ([`RefinementOutcome`]) so the scheduler can count
     /// the replays that changed a word and the ones the guard refused.
@@ -2195,6 +2401,17 @@ impl Validator {
         refined: RefinedWord,
         decision_sample_ts: u64,
     ) -> (Vec<Spot>, RefinementOutcome) {
+        if refined.hypothesis == LEARNED_HYPOTHESIS {
+            // MAN-645 (D9): a learned reading runs the corroboration guard
+            // before anything else. An uncorroborated reading is silent,
+            // exactly like MAN-820's refused re-read: no decide record, no
+            // Reason, no observation, nothing moves. Every other verdict
+            // keeps today's meaning below.
+            let verdict = self.learned_verdict(track_id, word_seq, &refined, decision_sample_ts);
+            if verdict == RefinementOutcome::Uncorroborated {
+                return (Vec::new(), verdict);
+            }
+        }
         let current = self.tracks.get(&track_id).and_then(|t| {
             t.words.iter().find(|w| w.seq == word_seq).map(|w| {
                 (
@@ -10841,6 +11058,398 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         let calls: Vec<&str> = spots.iter().map(|s| s.callsign.as_str()).collect();
         assert_eq!(calls, ["DL3ABC"], "{spots:?}");
         assert_eq!(spots[0].sample_ts, damaged_end);
+    }
+
+    // ---- MAN-645: the learned second reader's guard and candidates ----
+
+    /// A recording validator that keeps observation records and decisions,
+    /// so a silent refusal is provable by absence.
+    fn learned_validator() -> Validator {
+        let mut v =
+            Validator::new(FS, CTY_FIXTURE, None).with_observations(ObservationPolicy::text());
+        v.record_decisions(true);
+        seed_meta(&mut v, 1);
+        v
+    }
+
+    /// A comparable fingerprint of the validator's whole state: both
+    /// clocks, the repetition gate, the observation and decision logs, and
+    /// every retained word's identity (floats as bit patterns). A
+    /// read-only verdict must leave it bit-identical.
+    fn validator_fingerprint(v: &Validator) -> Vec<String> {
+        let mut out = vec![
+            format!("now={}", v.now_ts),
+            format!("swept={}", v.last_swept_ts),
+            format!("counted={}", v.gate.counted_total()),
+            format!("observations={}", v.observations().iter().count()),
+            format!("decisions={}", v.decisions.as_ref().map_or(0, Vec::len)),
+        ];
+        for (&id, t) in &v.tracks {
+            out.push(format!(
+                "track={id} seq={} freq={} snr={} wpm={}",
+                t.next_word_seq,
+                t.freq_hz.to_bits(),
+                t.snr_db.to_bits(),
+                t.wpm.to_bits()
+            ));
+            for w in &t.words {
+                out.push(format!(
+                    "word={} text={} {}..{} reps={} attempted={} hint={}",
+                    w.seq, w.text, w.start_ts, w.end_ts, w.last_reps, w.attempted, w.refine_hint
+                ));
+            }
+        }
+        out
+    }
+
+    /// One transmission whose `call` word decodes at `conf` per character
+    /// (the framing words at 0.95): a weak copy of the call.
+    fn weak_call_transmission(
+        track_id: u32,
+        words: &[&str],
+        call: &str,
+        conf: f32,
+        start_ts: u64,
+    ) -> Vec<DecoderEvent> {
+        let mut events = Vec::new();
+        let mut ts = start_ts;
+        for word in words {
+            let c = if *word == call { conf } else { 0.95 };
+            for ch in word.chars() {
+                events.push(DecoderEvent::char_decoded(track_id, ts, Glyph::Char(ch), c));
+                ts += 100;
+            }
+            events.push(DecoderEvent::word_boundary(track_id, ts));
+            ts += 100;
+        }
+        events
+    }
+
+    /// MAN-645 AC9 (a): a learned reading of a call no counted copy
+    /// supports is `Uncorroborated`, and silent: no spot, no decision, no
+    /// observation, no support moved, the word keeps its reading and its
+    /// refinement candidacy.
+    #[test]
+    fn learned_read_without_a_counted_copy_changes_nothing() {
+        let mut v = learned_validator();
+        let events = transmission_events(1, &["DE", "K3ABC", "K"], 1_000_000);
+        assert!(
+            run(&events, &mut v).is_empty(),
+            "one repetition never spots"
+        );
+        let (seq, span) = word_named(&v, 1, "K3ABC");
+        v.take_decisions();
+        let counted = v.gate.counted_total();
+        let observations = v.observations().iter().count();
+        let (spots, outcome) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        assert_eq!(outcome, RefinementOutcome::Uncorroborated);
+        assert!(spots.is_empty(), "{spots:?}");
+        assert_eq!(v.gate.counted_total(), counted, "no support moved");
+        assert_eq!(
+            v.observations().iter().count(),
+            observations,
+            "no observation was recorded"
+        );
+        assert!(v.take_decisions().is_empty(), "no decision was recorded");
+        assert!(refined_records(&v).is_empty(), "no Refined record");
+        let (still, _) = word_named(&v, 1, "K3ABC");
+        assert_eq!(still, seq, "the word keeps its reading");
+        assert!(
+            v.refine_candidates(v.now_ts, 10 * FS as u64)
+                .iter()
+                .any(|c| c.word_seq == seq),
+            "the word stays a refinement candidate"
+        );
+    }
+
+    /// MAN-645 AC9 (b): a learned reading that completes a repetition --
+    /// one counted copy of `K3ABD` already exists, and this word's support
+    /// brings it to two -- applies through the MAN-208 path and spots at
+    /// the later repetition's RF time, labelled `learned`.
+    #[test]
+    fn learned_read_completing_a_repetition_applies_and_spots() {
+        let mut v = learned_validator();
+        ambiguous_then_clean_repeat(&mut v);
+        let (seq, span) = word_named(&v, 1, "K3ABC");
+        let (spots, outcome) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_800_000,
+        );
+        assert_eq!(outcome, RefinementOutcome::Changed);
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        assert_eq!(spots[0].callsign, "K3ABD");
+        assert_eq!(
+            spots[0].sample_ts, 1_768_800,
+            "the spot carries the later repetition's RF time"
+        );
+        let refined = refined_records(&v);
+        assert_eq!(refined.len(), 1, "{refined:?}");
+        assert_eq!(refined[0].0, "K3ABD");
+        assert_eq!(
+            refined[0].1.last().map(String::as_str),
+            Some(LEARNED_HYPOTHESIS)
+        );
+        assert_eq!(LEARNED_HYPOTHESIS, "learned");
+    }
+
+    /// MAN-645 AC9 (c): a learned reading more than 2 edits from a
+    /// spottable classical call is `Uncorroborated` even when every other
+    /// guard condition holds (the reading is plausible, allocated and
+    /// already has a counted copy): a learned reading completes a
+    /// repetition of the same call, it never replaces a different valid
+    /// call.
+    #[test]
+    fn learned_read_never_replaces_a_distant_spottable_call() {
+        let mut v = learned_validator();
+        run(
+            &transmission_events(1, &["DE", "K3ABC", "K"], 1_000_000),
+            &mut v,
+        );
+        run(
+            &transmission_events(1, &["DE", "W9XYZ", "K"], 1_768_000),
+            &mut v,
+        );
+        let (seq, span) = word_named(&v, 1, "K3ABC");
+        // Fixture sanity: the reading passes every other guard condition.
+        assert!(
+            v.gate
+                .support_snapshot(14_000_000.0, "W9XYZ", 1_800_000)
+                .is_some_and(|s| !s.counted.is_empty()),
+            "W9XYZ already has a counted copy"
+        );
+        assert_eq!(
+            v.level.required_reps(v.admission_tier("W9XYZ")),
+            2,
+            "this copy would complete W9XYZ's repetition"
+        );
+        assert!(
+            crate::variant::levenshtein("K3ABC", "W9XYZ") > 2,
+            "fixture: the reading is distant"
+        );
+        let counted = v.gate.counted_total();
+        let (spots, outcome) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("W9XYZ", span, LEARNED_HYPOTHESIS),
+            1_800_000,
+        );
+        assert_eq!(outcome, RefinementOutcome::Uncorroborated);
+        assert!(spots.is_empty(), "{spots:?}");
+        assert_eq!(v.gate.counted_total(), counted, "nothing moved");
+        let (still, _) = word_named(&v, 1, "K3ABC");
+        assert_eq!(still, seq, "the word keeps its reading");
+        word_named(&v, 1, "W9XYZ");
+        assert!(refined_records(&v).is_empty());
+    }
+
+    /// MAN-645 AC9 (d): a learned reading that would turn a spottable
+    /// call into garbage is still `Rejected`, with today's meaning: one
+    /// withheld `Grammar` decision, and the word keeps text and support.
+    #[test]
+    fn learned_read_into_garbage_is_still_rejected() {
+        let mut v = learned_validator();
+        let events = transmission_events(1, &["DE", "K3ABD", "K"], 1_000_000);
+        assert!(
+            run(&events, &mut v).is_empty(),
+            "one repetition never spots"
+        );
+        v.take_decisions();
+        let (seq, span) = word_named(&v, 1, "K3ABD");
+        let counted = v.gate.counted_total();
+        let (spots, outcome) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("EEETT", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        assert_eq!(outcome, RefinementOutcome::Rejected);
+        assert!(spots.is_empty(), "{spots:?}");
+        let log = v.take_decisions();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].call, "EEETT");
+        assert_eq!(log[0].reason, Some(Reason::Grammar));
+        assert_eq!(v.gate.counted_total(), counted, "nothing moved");
+        let (still, _) = word_named(&v, 1, "K3ABD");
+        assert_eq!(still, seq, "the word keeps its reading");
+    }
+
+    /// MAN-645 AC9 (e): the read-only `learned_verdict` returns exactly
+    /// the outcome a following `apply_refinement_with_outcome` produces,
+    /// and leaves the validator's state bit-identical.
+    #[test]
+    fn learned_verdict_matches_apply_and_mutates_nothing() {
+        // A verdict that would apply.
+        let mut v = learned_validator();
+        ambiguous_then_clean_repeat(&mut v);
+        let (seq, span) = word_named(&v, 1, "K3ABC");
+        let before = validator_fingerprint(&v);
+        let verdict = v.learned_verdict(
+            1,
+            seq,
+            &refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_800_000,
+        );
+        assert_eq!(verdict, RefinementOutcome::Changed);
+        assert_eq!(
+            validator_fingerprint(&v),
+            before,
+            "the verdict mutated nothing"
+        );
+        let (spots, outcome) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_800_000,
+        );
+        assert_eq!(outcome, verdict, "apply decides what the verdict said");
+        assert_eq!(spots.len(), 1, "{spots:?}");
+
+        // A verdict with no counted copy behind it.
+        let mut v = learned_validator();
+        run(
+            &transmission_events(1, &["DE", "K3ABC", "K"], 1_000_000),
+            &mut v,
+        );
+        let (seq, span) = word_named(&v, 1, "K3ABC");
+        let before = validator_fingerprint(&v);
+        let verdict = v.learned_verdict(
+            1,
+            seq,
+            &refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        assert_eq!(verdict, RefinementOutcome::Uncorroborated);
+        assert_eq!(
+            validator_fingerprint(&v),
+            before,
+            "the verdict mutated nothing"
+        );
+        let (spots, outcome) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        assert_eq!(outcome, verdict, "apply decides what the verdict said");
+        assert!(spots.is_empty(), "{spots:?}");
+
+        // A verdict that today's guard would refuse anyway, and one that
+        // reads the word as it already stands.
+        let mut v = learned_validator();
+        run(
+            &transmission_events(1, &["DE", "K3ABD", "K"], 1_000_000),
+            &mut v,
+        );
+        let (seq, span) = word_named(&v, 1, "K3ABD");
+        let before = validator_fingerprint(&v);
+        let rejected = v.learned_verdict(
+            1,
+            seq,
+            &refined("EEETT", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        let unchanged = v.learned_verdict(
+            1,
+            seq,
+            &refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        assert_eq!(rejected, RefinementOutcome::Rejected);
+        assert_eq!(unchanged, RefinementOutcome::Unchanged);
+        assert_eq!(
+            validator_fingerprint(&v),
+            before,
+            "the verdicts mutated nothing"
+        );
+        let (_, applied) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("EEETT", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        assert_eq!(applied, rejected);
+        let (_, applied) = v.apply_refinement_with_outcome(
+            1,
+            seq,
+            refined("K3ABD", span, LEARNED_HYPOTHESIS),
+            1_100_000,
+        );
+        assert_eq!(applied, unchanged);
+    }
+
+    /// MAN-645 AC10: a low-confidence call-shaped word with no refine hint
+    /// and no alternatives is a `learned_candidates` entry
+    /// (`LowConfidence`) but not a `refine_candidates` entry; a
+    /// non-call-shaped word (`599`, all digits) never is, and the list is
+    /// ordered by `(track_id, word_seq)` like `refine_candidates`.
+    #[test]
+    fn learned_candidates_add_low_confidence_call_shaped_words() {
+        let mut v = learned_validator();
+        // Copy 1: clean, withheld below its repetition requirement, so it
+        // carries the refine hint the classical scheduler reads.
+        run(
+            &transmission_events(1, &["DE", "K3ABD", "K"], 1_000_000),
+            &mut v,
+        );
+        // Copy 2: the repetition-completing copy decodes weakly (0.3) and
+        // spots, so it has no refine hint and no alternatives.
+        let spots = run(
+            &weak_call_transmission(1, &["DE", "K3ABD", "599", "K"], "K3ABD", 0.3, 1_768_000),
+            &mut v,
+        );
+        assert_eq!(spots.len(), 1, "{spots:?}");
+        let copies: Vec<(u64, (u64, u64))> = v.tracks[&1]
+            .words
+            .iter()
+            .filter(|w| w.text == "K3ABD")
+            .map(|w| (w.seq, (w.start_ts, w.end_ts)))
+            .collect();
+        assert_eq!(copies.len(), 2, "two K3ABD copies");
+        let lookback = 10 * FS as u64;
+        let learned = v.learned_candidates(v.now_ts, lookback, 0.5);
+        assert!(learned
+            .windows(2)
+            .all(|c| (c[0].track_id, c[0].word_seq) < (c[1].track_id, c[1].word_seq)));
+        let first = learned
+            .iter()
+            .find(|c| c.word_seq == copies[0].0)
+            .expect("the ambiguous copy is admitted");
+        assert_eq!(first.admitted_by, LearnedAdmission::Ambiguous);
+        let weak = learned
+            .iter()
+            .find(|c| c.word_seq == copies[1].0)
+            .expect("the weak call-shaped copy is admitted");
+        assert_eq!(weak.admitted_by, LearnedAdmission::LowConfidence);
+        assert_eq!(weak.track_id, 1);
+        assert_eq!(weak.call, "K3ABD");
+        assert_eq!(weak.span, copies[1].1);
+        assert_eq!(weak.wpm.to_bits(), v.tracks[&1].wpm.to_bits());
+        assert!((weak.mean_confidence - 0.3).abs() < 1e-6);
+        // The weak copy is invisible to the classical scheduler.
+        assert!(v
+            .refine_candidates(v.now_ts, lookback)
+            .iter()
+            .all(|c| c.word_seq != copies[1].0));
+        // Non-call-shaped words (the RST `599`, the framing `DE`/`K`)
+        // never reach the learned reader, whatever their confidence.
+        assert!(
+            learned
+                .iter()
+                .all(|c| c.call != "599" && c.call != "DE" && c.call != "K"),
+            "{learned:?}"
+        );
+        // A higher threshold leaves only the ambiguous copy.
+        assert!(v
+            .learned_candidates(v.now_ts, lookback, 0.1)
+            .iter()
+            .all(|c| c.word_seq != copies[1].0));
     }
 }
 

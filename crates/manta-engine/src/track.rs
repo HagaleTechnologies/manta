@@ -10813,9 +10813,10 @@ mod tests {
              non-empty backlog at least once mid-scene"
         );
         // The control never engages the refiner at all.
-        assert!(control.iter().all(|s| s
-            .map(|(_, _, backlog, ch)| backlog == 0 && ch.is_none())
-            .unwrap_or(true)));
+        assert!(control.iter().all(|s| {
+            s.map(|(_, _, backlog, ch)| backlog == 0 && ch.is_none())
+                .unwrap_or(true)
+        }));
 
         // Exactly-once delivery: the refiner may delay hops
         // (GROUP_DELAY_HOPS) and re-issue them at raw quality on a drain,
@@ -12090,9 +12091,10 @@ mod tests {
         // fabricated character/word that was never actually confirmed by
         // a real on-air gap.
         assert!(
-            !flush_events
-                .iter()
-                .any(|e| matches!(e, DecoderEvent::CharDecoded { .. } | DecoderEvent::WordBoundary { .. })),
+            !flush_events.iter().any(|e| matches!(
+                e,
+                DecoderEvent::CharDecoded { .. } | DecoderEvent::WordBoundary { .. }
+            )),
             "merge_converged must never fabricate a character/word from an in-progress mark, got {flush_events:?}"
         );
         assert!(

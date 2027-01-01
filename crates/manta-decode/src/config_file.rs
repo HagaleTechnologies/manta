@@ -389,6 +389,19 @@ pub struct RefineConfigToml {
     pub replay_hops_per_batch: u32,
     #[serde(default = "default_refine_backlog")]
     pub backlog: usize,
+    /// MAN-645: the learned second reader's mode, `off` (the default),
+    /// `observe` or `apply`.
+    #[serde(default)]
+    pub learned: crate::decoder::LearnedMode,
+    /// MAN-645: the `.mlw` weights file for the learned reader; required
+    /// unless `learned = "off"`. No default.
+    #[serde(default)]
+    pub learned_weights: Option<std::path::PathBuf>,
+    /// MAN-645: a call-shaped word whose mean classical character
+    /// confidence is below this is offered to the learned reader. 0.0
+    /// through 1.0; default 0.5.
+    #[serde(default = "default_refine_learned_admit_below")]
+    pub learned_admit_below: f32,
 }
 
 fn default_refine_enabled() -> bool {
@@ -406,6 +419,9 @@ fn default_refine_replay_hops() -> u32 {
 fn default_refine_backlog() -> usize {
     RefineConfig::default().backlog
 }
+fn default_refine_learned_admit_below() -> f32 {
+    RefineConfig::default().learned_admit_below
+}
 
 impl Default for RefineConfigToml {
     fn default() -> Self {
@@ -415,6 +431,9 @@ impl Default for RefineConfigToml {
             max_refinements_per_episode: default_refine_max_refinements(),
             replay_hops_per_batch: default_refine_replay_hops(),
             backlog: default_refine_backlog(),
+            learned: crate::decoder::LearnedMode::default(),
+            learned_weights: None,
+            learned_admit_below: default_refine_learned_admit_below(),
         }
     }
 }
@@ -429,6 +448,9 @@ impl RefineConfigToml {
             max_refinements_per_episode: self.max_refinements_per_episode,
             replay_hops_per_batch: self.replay_hops_per_batch,
             backlog: self.backlog,
+            learned: self.learned,
+            learned_weights: self.learned_weights,
+            learned_admit_below: self.learned_admit_below,
         }
     }
 }
@@ -723,6 +745,9 @@ mod tests {
                 max_refinements_per_episode: 2,
                 replay_hops_per_batch: 750,
                 backlog: 8,
+                learned: crate::decoder::LearnedMode::Off,
+                learned_weights: None,
+                learned_admit_below: 0.5,
             }
         );
         assert_eq!(refine.validate(), Ok(()));
@@ -759,5 +784,76 @@ mod tests {
         }
         // An unknown key in the sub-table fails as every unknown key does.
         assert!(toml::from_str::<DecodeConfigFile>("[decode.refine]\nnope = 1\n").is_err());
+    }
+
+    /// MAN-645 (AC12): the three learned keys default to off/none/0.5, and
+    /// parse with their values flowing through to the runtime table.
+    #[test]
+    fn learned_keys_default_to_off() {
+        let absent: DecodeConfigFile = toml::from_str("").unwrap();
+        assert_eq!(
+            absent.decode.refine,
+            RefineConfigToml {
+                learned: crate::decoder::LearnedMode::Off,
+                learned_weights: None,
+                learned_admit_below: 0.5,
+                ..RefineConfigToml::default()
+            }
+        );
+        assert_eq!(
+            absent.decode.into_decode_config().refine,
+            RefineConfig::default()
+        );
+        let set: DecodeConfigFile = toml::from_str(
+            "[decode.refine]\nlearned = \"observe\"\n\
+             learned_weights = \"/opt/manta/models/cwn-b1.mlw\"\n\
+             learned_admit_below = 0.7\n",
+        )
+        .unwrap();
+        assert_eq!(
+            set.decode.refine,
+            RefineConfigToml {
+                learned: crate::decoder::LearnedMode::Observe,
+                learned_weights: Some("/opt/manta/models/cwn-b1.mlw".into()),
+                learned_admit_below: 0.7,
+                ..RefineConfigToml::default()
+            }
+        );
+        let refine = set.decode.into_decode_config().refine;
+        assert_eq!(refine.learned, crate::decoder::LearnedMode::Observe);
+        assert_eq!(
+            refine.learned_weights,
+            Some("/opt/manta/models/cwn-b1.mlw".into())
+        );
+        assert_eq!(refine.learned_admit_below, 0.7);
+        // `learned = "off"` with weights set still parses: the keys are
+        // independent, and only `validate` couples apply to weights.
+        let off: DecodeConfigFile = toml::from_str(
+            "[decode.refine]\nlearned = \"off\"\n\
+             learned_weights = \"/opt/manta/models/cwn-b1.mlw\"\n\
+             learned_admit_below = 1.0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            off.decode.into_decode_config().refine,
+            RefineConfig {
+                learned_weights: Some("/opt/manta/models/cwn-b1.mlw".into()),
+                learned_admit_below: 1.0,
+                ..RefineConfig::default()
+            }
+        );
+    }
+
+    /// MAN-645 (AC12): an unknown `learned` variant is refused with
+    /// serde's own message naming the legal ones.
+    #[test]
+    fn learned_mode_rejects_unknown_values() {
+        let err = toml::from_str::<DecodeConfigFile>("[decode.refine]\nlearned = \"on\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown variant `on`, expected one of `off`, `observe`, `apply`"),
+            "{err}"
+        );
     }
 }

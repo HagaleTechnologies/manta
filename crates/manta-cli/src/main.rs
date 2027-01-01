@@ -27,6 +27,7 @@ use cli_parse::parse_hpsdr_mac;
 use cli_parse::parse_hpsdr_rate_hz;
 use cli_parse::parse_iq_sample_rate_hz;
 use cli_parse::parse_ka9q_group;
+use cli_parse::parse_learned;
 use cli_parse::parse_prior;
 use cli_parse::parse_rbn_spotter;
 use cli_parse::parse_reference_hz;
@@ -318,6 +319,20 @@ enum Command {
         /// Reweight acoustically viable word readings: on or off. Overrides [decode].
         #[arg(long, value_parser = parse_prior)]
         prior: Option<manta_decode::config_file::PriorSwitch>,
+        /// Second reader for weak words: off, observe or apply. Overrides [decode.refine] learned.
+        ///
+        /// observe reports what it read without changing spots; apply lets a reading replace a
+        /// word when another copy of the same call already supports it
+        #[arg(
+            long,
+            value_name = "MODE",
+            value_parser = parse_learned,
+            verbatim_doc_comment
+        )]
+        learned: Option<manta_decode::decoder::LearnedMode>,
+        /// Weights file (.mlw) for --learned. Overrides [decode.refine] learned_weights
+        #[arg(long, value_name = "PATH", verbatim_doc_comment)]
+        learned_weights: Option<PathBuf>,
         #[command(flatten)]
         filters: FilterOpts,
     },
@@ -2073,6 +2088,29 @@ fn merge_cli_prior(
     Ok(cfg)
 }
 
+/// MAN-645: an explicit `--learned`/`--learned-weights` pair overrides the
+/// `[decode.refine]` table's `learned`/`learned_weights` keys; the merged
+/// table is then validated in the same single-choke-point style as at
+/// load, so a flag-driven combination is checked exactly like a
+/// file-driven one.
+fn merge_cli_learned(
+    learned: Option<manta_decode::decoder::LearnedMode>,
+    learned_weights: Option<PathBuf>,
+    mut cfg: manta_decode::decoder::DecodeConfig,
+    origin: &str,
+) -> Result<manta_decode::decoder::DecodeConfig> {
+    if let Some(mode) = learned {
+        cfg.refine.learned = mode;
+    }
+    if let Some(path) = learned_weights {
+        cfg.refine.learned_weights = Some(path);
+    }
+    if let Err(note) = cfg.refine.validate() {
+        bail!("[decode.refine] {note} in {origin}");
+    }
+    Ok(cfg)
+}
+
 /// SPEC v2 §7: an explicit `--engine` flag overrides the `[decode]` table's
 /// `engine` key; the file's value (or `Engine::Legacy` if there's no
 /// `--server-config`/no `[decode]` table) is the baseline otherwise. Every
@@ -3473,6 +3511,8 @@ fn run_command() -> Result<std::process::ExitCode> {
             config,
             engine,
             prior,
+            learned,
+            learned_weights,
         } => {
             let FilterOpts {
                 freq_correction_ppm,
@@ -3524,7 +3564,10 @@ fn run_command() -> Result<std::process::ExitCode> {
                     .iter()
                     .any(|n| n.input.shared.cw_policy != loaded.inputs[0].input.shared.cw_policy)
             {
-                bail!("manta decode cannot choose between inputs with different CW coverage in {}: use a config containing only the recording's input",loaded.origin);
+                bail!(
+                    "manta decode cannot choose between inputs with different CW coverage in {}: use a config containing only the recording's input",
+                    loaded.origin
+                );
             }
             // MAN-496: the conditioning keys follow the ppm rule: a
             // recording came from one receiver, so entries that disagree
@@ -3610,6 +3653,10 @@ fn run_command() -> Result<std::process::ExitCode> {
                 merge_cli_engine(engine, loaded.decode.clone()),
                 &loaded.origin,
             )?;
+            // MAN-645: the learned flags ride over the file's keys, and
+            // the merged table is re-validated exactly as at load.
+            let decode_cfg =
+                merge_cli_learned(learned, learned_weights, decode_cfg, &loaded.origin)?;
             let (mut cfg, lists_in_use) = build_pipeline_config(
                 freq_correction_ppm
                     .or(loaded.input.shared.freq_correction_ppm)

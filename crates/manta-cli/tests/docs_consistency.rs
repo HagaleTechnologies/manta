@@ -4628,6 +4628,8 @@ fn cli_json_doc_lists_every_field_both_ways() {
         }),
         // MAN-755: `manta decode --without` fills it.
         without: vec!["turn-recheck", "split-copies"],
+        // MAN-645: `learned` is omitted while the second reader is off.
+        learned: None,
         sample_rate_hz: 96_000.0,
     };
     let doctor = DoctorReport {

@@ -58,6 +58,7 @@ pub mod dataset;
 mod digital_windows;
 pub mod ftx;
 pub mod funnel;
+pub mod learned;
 pub mod refine;
 #[cfg(test)]
 mod static_crash_tests;
@@ -416,6 +417,13 @@ pub struct DecodeReport {
     /// before printing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<&'static str>,
+    /// MAN-645: what the learned second reader did, `learned` in JSON,
+    /// omitted when learned is off (the default) or no reader ran, so a
+    /// default report keeps its shape byte for byte. The engine fills the
+    /// mode, the admission threshold, the totals and any collected
+    /// attempts; the CLI adds the weights file's SHA-256.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learned: Option<crate::learned::LearnedReport>,
     /// Input sample rate, for turning `rtty` sample timestamps into
     /// seconds; not serialized.
     #[serde(skip)]
@@ -1151,6 +1159,7 @@ pub fn decode_source_observed(
         input_conditioning,
         ensemble: None,
         without: Vec::new(),
+        learned: None,
         sample_rate_hz: fs,
     };
     Ok((report, observed))
@@ -1559,6 +1568,7 @@ fn decode_source_ensemble(
             members: report_members,
         }),
         without: Vec::new(),
+        learned: None,
         sample_rate_hz: fs,
     };
     Ok((report, observed))
@@ -2094,6 +2104,7 @@ mod tests {
             input_conditioning: None,
             ensemble: None,
             without: Vec::new(),
+            learned: None,
             sample_rate_hz: 96_000.0,
         };
         let s = serde_json::to_string(&report).unwrap();

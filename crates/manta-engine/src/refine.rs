@@ -334,6 +334,32 @@ impl RefineBuffers {
         )
     }
 
+    /// MAN-645 (D7): the preserved inputs with `sample_ts` in
+    /// `[start_ts, end_ts]` for the learned reader's window around
+    /// `span`, oldest first, or `None` when the span itself is not fully
+    /// retained (the same buffer-miss rule as [`Self::replay_slice`]).
+    /// Unlike the span, the margins around it are best effort: whatever
+    /// the ring still holds is what the reader gets.
+    pub fn window(
+        &self,
+        track_id: u32,
+        span: (u64, u64),
+        start_ts: u64,
+        end_ts: u64,
+    ) -> Option<Vec<ReplayEntry>> {
+        let ring = self.per_track.get(&track_id)?;
+        let (start, end) = (span.0.min(span.1), span.1);
+        if ring.back().is_none_or(|e| e.3 < end) || ring.front().is_some_and(|e| e.3 > start) {
+            return None;
+        }
+        Some(
+            ring.iter()
+                .filter(|e| e.3 >= start_ts && e.3 <= end_ts)
+                .cloned()
+                .collect(),
+        )
+    }
+
     /// Retention with a smaller global entry bound than production's
     /// byte-derived one -- the bounded-overload tests' deterministic
     /// eviction fixture.
@@ -688,7 +714,12 @@ impl RefineScheduler {
             match outcome {
                 RefinementOutcome::Changed => self.counters.changed_total += 1,
                 RefinementOutcome::Rejected => self.counters.rejected_total += 1,
-                RefinementOutcome::Unchanged | RefinementOutcome::Orphaned => {}
+                // MAN-645: `Uncorroborated` never fires for a classical
+                // hypothesis (the learned guard is the only source), so
+                // it counts nothing here.
+                RefinementOutcome::Unchanged
+                | RefinementOutcome::Orphaned
+                | RefinementOutcome::Uncorroborated => {}
             }
             self.counters.rescues_total += rescued.len() as u64;
             self.counters.orphaned_revisions_total += validator
