@@ -381,6 +381,11 @@ SOAPY_PRODUCERS = ((SOAPY_JOB, SOAPY_ENTRY, SOAPY_BINARY),
                    (SOAPY_ARM64_JOB, SOAPY_ARM64_ENTRY, SOAPY_ARM64_BINARY))
 DEFAULT_ARTIFACTS = {"manta-macos-arm64", "manta-windows-x86_64",
                      "manta-linux-x86_64", "manta-linux-arm64"}
+# MAN-647: sign-macos repackages build's macOS archive around the signed binary, through the same
+# helper and asset list, under the same artifact name.
+SIGN_JOB = "sign-macos"
+SIGN_ENTRY = {"target": "aarch64-apple-darwin", "os": "macos-15", "artifact": "manta-macos-arm64"}
+SIGNED_BINARY = "signed/manta-macos-arm64/manta"
 
 
 class WorkflowPackageStepTests(ArchiveAssertions):
@@ -388,9 +393,10 @@ class WorkflowPackageStepTests(ArchiveAssertions):
         for name in RELEASE_WORKFLOWS:
             with self.subTest(workflow=name):
                 found = package_steps(name)
-                self.assertEqual(sorted(job for job, _ in found), ["build", SOAPY_JOB, SOAPY_ARM64_JOB],
-                                 f"{name}: expected one Package step in build, {SOAPY_JOB} and "
-                                 f"{SOAPY_ARM64_JOB}")
+                self.assertEqual(sorted(job for job, _ in found),
+                                 ["build", SOAPY_JOB, SOAPY_ARM64_JOB, SIGN_JOB],
+                                 f"{name}: expected one Package step in build, {SOAPY_JOB}, "
+                                 f"{SOAPY_ARM64_JOB} and {SIGN_JOB}")
                 step = producer_package_step(name, "build")
                 self.assertEqual(wf.field(step, "shell"), "bash")
                 self.assertIsNone(wf.field(step, "if"), "the Package step must run on every OS")
@@ -402,6 +408,15 @@ class WorkflowPackageStepTests(ArchiveAssertions):
                 for job, entry, binary in SOAPY_PRODUCERS:
                     with self.subTest(job=job):
                         self.assert_soapy_package_step(producer_package_step(name, job), entry, binary)
+                with self.subTest(job=SIGN_JOB):
+                    step = producer_package_step(name, SIGN_JOB)
+                    self.assertEqual(wf.field(step, "shell"), "bash")
+                    self.assertIsNone(wf.field(step, "if"))
+                    body = " ".join(executable(wf.run_body(step)).replace("\\\n", " ").split())
+                    self.assertNotIn("${{", body)
+                    for arg in (f"--binary {SIGNED_BINARY}", "--artifact manta-macos-arm64",
+                                "--format tar.gz", "--man-dir man-pages", "--out-dir ."):
+                        self.assertIn(arg, body)
 
     def assert_soapy_package_step(self, step, entry, binary):
         """A Soapy job's Package step: literal names, its own man pages, no matrix."""
@@ -492,13 +507,19 @@ class WorkflowPackageStepTests(ArchiveAssertions):
                 with self.subTest(workflow=name, job=job):
                     built.add(self._run_step(bash, wf.run_body(producer_package_step(name, job)),
                                              bin_name, entry, man_dir=SOAPY_MAN_DIR))
+            # MAN-647: sign-macos's step, around the signed binary it extracted from build's archive.
+            with self.subTest(workflow=name, job=SIGN_JOB):
+                signed = self._run_step(bash, wf.run_body(producer_package_step(name, SIGN_JOB)),
+                                        bin_name, SIGN_ENTRY, binary_path=SIGNED_BINARY)
+                self.assertEqual(signed, "manta-macos-arm64.tar.gz")
+                built.add(signed)
             soapy = {entry["artifact"] for _, entry, _ in SOAPY_PRODUCERS}
             self.assertEqual(built, {a + (".zip" if "windows" in a else ".tar.gz")
                                      for a in DEFAULT_ARTIFACTS | soapy},
                              f"{name}: six archives across the build matrix, {SOAPY_JOB} and "
                              f"{SOAPY_ARM64_JOB}")
 
-    def _run_step(self, bash, body, bin_name, entry, man_dir="man-pages"):
+    def _run_step(self, bash, body, bin_name, entry, man_dir="man-pages", binary_path=None):
         runner_os = RUNNER_OS[entry["os"].split("-")[0]]
         values = {"runner.os": runner_os, "matrix.target": entry["target"],
                   "matrix.exe_ext": entry.get("exe_ext", ""), "matrix.artifact": entry["artifact"]}
@@ -511,7 +532,8 @@ class WorkflowPackageStepTests(ArchiveAssertions):
             work = os.path.join(tmp, "work tree")  # the checkout, with a space in its path
             copy_kit(work)
             write_file(os.path.join(work, "scripts", "package-release.py"), repo_bytes("scripts/package-release.py"))
-            write_file(os.path.join(work, "target", entry["target"], "release", exe), FAKE_BINARY)
+            binary = binary_path or "/".join(("target", entry["target"], "release", exe))
+            write_file(os.path.join(work, *binary.split("/")), FAKE_BINARY)
             write_file(os.path.join(work, "dist", entry["artifact"], "stale.txt"), b"old staging\n")
             # The download-artifact step materialises validate-tag's man-pages
             # artifact at work/man-pages/ before this step runs (build-soapy
@@ -828,26 +850,8 @@ PGO_TARGET = "aarch64-unknown-linux-gnu"
 PGO_ARTIFACT = "manta-linux-arm64"
 PGO_BASELINE_ARTIFACT = "pgo-arm64-baseline"
 PGO_DEB_HELPERS = os.path.join(HERE, "test_package_deb.py")
-GH_TOKEN = re.compile(r"'[^']*'|==|!=|&&|\|\||!|\(|\)|[A-Za-z_][A-Za-z0-9_.-]*")
-
-
-def gh_eval(expr, ctx):
-    """Evaluates the GitHub expression subset the PGO steps use (context names, 'strings',
-    true/false, ==, !=, !, &&, ||, parentheses) against ctx {name: value}."""
-    tokens = GH_TOKEN.findall(expr)
-    if "".join(tokens) != "".join(expr.split()):
-        raise ValueError(f"unsupported expression: {expr}")
-    py = []
-    for t in tokens:
-        if t in ("&&", "||", "!"):
-            py.append({"&&": "and", "||": "or", "!": "not"}[t])
-        elif t in ("==", "!=", "(", ")") or t.startswith("'"):
-            py.append(t)
-        elif t in ("true", "false"):
-            py.append(repr(t == "true"))
-        else:
-            py.append(repr(ctx[t]))
-    return bool(eval(" ".join(py), {"__builtins__": {}}))
+# MAN-647: gh_eval moved to test_ci_trust_boundary.py, beside the other workflow-text helpers.
+gh_eval = wf.gh_eval
 
 
 def substitute(body, ctx):

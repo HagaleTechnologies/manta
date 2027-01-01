@@ -55,6 +55,10 @@ on:
         description: 'Push the Docker image to GHCR (never creates a GitHub Release -- that only ever happens from a real v* tag push)'
         type: boolean
         default: false
+      sign_macos:
+        description: 'Sign and notarize the macOS binary (needs macos-signing approval; never creates a GitHub Release)'
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,6 +69,14 @@ env:
   # Until then a tag ships the pinned-profile binary and only a publish=false dispatch builds
   # the candidate. Activation is a reviewed change to 'true'; reverting it is the rollback.
   ARM64_PGO_QUALIFIED: 'false'
+  # MAN-647: whether a v* tag ships a Developer ID-signed, notarized macOS binary, and the
+  # Apple team that must have signed it. 'false' and empty until the owner holds the Apple
+  # identity and the macos-signing environment (docs/RUNBOOKS/release.md, "Signing and
+  # notarizing the macOS binary (MAN-647)"). Until then a tag ships the unsigned archive.
+  # The Team ID is its own reviewed change, before the rehearsal; activation is a reviewed
+  # change to 'true' together with README's macOS section; reverting it is the rollback.
+  MACOS_SIGNING_QUALIFIED: 'false'
+  MACOS_SIGNING_TEAM_ID: ''
 
 concurrency:
   # Deliberately per-ref, NOT repo-wide: each release genuinely is
@@ -100,6 +112,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       image: ${{ steps.v.outputs.image }}
+      macos_sign: ${{ steps.macos.outputs.sign }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +155,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ github.sha }}
         run: python3 scripts/check-release-ci.py "$GITHUB_REPOSITORY" "$RELEASE_COMMIT"
+
+      # MAN-647: whether sign-macos runs. A tag signs only once MACOS_SIGNING_QUALIFIED is
+      # 'true'; a dispatch signs when its sign_macos input asks (the owner's rehearsal). A run
+      # that decides to sign needs a reviewed Team ID, and then either signs or publishes no
+      # Release: there is no silent unsigned fallback. scripts/tests/test_release_checksums.py
+      # runs this step's body.
+      - name: Decide whether this run signs the macOS binary
+        id: macos
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          SIGN_MACOS: ${{ inputs.sign_macos }}
+        run: |
+          set -euo pipefail
+          case "$MACOS_SIGNING_QUALIFIED" in
+            true | false) ;;
+            *)
+              echo "MACOS_SIGNING_QUALIFIED must be 'true' or 'false', not '$MACOS_SIGNING_QUALIFIED'" >&2
+              exit 1
+              ;;
+          esac
+          sign=false
+          if [ "$EVENT" = push ]; then
+            sign="$MACOS_SIGNING_QUALIFIED"
+          elif [ "$SIGN_MACOS" = true ]; then
+            sign=true
+          fi
+          if [ "$sign" = true ] && ! [[ "$MACOS_SIGNING_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "signing needs MACOS_SIGNING_TEAM_ID set to the 10-character Apple Team ID, not '$MACOS_SIGNING_TEAM_ID'" >&2
+            exit 1
+          fi
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
 
       # MAN-133: the man pages every `build` archive ships, rendered once from a
       # native build (MAN-82, MAN-539: `build-soapy` and `build-soapy-arm64` render
@@ -617,6 +662,92 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # MAN-647: Developer ID signing and Apple notarization of the macOS arm64 binary. A separate
+  # job, not a step in `build` (decision D2): `build` runs dependency build scripts, and the
+  # MAN-80 rule keeps signing credentials off every runner that ran them. This job runs only
+  # Apple's tools, tar and the repository's stdlib Python; no cargo, no build. Its Apple
+  # credentials are secrets of the macos-signing environment, which needs the owner's approval
+  # and deploys only from main and v* tags (D3). It replaces build's unsigned
+  # manta-macos-arm64 artifact before the release job checksums, attests and publishes it, so
+  # the Release needs it whenever the run signs. Runs only when validate-tag decided to sign.
+  # See docs/DECISIONS/2027-01-01-man647-macos-signing-and-notarization.md.
+  sign-macos:
+    needs: [validate-tag, build]
+    if: needs.validate-tag.outputs.macos_sign == 'true'
+    runs-on: macos-15
+    environment: macos-signing
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: manta-macos-arm64
+          path: unsigned
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: man-pages
+          path: man-pages
+
+      # The helper imports the .p12 into a temporary keychain, signs under the hardened runtime
+      # with the audio-input entitlement, and waits for Apple's notarization verdict; it fails
+      # closed on a missing secret, a second identity or a rejected submission, and never prints
+      # a secret. The secrets appear here and nowhere else in any workflow.
+      - name: Sign and notarize the macOS binary
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          mkdir -p signed
+          tar -xzf unsigned/manta-macos-arm64.tar.gz -C signed manta-macos-arm64/manta
+          python3 scripts/sign-macos-release.py notarize \
+            --binary signed/manta-macos-arm64/manta \
+            --entitlements packaging/macos/manta.entitlements \
+            --team-id "$MACOS_SIGNING_TEAM_ID"
+
+      # The same helper and asset list as build's macOS leg, around the signed binary
+      # (scripts/tests/test_package_release.py runs this step's body).
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package-release.py \
+            --binary signed/manta-macos-arm64/manta \
+            --artifact manta-macos-arm64 \
+            --format tar.gz \
+            --man-dir man-pages \
+            --out-dir .
+
+      # The archive as a downloader gets it: unpacked fresh, quarantined, signed by the
+      # reviewed team with the hardened runtime, notarized, and runnable.
+      - name: Verify the signed archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/sign-macos-release.py verify \
+            --archive manta-macos-arm64.tar.gz \
+            --team-id "$MACOS_SIGNING_TEAM_ID"
+
+      # Same name as build's upload, so the release job's `manta-*` download gets only the
+      # signed archive (decision D8).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manta-macos-arm64
+          path: manta-macos-arm64.tar.gz
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+
   # Separate environments preserve production's tag-only policy while allowing
   # deliberate manual builds on branches or tags. Both require owner approval;
   # naming the environments here does not configure their protection rules.
@@ -938,9 +1069,10 @@ jobs:
 
   # MAN-80: every Release carries a SHA256SUMS asset and a SLSA build-provenance
   # attestation over the same six archives (build's four, MAN-82's build-soapy one and
-  # MAN-539's build-soapy-arm64 one, so it needs all three producers) and two Debian packages
-  # (MAN-540: build's Linux legs upload <artifact>.deb in the same artifact, so this job needs
-  # no new producer), so an operator can
+  # MAN-539's build-soapy-arm64 one) and two Debian packages, so it needs all four producers:
+  # those three, and MAN-647's sign-macos, which replaces build's macOS archive when the run
+  # signs. The Debian packages need no producer of their own (MAN-540: build's Linux legs
+  # upload <artifact>.deb in the same artifact). An operator can
   # check a download with `sha256sum -c` and `gh attestation verify` (docs/RUNBOOKS/release.md,
   # "Verifying a downloaded release"). Signing happens HERE, not in `build`: the
   # build legs run dependency build scripts and `cross` containers, and keeping
@@ -951,9 +1083,22 @@ jobs:
   # owner approval (ghcr-publish) but not its outcome, so a failed or re-run image publish
   # neither skips nor repeats it. A rejected approval still publishes nothing.
   # See docs/DECISIONS/2026-10-11-man298-first-release.md.
+  #
+  # MAN-647: `!cancelled()` plus each need's named result, not the implicit success(): that
+  # would skip the Release whenever sign-macos is skipped (a run that does not sign). A run
+  # that decided to sign publishes only after sign-macos succeeded; one that did not, only
+  # when sign-macos was skipped. An empty decision publishes nothing. always() stays banned.
   release:
-    needs: [validate-tag, build, build-soapy, build-soapy-arm64]
-    if: github.event_name == 'push'
+    needs: [validate-tag, build, build-soapy, build-soapy-arm64, sign-macos]
+    if: >-
+      !cancelled()
+      && github.event_name == 'push'
+      && needs.validate-tag.result == 'success'
+      && needs.build.result == 'success'
+      && needs.build-soapy.result == 'success'
+      && needs.build-soapy-arm64.result == 'success'
+      && ((needs.validate-tag.outputs.macos_sign == 'true' && needs.sign-macos.result == 'success')
+      || (needs.validate-tag.outputs.macos_sign == 'false' && needs.sign-macos.result == 'skipped'))
     runs-on: ubuntu-latest
     environment: ghcr-publish
     # id-token + attestations: the Sigstore signing certificate and the attestation
@@ -964,7 +1109,33 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      # Only the build legs', build-soapy's and build-soapy-arm64's `manta-*` artifacts:
+      # MAN-647: the notes' macOS sentence says what this run shipped: signed and notarized,
+      # or today's unsigned instructions. A step output, never static text, so the notes
+      # cannot claim a signature the run did not make. scripts/tests/test_release_checksums.py
+      # runs this step's body.
+      - name: Write the macOS install note
+        id: macos-note
+        shell: bash
+        env:
+          MACOS_SIGN: ${{ needs.validate-tag.outputs.macos_sign }}
+          README_URL: https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md
+        run: |
+          set -euo pipefail
+          case "$MACOS_SIGN" in
+            false)
+              text="macOS builds are not signed or notarized: after the checksum passes, run \`xattr -dr com.apple.quarantine manta-macos-arm64\` on the unpacked folder, or allow it once under System Settings > Privacy & Security > Open Anyway ([Unsigned macOS download]($README_URL#unsigned-macos-download))."
+              ;;
+            true)
+              text="macOS builds are signed with a Developer ID certificate of Apple team \`$MACOS_SIGNING_TEAM_ID\` and notarized by Apple: after the checksum passes, unpack the archive and run \`./manta --version\` from Terminal, with an internet connection the first time so macOS can look up the notarization ([macOS download]($README_URL#macos-download))."
+              ;;
+            *)
+              echo "unknown macOS signing decision '$MACOS_SIGN'" >&2
+              exit 1
+              ;;
+          esac
+          printf 'text=%s\n' "$text" >> "$GITHUB_OUTPUT"
+
+      # Only the build legs', build-soapy's, build-soapy-arm64's and sign-macos's `manta-*` artifacts:
       # docker/build-push-action also uploads a
       # `*.dockerbuild` build record to this run, which must not be checksummed, attested or
       # published as a release asset.
@@ -1058,10 +1229,7 @@ jobs:
             Download the archive for your platform and `SHA256SUMS`, and check both
             before running anything, checksum first, then `gh attestation verify`:
             [Verifying a downloaded release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RUNBOOKS/release.md#verifying-a-downloaded-release).
-            macOS builds are not signed or notarized: after the checksum passes, run
-            `xattr -dr com.apple.quarantine manta-macos-arm64` on the unpacked folder, or allow it once
-            under System Settings > Privacy & Security > Open Anyway
-            ([Unsigned macOS download](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#unsigned-macos-download)).
+            ${{ steps.macos-note.outputs.text }}
             The Windows ZIP needs no Visual C++ Redistributable.
             Linux binaries need the ALSA runtime library (`libasound2`).
             Debian 12 (bookworm) or later, Ubuntu 24.04 and 64-bit Raspberry Pi OS: `sudo apt install ./manta-linux-arm64.deb` (or `./manta-linux-x86_64.deb`) installs manta and its systemd service, enabled but not started.

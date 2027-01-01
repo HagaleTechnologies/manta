@@ -32,7 +32,9 @@ change to MAN-66's earlier no-reviewer disposition.
 | `ghcr-publish` ref policy | Preserve selected tag policy `v*`, without adding branch deployment permission. |
 | `ghcr-test-publish` reviewers | Sole required reviewer `thagale`; self-review allowed; configure before any workflow references the new environment. |
 | `ghcr-test-publish` ref policy | All branches and tags, preserving deliberate manual builds of arbitrary refs. Approval applies whether `publish` is true or false. |
-| Both environments | Administrator bypass (`Allow administrators to bypass configured protection rules`) stays **on** by owner decision (2026-12-23): the owner is both the sole required reviewer and the only admin, so turning it off adds little, and it keeps a stuck release recoverable. An admin must still choose to bypass; nothing is skipped automatically. |
+| `macos-signing` reviewers | Sole required reviewer `thagale`; self-review allowed; create it before the first macOS signing rehearsal (MAN-647). It holds the five Apple signing secrets as environment secrets (see "Signing and notarizing the macOS binary (MAN-647)" below). |
+| `macos-signing` ref policy | Selected branches and tags: the `main` branch and `v*` tags only. A leaked Developer ID certificate could sign malware in the project's name, so no other branch may reach it; the rehearsal runs from `main`. |
+| Both `ghcr-*` environments | Administrator bypass (`Allow administrators to bypass configured protection rules`) stays **on** by owner decision (2026-12-23): the owner is both the sole required reviewer and the only admin, so turning it off adds little, and it keeps a stuck release recoverable. An admin must still choose to bypass; nothing is skipped automatically. |
 
 The rules API can omit `bypass_actors` unless the caller has ruleset write
 access. An omitted field is not an empty list, and `current_user_can_bypass:
@@ -158,13 +160,20 @@ this change. See [the MAN-244 decision](../DECISIONS/2026-10-10-man244-release-g
      `build-soapy-arm64` (the sixth, `manta-linux-arm64-soapy.tar.gz`,
      MAN-539; see "The SoapySDR archives" below; both also need only
      `validate-tag`, and each renders its own man pages from the binary it
-     packages) → two jobs
+     packages) → `sign-macos` (MAN-647; runs only when `validate-tag`
+     decides this run signs, which needs `MACOS_SIGNING_QUALIFIED: 'true'`
+     in the workflow. It needs `validate-tag` and `build`, waits for
+     `macos-signing` approval, signs and notarizes the macOS binary, and
+     replaces the `manta-macos-arm64` artifact with the signed archive; see
+     "Signing and notarizing the macOS binary (MAN-647)" below. While the
+     switch is off it is skipped and the unsigned archive ships) → two jobs
      side by side, both in the `ghcr-publish` environment:
      `docker-publish-release` (pushes the multi-arch image to GHCR as
      `ghcr.io/hagaletechnologies/manta:X.Y.Z`, then `publish-latest` runs
-     after it; see below) and `release` (needs `build`, `build-soapy`
-     and `build-soapy-arm64`, so a failed or skipped Soapy build publishes
-     no Release; writes `SHA256SUMS` over the six archives and two Debian
+     after it; see below) and `release` (needs `build`, `build-soapy`,
+     `build-soapy-arm64` and `sign-macos`, so a failed or skipped Soapy
+     build publishes no Release, and neither does a failed `sign-macos` in
+     a run that signs; writes `SHA256SUMS` over the six archives and two Debian
      packages, attests their
      build provenance, then creates the
      GitHub Release from those files and `SHA256SUMS`; MAN-80, see
@@ -191,7 +200,10 @@ this change. See [the MAN-244 decision](../DECISIONS/2026-10-10-man244-release-g
    warning and the `:latest`-not-updated warning — see below.
 6. **Before announcing the release, run the clean-Windows check** below
    ("Manual check: the Windows ZIP starts without the Visual C++
-   Redistributable"). CI cannot prove it.
+   Redistributable"). CI cannot prove it. When the run signed the macOS
+   binary (`sign-macos` ran), also run the fresh-Mac check ("Manual check:
+   the macOS archive opens on a fresh Mac without a Gatekeeper override"
+   below).
 7. **Before announcing the release, verify a download.** Once the Release
    is published, download one archive and `SHA256SUMS` from it and run both
    checks in "Verifying a downloaded release" below. The `release` job
@@ -414,6 +426,70 @@ matrix of `release-publish.yml`, and at any other
 place that sets rustflags for that build: Cargo takes rustflags from one
 source and does not merge them, so a flag set somewhere else can replace
 `+crt-static` without any error.
+
+## Manual check: the macOS archive opens on a fresh Mac without a Gatekeeper override
+
+`sign-macos` checks the signature, the Team ID, the hardened runtime, the
+entitlements and Apple's notarization record (`codesign -vvvv
+-R=notarized --check-notarization`), and runs the quarantined binary's
+`--version` on the runner. What CI cannot show is that Gatekeeper on an
+operator's Mac lets a downloaded copy run: whether Gatekeeper is enabled on
+the hosted runner is unknown. This check is manual, and it is the real
+acceptance test for MAN-647, as the clean-Windows check is for MAN-65. Do
+it on the rehearsal's artifact, and for every signed release before
+announcing it. It does not apply while `MACOS_SIGNING_QUALIFIED` is
+`'false'`.
+
+1. Use an Apple Silicon Mac or macOS VM that has never run manta, with an
+   internet connection and Gatekeeper at its default: `spctl --status`
+   prints `assessments enabled`.
+2. Download `manta-macos-arm64.tar.gz` and `SHA256SUMS` from the Release's
+   assets with Safari. Check the archive in Terminal, in the download
+   directory:
+
+   ```sh
+   grep -E '^[[:xdigit:]]{64}  manta-macos-arm64\.tar\.gz$' SHA256SUMS | shasum -a 256 -c
+   ```
+
+3. Unpack the archive by double-clicking it in Finder, so Archive Utility
+   carries the quarantine flag onto the unpacked files. Confirm the flag:
+
+   ```sh
+   xattr -p com.apple.quarantine manta-macos-arm64/manta
+   ```
+
+   It must print a value. If it prints `No such xattr`, this download
+   carries no quarantine flag and the check proves nothing; download again
+   with Safari.
+4. Run the binary from Terminal, not Finder (macOS refuses a double-clicked
+   command-line tool even when it is notarized):
+
+   ```sh
+   cd manta-macos-arm64 &&
+   ./manta --version
+   ```
+
+   It must print `manta X.Y.Z (git …)` with no dialog. A dialog saying
+   macOS cannot verify the developer, or that Apple could not check it for
+   malicious software, means Gatekeeper refused the release.
+5. Check the signature on this Mac:
+
+   ```sh
+   codesign -vvvv -R=notarized --check-notarization ./manta
+   codesign -dv ./manta
+   ```
+
+   The first must end with `explicit requirement satisfied`. The second
+   must print `TeamIdentifier=` followed by the workflow's
+   `MACOS_SIGNING_TEAM_ID`, and a `flags=` line with `runtime`.
+6. Run `./manta check --duration 3` with no config. macOS asks whether
+   Terminal may use the microphone; allow it, and a level must be reported.
+   A refusal without a prompt means the audio-input entitlement is missing.
+
+If the check fails, edit the GitHub Release to warn macOS users before
+announcing it. Then switch signing off as "Failures and rollback" in
+"Signing and notarizing the macOS binary (MAN-647)" below says, and find
+the cause before switching it on again.
 
 ## If `:latest` ends up wrong
 
@@ -715,6 +791,128 @@ back, revert that PR. The next tag ships the pinned binary again. If any
 check fails or a host is unavailable, record which one and leave the setting
 at `'false'`.
 
+## Signing and notarizing the macOS binary (MAN-647)
+
+The `sign-macos` job in `release-publish.yml` signs `manta-macos-arm64/manta`
+with a Developer ID Application certificate under the hardened runtime,
+notarizes it with Apple through `xcrun notarytool`, repackages the archive
+with `scripts/package-release.py`, checks the new archive as a downloader
+gets it (`scripts/sign-macos-release.py verify`), and replaces the
+`manta-macos-arm64` artifact. All of this happens before `release` writes
+`SHA256SUMS`, attests and publishes, so the checksum and the attestation
+cover the signed archive. The binary carries one entitlement,
+`com.apple.security.device.audio-input` (`packaging/macos/manta.entitlements`):
+without it the hardened runtime blocks sound-card input through CoreAudio.
+The job runs on `macos-15`, needs only `validate-tag` and `build`, and runs
+Apple's tools, `tar` and the repository's standard-library Python. It runs
+no `cargo` build, so the signing credentials never reach a runner that ran
+dependency build scripts (the MAN-80 rule). See
+[the MAN-647 record](../DECISIONS/2027-01-01-man647-macos-signing-and-notarization.md).
+
+Signing is off until the owner switches it on. `release-publish.yml`'s
+workflow `env:` holds `MACOS_SIGNING_QUALIFIED: 'false'` and an empty
+`MACOS_SIGNING_TEAM_ID`. While the switch is off, a tag skips `sign-macos`,
+ships the unsigned macOS archive, and the Release notes say it is not
+signed or notarized. `validate-tag`'s "Decide whether this run signs the
+macOS binary" step fails the run if the switch is anything but `'true'` or
+`'false'`, or if a run that signs has no valid Team ID.
+
+### Prerequisites and cost
+
+- **Apple Developer Program membership** for the owner or the organisation.
+  Apple lists it at US$99 a year; confirm the price at enrolment. It renews
+  yearly, and signing stops working when it lapses.
+- **A Developer ID Application certificate.** Create it under Certificates,
+  IDs & Profiles in the Apple Developer account. Export it with its private
+  key from Keychain Access as a `.p12` file with a strong password.
+- **An App Store Connect team API key** with the Developer role, created
+  under Users and Access > Integrations > Team Keys. Download the `.p8` file
+  (Apple offers it once) and note its Key ID and the Issuer ID. A team key
+  is not a person's login, needs no two-factor prompt and can be revoked
+  on its own.
+- **The Team ID**, ten characters, from the account's Membership details.
+  `verify` requires the certificate's team to match it.
+
+### The `macos-signing` environment and its secrets
+
+Create the `macos-signing` environment under the repository's Settings >
+Environments before the first rehearsal. Its required reviewer is
+`thagale` alone, with self-review allowed. Under Deployment branches and
+tags, choose Selected branches and tags, and add the `main` branch and the
+`v*` tag pattern only: a leaked Developer ID certificate could sign malware
+in the project's name. Then store the five secrets as environment secrets,
+on a Mac, from the directory holding the two files:
+
+```sh
+base64 -i developer-id-application.p12 | gh secret set APPLE_DEVELOPER_ID_P12 --env macos-signing --repo HagaleTechnologies/manta
+gh secret set APPLE_DEVELOPER_ID_P12_PASSWORD --env macos-signing --repo HagaleTechnologies/manta
+base64 -i AuthKey_KEYID.p8 | gh secret set APPLE_NOTARY_KEY --env macos-signing --repo HagaleTechnologies/manta
+gh secret set APPLE_NOTARY_KEY_ID --env macos-signing --repo HagaleTechnologies/manta
+gh secret set APPLE_NOTARY_ISSUER --env macos-signing --repo HagaleTechnologies/manta
+```
+
+`gh secret set` with no `--body` prompts for the value, so the password and
+the two IDs stay out of shell history. The five names appear only in the
+`env:` of `sign-macos`'s signing step; the helper reads them from there and
+never from its arguments. Delete the local `.p12` and `.p8` copies once the
+secrets are stored, or keep them in an encrypted vault.
+
+### Switching it on: Team ID, rehearsal, activation
+
+Do these in order.
+
+1. **Team ID change.** Merge a reviewed PR that sets
+   `MACOS_SIGNING_TEAM_ID: '<your Team ID>'` in `release-publish.yml` and
+   leaves `MACOS_SIGNING_QUALIFIED: 'false'`. Tags still ship the unsigned
+   archive.
+2. **Rehearsal.** Dispatch the workflow from `main`:
+
+   ```sh
+   gh workflow run release-publish.yml --repo HagaleTechnologies/manta --ref main -f publish=false -f sign_macos=true
+   ```
+
+   Approve `ghcr-test-publish` for the image build and `macos-signing` for
+   `sign-macos`. `sign-macos` must pass, including `verify`'s
+   `--check-notarization`. A dispatch never creates a GitHub Release. Then
+   download the run's `manta-macos-arm64` artifact in Safari, from the run's
+   summary page, and run "Manual check: the macOS archive opens on a fresh
+   Mac without a Gatekeeper override" above on the archive inside it.
+3. **Activation change.** Merge a reviewed PR that sets
+   `MACOS_SIGNING_QUALIFIED: 'true'`, replaces the README's
+   `### Unsigned macOS download` section with the `### macOS download` text
+   in the MAN-647 record, points `### Download a release` at
+   `#macos-download`, and replaces the macOS bullet in
+   `packaging/README.md` with the record's signed bullet.
+   `readme_macos_download_matches_the_signing_switch` in
+   `crates/manta-cli/tests/docs_consistency.rs` fails unless the switch and
+   both files change together.
+4. **Next tag.** `sign-macos` waits for `macos-signing` approval beside the
+   `ghcr-publish` approvals, and `release` waits for `sign-macos`. Check the
+   Release assets, `SHA256SUMS` and the attestation as "Verifying a
+   downloaded release" shows, confirm the notes' macOS sentence names the
+   Team ID, and run the fresh-Mac manual check on the published archive
+   before announcing.
+
+### Failures and rollback
+
+A run that decided to sign either signs or publishes no Release: `release`
+needs `sign-macos` to succeed whenever `validate-tag` chose to sign. There is
+no silent fallback to the unsigned archive. If `sign-macos` fails, its log
+names the failed step: a missing secret, no single Developer ID identity
+for the Team ID, a rejected notarization (the helper prints Apple's
+notarization log for it), or a `verify` check. An expired membership or
+certificate, or a revoked API key, fails the same way. Renew or rotate the
+secret with the `gh secret set` command above, then re-run the failed jobs
+of the same run.
+
+Rollback is a reviewed PR back to `MACOS_SIGNING_QUALIFIED: 'false'` with
+the README and `packaging/README.md` swapped back to the unsigned text;
+`readme_macos_download_matches_the_signing_switch` checks that pair too.
+A re-run of an earlier run keeps that run's decision, so publish the
+unsigned archive by tagging a new release from the rollback commit.
+Archives signed earlier stay valid: the signature carries a secure
+timestamp and Apple's notarization ticket stays on record.
+
 ## What each artifact contains
 
 Every binary below is built with `[profile.release]` from the root
@@ -740,7 +938,13 @@ build (MAN-761)" above).
   Debian/Ubuntu/Raspberry Pi OS, or the
   equivalent ALSA runtime package elsewhere) — audio input is an
   unconditional dependency even for file/KiwiSDR/HPSDR-only use, and
-  without it the binary fails to start.
+  without it the binary fails to start. While `MACOS_SIGNING_QUALIFIED` is
+  `'false'` the macOS binary is not signed or notarized. Once it is
+  `'true'`, the binary is signed with a Developer ID Application
+  certificate of the team in `MACOS_SIGNING_TEAM_ID`, under the hardened
+  runtime with the `com.apple.security.device.audio-input` entitlement and
+  the identifier `com.hagaletechnologies.manta`, and notarized by Apple
+  (MAN-647; see "Signing and notarizing the macOS binary (MAN-647)" above).
 - **Unattended-service kit** (MAN-268, every archive, assembled by
   `scripts/package-release.py`): `manta.example.toml`, `docker-compose.yml`,
   `packaging/README.md`, `packaging/systemd/manta.service`,

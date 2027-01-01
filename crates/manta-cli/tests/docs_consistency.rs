@@ -462,48 +462,211 @@ fn docs_do_not_offer_the_arm_v7_image_for_32_bit_pi_os() {
     }
 }
 
-#[test]
-fn readme_documents_the_unsigned_macos_download() {
-    let readme = doc("README.md");
-    let mac = squash_whitespace(subsection(&readme, "Unsigned macOS download"));
+/// MAN-647: the release workflow's reviewed macOS signing switch, as
+/// `(MACOS_SIGNING_QUALIFIED == 'true', MACOS_SIGNING_TEAM_ID)`. Panics when
+/// either key is missing or the switch is anything but `'true'` or `'false'`.
+fn macos_signing_switch() -> (bool, String) {
+    let workflow = doc(".github/workflows/release-publish.yml");
+    let value = |key: &str| -> String {
+        let prefix = format!("  {key}: '");
+        let found: Vec<&str> = workflow
+            .lines()
+            .filter_map(|l| l.strip_prefix(prefix.as_str()))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "release-publish.yml must set `{key}` exactly once in its workflow env"
+        );
+        found[0]
+            .strip_suffix('\'')
+            .unwrap_or_else(|| panic!("`{key}` must be a single-quoted value"))
+            .to_string()
+    };
+    let signed = match value("MACOS_SIGNING_QUALIFIED").as_str() {
+        "true" => true,
+        "false" => false,
+        other => panic!("MACOS_SIGNING_QUALIFIED must be 'true' or 'false', not '{other}'"),
+    };
+    (signed, value("MACOS_SIGNING_TEAM_ID"))
+}
+
+/// MAN-647: the README's macOS section and `packaging/README.md` say what the
+/// release ships. Unsigned: today's `### Unsigned macOS download` text. Signed:
+/// the activation text, `### macOS download`, naming the Apple team.
+fn check_macos_section(readme: &str, packaging: &str, signed: bool, team: &str) {
+    let packaging = squash_whitespace(packaging);
+    let download = subsection(readme, "Download a release");
+    if !signed {
+        let mac = squash_whitespace(subsection(readme, "Unsigned macOS download"));
+        for needle in [
+            "manta-macos-arm64.tar.gz",
+            "not signed or notarized",
+            "xattr -dr com.apple.quarantine",
+            "Privacy & Security",
+            "Open Anyway",
+            "planned",
+        ] {
+            assert!(mac.contains(needle), "macOS guidance missing {needle}");
+        }
+        assert!(!mac.contains("manta-macos-x86_64.tar.gz"));
+        assert!(!mac.contains("On an Intel Mac"));
+        assert!(mac.contains("SHA256SUMS"));
+        assert!(download.contains("(#unsigned-macos-download)"));
+        assert!(packaging.contains("xattr -dr com.apple.quarantine"));
+        assert!(packaging.contains("planned"));
+        return;
+    }
+    assert!(
+        team.len() == 10
+            && team
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
+        "MACOS_SIGNING_TEAM_ID must be a 10-character Apple Team ID when signing is on, not '{team}'"
+    );
+    let mac = squash_whitespace(subsection(readme, "macOS download"));
+    let team_line = format!("TeamIdentifier={team}");
     for needle in [
         "manta-macos-arm64.tar.gz",
+        "signed with a Developer ID",
+        "notarized by Apple",
+        team_line.as_str(),
+        "internet",
+        "Terminal",
+        "SHA256SUMS",
         "not signed or notarized",
         "xattr -dr com.apple.quarantine",
-        "Privacy & Security",
         "Open Anyway",
-        "planned",
     ] {
-        assert!(mac.contains(needle), "macOS guidance missing {needle}");
+        assert!(
+            mac.contains(needle),
+            "signed macOS guidance missing {needle}"
+        );
     }
+    assert!(
+        !mac.contains("planned"),
+        "signed macOS guidance still calls signing planned"
+    );
     assert!(!mac.contains("manta-macos-x86_64.tar.gz"));
-    assert!(!mac.contains("On an Intel Mac"));
-    assert!(mac.contains("SHA256SUMS"));
-    assert!(subsection(&readme, "Download a release").contains("(#unsigned-macos-download)"));
-    let packaging = doc("packaging/README.md");
+    assert!(download.contains("(#macos-download)"));
+    assert!(!download.contains("(#unsigned-macos-download)"));
+    assert!(packaging.contains("notarized by Apple"));
     assert!(packaging.contains("xattr -dr com.apple.quarantine"));
-    assert!(packaging.contains("planned"));
+    assert!(
+        !packaging.contains("planned"),
+        "packaging/README.md still calls macOS signing planned"
+    );
+}
+
+/// MAN-647: the README's macOS section always matches the release workflow's
+/// signing switch, so turning signing on without the README swap (or the
+/// reverse) fails here.
+#[test]
+fn readme_macos_download_matches_the_signing_switch() {
+    let (signed, team) = macos_signing_switch();
+    check_macos_section(
+        &doc("README.md"),
+        &doc("packaging/README.md"),
+        signed,
+        &team,
+    );
+}
+
+/// The activation text (decision record
+/// docs/DECISIONS/2027-01-01-man647-macos-signing-and-notarization.md) already
+/// passes the `signed` checks, so the owner's activation change only has to
+/// swap it in.
+const MACOS_SIGNED_README_FIXTURE: &str = r#"
+## Installation
+
+### Download a release
+
+On macOS, follow the [macOS download steps](#macos-download).
+
+### macOS download
+
+The Apple Silicon archive, `manta-macos-arm64.tar.gz`, is signed with a
+Developer ID certificate of Apple team `ABCDE12345` and notarized by Apple.
+From the [Releases page](https://github.com/HagaleTechnologies/manta/releases),
+put the archive and `SHA256SUMS` from the same release in one directory.
+Run these commands there, in Terminal. The remaining commands run only after
+the checksum for your archive passes.
+
+```sh
+grep -E '^[[:xdigit:]]{64}  manta-macos-arm64\.tar\.gz$' SHA256SUMS | shasum -a 256 -c &&
+tar xzf manta-macos-arm64.tar.gz &&
+cd manta-macos-arm64 &&
+./manta --version
+```
+
+The first run needs an internet connection. A notarization ticket cannot be
+stapled to a command-line binary, so macOS looks it up online. Start `manta`
+from Terminal: macOS refuses a command-line tool that is double-clicked in
+Finder. To check the signer, run `codesign -dv ./manta`. It prints
+`TeamIdentifier=ABCDE12345`.
+
+Older releases are not signed or notarized; their release notes say so. For
+one of those, run `xattr -dr com.apple.quarantine manta-macos-arm64` after
+the checksum passes and before `cd`, or allow it once under System
+Settings > Privacy & Security > Open Anyway.
+
+### Debian, Ubuntu and Raspberry Pi OS package
+"#;
+
+const MACOS_SIGNED_PACKAGING_FIXTURE: &str = r#"
+- **macOS:** release binaries are signed with a Developer ID and notarized by
+  Apple, so a browser download runs from Terminal without a Gatekeeper
+  override; the first run needs an internet connection. Older releases that
+  are not signed or notarized need `xattr -dr com.apple.quarantine manta-macos-arm64`
+  once after unpacking, or System Settings > Privacy & Security > Open Anyway.
+  See the [README steps](../README.md#macos-download).
+"#;
+
+#[test]
+fn macos_signed_section_checks_accept_the_activation_text() {
+    check_macos_section(
+        MACOS_SIGNED_README_FIXTURE,
+        MACOS_SIGNED_PACKAGING_FIXTURE,
+        true,
+        "ABCDE12345",
+    );
+    check_install_commands_require_a_successful_checksum(
+        MACOS_SIGNED_README_FIXTURE,
+        "macOS download",
+    );
+}
+
+/// Every command after the checksum in `heading`'s first `sh` block runs only
+/// when the one before it succeeded.
+fn check_install_commands_require_a_successful_checksum(readme: &str, heading: &str) {
+    let section = subsection(readme, heading);
+    let block = section.split("```sh\n").nth(1).unwrap();
+    let commands = block.split("```").next().unwrap().trim_end();
+    let (_, after_checksum) = commands.split_once("sum -").unwrap();
+    let (checksum_args, install_commands) = after_checksum.split_once('\n').unwrap();
+    assert!(checksum_args.ends_with(" &&"), "{heading}");
+    for command in install_commands.lines().rev().skip(1) {
+        assert!(command.ends_with(" &&"), "{heading}: {command}");
+    }
 }
 
 #[test]
 fn readme_install_commands_require_a_successful_checksum() {
     let readme = doc("README.md");
+    // MAN-647: the macOS section's heading follows the release signing switch.
+    let macos = if macos_signing_switch().0 {
+        "macOS download"
+    } else {
+        "Unsigned macOS download"
+    };
     for heading in [
         "Download a release",
-        "Unsigned macOS download",
+        macos,
         "Debian, Ubuntu and Raspberry Pi OS package",
         "SoapySDR on Linux x86_64",
         "SoapySDR on Raspberry Pi OS (arm64)",
     ] {
-        let section = subsection(&readme, heading);
-        let block = section.split("```sh\n").nth(1).unwrap();
-        let commands = block.split("```").next().unwrap().trim_end();
-        let (_, after_checksum) = commands.split_once("sum -").unwrap();
-        let (checksum_args, install_commands) = after_checksum.split_once('\n').unwrap();
-        assert!(checksum_args.ends_with(" &&"), "{heading}");
-        for command in install_commands.lines().rev().skip(1) {
-            assert!(command.ends_with(" &&"), "{heading}: {command}");
-        }
+        check_install_commands_require_a_successful_checksum(&readme, heading);
     }
 }
 
