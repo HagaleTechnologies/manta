@@ -1651,7 +1651,9 @@ impl TrackDecoder {
                     room: self.cfg.prefix_gap && room,
                 });
             }
-            self.observe_gap(class, dur_ms);
+            // MAN-652: a gap kept inside a call by the prefix raise does not
+            // train the character-gap floor.
+            self.observe_gap_in_context(class, dur_ms, scale > 1.0);
             match class {
                 GapClass::InterElement => {
                     // MAN-315 D3: also during the `pending` replay, whose
@@ -1878,14 +1880,30 @@ impl TrackDecoder {
     /// the sender's spacing and is not learned, so the boundary is left as
     /// it is (the classifier may have been rebuilt on its own, MAN-637 D3).
     /// A gate added here would bypass the MAN-637 long-run guard
-    /// (`tests/man637_sender_long_run.rs`); change `learn_gap` instead.
+    /// (`tests/man637_sender_long_run.rs`); change
+    /// `learn_gap_in_context` instead.
     fn observe_gap(&mut self, class: GapClass, dur_ms: f32) {
+        self.observe_gap_in_context(class, dur_ms, false);
+    }
+
+    /// `observe_gap`, told whether the gap was classified under the
+    /// callsign-prefix raise (`protected`, MAN-653). The training rule is
+    /// `SenderTiming::learn_gap_in_context`: a protected character gap
+    /// trains the character class but not the character-gap floor
+    /// (MAN-652). After a learned gap, both the sender boundary and the
+    /// floor are refreshed; `tests/man637_sender_long_run.rs` mirrors this.
+    fn observe_gap_in_context(&mut self, class: GapClass, dur_ms: f32, protected: bool) {
         if !self.learn_gaps {
             return;
         }
-        if self.sender.learn_gap(class, dur_ms, self.gap_unit_ms()) {
+        if self
+            .sender
+            .learn_gap_in_context(class, dur_ms, self.gap_unit_ms(), protected)
+        {
             self.gaps
                 .set_sender_word_dits(self.sender.sender_word_dits());
+            self.gaps
+                .set_char_gap_floor(self.sender.char_gap_floor_dits());
         }
     }
 
@@ -1923,6 +1941,7 @@ impl TrackDecoder {
         self.sender.reset();
         self.last_timing_total = 0;
         self.gaps.set_sender_word_dits(None);
+        self.gaps.set_char_gap_floor(None);
         self.tracker.set_ratio_hint(None);
     }
 

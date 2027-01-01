@@ -1528,10 +1528,29 @@ not active, the character/word threshold is the sender's own, from §4.1b:
 `sqrt(char_gap · word_gap)` once both are learned, `char_gap · sqrt(7/3)`
 with only the char gap, clamped to `[3.0, 12.0]` dits; before any char gap,
 the nominal `5.0`. Precedence: an active Farnsworth pair, then the sender
-boundary, then `5.0`. The inter-element/inter-character threshold stays
+boundary, then `5.0`; whichever is selected is then raised to the
+character-gap floor below, when one is learned. The inter-element/inter-character threshold stays
 `2.0` (scoring it from the learned variances is MAN-111's). Measured
 (envelope level, 25 WPM, 5 ms rise): letter gaps of 4.5 dits and word gaps
 of 9 decoded `C Q T E S T W 1 A W` before; `CQ TEST W1AW` after.
+
+**Character-gap floor** — **[DEVIATION]** (MAN-652). The selected word
+threshold (an active Farnsworth pair or the sender boundary, or `5.0`) is
+raised to at least the sender's learned character-gap mean plus `2`
+learned standard deviations (§4.1b statistics, `CLUSTER_ALPHA` EMA), so the
+boundary never falls into the sender's own character-gap tail. The floor
+learns only character gaps classified on their own length: a gap kept
+inside a call by the callsign-prefix raise below (MAN-653) still trains the
+§4.1b char-gap class but not the floor, since NZ0T's 7.85-dit `0 | T` gap
+would lift it over his next word gap. It applies after `20` such gaps, on
+both the pair and the sender-boundary path, before the callsign-prefix
+scale, and the probe threshold reads the same floored value; the flush is
+unchanged. A sender timing reset clears it. With NZ0T's figures (character
+gaps `3.95 ± 1.02` dits, word gaps `8.61 ± 2.03`) the floor is `5.99`
+dits, above his geometric boundary `5.83`, so a 5-dit gap is a character
+gap. For narrow senders (character-gap sd about `0.4` or less) the floor
+sits below the threshold already in force and changes nothing. Decision
+record: docs/DECISIONS/2027-01-01-man652-char-gap-floor.md.
 
 **Callsign prefix** — **[DEVIATION]** (MAN-653). A closed gap that reaches
 the `2.0`-dit character threshold first decodes the character it ends. When

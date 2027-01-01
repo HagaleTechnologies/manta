@@ -12,6 +12,15 @@
 //! replica of the closed MAN-608 confidence gate (PR #696, head 852be6ec),
 //! and a model that stops learning. Rationale and the measured table:
 //! docs/DECISIONS/2026-12-22-man637-sender-gap-long-run.md.
+//!
+//! MAN-652: the refresh also hands the classifier the sender's
+//! character-gap floor, as `TrackDecoder::observe_gap_in_context` does. The
+//! word threshold must never fall below the learned character-gap mean plus
+//! 2 standard deviations, a 5-dit gap after an NZ0T-like send must read as
+//! a character gap, and narrow senders (WB5NHH-like, K4EWG-like, standard
+//! 3/7) must classify every gap as they do without the floor. `NoFloor` is
+//! the pre-MAN-652 rule and the negative control. Rationale and the
+//! measured table: docs/DECISIONS/2027-01-01-man652-char-gap-floor.md.
 
 use manta_decode::decoder::DecodeConfig;
 use manta_decode::timing::{GapClass, GapClassifier, SenderTiming, TimingClass};
@@ -76,6 +85,35 @@ const NZ0T_LIKE: Spacing = Spacing {
     word_sd: 2.03,
 };
 
+/// WB5NHH-like spacing (MAN-652): narrow character gaps, tight and wide
+/// word gaps.
+const WB5NHH_LIKE: Spacing = Spacing {
+    char_mean: 3.12,
+    char_sd: 0.34,
+    word_mean: 6.13,
+    word_sd: 2.32,
+};
+
+/// K4EWG-like spacing (MAN-652).
+const K4EWG_LIKE: Spacing = Spacing {
+    char_mean: 3.19,
+    char_sd: 0.39,
+    word_mean: 7.16,
+    word_sd: 2.09,
+};
+
+/// Standard 3/7 spacing with no jitter (MAN-652).
+const STANDARD_3_7: Spacing = Spacing {
+    char_mean: 3.0,
+    char_sd: 0.0,
+    word_mean: 7.0,
+    word_sd: 0.0,
+};
+
+/// MAN-652 AC2: the 5-dit gap after an NZ0T-like send reads as a character
+/// gap in at least this many of the `SEEDS` seeds (main: 81).
+const FIVE_DIT_CHAR_MIN: usize = 90;
+
 /// The spacing a tightening sender switches to.
 const TIGHTENED: Spacing = Spacing {
     char_mean: 2.8,
@@ -121,6 +159,24 @@ fn nz0t_stream(seed: u64) -> Vec<Gap> {
     stream(seed, WORDS, NZ0T_LIKE, NZ0T_LIKE, WORDS)
 }
 
+/// A stream maker: one seed's gaps.
+type MakeStream = fn(u64) -> Vec<Gap>;
+
+/// 600 words of WB5NHH-like spacing.
+fn wb5nhh_stream(seed: u64) -> Vec<Gap> {
+    stream(seed, WORDS, WB5NHH_LIKE, WB5NHH_LIKE, WORDS)
+}
+
+/// 600 words of K4EWG-like spacing.
+fn k4ewg_stream(seed: u64) -> Vec<Gap> {
+    stream(seed, WORDS, K4EWG_LIKE, K4EWG_LIKE, WORDS)
+}
+
+/// 600 words of standard 3/7 spacing.
+fn standard_stream(seed: u64) -> Vec<Gap> {
+    stream(seed, WORDS, STANDARD_3_7, STANDARD_3_7, WORDS)
+}
+
 /// 600 words, NZ0T-like until word 300, then `TIGHTENED`.
 fn tightening_stream(seed: u64) -> Vec<Gap> {
     stream(seed, WORDS, NZ0T_LIKE, TIGHTENED, TIGHTEN_AT)
@@ -142,6 +198,9 @@ enum Rule {
     Man608Gated,
     /// Production until this word, then nothing is learned.
     FrozenAfterWord(usize),
+    /// Production without the MAN-652 character-gap floor refresh: the rule
+    /// before MAN-652, and the negative control for its guards.
+    NoFloor,
 }
 
 /// The MAN-608 word-gap posterior, rebuilt on the public
@@ -198,6 +257,51 @@ struct Outcome {
     ambiguous_seen: u32,
     /// Of those, how many trained their label.
     ambiguous_trained: u32,
+    /// MAN-652: refreshes after which the learned character class held at
+    /// least `CHAR_GAP_FLOOR_MIN_COUNT` gaps.
+    floor_checks: u32,
+    /// Of those, how many left the unscaled word threshold below the
+    /// learned character-gap mean plus 2 standard deviations.
+    floor_violations: u32,
+    /// The classifier and the model after the last gap.
+    classifier: GapClassifier,
+    sender: SenderTiming,
+}
+
+/// The learned character-gap count the floor waits for (MAN-652,
+/// `CHAR_GAP_FLOOR_MIN_COUNT` in `timing.rs`).
+const FLOOR_MIN_COUNT: u32 = 20;
+
+/// The learned character-gap mean plus 2 standard deviations, from the
+/// public estimates, once `FLOOR_MIN_COUNT` character gaps are learned. No
+/// gap in this harness is protected by the callsign raise, so the
+/// character class is the floor's class.
+fn learned_two_sd(sender: &SenderTiming) -> Option<f32> {
+    let c = sender.estimates(DIT_MS).char_gap?;
+    (c.n >= FLOOR_MIN_COUNT).then(|| c.mean_dits + 2.0 * c.var_dits2.max(0.0).sqrt())
+}
+
+/// Whether `cl`'s unscaled word threshold is at least `dits`, probed on a
+/// clone so the pair does not move: a gap just below `dits` is not a word
+/// gap.
+fn threshold_at_least(cl: &GapClassifier, dits: f32) -> bool {
+    let probe = dits - 1e-3;
+    cl.clone().classify(probe * DIT_MS, DIT_MS) != GapClass::InterWord
+}
+
+/// The unscaled word threshold of `cl`, in dits, to 0.001 dit: the shortest
+/// gap a clone classifies `InterWord`, by bisection.
+fn threshold_dits(cl: &GapClassifier) -> f32 {
+    let (mut lo, mut hi) = (2.0f32, 20.0f32);
+    while hi - lo > 1e-3 {
+        let mid = 0.5 * (lo + hi);
+        if cl.clone().classify(mid * DIT_MS, DIT_MS) == GapClass::InterWord {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
 }
 
 /// Run `rule` over `gaps` in decoder order. `snapshot_words` lists the word
@@ -213,6 +317,10 @@ fn run(rule: Rule, gaps: &[Gap], snapshot_words: &[usize]) -> Outcome {
         snapshots: Vec::new(),
         ambiguous_seen: 0,
         ambiguous_trained: 0,
+        floor_checks: 0,
+        floor_violations: 0,
+        classifier: GapClassifier::new(),
+        sender: SenderTiming::new(),
     };
     let snap = |sender: &SenderTiming, word: usize| Snapshot {
         word,
@@ -267,7 +375,7 @@ fn run(rule: Rule, gaps: &[Gap], snapshot_words: &[usize]) -> Outcome {
         }
         // 6. Decide whether this gap trains.
         let learn = match (rule, p) {
-            (Rule::Production, _) => true,
+            (Rule::Production | Rule::NoFloor, _) => true,
             (Rule::Man608Gated, Some(p)) => match class {
                 GapClass::InterWord => p >= 0.70,
                 GapClass::InterChar => p <= 0.30,
@@ -285,11 +393,24 @@ fn run(rule: Rule, gaps: &[Gap], snapshot_words: &[usize]) -> Outcome {
             }
         }
         // 7. Learn, then refresh the sender boundary unless it was a pause.
+        //    MAN-652: and the character-gap floor, as
+        //    `TrackDecoder::observe_gap_in_context` does (every gap here is
+        //    unprotected, so `learn_gap` is the decoder's call).
         if learn && sender.learn_gap(class, g.dits * DIT_MS, DIT_MS) {
             cl.set_sender_word_dits(sender.sender_word_dits());
+            if !matches!(rule, Rule::NoFloor) {
+                cl.set_char_gap_floor(sender.char_gap_floor_dits());
+            }
+            // 8. MAN-652: the threshold stays above the learned two-sd tail.
+            if let Some(two_sd) = learned_two_sd(&sender) {
+                out.floor_checks += 1;
+                out.floor_violations += u32::from(!threshold_at_least(&cl, two_sd));
+            }
         }
     }
     out.snapshots.push(snap(&sender, words));
+    out.classifier = cl;
+    out.sender = sender;
     out
 }
 
@@ -359,7 +480,7 @@ fn char_at(outcomes: &[Outcome], word: usize) -> f64 {
 }
 
 /// `rule` over every seed's stream from `make`.
-fn pooled(rule: Rule, make: fn(u64) -> Vec<Gap>, snapshot_words: &[usize]) -> Vec<Outcome> {
+fn pooled(rule: Rule, make: MakeStream, snapshot_words: &[usize]) -> Vec<Outcome> {
     seeds()
         .map(|seed| run(rule, &make(seed), snapshot_words))
         .collect()
@@ -470,6 +591,142 @@ fn a_model_that_stops_learning_fails_the_tightening_guard() {
     );
 }
 
+/// MAN-652 AC2a: over 100 NZ0T-like sends, once the floor is set, the
+/// unscaled word threshold never falls below the learned character-gap
+/// mean plus 2 standard deviations, at any gap. The pre-MAN-652 rule does.
+#[test]
+fn nz0t_boundary_never_cuts_into_learned_char_gaps() {
+    let o = pooled(Rule::Production, nz0t_stream, &[]);
+    let checks: u32 = o.iter().map(|o| o.floor_checks).sum();
+    let violations: u32 = o.iter().map(|o| o.floor_violations).sum();
+    assert!(checks > 0, "the floor was never checked");
+    assert_eq!(
+        violations, 0,
+        "{violations} of {checks} refreshes left the word threshold below the learned char-gap mean + 2 sd"
+    );
+    let control = pooled(Rule::NoFloor, nz0t_stream, &[]);
+    let control_violations: u32 = control.iter().map(|o| o.floor_violations).sum();
+    assert!(
+        control_violations > 0,
+        "the pre-MAN-652 rule never cut into the learned char gaps; the guard cannot fail"
+    );
+}
+
+/// How many outcomes' final classifier reads a fresh 5.0-dit gap as a
+/// character gap.
+fn five_dit_char_count(outcomes: &[Outcome]) -> usize {
+    outcomes
+        .iter()
+        .filter(|o| o.classifier.clone().classify(5.0 * DIT_MS, DIT_MS) == GapClass::InterChar)
+        .count()
+}
+
+/// MAN-652 AC2b (Scenario 1 in the production loop): after a 600-word
+/// NZ0T-like send, a 5-dit gap from him is a character gap in at least 90
+/// of 100 seeds. The pre-MAN-652 rule falls short.
+#[test]
+fn nz0t_five_dit_gap_reads_as_a_char_gap() {
+    let o = pooled(Rule::Production, nz0t_stream, &[]);
+    let chars = five_dit_char_count(&o);
+    assert!(
+        chars >= FIVE_DIT_CHAR_MIN,
+        "a 5-dit gap is a char gap in {chars} of {SEEDS} seeds, want >= {FIVE_DIT_CHAR_MIN}"
+    );
+    let control = five_dit_char_count(&pooled(Rule::NoFloor, nz0t_stream, &[]));
+    assert!(
+        control < FIVE_DIT_CHAR_MIN,
+        "the pre-MAN-652 rule already reads 5 dits as a char gap in {control} seeds; the guard cannot fail"
+    );
+}
+
+/// MAN-652 AC3 (Scenario 3 at gap level): for narrow senders the floor
+/// sits below the threshold already in force, so every gap of every seed
+/// classifies exactly as without it.
+#[test]
+fn narrow_senders_are_unchanged_by_the_char_gap_floor() {
+    let senders: [(&str, MakeStream); 3] = [
+        ("WB5NHH-like", wb5nhh_stream),
+        ("K4EWG-like", k4ewg_stream),
+        ("standard 3/7", standard_stream),
+    ];
+    for (name, make) in senders {
+        let mut compared = 0usize;
+        for seed in seeds() {
+            let gaps = make(seed);
+            let with = run(Rule::Production, &gaps, &[]);
+            let without = run(Rule::NoFloor, &gaps, &[]);
+            assert_eq!(with.records.len(), without.records.len());
+            for (i, (a, b)) in with.records.iter().zip(&without.records).enumerate() {
+                assert_eq!(
+                    a.as_word, b.as_word,
+                    "{name} seed {seed:#X} gap {i} ({:.2} dits, word {}): the floor changed its class",
+                    gaps[i].dits, gaps[i].word
+                );
+                compared += 1;
+            }
+            assert_eq!(with.floor_violations, 0, "{name} seed {seed:#X}");
+        }
+        assert!(compared > 0, "{name}: no gap compared");
+    }
+}
+
+/// MAN-652: print the per-sender table the MAN-652 decision record
+/// carries: the end-of-send word threshold (p10 / median / p90), the seeds
+/// whose 5-dit gap reads as a character gap, the learned character class
+/// and floor, and merge and split rates, with and without the floor.
+/// `cargo test -p manta-decode --locked --test man637_sender_long_run
+/// measure_char_gap_floor -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement: prints the MAN-652 decision record's floor table"]
+fn measure_char_gap_floor() {
+    println!(
+        "| Sender (600 words) | rule | threshold p10 / median / p90 (dits) | 5-dit gap is char | learned char | floor mean | merge % / split % |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    let senders: [(&str, MakeStream); 4] = [
+        ("NZ0T", nz0t_stream),
+        ("WB5NHH", wb5nhh_stream),
+        ("K4EWG", k4ewg_stream),
+        ("3/7", standard_stream),
+    ];
+    for (name, make) in senders {
+        for (rule_name, rule) in [("floor", Rule::Production), ("no floor", Rule::NoFloor)] {
+            let o = pooled(rule, make, &[]);
+            let mut thr: Vec<f32> = o.iter().map(|o| threshold_dits(&o.classifier)).collect();
+            thr.sort_by(f32::total_cmp);
+            let pick = |q: f64| thr[((thr.len() - 1) as f64 * q).round() as usize];
+            let n = o.len() as f64;
+            let (mut cm, mut csd, mut floor) = (0.0f64, 0.0f64, 0.0f64);
+            let mut floors = 0usize;
+            for x in &o {
+                let c = x
+                    .sender
+                    .estimates(DIT_MS)
+                    .char_gap
+                    .expect("char class learned");
+                cm += f64::from(c.mean_dits);
+                csd += f64::from(c.var_dits2.max(0.0).sqrt());
+                if let Some(f) = x.sender.char_gap_floor_dits() {
+                    floor += f64::from(f);
+                    floors += 1;
+                }
+            }
+            println!(
+                "| {name} | {rule_name} | {:.2} / {:.2} / {:.2} | {} of {SEEDS} | {:.2} ± {:.2} | {:.2} | {:.2} / {:.2} |",
+                pick(0.1),
+                pick(0.5),
+                pick(0.9),
+                five_dit_char_count(&o),
+                cm / n,
+                csd / n,
+                if floors == 0 { f64::NAN } else { floor / floors as f64 },
+                merges(&o, 0, WORDS).pct(),
+                splits(&o, 0, WORDS).pct(),
+            );
+        }
+    }
+}
+
 /// AC6: print the table the MAN-637 decision record carries.
 /// `cargo test -p manta-decode --locked --test man637_sender_long_run
 /// measure_sender_gap_rules -- --ignored --nocapture`
@@ -482,6 +739,7 @@ fn measure_sender_gap_rules() {
     println!("| --- | --- | --- | --- | --- |");
     for (name, rule) in [
         ("Production", Rule::Production),
+        ("NoFloor", Rule::NoFloor),
         ("Man608Gated", Rule::Man608Gated),
         ("FrozenAfterWord(200)", Rule::FrozenAfterWord(FREEZE_AT)),
     ] {

@@ -509,6 +509,62 @@ fn anyway_hav_a_sked_breaks() {
     );
 }
 
+/// Main's replayed text (`print_replayed_text` on 6b661b0), per fixture
+/// segment. MAN-652 keeps every line: on these fixtures the character-gap
+/// floor raises the threshold on some gaps but changes the class of none.
+const MAIN_TEXT: &[(&str, usize, &str)] = &[
+    ("nz0t_t290", 0, "CQ CQ CQ DE NZ0T CQ CQ CQ DE NZ0T CQ CQ CQDE EZ0T NZ0T NZ0T K NI IKE V T EAKENM X CQ CQ CQ DENZGT 2Q CQ CQ DE NG | DENZ0T CQ CQDENZ0T NZ0T NZ0T K"),
+    ("nz0t_t290", 1, "CQ CQ CQ DE NZ0T CQ CQ CQDENZ0T CQ CQ CQDEN D0T NZ0T NZ0T K"),
+    ("nz0t_t10828", 0, "CQ CQ CQDE NZ0T CQ CQ CQ DE NZ0T CQ CQ CQDENZ0T NZ0T NZ0T K"),
+    ("nz0t_t25371", 0, "R R TNX JIM FER TI ENICE QS HPE CUSO MC ES H EY 73 | WA4QKV DE NZ0T | E"),
+    ("nz0t_t26314", 0, "CQ CQ CQ DE NZ0T CQ CQ CQ IENZ0T CQ CQ CQDENZ0T NZ0T NZG"),
+    ("wb5nhh_t17211", 0, "G QRL? Q' ? QRL | IE S IE CQ CQ CQDEWB5NHH WB5NHH | NT"),
+    ("wb5nhh_t17211", 1, "CQCQCQDEWB5NHH WB5NHH | NT"),
+    ("k4ewg_t34629", 0, "SE K4EWG FB KANTI ES GREAT TO SEE U TOD"),
+    ("k4ewg_t34629", 1, "ET ESUR RSN 5 5 9 5 5 9 BUT BAN"),
+    ("k4ewg_t34629", 2, "TAM T AJ M O O M M M M O O T OF THE DAY ES 1I"),
+    ("k4ewg_t34629", 3, "AHW CPY KANTI ?VU2GSM DE K4EWG K"),
+    ("k4ewg_t34629", 4, "SI YI E"),
+    ("ragchew_t2", 0, "EHEE ALL Y: GUYS T WHILE CW ENGHI= V B ANM THEREIS A STORM COMING= WIND P ECKS UG AR:N 8 PO OI PM HERE= ES TSESNOW T OW T OO = ANYWAY HAV A SKEDONTSECOMPUTER SONEED TO GET READY FOR M NIAT ESIAMSURE M: | E CWED EUM OAT H I= SAY HITO I DOI OB THT"),
+];
+
+/// MAN-652 AC5: the character-gap floor leaves the replayed text of all
+/// seven fixtures byte-identical to main's, and no segment appears or
+/// disappears.
+#[test]
+fn replayed_text_matches_main_on_every_fixture() {
+    let mut problems = Vec::new();
+    for name in [
+        "nz0t_t290",
+        "nz0t_t10828",
+        "nz0t_t25371",
+        "nz0t_t26314",
+        "wb5nhh_t17211",
+        "k4ewg_t34629",
+        "ragchew_t2",
+    ] {
+        let got: Vec<String> = replay(name).iter().map(Stream::text).collect();
+        let want: Vec<&str> = MAIN_TEXT
+            .iter()
+            .filter(|(n, _, _)| *n == name)
+            .map(|&(_, _, t)| t)
+            .collect();
+        if got.len() != want.len() {
+            problems.push(format!(
+                "{name}: {} segments, main has {}",
+                got.len(),
+                want.len()
+            ));
+        }
+        for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+            if g != w {
+                problems.push(format!("{name}[{k}]:\n  main: {w}\n  got:  {g}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 /// Diagnostic: prints every fixture's replayed text. `cargo test -p
 /// manta-decode --test man608_gap_replay -- --ignored --nocapture print`.
 #[test]
