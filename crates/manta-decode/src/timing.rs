@@ -100,6 +100,17 @@ const PREFIX_RAISE_WORD_GAP_FRACTION: f32 = 0.9;
 /// A closed word gap at or above `max(this, 4 * char-gap mean)` dits is a
 /// pause, not the sender's word spacing, and is not learned (MAN-315 D2).
 pub const PAUSE_MIN_DITS: f32 = 15.0;
+/// MAN-652: the character-gap floor under the word threshold sits this many
+/// learned standard deviations above the sender's learned character-gap
+/// mean (the ticket's "mean plus 2 standard deviations"). 2.5 and 3.0 broke
+/// the ragchew fixture guards (`say_hi_to_keeps_mains_breaks`,
+/// `storm_keeps_mains_breaks`); 2.0 keeps every guard
+/// (docs/DECISIONS/2027-01-01-man652-char-gap-floor.md, Decision 1).
+const CHAR_GAP_FLOOR_SDS: f32 = 2.0;
+/// MAN-652: unprotected character gaps the floor class needs before
+/// `SenderTiming::char_gap_floor_dits` reports a floor (MAN-608's warm-up
+/// figure; 10 to 30 measured the same, Decision 4).
+const CHAR_GAP_FLOOR_MIN_COUNT: u32 = 20;
 /// MAN-271: the few marks a genuine end-of-signal finish may bootstrap the
 /// 5-mark init quorum down to. SPEC §4.1 **\[DEVIATION\]** -- see
 /// `SpeedTracker::bootstrap` and
@@ -773,6 +784,11 @@ pub struct GapClassifier {
     /// `classify` in place of `WORD_GAP_DITS` while Farnsworth is not
     /// active. SPEC §4.2 **\[DEVIATION\]** (MAN-315 D4).
     sender_word_dits: Option<f32>,
+    /// The sender's character-gap floor, in dits: the word threshold
+    /// `classify` selects (Farnsworth pair or sender boundary) is raised to
+    /// at least this, so it never cuts into the sender's own character
+    /// gaps. SPEC §4.2 **\[DEVIATION\]** (MAN-652).
+    char_gap_floor_dits: Option<f32>,
 }
 
 impl GapClassifier {
@@ -796,6 +812,7 @@ impl GapClassifier {
             rebuilt_confirms: 0,
             rebuilt_disproof_dits: WORD_GAP_DITS,
             sender_word_dits: None,
+            char_gap_floor_dits: None,
         }
     }
 
@@ -805,6 +822,15 @@ impl GapClassifier {
     /// §4.2 **\[DEVIATION\]** (MAN-315 D4).
     pub fn set_sender_word_dits(&mut self, dits: Option<f32>) {
         self.sender_word_dits = dits.filter(|d| d.is_finite());
+    }
+
+    /// Set (or clear) the sender's character-gap floor, in dits
+    /// (`SenderTiming::char_gap_floor_dits`): the word threshold `classify`
+    /// selects, Farnsworth pair or sender boundary, is raised to at least
+    /// this before any callsign-prefix scale. `None`, or a non-finite value,
+    /// removes the floor. SPEC §4.2 **\[DEVIATION\]** (MAN-652).
+    pub fn set_char_gap_floor(&mut self, dits: Option<f32>) {
+        self.char_gap_floor_dits = dits.filter(|d| d.is_finite());
     }
 
     fn farnsworth_active(&self) -> bool {
@@ -974,8 +1000,9 @@ impl GapClassifier {
     }
 
     /// `classify` with the selected word threshold (Farnsworth pair
-    /// boundary, sender boundary or nominal `WORD_GAP_DITS`) raised by
-    /// `word_scale`, never above `flush_dits`, the effective flush limit
+    /// boundary, sender boundary or nominal `WORD_GAP_DITS`, raised to at
+    /// least the sender's character-gap floor when one is set, MAN-652)
+    /// raised by `word_scale`, never above `flush_dits`, the effective flush limit
     /// in dits: a gap that reaches the flush stays a word gap. The decoder
     /// passes a scale above 1.0 only after an incomplete callsign prefix
     /// such as `NZ0`, where a sender's long gap before the suffix is still
@@ -1009,7 +1036,10 @@ impl GapClassifier {
     /// callsign prefix raise, and the text stage joins a call split before
     /// its digit only across word gaps that raise would have kept inside
     /// the call. A probe scale of 1.0 reports whether the class is below
-    /// `InterWord`.
+    /// `InterWord`. Both thresholds start from the same selected threshold:
+    /// Farnsworth pair boundary, else sender boundary, else
+    /// `WORD_GAP_DITS`, then raised to the character-gap floor
+    /// (`set_char_gap_floor`, MAN-652) before either scale.
     pub fn classify_probed(
         &mut self,
         gap_ms: f32,
@@ -1038,6 +1068,11 @@ impl GapClassifier {
             // MAN-315 D4: the sender's own boundary when one is learned.
             self.sender_word_dits.unwrap_or(WORD_GAP_DITS)
         };
+        // MAN-652: never below the sender's own character gaps, on either
+        // path, before the callsign-prefix scale.
+        let word_thr = self
+            .char_gap_floor_dits
+            .map_or(word_thr, |f| word_thr.max(f));
         let scaled = |scale: f32, flush: f32| {
             if scale > 1.0 {
                 (word_thr * scale).min(flush.max(word_thr))
@@ -1172,6 +1207,10 @@ impl TimingEstimates {
 #[derive(Debug, Clone, Default)]
 pub struct SenderTiming {
     stats: [ClassStats; 5],
+    /// MAN-652: character gaps classified as such on their own length,
+    /// without the callsign-prefix raise. The source of
+    /// `char_gap_floor_dits`; not part of `estimates()`.
+    floor_char: ClassStats,
 }
 
 impl SenderTiming {
@@ -1268,6 +1307,24 @@ impl SenderTiming {
     /// only for a pause, which teaches nothing; the caller then leaves the
     /// classifier's sender boundary as it is.
     pub fn learn_gap(&mut self, class: GapClass, dur_ms: f32, dit_ms: f32) -> bool {
+        self.learn_gap_in_context(class, dur_ms, dit_ms, false)
+    }
+
+    /// `learn_gap`, told whether the gap was classified under the
+    /// callsign-prefix raise (`protected`, the decoder's `scale > 1.0`,
+    /// MAN-653). It holds the one class mapping, so MAN-637 Decision 3
+    /// still holds: a protected gap trains its class like any other. An
+    /// unprotected character gap also trains the floor class behind
+    /// `char_gap_floor_dits` (MAN-652): a gap kept inside a call only by
+    /// the raise is not evidence of the sender's character spacing, and
+    /// NZ0T's 7.85-dit `0 | T` gap lifted the floor over his next word gap.
+    pub fn learn_gap_in_context(
+        &mut self,
+        class: GapClass,
+        dur_ms: f32,
+        dit_ms: f32,
+        protected: bool,
+    ) -> bool {
         let class = match class {
             GapClass::InterElement => TimingClass::ElementGap,
             GapClass::InterChar => TimingClass::CharGap,
@@ -1279,7 +1336,28 @@ impl SenderTiming {
             }
         };
         self.observe(class, dur_ms, dit_ms);
+        if class == TimingClass::CharGap && !protected {
+            let x = dur_ms / dit_ms;
+            if dur_ms > 0.0 && dit_ms > 0.0 && x.is_finite() {
+                self.floor_char.observe(x);
+            }
+        }
         true
+    }
+
+    /// The sender's character-gap floor, in dits (MAN-652): the learned
+    /// mean plus `CHAR_GAP_FLOOR_SDS` learned standard deviations of the
+    /// unprotected character gaps, once `CHAR_GAP_FLOOR_MIN_COUNT` of them
+    /// are learned; `None` before that or if not finite. The decoder hands
+    /// it to `GapClassifier::set_char_gap_floor`, so the word threshold
+    /// never falls into the sender's own character-gap tail.
+    pub fn char_gap_floor_dits(&self) -> Option<f32> {
+        let s = &self.floor_char;
+        if s.n < CHAR_GAP_FLOOR_MIN_COUNT {
+            return None;
+        }
+        let floor = s.mean + CHAR_GAP_FLOOR_SDS * s.var.max(0.0).sqrt();
+        floor.is_finite().then_some(floor)
     }
 
     /// Forget every class (a new speed regime, MAN-315 D7).
@@ -1690,6 +1768,180 @@ mod tests {
         // Farnsworth active: the pair's ~9.2-dit boundary wins over 5.0.
         assert_eq!(g.classify(6.0 * mu, mu), GapClass::InterChar);
         assert_eq!(g.classify(14.0 * mu, mu), GapClass::InterWord);
+    }
+
+    /// MAN-652: a sender whose timing model reports the ticket's NZ0T
+    /// figures (`manta decode`'s timing line: character gaps 3.95 ± 1.02
+    /// dits, word gaps 8.61 ± 2.03).
+    fn nz0t_sender() -> SenderTiming {
+        let mut s = SenderTiming::new();
+        let char_gap = ClassStats {
+            mean: 3.95,
+            var: 1.02 * 1.02,
+            n: 40,
+        };
+        s.stats[TimingClass::CharGap.index()] = char_gap;
+        s.stats[TimingClass::WordGap.index()] = ClassStats {
+            mean: 8.61,
+            var: 2.03 * 2.03,
+            n: 10,
+        };
+        s.floor_char = char_gap;
+        s
+    }
+
+    /// MAN-652 AC1 (Scenario 1, sender-boundary path): the boundary never
+    /// falls below NZ0T's character-gap mean plus 2 standard deviations
+    /// (5.99 dits), above his geometric boundary sqrt(3.95 * 8.61) = 5.83,
+    /// and a 5-dit gap from him is a character gap.
+    #[test]
+    fn char_gap_floor_holds_nz0t_boundary_above_two_sd() {
+        let sender = nz0t_sender();
+        let mu = 60.0;
+        let floor = sender.char_gap_floor_dits().expect("floor after 40 gaps");
+        // 3.95 + 2 * 1.02, within f32 rounding.
+        assert!(floor >= 5.99 - 1e-4, "floor {floor}");
+        let boundary = sender.sender_word_dits().expect("sender boundary");
+        assert!((boundary - 5.83).abs() < 0.01, "boundary {boundary}");
+        assert!(floor > boundary, "floor {floor} <= boundary {boundary}");
+
+        let mut g = GapClassifier::new();
+        g.set_sender_word_dits(sender.sender_word_dits());
+        let without = g.clone();
+        g.set_char_gap_floor(sender.char_gap_floor_dits());
+        assert_eq!(g.clone().classify(5.0 * mu, mu), GapClass::InterChar);
+        // Between the geometric boundary and the floor: the floor decides.
+        assert_eq!(g.clone().classify(5.9 * mu, mu), GapClass::InterChar);
+        assert_eq!(without.clone().classify(5.9 * mu, mu), GapClass::InterWord);
+        assert_eq!(g.clone().classify(6.1 * mu, mu), GapClass::InterWord);
+        // The element threshold is untouched.
+        assert_eq!(g.clone().classify(1.5 * mu, mu), GapClass::InterElement);
+        // Clearing the floor restores the sender boundary.
+        g.set_char_gap_floor(None);
+        assert_eq!(g.clone().classify(5.9 * mu, mu), GapClass::InterWord);
+        g.set_char_gap_floor(Some(f32::NAN));
+        assert_eq!(g.clone().classify(5.9 * mu, mu), GapClass::InterWord);
+    }
+
+    /// MAN-652 AC1 (pair path): an active Farnsworth pair whose boundary
+    /// sits below NZ0T's floor is raised to it, so a 5-dit gap from him is
+    /// a character gap there too.
+    #[test]
+    fn char_gap_floor_lifts_an_active_farnsworth_pair() {
+        let sender = nz0t_sender();
+        let mu = 60.0;
+        let mut g = GapClassifier::new();
+        for _ in 0..5 {
+            g.classify(3.2 * mu, mu);
+            g.classify(7.0 * mu, mu);
+        }
+        assert!(g.farnsworth_active());
+        let pair = g.pair.boundary();
+        assert!(pair < 5.0, "pair boundary {pair}");
+        g.set_sender_word_dits(sender.sender_word_dits());
+        assert_eq!(g.clone().classify(5.0 * mu, mu), GapClass::InterWord);
+        g.set_char_gap_floor(sender.char_gap_floor_dits());
+        assert_eq!(g.clone().classify(5.0 * mu, mu), GapClass::InterChar);
+        assert_eq!(g.clone().classify(6.1 * mu, mu), GapClass::InterWord);
+        // The probe threshold reads the same floored threshold.
+        assert!(
+            g.clone()
+                .classify_probed(5.0 * mu, mu, 1.0, f32::INFINITY, 1.0, f32::INFINITY)
+                .1
+        );
+        // A pair boundary above the floor still wins.
+        let mut wide = GapClassifier::new();
+        for _ in 0..5 {
+            wide.classify(6.0 * mu, mu);
+            wide.classify(14.0 * mu, mu);
+        }
+        wide.set_char_gap_floor(sender.char_gap_floor_dits());
+        assert_eq!(wide.clone().classify(8.0 * mu, mu), GapClass::InterChar);
+    }
+
+    /// MAN-652 AC6: a character gap kept in a call by the callsign-prefix
+    /// raise (the decoder's `scale > 1.0`) trains the character class but
+    /// not the floor. The measured case on `nz0t_t290`: a floor of about
+    /// 6.07 dits, then the protected 7.85-dit `0 | T` gap, which lifted a
+    /// full-class floor to about 7.93 and merged the following 7.64-dit
+    /// `NZ0T | K` word gap.
+    #[test]
+    fn protected_char_gap_does_not_raise_the_floor() {
+        let mu = 60.0;
+        let mut s = SenderTiming::new();
+        for i in 0..30 {
+            let dits = if i % 2 == 0 { 3.0 } else { 5.0 };
+            assert!(s.learn_gap_in_context(GapClass::InterChar, dits * mu, mu, false));
+        }
+        let floor = s.char_gap_floor_dits().expect("floor after 30 gaps");
+        assert!((floor - 6.07).abs() < 0.1, "floor {floor}");
+        let char_mean = s.mean_dits(TimingClass::CharGap).unwrap();
+        let char_n = s.count(TimingClass::CharGap);
+
+        let mut full_class = s.clone();
+        assert!(s.learn_gap_in_context(GapClass::InterChar, 7.85 * mu, mu, true));
+        let after = s.char_gap_floor_dits().unwrap();
+        assert!(
+            after <= floor + 0.05 && after <= 6.1,
+            "floor {floor} -> {after}"
+        );
+        // The character class still learns the gap, as MAN-653 decided.
+        assert_eq!(s.count(TimingClass::CharGap), char_n + 1);
+        let moved = s.mean_dits(TimingClass::CharGap).unwrap();
+        assert!(moved > char_mean + 0.5, "char mean {char_mean} -> {moved}");
+
+        // Negative control: trained as unprotected, the floor jumps over
+        // the 7.64-dit word gap.
+        assert!(full_class.learn_gap_in_context(GapClass::InterChar, 7.85 * mu, mu, false));
+        let lifted = full_class.char_gap_floor_dits().unwrap();
+        assert!(lifted > 7.64, "full-class floor {lifted}");
+
+        // An active pair at about 6.7 dits: with the protected floor the
+        // real `NZ0T | K` word gap stays a word gap.
+        let mut g = GapClassifier::new();
+        for _ in 0..5 {
+            g.classify(4.0 * mu, mu);
+            g.classify(11.2 * mu, mu);
+        }
+        assert!(g.farnsworth_active());
+        let pair = g.pair.boundary();
+        assert!((pair - 6.7).abs() < 0.3, "pair boundary {pair}");
+        let mut merged = g.clone();
+        g.set_char_gap_floor(s.char_gap_floor_dits());
+        assert_eq!(g.classify(7.64 * mu, mu), GapClass::InterWord);
+        merged.set_char_gap_floor(Some(lifted));
+        assert_eq!(merged.classify(7.64 * mu, mu), GapClass::InterChar);
+    }
+
+    /// MAN-652: no floor before `CHAR_GAP_FLOOR_MIN_COUNT` unprotected
+    /// character gaps, protected gaps do not count toward it, and a reset
+    /// forgets it.
+    #[test]
+    fn char_gap_floor_warms_up_on_unprotected_gaps_and_resets() {
+        let mu = 60.0;
+        let mut s = SenderTiming::new();
+        for _ in 0..CHAR_GAP_FLOOR_MIN_COUNT {
+            s.learn_gap_in_context(GapClass::InterChar, 3.0 * mu, mu, true);
+        }
+        assert_eq!(s.char_gap_floor_dits(), None);
+        for _ in 0..CHAR_GAP_FLOOR_MIN_COUNT - 1 {
+            s.learn_gap(GapClass::InterChar, 3.0 * mu, mu);
+        }
+        assert_eq!(s.char_gap_floor_dits(), None);
+        // Element and word gaps never train the floor.
+        s.learn_gap(GapClass::InterElement, 1.0 * mu, mu);
+        s.learn_gap(GapClass::InterWord, 7.0 * mu, mu);
+        assert_eq!(s.char_gap_floor_dits(), None);
+        s.learn_gap(GapClass::InterChar, 3.0 * mu, mu);
+        let floor = s.char_gap_floor_dits().expect("floor after the warm-up");
+        assert!((floor - 3.0).abs() < 1e-4, "floor {floor}");
+        // The floor is not part of the reported estimates.
+        assert_eq!(
+            s.estimates(mu).char_gap.unwrap().n,
+            2 * CHAR_GAP_FLOOR_MIN_COUNT
+        );
+        s.reset();
+        assert_eq!(s.char_gap_floor_dits(), None);
     }
 
     /// MAN-653: the callsign-prefix scale raises whichever word threshold
