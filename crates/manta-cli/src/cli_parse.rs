@@ -97,7 +97,9 @@ pub(crate) fn check_soapy_rate_hz(
         } else {
             "capture_rate_hz"
         };
-        return Err(format!("{native_name} {native} Hz is unsupported. The channelizer needs 93.75 Hz times a power of two of at least 4. The nearest rates manta accepts are {neighbors}. Choose a rate your receiver also supports. Use {capture_hint} to decimate an accepted rate to a lower one."));
+        return Err(format!(
+            "{native_name} {native} Hz is unsupported. The channelizer needs 93.75 Hz times a power of two of at least 4. The nearest rates manta accepts are {neighbors}. Choose a rate your receiver also supports. Use {capture_hint} to decimate an accepted rate to a lower one."
+        ));
     }
     if let Some(target) = capture {
         check_capture_rate_hz(capture_name, target)?;
@@ -114,7 +116,9 @@ pub(crate) fn check_soapy_rate_hz(
                 || (channels - channels.round()).abs() > 1e-9
                 || !(channels.round() as usize).is_power_of_two()
             {
-                return Err(format!("{capture_name} {target} Hz must equal {native} Hz or divide it by a power of two to a channelizer rate of at least 1000 Hz."));
+                return Err(format!(
+                    "{capture_name} {target} Hz must equal {native} Hz or divide it by a power of two to a channelizer rate of at least 1000 Hz."
+                ));
             }
         }
     }
@@ -404,6 +408,19 @@ pub(crate) fn parse_prior(
         "on" => Ok(manta_decode::config_file::PriorSwitch::On),
         "off" => Ok(manta_decode::config_file::PriorSwitch::Off),
         _ => Err("prior must be on or off".into()),
+    }
+}
+
+/// Clap value parser for `--learned`: the learned second reader's mode,
+/// the same three values `[decode.refine] learned` takes.
+pub(crate) fn parse_learned(
+    value: &str,
+) -> std::result::Result<manta_decode::decoder::LearnedMode, String> {
+    match value {
+        "off" => Ok(manta_decode::decoder::LearnedMode::Off),
+        "observe" => Ok(manta_decode::decoder::LearnedMode::Observe),
+        "apply" => Ok(manta_decode::decoder::LearnedMode::Apply),
+        _ => Err("learned must be off, observe or apply".into()),
     }
 }
 

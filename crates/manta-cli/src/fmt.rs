@@ -303,6 +303,7 @@ mod tests {
             input_conditioning: None,
             ensemble: None,
             without: Vec::new(),
+            learned: None,
             sample_rate_hz: 48_000.0,
         };
         assert_eq!(
@@ -350,6 +351,7 @@ mod tests {
                 members: Vec::new(),
             }),
             without: Vec::new(),
+            learned: None,
             sample_rate_hz: 48_000.0,
         };
         assert_eq!(
@@ -602,7 +604,13 @@ mod tests {
             queue_dropped_samples: 0,
             input_gaps_detected: 0,
         };
-        assert_eq!(doctor_report(&r), format!("source: 48000 Hz sample rate, 14000.0 kHz center, observed for 10.0s\ntracks: 61 promoted, 64 TrackMeta updates, 36 closed, 70 detector confirmations\nSNR (2500 Hz reference): min=20 dB median=59 dB max=68 dB\ndecode: 42 chars (15 distinct), 0 confirmed spots\nverdict: {}\n", r.verdict().summary()));
+        assert_eq!(
+            doctor_report(&r),
+            format!(
+                "source: 48000 Hz sample rate, 14000.0 kHz center, observed for 10.0s\ntracks: 61 promoted, 64 TrackMeta updates, 36 closed, 70 detector confirmations\nSNR (2500 Hz reference): min=20 dB median=59 dB max=68 dB\ndecode: 42 chars (15 distinct), 0 confirmed spots\nverdict: {}\n",
+                r.verdict().summary()
+            )
+        );
         r.snr_db_min = None;
         r.snr_db_median = None;
         r.snr_db_max = None;

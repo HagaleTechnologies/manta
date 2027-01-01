@@ -2518,6 +2518,10 @@ const FLAG_KEYS: &[(&str, &str)] = &[
     ("patterns", "spot.pattern_path"),
     ("engine", "decode.engine"),
     ("prior", "decode.prior"),
+    // MAN-645: the learned second reader's two keys ride the
+    // `[decode.refine]` table.
+    ("learned", "decode.refine.learned"),
+    ("learned_weights", "decode.refine.learned_weights"),
     ("rbn_compare", "rbn_compare.enabled"),
     ("rbn_spotter", "rbn_compare.spotters"),
 ];
@@ -2741,6 +2745,16 @@ fn every_flag_key_is_accepted_by_the_loader() {
             ),
             ("decode.engine", "[decode]\nengine = \"legacy\"\n"),
             ("decode.prior", "[decode]\nprior = \"on\"\n"),
+            // MAN-645: `observe` needs no weights; a path with the mode
+            // off is the loader-legal shape.
+            (
+                "decode.refine.learned",
+                "[decode.refine]\nlearned = \"observe\"\n",
+            ),
+            (
+                "decode.refine.learned_weights",
+                "[decode.refine]\nlearned_weights = \"cwn-b1.mlw\"\n",
+            ),
             (
                 "rbn_compare.enabled",
                 "[server]\nstation_callsign = \"W1AW\"\n[rbn_compare]\nenabled = true\n",

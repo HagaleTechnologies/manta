@@ -334,6 +334,32 @@ impl RefineBuffers {
         )
     }
 
+    /// MAN-645 (D7): the preserved inputs with `sample_ts` in
+    /// `[start_ts, end_ts]` for the learned reader's window around
+    /// `span`, oldest first, or `None` when the span itself is not fully
+    /// retained (the same buffer-miss rule as [`Self::replay_slice`]).
+    /// Unlike the span, the margins around it are best effort: whatever
+    /// the ring still holds is what the reader gets.
+    pub fn window(
+        &self,
+        track_id: u32,
+        span: (u64, u64),
+        start_ts: u64,
+        end_ts: u64,
+    ) -> Option<Vec<ReplayEntry>> {
+        let ring = self.per_track.get(&track_id)?;
+        let (start, end) = (span.0.min(span.1), span.1);
+        if ring.back().is_none_or(|e| e.3 < end) || ring.front().is_some_and(|e| e.3 > start) {
+            return None;
+        }
+        Some(
+            ring.iter()
+                .filter(|e| e.3 >= start_ts && e.3 <= end_ts)
+                .cloned()
+                .collect(),
+        )
+    }
+
     /// Retention with a smaller global entry bound than production's
     /// byte-derived one -- the bounded-overload tests' deterministic
     /// eviction fixture.
@@ -491,6 +517,9 @@ pub struct RefineScheduler {
     last_context: BTreeMap<(u32, u64), (u64, f32, f64)>,
     cfg: RefineConfig,
     fs: f64,
+    /// MAN-645: the learned second reader's pass, present exactly when
+    /// `[decode.refine] learned` is not `off` and a reader is attached.
+    learned: Option<crate::learned::pass::LearnedPass>,
     /// `(track_id, word_seq)` -> refinements run so far; capped at
     /// `cfg.max_refinements_per_episode`.
     per_episode_counts: BTreeMap<(u32, u64), (u32, u64)>,
@@ -502,15 +531,42 @@ pub struct RefineScheduler {
 
 impl RefineScheduler {
     pub fn new(decode_cfg: &DecodeConfig, fs: f64) -> Self {
+        // MAN-645: the learned pass exists only when a mode asked for it
+        // and the CLI attached a reader; `off` (the default) builds
+        // nothing, so the classical scheduler runs exactly as before.
+        let learned = match (decode_cfg.refine.learned, decode_cfg.learned_reader.clone()) {
+            (manta_decode::decoder::LearnedMode::Off, _) => None,
+            (mode, Some(reader)) => Some(crate::learned::pass::LearnedPass::new(
+                reader,
+                mode,
+                decode_cfg.refine.learned_admit_below,
+                fs,
+            )),
+            (_, None) => None,
+        };
         RefineScheduler {
             active: None,
             last_context: BTreeMap::new(),
             cfg: decode_cfg.refine.clone(),
             fs,
+            learned,
             per_episode_counts: BTreeMap::new(),
             queue: VecDeque::new(),
             counters: RefineCounters::default(),
         }
+    }
+
+    /// MAN-645 (D10): whether the pass keeps attempt records.
+    pub fn set_learned_collect(&mut self, on: bool) {
+        if let Some(pass) = &mut self.learned {
+            pass.collect_attempts(on);
+        }
+    }
+
+    /// MAN-645 (D10): drains the learned run (totals plus any collected
+    /// attempts), `None` while no pass exists.
+    pub fn take_learned_run(&mut self) -> Option<crate::learned::LearnedRun> {
+        self.learned.as_mut().map(|p| p.take_run())
     }
 
     /// The scheduler's counters.
@@ -688,7 +744,12 @@ impl RefineScheduler {
             match outcome {
                 RefinementOutcome::Changed => self.counters.changed_total += 1,
                 RefinementOutcome::Rejected => self.counters.rejected_total += 1,
-                RefinementOutcome::Unchanged | RefinementOutcome::Orphaned => {}
+                // MAN-645: `Uncorroborated` never fires for a classical
+                // hypothesis (the learned guard is the only source), so
+                // it counts nothing here.
+                RefinementOutcome::Unchanged
+                | RefinementOutcome::Orphaned
+                | RefinementOutcome::Uncorroborated => {}
             }
             self.counters.rescues_total += rescued.len() as u64;
             self.counters.orphaned_revisions_total += validator
@@ -697,6 +758,13 @@ impl RefineScheduler {
                 .orphaned_revisions
                 .saturating_sub(before);
             spots.extend(rescued);
+        }
+        // MAN-645 (D1): the learned pass runs after the classical loop,
+        // over the same buffers and validator, with its own candidates,
+        // read-once set and budgets. `observe` returns no spots; `apply`
+        // returns only what the corroboration guard let through.
+        if let Some(pass) = &mut self.learned {
+            spots.extend(pass.run(buffers, validator, &self.cfg, now_ts));
         }
         spots
     }

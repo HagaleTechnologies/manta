@@ -15,6 +15,7 @@ use crate::timing::{
 use crate::tree::{pattern_for, Glyph};
 use crate::HOP_MS;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Decode engine selection (SPEC v2 §0): which timing/beam chain and which
@@ -54,6 +55,11 @@ pub struct DecodeConfig {
     pub prior_weight: f32,
     pub reading_margin: f32,
     pub held_readings: usize,
+    /// MAN-645: the learned second reader's model, loaded by the CLI
+    /// from `[decode.refine] learned_weights` when `learned` is
+    /// `observe` or `apply`. Compared by pointer in `same_settings`,
+    /// exactly like the prior. `None` (the default) runs no reader.
+    pub learned_reader: Option<Arc<dyn crate::learned::Reader>>,
     pub demod: DemodConfig,
     pub beam: BeamConfig,
     /// SPEC §9 decode.flush_gap_dits
@@ -146,6 +152,33 @@ pub struct DecodeConfig {
     pub speed_bank: SpeedBankConfig,
 }
 
+/// MAN-645: what `[decode.refine] learned` asks the learned second
+/// reader to do. `Off` (the default) is today's decode, byte for byte;
+/// `Observe` reads admitted words and reports what it read without
+/// changing any spot; `Apply` lets a reading replace a word when
+/// `manta-spot`'s corroboration guard allows it (a counted copy of the
+/// same call already supports it). Restart-only, like `prior`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LearnedMode {
+    #[default]
+    Off,
+    Observe,
+    Apply,
+}
+
+impl LearnedMode {
+    /// The TOML/CLI spelling of this mode, as the config error messages
+    /// and the `decode --json` report print it.
+    pub fn key(self) -> &'static str {
+        match self {
+            LearnedMode::Off => "off",
+            LearnedMode::Observe => "observe",
+            LearnedMode::Apply => "apply",
+        }
+    }
+}
+
 /// MAN-208: the `[decode.refine]` table's runtime form. A refinement
 /// re-runs a track's PRESERVED decoder inputs for a genuinely ambiguous,
 /// promising episode under an alternate configuration, inside fixed
@@ -167,6 +200,19 @@ pub struct RefineConfig {
     /// Queued episodes; overflow drops deterministically (oldest first)
     /// and is counted.
     pub backlog: usize,
+    /// MAN-645: the learned second reader's mode (`learned` in the
+    /// table). Default `Off`: byte-identical output. `Observe` and
+    /// `Apply` need `learned_weights` and classical refinement on.
+    pub learned: LearnedMode,
+    /// MAN-645: the `.mlw` weights file the learned reader loads
+    /// (`learned_weights` in the table). Required unless `learned` is
+    /// `Off`; attached to `DecodeConfig::learned_reader` by the CLI.
+    pub learned_weights: Option<PathBuf>,
+    /// MAN-645: a call-shaped word whose mean classical character
+    /// confidence is below this is offered to the learned reader
+    /// (`learned_admit_below` in the table). 0.0 reads only the
+    /// ambiguous words; 1.0 reads every call-shaped word.
+    pub learned_admit_below: f32,
 }
 
 impl Default for RefineConfig {
@@ -177,6 +223,9 @@ impl Default for RefineConfig {
             max_refinements_per_episode: 2,
             replay_hops_per_batch: 1500,
             backlog: 16,
+            learned: LearnedMode::Off,
+            learned_weights: None,
+            learned_admit_below: 0.5,
         }
     }
 }
@@ -217,9 +266,38 @@ impl RefineConfig {
                 self.backlog
             ));
         }
+        // MAN-645: the three learned keys, in the same single-choke-point
+        // style. `<origin>` is appended by the CLI's
+        // `validate_decode_config`, as for every message above.
+        if self.learned == LearnedMode::Apply && self.learned_weights.is_none() {
+            return Err(format!(
+                "learned = \"{}\" needs learned_weights, the path of a .mlw weights file",
+                self.learned.key()
+            ));
+        }
+        if self.learned != LearnedMode::Off
+            && (!self.enabled || self.lookback_secs < MIN_LEARNED_LOOKBACK_SECS)
+        {
+            return Err(format!(
+                "learned = \"{}\" needs enabled = true and lookback_secs of at least {:.1}",
+                self.learned.key(),
+                MIN_LEARNED_LOOKBACK_SECS
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.learned_admit_below) {
+            return Err(format!(
+                "invalid value: decode.refine.learned_admit_below = {}\n  note: must be from 0.0 through 1.0",
+                self.learned_admit_below
+            ));
+        }
         Ok(())
     }
 }
+
+/// MAN-645: the shortest lookback the learned reader runs with. Its
+/// window reaches up to 2 s before a word's span, so a shorter retention
+/// than 4 s would starve the run-up the reader re-reads.
+pub const MIN_LEARNED_LOOKBACK_SECS: f64 = 4.0;
 
 impl DecodeConfig {
     /// MAN-680 (D3): true when `self` and `other` decode identically, so
@@ -235,6 +313,7 @@ impl DecodeConfig {
             prior_weight,
             reading_margin,
             held_readings,
+            learned_reader,
             demod,
             beam,
             flush_gap_dits,
@@ -260,7 +339,15 @@ impl DecodeConfig {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
+        // MAN-645: the learned reader is a loaded model, so like the
+        // prior it is the same model only when both hold the same `Arc`.
+        let same_learned = match (learned_reader, &other.learned_reader) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
         same_prior
+            && same_learned
             && *prior_enabled == other.prior_enabled
             && *prior_weight == other.prior_weight
             && *reading_margin == other.reading_margin
@@ -296,6 +383,7 @@ impl Default for DecodeConfig {
             prior_weight: 2.0,
             reading_margin: 3.0,
             held_readings: 4,
+            learned_reader: None,
             demod: DemodConfig::default(),
             beam: BeamConfig::default(),
             flush_gap_dits: 7.0,
@@ -3023,6 +3111,83 @@ mod tests {
         fn reading_bonus(&self, _reading: &str) -> f32 {
             0.0
         }
+    }
+
+    /// MAN-645 (AC12): the `[decode.refine]` learned keys' validation
+    /// errors, exactly as the CLI's `validate_decode_config` prints them
+    /// (with the `[decode.refine]` prefix and ` in <origin>` suffix added
+    /// there).
+    #[test]
+    fn refine_validate_checks_the_learned_keys() {
+        assert_eq!(RefineConfig::default().validate(), Ok(()));
+        // apply without weights.
+        let apply = RefineConfig {
+            learned: LearnedMode::Apply,
+            ..RefineConfig::default()
+        };
+        assert_eq!(
+            apply.validate().unwrap_err(),
+            "learned = \"apply\" needs learned_weights, the path of a .mlw weights file"
+        );
+        // observe and apply both need classical refinement on, with a
+        // lookback deep enough for the reader's run-up.
+        for mode in [LearnedMode::Observe, LearnedMode::Apply] {
+            let off = RefineConfig {
+                learned: mode,
+                learned_weights: Some(PathBuf::from("cwn-b1.mlw")),
+                enabled: false,
+                ..RefineConfig::default()
+            };
+            assert_eq!(
+                off.validate().unwrap_err(),
+                format!(
+                    "learned = \"{}\" needs enabled = true and lookback_secs of at least 4.0",
+                    mode.key()
+                )
+            );
+            let shallow = RefineConfig {
+                learned: mode,
+                learned_weights: Some(PathBuf::from("cwn-b1.mlw")),
+                lookback_secs: 0.0,
+                ..RefineConfig::default()
+            };
+            assert_eq!(
+                shallow.validate().unwrap_err(),
+                format!(
+                    "learned = \"{}\" needs enabled = true and lookback_secs of at least 4.0",
+                    mode.key()
+                )
+            );
+        }
+        // admit_below's range, in the existing invalid-value style.
+        let admit = RefineConfig {
+            learned: LearnedMode::Observe,
+            learned_weights: Some(PathBuf::from("cwn-b1.mlw")),
+            learned_admit_below: 1.5,
+            ..RefineConfig::default()
+        };
+        assert_eq!(
+            admit.validate().unwrap_err(),
+            "invalid value: decode.refine.learned_admit_below = 1.5\n  note: must be from 0.0 through 1.0"
+        );
+        for bad in [f32::NAN, -0.5, 2.0] {
+            let cfg = RefineConfig {
+                learned: LearnedMode::Observe,
+                learned_weights: Some(PathBuf::from("cwn-b1.mlw")),
+                learned_admit_below: bad,
+                ..RefineConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "{bad} must be rejected");
+        }
+        // Off asks for nothing: weights and admit_below may sit unused.
+        assert!(RefineConfig {
+            learned: LearnedMode::Off,
+            learned_weights: None,
+            learned_admit_below: 1.0,
+            ..RefineConfig::default()
+        }
+        .validate()
+        .is_ok());
     }
 
     /// MAN-680 (AC5, D3): `same_settings` compares every field by value and

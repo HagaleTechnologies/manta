@@ -5897,6 +5897,18 @@ impl TrackManager {
         spots
     }
 
+    /// MAN-645 (D10): whether the learned pass keeps attempt records.
+    /// Live paths never set it, so a 24-hour `listen` grows nothing.
+    pub fn set_learned_collect(&mut self, on: bool) {
+        self.refine.set_learned_collect(on);
+    }
+
+    /// MAN-645 (D10): drains the learned run for the report, `None`
+    /// while no pass exists.
+    pub fn take_learned_run(&mut self) -> Option<crate::learned::LearnedRun> {
+        self.refine.take_learned_run()
+    }
+
     /// MAN-729 (plan P1): one refinement pass for another ensemble member
     /// of this manager's decoder group, through that member's own
     /// `scheduler` on this manager's retention, stream position and
@@ -10813,9 +10825,10 @@ mod tests {
              non-empty backlog at least once mid-scene"
         );
         // The control never engages the refiner at all.
-        assert!(control.iter().all(|s| s
-            .map(|(_, _, backlog, ch)| backlog == 0 && ch.is_none())
-            .unwrap_or(true)));
+        assert!(control.iter().all(|s| {
+            s.map(|(_, _, backlog, ch)| backlog == 0 && ch.is_none())
+                .unwrap_or(true)
+        }));
 
         // Exactly-once delivery: the refiner may delay hops
         // (GROUP_DELAY_HOPS) and re-issue them at raw quality on a drain,
@@ -12090,9 +12103,10 @@ mod tests {
         // fabricated character/word that was never actually confirmed by
         // a real on-air gap.
         assert!(
-            !flush_events
-                .iter()
-                .any(|e| matches!(e, DecoderEvent::CharDecoded { .. } | DecoderEvent::WordBoundary { .. })),
+            !flush_events.iter().any(|e| matches!(
+                e,
+                DecoderEvent::CharDecoded { .. } | DecoderEvent::WordBoundary { .. }
+            )),
             "merge_converged must never fabricate a character/word from an in-progress mark, got {flush_events:?}"
         );
         assert!(

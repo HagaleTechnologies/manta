@@ -27,6 +27,7 @@ use cli_parse::parse_hpsdr_mac;
 use cli_parse::parse_hpsdr_rate_hz;
 use cli_parse::parse_iq_sample_rate_hz;
 use cli_parse::parse_ka9q_group;
+use cli_parse::parse_learned;
 use cli_parse::parse_prior;
 use cli_parse::parse_rbn_spotter;
 use cli_parse::parse_reference_hz;
@@ -318,6 +319,20 @@ enum Command {
         /// Reweight acoustically viable word readings: on or off. Overrides [decode].
         #[arg(long, value_parser = parse_prior)]
         prior: Option<manta_decode::config_file::PriorSwitch>,
+        /// Second reader for weak words: off, observe or apply. Overrides [decode.refine] learned.
+        ///
+        /// observe reports what it read without changing spots; apply lets a reading replace a
+        /// word when another copy of the same call already supports it
+        #[arg(
+            long,
+            value_name = "MODE",
+            value_parser = parse_learned,
+            verbatim_doc_comment
+        )]
+        learned: Option<manta_decode::decoder::LearnedMode>,
+        /// Weights file (.mlw) for --learned. Overrides [decode.refine] learned_weights
+        #[arg(long, value_name = "PATH", verbatim_doc_comment)]
+        learned_weights: Option<PathBuf>,
         #[command(flatten)]
         filters: FilterOpts,
     },
@@ -2073,6 +2088,63 @@ fn merge_cli_prior(
     Ok(cfg)
 }
 
+/// MAN-645: an explicit `--learned`/`--learned-weights` pair overrides the
+/// `[decode.refine]` table's `learned`/`learned_weights` keys; the merged
+/// table is then validated in the same single-choke-point style as at
+/// load, so a flag-driven combination is checked exactly like a
+/// file-driven one.
+fn merge_cli_learned(
+    learned: Option<manta_decode::decoder::LearnedMode>,
+    learned_weights: Option<PathBuf>,
+    mut cfg: manta_decode::decoder::DecodeConfig,
+    origin: &str,
+) -> Result<manta_decode::decoder::DecodeConfig> {
+    if let Some(mode) = learned {
+        cfg.refine.learned = mode;
+    }
+    if let Some(path) = learned_weights {
+        cfg.refine.learned_weights = Some(path);
+    }
+    if let Err(note) = cfg.refine.validate() {
+        bail!("[decode.refine] {note} in {origin}");
+    }
+    Ok(cfg)
+}
+
+/// MAN-645: loads the learned reader's weights for `[decode.refine]
+/// learned = "observe" | "apply"`, exactly where `attach_language_prior`
+/// attaches the prior. The file's SHA-256 comes back for the report's
+/// `weightsSha256`. With `learned = "off"` nothing loads, so the decode
+/// runs byte-identically to one without the keys.
+fn attach_learned_reader(
+    cfg: &mut manta_decode::decoder::DecodeConfig,
+    origin: &str,
+) -> Result<Option<String>> {
+    use sha2::Digest;
+    if cfg.refine.learned == manta_decode::decoder::LearnedMode::Off {
+        cfg.learned_reader = None;
+        return Ok(None);
+    }
+    let mode = cfg.refine.learned.key();
+    let path = cfg
+        .refine
+        .learned_weights
+        .clone()
+        .ok_or_else(|| anyhow!("[decode.refine] learned = \"{mode}\" needs learned_weights, the path of a .mlw weights file in {origin}"))?;
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("cannot read learned weights {}", path.display()))?;
+    let weights = manta_decode::learned::MlwWeights::from_bytes(&bytes)
+        .map_err(|e| anyhow!("cannot load learned weights {}: {e}", path.display()))?;
+    let model = manta_decode::learned::Model::from_weights(&weights)
+        .map_err(|e| anyhow!("cannot load learned weights {}: {e}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(&bytes);
+    let sha = hasher.finalize();
+    let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+    cfg.learned_reader = Some(std::sync::Arc::new(model));
+    Ok(Some(hex))
+}
+
 /// SPEC v2 §7: an explicit `--engine` flag overrides the `[decode]` table's
 /// `engine` key; the file's value (or `Engine::Legacy` if there's no
 /// `--server-config`/no `[decode]` table) is the baseline otherwise. Every
@@ -3473,6 +3545,8 @@ fn run_command() -> Result<std::process::ExitCode> {
             config,
             engine,
             prior,
+            learned,
+            learned_weights,
         } => {
             let FilterOpts {
                 freq_correction_ppm,
@@ -3524,7 +3598,10 @@ fn run_command() -> Result<std::process::ExitCode> {
                     .iter()
                     .any(|n| n.input.shared.cw_policy != loaded.inputs[0].input.shared.cw_policy)
             {
-                bail!("manta decode cannot choose between inputs with different CW coverage in {}: use a config containing only the recording's input",loaded.origin);
+                bail!(
+                    "manta decode cannot choose between inputs with different CW coverage in {}: use a config containing only the recording's input",
+                    loaded.origin
+                );
             }
             // MAN-496: the conditioning keys follow the ppm rule: a
             // recording came from one receiver, so entries that disagree
@@ -3610,6 +3687,10 @@ fn run_command() -> Result<std::process::ExitCode> {
                 merge_cli_engine(engine, loaded.decode.clone()),
                 &loaded.origin,
             )?;
+            // MAN-645: the learned flags ride over the file's keys, and
+            // the merged table is re-validated exactly as at load.
+            let decode_cfg =
+                merge_cli_learned(learned, learned_weights, decode_cfg, &loaded.origin)?;
             let (mut cfg, lists_in_use) = build_pipeline_config(
                 freq_correction_ppm
                     .or(loaded.input.shared.freq_correction_ppm)
@@ -3638,6 +3719,9 @@ fn run_command() -> Result<std::process::ExitCode> {
             without.dedup();
             apply_without(&mut cfg, &without);
             attach_language_prior(&mut cfg, &spot, None)?;
+            // MAN-645: the weights load after the table merged and
+            // validated, so a bad file fails fast with its path named.
+            let learned_sha256 = attach_learned_reader(&mut cfg.decode, &loaded.origin)?;
             // MAN-729 (P3): members follow the final prior and key
             // transitions, so equal settings share a decoder group.
             if let (Some(file), Some(profiles)) = (&loaded.ensemble, profiles) {
@@ -3698,6 +3782,9 @@ fn run_command() -> Result<std::process::ExitCode> {
                 _ => None,
             };
             report.without = without.iter().map(|w| w.name()).collect();
+            if let (Some(sha), Some(learned)) = (&learned_sha256, &mut report.learned) {
+                learned.weights_sha256 = Some(sha.clone());
+            }
             if json {
                 outln!("{}", serde_json::to_string(&report)?)?;
             } else {
