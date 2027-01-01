@@ -27,8 +27,9 @@ of a 75 CPU-second `manta decode` of the first 300 s of the 2026-12-20 13Z
   and `r = (m - c)/c` lies in `[0, 1/128)`; `m - c` is exact. The result
   is `e*10*log10(2) + 10*log10(c) + 10*log10(e)*ln(1 + r)`, with
   `ln(1 + r)` from its alternating series through `r^6/6` in Horner order.
-  The omitted `r^7/7` term is under `2.5e-16`, or `1.2e-15` dB, before
-  rounding.
+  The first omitted term `r^7/7` bounds the truncation error. Since
+  `r < 1/128`, this term is less than `2.54e-16`, which contributes less
+  than `1.2e-15` dB before rounding.
 - **D2. The table is built at compile time.** `HOP_DB_TABLE` holds
   `(1/c, 10*log10(c))` for the 128 anchors. A `const fn` computes
   `ln(c) = 2*atanh(z)`, `z = (c - 1)/(c + 1) < 1/3`, by its odd series
@@ -45,13 +46,13 @@ of a 75 CPU-second `manta decode` of the first 300 s of the 2026-12-20 13Z
   new tests compare against. Per-track `spectral_ref_power` (a `powf`
   round trip, only for a non-Legacy engine with positive `spectral_beta`)
   is separate work and unchanged.
-- **D5. Not bit-identical, so gated on the corpus.** The new value agrees
-  with `power_db` to within a few ulp of the dB value, not bit for bit.
-  Threshold and half-dB histogram comparisons can therefore flip on a
-  value that lies within `2e-13` dB of an edge. Shipping waits on the
-  frozen-corpus `ab_gate.sh` result (AC2) and the Pi 4 profile (AC1). The
-  46 fingerprints in Synthetic decode checks, identical to main's, become
-  the confirmed golden reference once AC2 passes.
+- **D5. Corpus qualification.** The absolute error against `power_db` is
+  at most `2e-13` dB on the tested finite nonnegative powers.
+  Rounding differences can affect threshold and half-dB histogram
+  comparisons. Shipping waits on the frozen-corpus `ab_gate.sh` result
+  (AC2) and the Pi 4 profile (AC1). The 46 fingerprints in Synthetic
+  decode checks, identical to main's, become the confirmed golden
+  reference once AC2 passes.
 
 The table-free alternative from the plan (reduce `m` into
 `[1/sqrt(2), sqrt(2))` and sum `2*atanh(z)` to `z^17/17`) was not built:

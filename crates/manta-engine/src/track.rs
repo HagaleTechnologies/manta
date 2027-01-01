@@ -1324,10 +1324,10 @@ const fn hop_db_table() -> [(f64, f64); 128] {
 /// `c = 1 + i/128 <= m`, so `r = (m - c)/c` lies in `[0, 1/128)` (`m - c` is
 /// exact). Then `10*log10(P + 1e-20) = e*10*log10(2) + 10*log10(c) +
 /// 10*log10(e)*ln(1 + r)`, with `ln(1 + r)` from its alternating series
-/// through `r^6/6`: the omitted `r^7/7` term is under `2.5e-16`, i.e.
-/// `1.2e-15` dB, before rounding. Measured against `power_db` the result is
-/// within `2e-13` dB everywhere (`hop_power_db_matches_reference`), a few
-/// ulp of the dB value, but not bit-identical to it.
+/// through `r^6/6`. The first omitted term `r^7/7` bounds the truncation
+/// error and is less than `2.54e-16` for `r < 1/128`. This contributes less
+/// than `1.2e-15` dB before rounding. The absolute error against `power_db`
+/// is at most `2e-13` dB on the inputs in `hop_power_db_matches_reference`.
 ///
 /// Negative, infinite and NaN powers keep `power_db`'s exact result. Other
 /// `power_db` callers (fine-frequency interpolation, spectrum feeds, gain
@@ -4066,8 +4066,8 @@ impl TrackManager {
             hop.power.len(),
             self.n_channels()
         );
-        // MAN-753: one dB value per channel in FFT order, as `power_db`
-        // to within 2e-13 dB but without a libm logarithm per channel.
+        // MAN-753: one dB value per channel in FFT order. The conversion
+        // skips the libm logarithm for finite nonnegative powers.
         let power_db_vals: Vec<f64> = hop.power.iter().map(|&p| hop_power_db(p)).collect();
         // MAN-114: the lag partner for this hop's phase products; put back,
         // holding this hop, at the end.
@@ -6649,8 +6649,8 @@ mod tests {
     }
 
     /// MAN-753: the detector's table-and-series conversion stays within
-    /// `2e-13` dB of SPEC §1.3's `power_db` for every finite nonnegative
-    /// power, and keeps `power_db_matches_spec_epsilon`'s silence and
+    /// `2e-13` dB of SPEC §1.3's `power_db` on the sampled powers
+    /// and keeps `power_db_matches_spec_epsilon`'s silence and
     /// unit-power pins.
     #[test]
     fn hop_power_db_matches_reference() {
