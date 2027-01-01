@@ -6,6 +6,18 @@
 //!
 //! `manta()` comes from `common/launch.rs` (MAN-549); the port band below
 //! is this file's own (MAN-333, MAN-410).
+//!
+//! MAN-654: every test here holds the `SERIAL` guard for its whole body,
+//! one test at a time in this process. On macOS, std marks a socket
+//! close-on-exec in a second call after `socket()`, and `Command` spawns
+//! with `posix_spawn` without `POSIX_SPAWN_CLOEXEC_DEFAULT`, so a `manta`
+//! child spawned by a sibling test thread while another is inside the
+//! allocator's transient TCP bind can inherit that listener and keep the
+//! port bound after the allocator drops it; the next doctor's port probe
+//! then fails with `is already in use` (CI run 50333376728, macOS shard
+//! 4). See docs/DECISIONS/2027-01-01-man654-doctor-test-serialization.md;
+//! `every_test_takes_the_serial_guard_first` keeps later tests from
+//! bypassing the guard.
 
 #[path = "common/launch.rs"]
 mod launch;
@@ -38,7 +50,7 @@ fn silent_48k_wav(dir: &Path, seconds: u32) -> PathBuf {
 /// default ephemeral range and disjoint from `src/test_ports.rs`'s
 /// 20256-20511 band (MAN-333). Other processes running this binary start
 /// their own cursor at the first port, so each issued port is claimed on
-/// its unused protocol until process exit (MAN-383). A full run uses 70
+/// its unused protocol until process exit (MAN-383). A full run uses 73
 /// ports; 2048 ports leave headroom for about 28 concurrent processes.
 const BAND_START: u16 = 20_512;
 const BAND_LEN: u16 = 2_048;
@@ -63,6 +75,28 @@ impl Claim {
             Claim::Tcp(l) => l.local_addr().unwrap().port(),
         }
     }
+}
+
+/// MAN-654: one test body at a time in this process. On macOS, std marks
+/// a socket close-on-exec in a second call after `socket()`, and
+/// `Command` spawns with `posix_spawn` without
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT`, so a `manta` child spawned by one test
+/// thread while another is inside `next_band_port`'s transient TCP bind
+/// inherits that listener; the allocator's later `drop` closes only its
+/// own descriptor, the child keeps the port bound, and the next `manta
+/// doctor` port probe reports `is already in use` (CI run 50333376728,
+/// macOS shard 4). Holding this guard for a test's whole body removes
+/// every spawn-during-draw interleaving, including ones beyond that named
+/// mechanism, for about two seconds a run (the whole file was already
+/// 8 s parallel, 10 s serial). Lock order: `SERIAL` first, then `BAND`;
+/// never the reverse.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The `SERIAL` guard. A poisoned lock is recovered, as in
+/// `band_sets_hpsdr.rs`: the test that panicked still reports its own
+/// failure, and the tests after it can still run.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Allocation state for the band: a monotonic cursor, so each band port
@@ -318,6 +352,7 @@ fn line_after<'a>(stdout: &'a str, prefix: &str) -> &'a str {
 
 #[test]
 fn healthy_setup_passes_every_check() {
+    let _serial = serial();
     let setup = Setup::new();
     let cfg = setup.config(setup.uplink_port());
     let (ntp, _h) = fake_sntp(0.0);
@@ -392,17 +427,20 @@ fn assert_held_port_is_named(slot: usize, name: &str, key: &str) {
 
 #[test]
 fn a_held_port_is_named_with_its_fix() {
+    let _serial = serial();
     assert_held_port_is_named(0, "telnet port", "telnet_port");
 }
 
 /// MAN-383 scenario 2: the json port held for the whole run still fails.
 #[test]
 fn a_held_json_port_is_named_with_its_fix() {
+    let _serial = serial();
     assert_held_port_is_named(1, "json port", "json_port");
 }
 
 #[test]
 fn an_unreachable_uplink_is_named_with_its_fix() {
+    let _serial = serial();
     let setup = Setup::new();
     let closed = free_port();
     let cfg = setup.config(closed);
@@ -424,6 +462,7 @@ fn an_unreachable_uplink_is_named_with_its_fix() {
 
 #[test]
 fn a_clock_two_minutes_off_fails() {
+    let _serial = serial();
     let setup = Setup::new();
     let cfg = setup.config(setup.uplink_port());
     let (ntp, _h) = fake_sntp(120.0);
@@ -455,6 +494,7 @@ fn a_clock_two_minutes_off_fails() {
 
 #[test]
 fn an_unreachable_ntp_server_is_a_warning_not_a_failure() {
+    let _serial = serial();
     let setup = Setup::new();
     let cfg = setup.config(setup.uplink_port());
     let out = setup.doctor(&cfg, closed_port(), &[]);
@@ -480,6 +520,7 @@ fn an_unreachable_ntp_server_is_a_warning_not_a_failure() {
 
 #[test]
 fn a_receiver_that_cannot_open_is_a_named_check() {
+    let _serial = serial();
     let (ntp, _h) = fake_sntp(0.0);
     let out = manta()
         .args(["doctor", "--duration", "3", "--source", "/nonexistent.wav"])
@@ -502,6 +543,7 @@ fn a_receiver_that_cannot_open_is_a_named_check() {
 
 #[test]
 fn the_example_callsign_fails_the_config_check() {
+    let _serial = serial();
     let mut setup = Setup::new();
     setup.station = "N0CALL";
     let cfg = setup.config(setup.uplink_port());
@@ -552,6 +594,7 @@ fn json_object(stdout: &str) -> serde_json::Map<String, serde_json::Value> {
 
 #[test]
 fn json_adds_checks_and_keeps_every_existing_key() {
+    let _serial = serial();
     let setup = Setup::new();
     let cfg = setup.config(setup.uplink_port());
     let (ntp, _h) = fake_sntp(0.0);
@@ -592,6 +635,25 @@ fn json_adds_checks_and_keeps_every_existing_key() {
             "{check}"
         );
     }
+    // MAN-654: the three configured ports are exactly what doctor probed:
+    // one PASS row each, with the address and port it checked.
+    let [telnet, json, metrics] = setup.ports;
+    for (name, port) in [
+        ("telnet port", telnet),
+        ("json port", json),
+        ("metrics port", metrics),
+    ] {
+        let row = checks
+            .iter()
+            .find(|check| check["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} row in {stdout}"));
+        assert_eq!(row["status"], "PASS", "{name} row: {stdout}");
+        assert_eq!(
+            row["detail"],
+            format!("127.0.0.1:{port} is free"),
+            "{name} row: {stdout}"
+        );
+    }
     let expected = if host_synced() == Some(false) {
         "WARN"
     } else {
@@ -603,6 +665,7 @@ fn json_adds_checks_and_keeps_every_existing_key() {
 
 #[test]
 fn json_without_a_receiver_has_only_checks() {
+    let _serial = serial();
     let (ntp, _h) = fake_sntp(0.0);
     let out = manta()
         .args([
@@ -636,6 +699,7 @@ fn json_without_a_receiver_has_only_checks() {
 
 #[test]
 fn no_server_and_no_uplink_are_single_skip_rows() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let wav = silent_48k_wav(dir.path(), 4);
     let cfg = dir.path().join("manta.toml");
@@ -693,6 +757,7 @@ fn doctor_on_silence(extra: &[&str]) -> Output {
 /// says to rerun longer; the suggested rerun reads DECODING.
 #[test]
 fn the_demo_signal_reads_decoding_or_hints_a_longer_run() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let gen = manta()
         .args(["gen", "v1", "--out"])
@@ -745,6 +810,7 @@ fn the_demo_signal_reads_decoding_or_hints_a_longer_run() {
 /// and still exits 0.
 #[test]
 fn silence_is_no_signal_and_exits_0_without_strict() {
+    let _serial = serial();
     let out = doctor_on_silence(&[]);
     let (stdout, stderr) = text(&out);
     assert_eq!(
@@ -760,6 +826,7 @@ fn silence_is_no_signal_and_exits_0_without_strict() {
 /// and changes nothing else it prints, in text or JSON.
 #[test]
 fn strict_exits_3_on_silence_and_changes_nothing_else() {
+    let _serial = serial();
     let out = doctor_on_silence(&["--strict"]);
     let (stdout, stderr) = text(&out);
     assert_eq!(
@@ -793,6 +860,7 @@ fn strict_exits_3_on_silence_and_changes_nothing_else() {
 /// verdict.
 #[test]
 fn strict_keeps_exit_1_for_a_failed_check() {
+    let _serial = serial();
     let setup = Setup::new();
     let cfg = setup.config(setup.uplink_port());
     let (ntp, _h) = fake_sntp(120.0);
@@ -812,6 +880,7 @@ fn strict_keeps_exit_1_for_a_failed_check() {
 /// per process, and stays clear of the kernel's ephemeral pool.
 #[test]
 fn concurrent_port_handouts_are_distinct_and_inside_the_band() {
+    let _serial = serial();
     const THREADS: usize = 8;
     let handles: Vec<_> = (0..THREADS)
         .map(|_| {
@@ -843,6 +912,7 @@ const PORTS_CHILD: &str = "MANTA_DOCTOR_CHECKS_PORTS_CHILD";
 /// MAN-383: another process running this binary must skip ports issued here.
 #[test]
 fn another_process_is_never_issued_a_port_this_one_holds() {
+    let _serial = serial();
     const NAME: &str = "another_process_is_never_issued_a_port_this_one_holds";
     if std::env::var_os(PORTS_CHILD).is_some() {
         let [a, b, c] = free_ports::<3>();
@@ -885,4 +955,52 @@ fn another_process_is_never_issued_a_port_this_one_holds() {
             "the child was issued {port}, which this process holds: {held:?}"
         );
     }
+}
+
+/// Whether `f`'s first statement is `let … = serial();`: a call to this
+/// file's own guard helper, nothing wrapped around it.
+fn starts_with_the_serial_guard(f: &syn::ItemFn) -> bool {
+    let Some(syn::Stmt::Local(local)) = f.block.stmts.first() else {
+        return false;
+    };
+    let Some(init) = &local.init else {
+        return false;
+    };
+    let syn::Expr::Call(call) = init.expr.as_ref() else {
+        return false;
+    };
+    let syn::Expr::Path(callee) = call.func.as_ref() else {
+        return false;
+    };
+    callee.path.segments.len() == 1 && callee.path.segments[0].ident == "serial"
+}
+
+/// MAN-654: the serial guard only removes the spawn-during-draw
+/// interleaving if every test takes it before any setup or spawn, so this
+/// parses the file's own source (`syn::parse_file`, as in
+/// `output_style_guard.rs`) and requires `let _serial = serial();` as the
+/// first statement of every top-level `#[test]` function — this one
+/// included, so a bypass cannot arrive with the guard that misses it.
+#[test]
+fn every_test_takes_the_serial_guard_first() {
+    let _serial = serial();
+    let source = include_str!("doctor_checks.rs");
+    let parsed = syn::parse_file(source).expect("doctor_checks.rs parses");
+    let mut unguarded: Vec<String> = Vec::new();
+    for item in parsed.items {
+        let syn::Item::Fn(f) = item else {
+            continue;
+        };
+        if !f.attrs.iter().any(|attr| attr.path().is_ident("test")) {
+            continue;
+        }
+        if !starts_with_the_serial_guard(&f) {
+            unguarded.push(f.sig.ident.to_string());
+        }
+    }
+    assert!(
+        unguarded.is_empty(),
+        "every #[test] in this file must start with `let _serial = serial();` \
+         (MAN-654): {unguarded:?}"
+    );
 }
