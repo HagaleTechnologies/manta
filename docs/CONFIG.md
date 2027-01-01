@@ -286,9 +286,11 @@ SIGHUP never applies them. The uplink's `dry_run`, `spot_types` and
 **Multicast.** Only one program can own a unicast UDP port. If another program
 (GridTracker, JTAlert, a logger) already listens on WSJT-X's port, set WSJT-X's
 UDP Server to an IPv4 multicast group (e.g. `224.0.0.1`) and point every
-listener, manta included, at it: `listen = "224.0.0.1:2237"` binds
-`0.0.0.0:2237` with address reuse and joins the group. IPv6 multicast is
-rejected. A taken unicast port stops `manta run` at startup:
+listener, manta included, at it: `listen = "224.0.0.1:2237"` sets address
+reuse, binds `0.0.0.0:2237` (on macOS the group address, `224.0.0.1:2237`,
+so it can share the port with a program that sets only address reuse) and
+joins the group. IPv6 multicast is rejected. A taken unicast port stops
+`manta run` at startup:
 
 ```
 error: [[wsjtx_relay]] cannot listen on 127.0.0.1:2237: Address already in use (os error 98) -- another program may own the port; set WSJT-X's UDP Server to a multicast group (e.g. 224.0.0.1) and listen there
@@ -297,7 +299,7 @@ error: [[wsjtx_relay]] cannot listen on 127.0.0.1:2237: Address already in use (
 | Key | Default | Wired | Notes |
 |---|---|---|---|
 | `enabled` | `true` | live: `run` with `[server]` and an enabled `[[rbn_uplink]]` | `false` keeps the block but does not listen. |
-| `listen` | `"127.0.0.1:2237"` | live: `run` with `[server]` and an enabled `[[rbn_uplink]]` | `IP:port`; `127.0.0.1:2237` is WSJT-X's default UDP server. An IPv4 multicast group binds `0.0.0.0:port` with address reuse and joins the group; IPv6 multicast is rejected. Port `0` picks a free port, which the startup log names. |
+| `listen` | `"127.0.0.1:2237"` | live: `run` with `[server]` and an enabled `[[rbn_uplink]]` | `IP:port`; `127.0.0.1:2237` is WSJT-X's default UDP server. An IPv4 multicast group binds `0.0.0.0:port` (the group address on macOS) with address reuse and joins the group; IPv6 multicast is rejected. Port `0` picks a free port, which the startup log names. |
 | `callsign` | none; example `"N0CALL"`; required | live: `run` with `[server]` and an enabled `[[rbn_uplink]]` | `CALL` or `CALL-N` (`-1` through `-99`), uppercased. The spotter on every forwarded FT8/FT4 line. The station's own call is allowed here, since FT8 spots are a different mode from manta's CW. `N0CALL` is rejected. |
 
 Load errors (exit 1, from the same entry points as `[[skimmer_relay]]`'s):
