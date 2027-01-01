@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  MAN-647: entitlements for the Developer ID signature of the macOS release
+  binary (scripts/sign-macos-release.py, the release workflow's sign-macos job).
+  Notarization requires the hardened runtime, and the hardened runtime blocks
+  CoreAudio input unless this entitlement is present, so without it a signed
+  manta could not read a sound card (`manta listen`, `manta check`). manta uses
+  no JIT and links only system libraries, so it needs no other exception.
+  Not shipped in the release archive.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+</dict>
+</plist>

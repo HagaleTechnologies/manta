@@ -67,6 +67,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-647: the release workflow can sign the macOS arm64 binary with a
+  Developer ID certificate under the hardened runtime and notarize it with
+  Apple before `SHA256SUMS` and the build-provenance attestation are
+  written. It is off until the owner switches it on
+  (`MACOS_SIGNING_QUALIFIED` in `release-publish.yml`; see "Signing and
+  notarizing the macOS binary (MAN-647)" in `docs/RUNBOOKS/release.md`), and
+  macOS releases stay unsigned until then. The Raspberry Pi download remains
+  `manta-linux-arm64.tar.gz` or `manta-linux-arm64.deb`. See
+  [docs/DECISIONS/2027-01-01-man647-macos-signing-and-notarization.md](docs/DECISIONS/2027-01-01-man647-macos-signing-and-notarization.md).
 - MAN-732: `[input] type = "rtl_tcp"` reads an RTL-SDR dongle from an
   rtl_tcp server on another machine, with no SoapySDR. Set `host`,
   `freq_hz` and `rate_hz` (`port` defaults to 1234); `gain_db` sets a

@@ -196,6 +196,31 @@ def step_by_id(block, sid):
     return None
 
 
+# A name followed by `()` is one token, so a zero-argument status function such as
+# `cancelled()` is looked up in ctx like any other name (MAN-647's release gate).
+GH_TOKEN = re.compile(r"'[^']*'|==|!=|&&|\|\||!|\(|\)|[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?")
+
+
+def gh_eval(expr, ctx):
+    """Evaluates the GitHub expression subset release-publish.yml's gates use (context names,
+    zero-argument status functions such as `cancelled()`, 'strings', true/false, ==, !=, !, &&,
+    || and parentheses) against ctx {name: value}. Moved here from test_package_release.py."""
+    tokens = GH_TOKEN.findall(expr)
+    if "".join(tokens) != "".join(expr.split()):
+        raise ValueError(f"unsupported expression: {expr}")
+    py = []
+    for t in tokens:
+        if t in ("&&", "||", "!"):
+            py.append({"&&": "and", "||": "or", "!": "not"}[t])
+        elif t in ("==", "!=", "(", ")") or t.startswith("'"):
+            py.append(t)
+        elif t in ("true", "false"):
+            py.append(repr(t == "true"))
+        else:
+            py.append(repr(ctx[t]))
+    return bool(eval(" ".join(py), {"__builtins__": {}}))
+
+
 def trust_bodies():
     """{job: run body} for each wait-for-codex.yml job that has an `id: trust` step."""
     text = read("wait-for-codex.yml")
