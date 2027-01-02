@@ -965,11 +965,11 @@ enforced by criterion benches.
 
 ## Outputs
 
-All of these ship today. `manta run --config <file>` starts the telnet
-server, the JSON/WebSocket stream and the metrics endpoint together when
-the file has a `[server]` table; the outbound uplink starts alongside them
-only if that config also carries at least one `[[rbn_uplink]]` block, and
-the live-state stream only if it sets `[server].live_port`.
+`manta run --config <file>` starts the telnet server, the JSON/WebSocket
+stream and the metrics endpoint together when the file has a `[server]`
+table. The outbound uplink starts only if that config also carries at
+least one `[[rbn_uplink]]` block. The live-state stream starts only if the
+config sets `[server].live_port`.
 
 - **DX cluster telnet server** (`:7300`) — standard login prompt and
   RBN-format `DX de` lines, with enough command grammar (`sh/dx`,
@@ -995,6 +995,11 @@ the live-state stream only if it sets `[server].live_port`.
   password and carries every track's decoded text, so it listens on
   `127.0.0.1` unless `live_bind_addr` says otherwise. Same raw TCP and
   WebSocket rules as `:7301`; see [docs/LIVE-STATE.md](docs/LIVE-STATE.md).
+- **RTTY telnet server** (optional, for example `:7304`). Set
+  `[server].rtty_telnet_port` to open a listener reserved for RTTY spots.
+  With the setting unset, the listener is off. It serves no spots yet.
+  manta recognises RTTY and decodes it to diagnostic text only.
+  See the [configuration reference](docs/CONFIG.md#server).
 - **Live comparison with the RBN** — with `[rbn_compare]` enabled, manta
   reads RBN's public CW telnet feed and grades each spot `match`,
   `disagree`, `elsewhere`, `none` or `unknown` against what RBN's
@@ -1016,9 +1021,11 @@ the live-state stream only if it sets `[server].live_port`.
   every spot to a LAN address as WSJT-X `Status` and `Decode` messages, so
   loggers that listen for WSJT-X, such as GridTracker, can read them. Same
   [guide](docs/GUIDES/pskreporter-and-lan-loggers.md).
-- **Prometheus metrics** (`:7302/metrics`) — spot, client, uplink and
-  source-health counters. Some gauges are still placeholders;
-  ARCHITECTURE §8 says which.
+- **Prometheus metrics** (`:7302/metrics`). The endpoint reports spot,
+  client, uplink and source-health counters. Input-loss series are absent
+  for sources that do not count loss, such as file replays. Absence means
+  loss was unmeasured. Per-stage queue depths, spots per minute and a
+  spot-confidence histogram are still missing. See [Metrics](docs/METRICS.md).
 
 `run` (alias `listen`) prints a `SPOT:` line on stdout for each confirmed
 spot, and decoded text on stderr, one line per track labelled with its track
@@ -1127,12 +1134,21 @@ configuration keys and output formats can change between releases before
   SoapySDR, ka9q-radio, SDRconnect, TCI, rtl_tcp), callsign validation (cty.dat,
   SCP, CQ/DE parsing, dedupe), and
   every output surface above.
-- **Not yet measured:** the RBN parity benchmark (recall vs. RBN on
-  recorded contest IQ), the Raspberry Pi 4 CPU budget, and a 24-hour
-  live-SDR soak. The first needs reference data; the other two need
-  physical hardware. The CPU budget's desktop leg *has* been measured and
-  currently reads as a **fail** — ≈0.53x–0.58x realtime against a <0.5x
-  budget, pending a clean rerun on a quiet machine ([ROADMAP.md](ROADMAP.md) M2).
+- **RBN grading.** The hourly grade compares recorded slices with RBN
+  spots, and the bench host records one aggregate score per passed build.
+  See the [hourly method](docs/DECISIONS/2026-12-20-man643-hourly-grade-bust-rate.md),
+  [build trend](docs/DECISIONS/2026-12-22-man676-progress-trend-and-heldout-check.md),
+  [held-out results](docs/DECISIONS/2026-12-23-man755-busy-band-recall-ladder.md)
+  and [v0.2.0 comparison](docs/DECISIONS/2026-12-26-man825-night-40m-recall-ladder.md).
+  The [ROADMAP M3](ROADMAP.md) parity gate remains open. It requires at
+  least 80% recall and at most 5% false spots on at least two hours of
+  recorded contest-weekend IQ, measured against a co-located RBN spotter.
+- **CPU budget.** The [Raspberry Pi 4 run](#raspberry-pi) exceeded its
+  limit with 286 sustained tracks. The full 300-track rerun is outstanding.
+  The desktop leg of [ROADMAP M2](ROADMAP.md) is also open. See the
+  [Mac measurements](docs/DECISIONS/2026-09-02-man18-pi4-cpu-budget-gate.md)
+  and the [current test scene](docs/DECISIONS/2026-12-30-man746-cpu-budget-scene-centre.md).
+- **Live-SDR soak.** The 24-hour run is outstanding.
 - **Known limits:** the classical decoder loses copy under heavy HF
   fading on several golden vectors, and at low SNR the validator still
   admits occasional bogus callsigns from noise. Closing the fading gap is
@@ -1167,8 +1183,10 @@ criteria.
   [`digital_modes`](docs/CONFIG.md#input) (MAN-323/MAN-485), publishing CQ
   spots on the JSON stream only; RTTY decoding remains a non-goal, though
   recognising its tones so they never become CW tracks is in scope
-  (MAN-314). It can also forward WSJT-X's FT8/FT4 CQ decodes through its
-  uplink (MAN-320).
+  (MAN-314). For now, manta recognises RTTY and decodes it only to
+  diagnostic text (`decode --json`), and the optional `rtty_telnet_port`
+  serves no spots. It can also forward WSJT-X's FT8/FT4 CQ decodes through
+  its uplink (MAN-320).
 - Not a cluster network. `manta` relays its own spots, and those of the
   operator's own local skimmers and WSJT-X (MAN-320), to RBN; it takes no
   spots from other stations and serves no relayed spots to clients.
