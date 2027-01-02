@@ -850,3 +850,74 @@ fn the_docs_name_the_command() {
     assert!(read("wiki/INDEX.md")
         .contains("docs/DECISIONS/2026-12-29-man674-learned-reader-clip-set.md"));
 }
+
+/// MAN-625 (AC10, AC11): an unfinished recording (partial sidecar with no
+/// end record, a ragged payload tail and a gap past its payload) exports
+/// the same clips and timing as a finalized copy with the same in-range
+/// gap, and its manifest's `recordingMetaSha256` digests the partial
+/// sidecar's bytes.
+#[test]
+fn dataset_export_reads_the_unfinished_recording() {
+    use manta_input::recording_format::MetadataRecord;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let control = split_recording(&dir.path().join("a"), T0, "20261217");
+    let text = std::fs::read_to_string(manta_input::metadata_path(&control)).unwrap();
+    let header = text.lines().next().unwrap();
+    let payload = std::fs::read(&control).unwrap();
+    let count = payload.len() as u64 / 8;
+    let gap = MetadataRecord::Gap {
+        before_sample: 480_000,
+        missing_samples: 48_000,
+        spliced: false,
+    }
+    .to_line();
+    let end = MetadataRecord::End {
+        sample_count: count,
+        reason: manta_input::EndReason::Stopped,
+    }
+    .to_line();
+    std::fs::write(
+        manta_input::metadata_path(&control),
+        format!("{header}\n{gap}{end}"),
+    )
+    .unwrap();
+    let crash_dir = dir.path().join("b/20261217");
+    std::fs::create_dir_all(&crash_dir).unwrap();
+    let crash = crash_dir.join("rx1_1300.cf32");
+    let mut ragged = payload.clone();
+    ragged.extend_from_slice(&[9; 5]);
+    std::fs::write(&crash, ragged).unwrap();
+    let ahead = MetadataRecord::Gap {
+        before_sample: count + 10,
+        missing_samples: 96_000,
+        spliced: false,
+    }
+    .to_line();
+    let partial_text = format!("{header}\n{gap}{ahead}{{\"type\":\"gap\"");
+    std::fs::write(manta_input::partial_metadata_path(&crash), &partial_text).unwrap();
+    let csv = dir.path().join("rbn.csv");
+    write_csv(
+        &csv,
+        &["K5TR,K,NA,14005.0,20m,W1AW,K,NA,CQ,18,2026-12-17 13:00:30,20,CW"],
+    );
+    let out_a = dir.path().join("ds-a");
+    let out_b = dir.path().join("ds-b");
+    ok(&export(&control, &csv, &out_a, &[]));
+    let stdout_b = export(&crash, &csv, &out_b, &[]);
+    ok(&stdout_b);
+    let mut a = manifest(&out_a, ID);
+    let mut b = manifest(&out_b, ID);
+    let digest: String = Sha256::digest(partial_text.as_bytes())
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    assert_eq!(b[0]["recordingMetaSha256"], digest.as_str());
+    for m in [&mut a, &mut b] {
+        let h = m[0].as_object_mut().unwrap();
+        h.remove("recordingMetaSha256");
+        h.remove("payloadBytes");
+    }
+    assert_eq!(a[0]["gaps"], 1);
+    assert_eq!(a, b);
+}

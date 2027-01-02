@@ -66,11 +66,12 @@ pub(crate) fn sha256_file(p: &Path) -> Result<String> {
         .collect())
 }
 
-/// The recording's sidecar: `PATH.meta.jsonl` for a manta IQ recording,
-/// else the `<name>.json` next to a WAV; `None` when there is none.
+/// The recording's sidecar: `PATH.meta.jsonl` for a manta IQ recording
+/// (MAN-625: or `PATH.meta.jsonl.partial` when only that exists), else the
+/// `<name>.json` next to a WAV; `None` when there is none.
 fn sidecar_sha256(recording: &Path) -> Result<Option<String>> {
     let sidecar = if manta_input::is_native_recording(recording) {
-        manta_input::metadata_path(recording)
+        manta_input::selected_metadata_path(recording)
     } else {
         manta_input::sidecar_path(recording)
     };
@@ -243,5 +244,32 @@ mod tests {
             let unix_s = manta_testkit::oracle::parse_utc_timestamp(iso).unwrap();
             assert_eq!(utc_iso(unix_s), iso);
         }
+    }
+
+    /// MAN-625 (AC11): the funnel's `sidecarSha256` digests the sidecar a
+    /// reader selects: the partial one when only it exists, the final one
+    /// when both do.
+    #[test]
+    fn funnel_hashes_the_selected_recording_sidecar() {
+        use sha2::{Digest, Sha256};
+        let hex = |b: &[u8]| -> String {
+            Sha256::digest(b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("crash.cf32");
+        std::fs::write(&rec, [0u8; 16]).unwrap();
+        let partial = b"{\"type\":\"header\"}\n{\"torn";
+        std::fs::write(manta_input::partial_metadata_path(&rec), partial).unwrap();
+        assert_eq!(
+            super::sidecar_sha256(&rec).unwrap(),
+            Some(hex(partial)),
+            "partial only, torn tail included"
+        );
+        let finished = b"final\n";
+        std::fs::write(manta_input::metadata_path(&rec), finished).unwrap();
+        assert_eq!(super::sidecar_sha256(&rec).unwrap(), Some(hex(finished)));
     }
 }

@@ -486,7 +486,10 @@ fn export(
         schema: MANIFEST_SCHEMA.into(),
         recording_id: id.clone(),
         recording: file_name(rec),
-        recording_meta_sha256: crate::funnel_cmd::sha256_file(&manta_input::metadata_path(rec))?,
+        // MAN-625: the sidecar read, partial for an unfinished recording.
+        recording_meta_sha256: crate::funnel_cmd::sha256_file(
+            &manta_input::selected_metadata_path(rec),
+        )?,
         payload_bytes: std::fs::metadata(rec)
             .with_context(|| format!("cannot read {}", rec.display()))?
             .len(),

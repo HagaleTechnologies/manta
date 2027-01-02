@@ -39,9 +39,25 @@ pub fn partial_metadata_path(payload: &Path) -> PathBuf {
 }
 
 /// Whether `payload` has manta recording metadata next to it, complete or
-/// partial. Opening one with only the partial marker fails.
+/// partial. A partial one opens as an unfinished recording (MAN-625).
 pub fn is_native_recording(payload: &Path) -> bool {
     metadata_path(payload).exists() || partial_metadata_path(payload).exists()
+}
+
+/// MAN-625: the sidecar a reader of `payload` uses: `PATH.meta.jsonl` when
+/// it exists, else `PATH.meta.jsonl.partial` when that exists, else the
+/// final name. For provenance; `RecordingMetadata::open` validates.
+pub fn selected_metadata_path(payload: &Path) -> PathBuf {
+    let meta = metadata_path(payload);
+    if meta.exists() {
+        return meta;
+    }
+    let partial = partial_metadata_path(payload);
+    if partial.exists() {
+        partial
+    } else {
+        meta
+    }
 }
 
 /// Why a recording ended.
@@ -258,8 +274,13 @@ impl MetadataRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingSummary {
     pub header: RecordingHeader,
+    /// The stored frames the replay reads. For an unfinished recording
+    /// (MAN-625) the whole frames its payload held when it was opened.
     pub sample_count: u64,
-    pub reason: EndReason,
+    /// The end record's reason; `None` for an unfinished recording whose
+    /// partial metadata has no end record (MAN-625).
+    pub reason: Option<EndReason>,
+    /// The gaps at or before `sample_count`.
     pub gap_count: u64,
 }
 
@@ -376,34 +397,213 @@ pub(crate) fn recoverable_metadata_len(
     Ok(keep)
 }
 
-/// Validates `payload`'s metadata in one bounded-memory pass and checks the
-/// payload length against it. Fails when the metadata is missing, only
-/// partial, or malformed.
-pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
+/// The sidecar a reader chose (MAN-625): the final name when it exists,
+/// else the partial one. Only `NotFound` falls back, so an unreadable or
+/// invalid final sidecar never hides behind a partial.
+struct SelectedSidecar {
+    path: PathBuf,
+    file: std::fs::File,
+    partial: bool,
+}
+
+fn open_sidecar(payload: &Path) -> Result<SelectedSidecar> {
     let meta = metadata_path(payload);
-    if !meta.exists() {
-        let partial = partial_metadata_path(payload);
-        if partial.exists() {
-            bail!("incomplete IQ recording: {}", partial.display());
-        }
-        bail!(
-            "IQ recording {} has no metadata file {}",
-            payload.display(),
-            meta.display()
-        );
+    let partial = partial_metadata_path(payload);
+    let try_open = |path: &Path| match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("open {}", path.display()))),
+    };
+    if let Some(file) = try_open(&meta)? {
+        return Ok(SelectedSidecar {
+            path: meta,
+            file,
+            partial: false,
+        });
     }
-    let file = std::fs::File::open(&meta).with_context(|| format!("open {}", meta.display()))?;
-    let mut reader = BufReader::new(file);
+    if let Some(file) = try_open(&partial)? {
+        return Ok(SelectedSidecar {
+            path: partial,
+            file,
+            partial: true,
+        });
+    }
+    // The writer may have published (renamed) the partial between the two
+    // opens above.
+    if let Some(file) = try_open(&meta)? {
+        return Ok(SelectedSidecar {
+            path: meta,
+            file,
+            partial: false,
+        });
+    }
+    bail!(
+        "IQ recording {} has no metadata file {}",
+        payload.display(),
+        meta.display()
+    );
+}
+
+/// One recorded gap (MAN-625's shared record view).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedGap {
+    pub before_sample: u64,
+    pub missing_samples: u64,
+    pub spliced: bool,
+}
+
+/// A validated recording's metadata (MAN-625): the summary, the sidecar it
+/// came from and its gaps, streamed from the same open file and bounded to
+/// the validated bytes, so a recorder that appends or publishes meanwhile
+/// does not change what a consumer reads.
+pub struct RecordingMetadata {
+    summary: RecordingSummary,
+    meta_path: PathBuf,
+    payload: std::fs::File,
+    reader: BufReader<std::io::Take<std::fs::File>>,
+    line: Vec<u8>,
+    line_no: u64,
+}
+
+impl RecordingMetadata {
+    /// Validates `payload`'s metadata, final or partial, and opens its gaps
+    /// for streaming.
+    pub fn open(payload: &Path) -> Result<Self> {
+        // The payload length is read before the sidecar: the recorder writes
+        // a gap to the sidecar before the samples after it, so every gap
+        // inside this prefix is already in the sidecar read below.
+        let payload_file = std::fs::File::open(payload)
+            .with_context(|| format!("open IQ recording {}", payload.display()))?;
+        let prefix_len = payload_file
+            .metadata()
+            .with_context(|| format!("open IQ recording {}", payload.display()))?
+            .len();
+        let mut sel = open_sidecar(payload)?;
+        let (summary, limit) = validate_sidecar(&sel, payload, &payload_file, prefix_len)?;
+        use std::io::Seek as _;
+        sel.file
+            .rewind()
+            .with_context(|| format!("read {}", sel.path.display()))?;
+        Ok(RecordingMetadata {
+            summary,
+            meta_path: sel.path,
+            payload: payload_file,
+            reader: BufReader::new(sel.file.take(limit)),
+            line: Vec::new(),
+            line_no: 0,
+        })
+    }
+
+    /// The validated summary.
+    pub fn summary(&self) -> &RecordingSummary {
+        &self.summary
+    }
+
+    /// The sidecar read: `PATH.meta.jsonl`, or `PATH.meta.jsonl.partial`
+    /// for an unfinished recording.
+    pub fn meta_path(&self) -> &Path {
+        &self.meta_path
+    }
+
+    /// Whether the recording has no end record (MAN-625).
+    pub fn is_unfinished(&self) -> bool {
+        self.summary.reason.is_none()
+    }
+
+    /// The next gap at or before `sample_count`, in order; `None` after
+    /// the last.
+    pub fn next_gap(&mut self) -> Result<Option<RecordedGap>> {
+        while read_line(&mut self.reader, &mut self.line, &self.meta_path)? {
+            self.line_no += 1;
+            if let MetadataRecord::Gap {
+                before_sample,
+                missing_samples,
+                spliced,
+            } = parse_record(&self.line, &self.meta_path, self.line_no)?
+            {
+                if before_sample > self.summary.sample_count {
+                    return Ok(None);
+                }
+                return Ok(Some(RecordedGap {
+                    before_sample,
+                    missing_samples,
+                    spliced,
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `PATH.meta.jsonl.partial` with no complete header line: a recording
+/// interrupted before manta wrote its header there (MAN-625).
+fn no_header_error(meta: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} has no complete header record. See docs/GUIDES/iq-recording.md for headerless IQ \
+         recovery.",
+        meta.display()
+    )
+}
+
+/// The validation pass over the selected sidecar. Returns the summary and
+/// how many leading sidecar bytes the replay reads again.
+fn validate_sidecar(
+    sel: &SelectedSidecar,
+    payload: &Path,
+    payload_file: &std::fs::File,
+    prefix_len: u64,
+) -> Result<(RecordingSummary, u64)> {
+    let meta = sel.path.as_path();
+    // A partial sidecar is read only up to the bytes it held now, so a
+    // recorder still appending cannot extend this view.
+    let ceiling = if sel.partial {
+        sel.file
+            .metadata()
+            .with_context(|| format!("read {}", meta.display()))?
+            .len()
+    } else {
+        u64::MAX
+    };
+    let mut reader = BufReader::new((&sel.file).take(ceiling));
+    let prefix_count = prefix_len / RawIqFormat::Cf32.frame_bytes() as u64;
     let mut buf = Vec::new();
     let mut line_no = 0u64;
+    let mut consumed = 0u64;
+    // An unfinished view ends after its last record at or before the prefix.
+    let mut keep = 0u64;
     let mut header: Option<RecordingHeader> = None;
     let mut end: Option<(u64, EndReason)> = None;
     let mut gap_count = 0u64;
     let mut last_gap: Option<u64> = None;
     let mut missing_total = 0u64;
-    while read_line(&mut reader, &mut buf, &meta)? {
+    let mut prefix_gaps = 0u64;
+    let mut prefix_missing = 0u64;
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take(MAX_METADATA_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .with_context(|| format!("read {}", meta.display()))?;
+        if n == 0 {
+            break;
+        }
+        let terminated = buf.last() == Some(&b'\n');
+        if terminated {
+            buf.pop();
+        }
+        if buf.len() > MAX_METADATA_LINE_BYTES {
+            bail!(
+                "{}: a line is longer than {MAX_METADATA_LINE_BYTES} bytes",
+                meta.display()
+            );
+        }
+        if !terminated && sel.partial {
+            // A torn last line: the recorder was interrupted mid-write.
+            break;
+        }
+        consumed += n as u64;
         line_no += 1;
-        let record = parse_record(&buf, &meta, line_no)?;
+        let record = parse_record(&buf, meta, line_no)?;
         if end.is_some() {
             bail!(
                 "{} line {line_no}: record after the end record",
@@ -415,8 +615,9 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
                 if header.is_some() {
                     bail!("{} line {line_no}: a second header", meta.display());
                 }
-                h.validate(&meta)?;
+                h.validate(meta)?;
                 header = Some(h);
+                keep = consumed;
             }
             _ if header.is_none() => {
                 bail!(
@@ -429,16 +630,20 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
                 missing_samples,
                 ..
             } => {
-                missing_total = missing_total
-                    .checked_add(missing_samples)
-                    .filter(|t| *t <= MAX_RECORDING_SPAN_SAMPLES)
-                    .with_context(|| {
-                        format!(
-                            "{} line {line_no}: the gaps exceed {MAX_RECORDING_SPAN_SAMPLES} \
-                             missing samples",
-                            meta.display()
-                        )
-                    })?;
+                let total = missing_total.checked_add(missing_samples);
+                if !sel.partial {
+                    missing_total = total
+                        .filter(|t| *t <= MAX_RECORDING_SPAN_SAMPLES)
+                        .with_context(|| {
+                            format!(
+                                "{} line {line_no}: the gaps exceed {MAX_RECORDING_SPAN_SAMPLES} \
+                                 missing samples",
+                                meta.display()
+                            )
+                        })?;
+                } else {
+                    missing_total = total.unwrap_or(u64::MAX);
+                }
                 if last_gap.is_some_and(|last| before_sample <= last) {
                     bail!(
                         "{} line {line_no}: gap positions must strictly increase",
@@ -447,6 +652,11 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
                 }
                 last_gap = Some(before_sample);
                 gap_count += 1;
+                if before_sample <= prefix_count {
+                    prefix_missing = prefix_missing.saturating_add(missing_samples);
+                    prefix_gaps += 1;
+                    keep = consumed;
+                }
             }
             MetadataRecord::End {
                 sample_count,
@@ -455,11 +665,42 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
         }
     }
     let Some(header) = header else {
+        if sel.partial {
+            return Err(no_header_error(meta));
+        }
         bail!("{}: no header record", meta.display());
     };
     let Some((sample_count, reason)) = end else {
-        bail!("{}: no end record", meta.display());
+        if !sel.partial {
+            bail!("{}: no end record", meta.display());
+        }
+        // MAN-625: an unfinished recording replays the whole frames its
+        // payload held at open and the gaps inside them.
+        if prefix_count
+            .checked_add(prefix_missing)
+            .is_none_or(|span| span > MAX_RECORDING_SPAN_SAMPLES)
+        {
+            bail!(
+                "{}: the recording spans more than {MAX_RECORDING_SPAN_SAMPLES} samples",
+                meta.display()
+            );
+        }
+        return Ok((
+            RecordingSummary {
+                header,
+                sample_count: prefix_count,
+                reason: None,
+                gap_count: prefix_gaps,
+            },
+            keep,
+        ));
     };
+    if missing_total > MAX_RECORDING_SPAN_SAMPLES {
+        bail!(
+            "{}: the gaps exceed {MAX_RECORDING_SPAN_SAMPLES} missing samples",
+            meta.display()
+        );
+    }
     if last_gap.is_some_and(|last| last > sample_count) {
         bail!(
             "{}: a gap lies beyond sample_count {sample_count}",
@@ -478,7 +719,10 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
             meta.display()
         );
     }
-    let len = std::fs::metadata(payload)
+    // Stat again: a recorder that finished during the open flushed its
+    // payload before the end record.
+    let len = payload_file
+        .metadata()
         .with_context(|| format!("open IQ recording {}", payload.display()))?
         .len();
     if len != want {
@@ -488,26 +732,36 @@ pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
             meta.display()
         );
     }
-    Ok(RecordingSummary {
-        header,
-        sample_count,
-        reason,
-        gap_count,
-    })
+    Ok((
+        RecordingSummary {
+            header,
+            sample_count,
+            reason: Some(reason),
+            gap_count,
+        },
+        consumed.max(keep),
+    ))
 }
 
-/// A finished manta IQ recording as an `IqSource`: the payload's samples,
+/// Validates `payload`'s metadata in one bounded-memory pass and checks the
+/// payload length against it. Fails when the metadata is missing or
+/// malformed. A partial sidecar with a header and no end record (MAN-625)
+/// yields the whole frames the payload holds now and `reason: None`.
+pub fn read_recording_summary(payload: &Path) -> Result<RecordingSummary> {
+    Ok(RecordingMetadata::open(payload)?.summary)
+}
+
+/// A manta IQ recording as an `IqSource`: the payload's samples,
 /// the recorded source's passband and guards, each recorded break once
 /// through `take_discontinuity` and each recorded splice once through
-/// `take_missing_samples` (MAN-634). A read never spans a gap.
+/// `take_missing_samples` (MAN-634). A read never spans a gap. An
+/// unfinished recording (MAN-625) reads the prefix it held at open.
 pub struct RecordedIqSource {
     raw: RawIqSource,
     summary: RecordingSummary,
     center_freq_hz: f64,
     meta_path: PathBuf,
-    meta: BufReader<std::fs::File>,
-    line: Vec<u8>,
-    line_no: u64,
+    gaps: RecordingMetadata,
     /// (before_sample, missing_samples, spliced); positions ascend.
     next_gap: Option<(u64, u64, bool)>,
     pos: u64,
@@ -520,31 +774,33 @@ pub struct RecordedIqSource {
 impl RecordedIqSource {
     /// Validates and opens the recording at `payload`.
     pub fn open(payload: &Path) -> Result<Self> {
-        let summary = read_recording_summary(payload)?;
-        let meta_path = metadata_path(payload);
-        let file = std::fs::File::open(&meta_path)
-            .with_context(|| format!("open {}", meta_path.display()))?;
-        let raw = RawIqSource::open(
+        let mut gaps = RecordingMetadata::open(payload)?;
+        let summary = gaps.summary.clone();
+        let meta_path = gaps.meta_path.clone();
+        let file = gaps
+            .payload
+            .try_clone()
+            .with_context(|| format!("open IQ recording {}", payload.display()))?;
+        let raw = RawIqSource::from_open_file(
+            file,
             payload,
             RawIqFormat::Cf32,
             summary.header.sample_rate_hz,
             summary.header.center_freq_hz,
+            summary.sample_count * RawIqFormat::Cf32.frame_bytes() as u64,
         )?;
-        let mut src = RecordedIqSource {
+        let first = gaps.next_gap()?;
+        Ok(RecordedIqSource {
             raw,
             center_freq_hz: summary.header.center_freq_hz,
             summary,
             meta_path,
-            meta: BufReader::new(file),
-            line: Vec::new(),
-            line_no: 0,
-            next_gap: None,
+            gaps,
+            next_gap: first.map(|g| (g.before_sample, g.missing_samples, g.spliced)),
             pos: 0,
             pending: None,
             pending_missing: None,
-        };
-        src.advance_gap()?;
-        Ok(src)
+        })
     }
 
     /// Replaces the recorded centre frequency (the RF origin only).
@@ -558,21 +814,17 @@ impl RecordedIqSource {
         &self.summary
     }
 
+    /// The sidecar this recording's metadata came from (MAN-625).
+    pub fn meta_path(&self) -> &Path {
+        &self.meta_path
+    }
+
     /// Moves `next_gap` to the next gap record, `None` after the last.
     fn advance_gap(&mut self) -> Result<()> {
-        self.next_gap = None;
-        while read_line(&mut self.meta, &mut self.line, &self.meta_path)? {
-            self.line_no += 1;
-            if let MetadataRecord::Gap {
-                before_sample,
-                missing_samples,
-                spliced,
-            } = parse_record(&self.line, &self.meta_path, self.line_no)?
-            {
-                self.next_gap = Some((before_sample, missing_samples, spliced));
-                return Ok(());
-            }
-        }
+        self.next_gap = self
+            .gaps
+            .next_gap()?
+            .map(|g| (g.before_sample, g.missing_samples, g.spliced));
         Ok(())
     }
 }
@@ -626,6 +878,14 @@ impl IqSource for RecordedIqSource {
             None => buf.len(),
         };
         let n = self.raw.read(&mut buf[..limit])?;
+        if n == 0 && limit > 0 && self.pos < self.summary.sample_count {
+            bail!(
+                "IQ recording ended at sample {} of the {} samples {} names",
+                self.pos,
+                self.summary.sample_count,
+                self.meta_path.display()
+            );
+        }
         self.pos += n as u64;
         Ok(n)
     }

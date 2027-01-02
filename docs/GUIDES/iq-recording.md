@@ -37,7 +37,10 @@ samples is 120 s at 48 kS/s.
 - The metadata goes to `PATH.meta.jsonl`: the suffix is appended to the
   whole path, so `session.cf32` gets `session.cf32.meta.jsonl`. While the
   session runs it is `PATH.meta.jsonl.partial`, renamed only after the
-  last record is flushed.
+  last record is flushed. Since MAN-625 the header line is flushed to the
+  partial file before the first sample is written, and each gap before the
+  samples after it, so a crash leaves metadata that replay can read (see
+  [Replaying an interrupted recording](#replaying-an-interrupted-recording)).
 - Neither file is ever overwritten. If `PATH`, its metadata or the partial
   marker exists, `run` exits 1 before it opens the input:
 
@@ -159,7 +162,7 @@ for a failed write, so a script recording a finite
 session does not mistake it for a complete capture. A stopped-on-backlog
 recording is finalized with `"reason":"backpressure"` and replays as the
 contiguous part it holds. A failed write leaves the `.partial` metadata,
-which replay refuses.
+which replays as an unfinished recording: the complete samples on disk.
 
 One SIGINT or SIGTERM finalizes a live recording, including when sent by
 GNU `timeout -s INT` or `timeout -s TERM`. A second stop signal 500 ms or
@@ -168,14 +171,27 @@ waiting for finalization. What is left depends on how far finalization
 got: the writer can publish the sidecar before the process exits — it
 finishes while the run drains, as the shutdown notes below describe — and
 a forced exit after publication leaves a complete, replayable recording
-with no `.partial`, while one before it leaves the payload with an
-incomplete `.meta.jsonl.partial` sidecar, which replay refuses. To recover
-an interrupted capture whose sidecar was never published, move or copy the
-payload away from its `.partial` and specify its original format, sample
-rate and dial frequency, for example:
+with no `.partial`, while one before it leaves the payload with a
+`.meta.jsonl.partial` sidecar that has a header and no end record. Replay
+reads such a recording in place, as described in
+[Replaying an interrupted recording](#replaying-an-interrupted-recording).
+The samples still in the writer's queue or its 1 MiB buffer when the
+process died are lost, as is anything after the last complete frame.
+
+A recording made before MAN-625 whose sidecar was never published has an
+empty `.partial`, and replay refuses it:
+
+```text
+error: capture.cf32.meta.jsonl.partial has no complete header record. See docs/GUIDES/iq-recording.md for headerless IQ recovery.
+```
+
+To recover it, copy the payload by itself (trimmed to whole 8-byte frames
+if needed) and specify its original format, sample rate and centre, for
+example:
 
 ```sh
-manta run --source capture.cf32 --source-iq --iq-format cf32 --sample-rate-hz 96000 --dial-freq-hz 7030000
+cp capture.cf32 detached.cf32
+manta decode detached.cf32 --iq-format cf32 --sample-rate-hz 96000 --center-freq-hz 14000000
 ```
 
 At shutdown, `run` closes its recordings when decoding ends and gives
@@ -190,7 +206,7 @@ warning: IQ recording finalization timed out: session.cf32; completion is unconf
 ```
 
 A recording reported this way was not published and will not be: its
-metadata stays `.partial`, which replay refuses. A writer that had already
+metadata stays `.partial`, which replays as an unfinished recording. A writer that had already
 begun publishing when the 5 s ran out gets up to 2 s more and is reported
 as it ended. Only on a filesystem where publishing blocks longer than
 that (a hung disk, which every recording of the run shares) can a
@@ -309,11 +325,36 @@ The spot ids' session nonce covers the samples and the metadata's header, gaps
 and sample count, not the file's name, how the capture ended (`reason`)
 or how the metadata lines are formatted.
 
-A recording whose metadata is missing, partial or malformed is refused:
+A recording whose metadata is missing or malformed is refused. A
+malformed complete line is named by file and line number.
+
+### Replaying an interrupted recording
+
+A recording whose process died before it finished (a crash or SIGKILL;
+power loss is not covered, since nothing is synced to disk) has only
+`PATH.meta.jsonl.partial`, with a header and no end record (MAN-625).
+`decode`, `run --source PATH --source-iq`, `beacons`, `dataset export` and
+`oracle` read it in place and print one warning:
 
 ```text
-error: incomplete IQ recording: session.cf32.meta.jsonl.partial
+warning: IQ recording crash.cf32 has no end record. Reading 1048576 complete samples. The recorder may still be running.
 ```
+
+The replay reads the whole 8-byte frames the payload held when it was
+opened and the gaps inside them; a torn last metadata line and a partial
+last frame are ignored. A recording still being written reads the same
+way, as a snapshot: bytes appended after the open are not read, and each
+command that reopens the file may see a longer snapshot, so use a stopped
+or copied pair for repeatable multi-pass processing. Keep the payload and
+its `.partial` together. When both sidecar names exist, the final
+`PATH.meta.jsonl` wins, and a `.partial` with an end record is checked as
+strictly as a finished recording. The spot ids' nonce and the recording
+epoch are those of a finalized copy of the same prefix. The dataset
+manifest's `recordingMetaSha256` and the loss funnel's `sidecarSha256`
+digest the sidecar that was read, `.partial` included.
+
+Programs using `manta_input::read_recording_summary` see
+`reason: None` for an unfinished recording and `Some(reason)` otherwise.
 
 A payload copied without its metadata is just headerless cf32: import it
 with `--iq-format cf32`, below. Its timing, gaps and guards are lost.

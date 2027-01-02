@@ -1304,7 +1304,7 @@ mod tests {
                 let summary = manta_input::read_recording_summary(&path).unwrap();
                 assert_eq!(
                     summary.reason,
-                    manta_input::recording_format::EndReason::Stopped
+                    Some(manta_input::recording_format::EndReason::Stopped)
                 );
                 let size = std::fs::metadata(&path).unwrap().len();
                 assert_eq!(size, summary.sample_count * 8);

@@ -1,5 +1,7 @@
 # MAN-309: record the decoded IQ to a file and replay it deterministically
 
+> **Amended by MAN-625** ([2027-01-02-man625-crash-interrupted-iq-recordings.md](2027-01-02-man625-crash-interrupted-iq-recordings.md)): a `.partial` sidecar with a header and no end record now replays as its complete prefix.
+
 ## Decision
 
 `manta run --record-iq PATH` records the IQ handed to the engine while it

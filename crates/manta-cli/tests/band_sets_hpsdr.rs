@@ -699,7 +699,7 @@ fn reload_retunes_one_receiver_and_the_other_seven_record_without_a_gap() {
             summary.sample_count * 8
         );
         assert!(metadata_path(&payload).exists());
-        assert_eq!(summary.reason, manta_input::EndReason::Stopped);
+        assert_eq!(summary.reason, Some(manta_input::EndReason::Stopped));
         let meta = std::fs::read_to_string(metadata_path(&payload)).unwrap();
         let start = summary.header.start_time().unwrap();
         for line in meta.lines() {
@@ -1005,7 +1005,7 @@ fn recording_keeps_four_of_eight_bands_chosen_by_policy() {
             if p.extension().is_some_and(|e| e == "cf32") {
                 let summary = read_recording_summary(&p).unwrap();
                 assert!(summary.header.chunk.is_some());
-                assert_eq!(summary.reason, manta_input::EndReason::Stopped);
+                assert_eq!(summary.reason, Some(manta_input::EndReason::Stopped));
             }
         }
     }

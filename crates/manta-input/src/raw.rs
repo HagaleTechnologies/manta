@@ -99,7 +99,7 @@ pub fn check_iq_file_center(path: &Path, center_freq_hz: f64) -> Result<()> {
 /// A headerless cf32/ci16 file as an `IqSource`. Streams through a buffered
 /// reader, so memory does not grow with the file.
 pub struct RawIqSource {
-    reader: BufReader<std::fs::File>,
+    reader: BufReader<std::io::Take<std::fs::File>>,
     path: PathBuf,
     format: RawIqFormat,
     fs: f64,
@@ -135,7 +135,31 @@ impl RawIqSource {
             );
         }
         Ok(RawIqSource {
-            reader: BufReader::with_capacity(1 << 16, file),
+            reader: BufReader::with_capacity(1 << 16, file.take(u64::MAX)),
+            path: path.to_path_buf(),
+            format,
+            fs: sample_rate_hz,
+            center_freq_hz,
+            bytes: Vec::new(),
+        })
+    }
+
+    /// MAN-625: reads at most `limit_bytes` (whole frames) of an already
+    /// open file, so a recording still being written replays only the
+    /// prefix its metadata validated.
+    pub(crate) fn from_open_file(
+        file: std::fs::File,
+        path: &Path,
+        format: RawIqFormat,
+        sample_rate_hz: f64,
+        center_freq_hz: f64,
+        limit_bytes: u64,
+    ) -> Result<Self> {
+        check_iq_file_rate(path, sample_rate_hz)?;
+        check_iq_file_center(path, center_freq_hz)?;
+        debug_assert_eq!(limit_bytes % format.frame_bytes() as u64, 0);
+        Ok(RawIqSource {
+            reader: BufReader::with_capacity(1 << 16, file.take(limit_bytes)),
             path: path.to_path_buf(),
             format,
             fs: sample_rate_hz,

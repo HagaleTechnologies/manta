@@ -629,7 +629,9 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     config_cmd::reject_example_callsigns(&loaded)?;
     // MAN-791: every run checks the upper bound on native IQ recordings.
     // Epoch consumers also check the lower bound when they resolve the epoch.
-    if resolved.replay_epoch.is_none() {
+    // MAN-625: an unfinished recording is warned about here, once per
+    // input, not on each (loop) reopen.
+    {
         let single = resolved.inputs.is_empty().then_some(&resolved.spec);
         for spec in single
             .into_iter()
@@ -642,7 +644,10 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
             } = spec
             {
                 if manta_input::is_native_recording(path) {
-                    check_recorded_start(path, i64::MIN)?;
+                    if resolved.replay_epoch.is_none() {
+                        check_recorded_start(path, i64::MIN)?;
+                    }
+                    warn_if_unfinished_recording(path);
                 }
             }
         }
@@ -2009,4 +2014,19 @@ pub(crate) fn poll_input_health(
         logging::warning(&LostSampleWarning::line(input, health.lost_samples));
     }
     metrics.set_input_health(input, health);
+}
+
+/// MAN-625: prints the no-end warning for a native recording that has only
+/// its partial sidecar. An invalid one is left for the source open to
+/// report.
+fn warn_if_unfinished_recording(path: &std::path::Path) {
+    if manta_input::metadata_path(path).exists() {
+        return;
+    }
+    if let Some(warning) = manta_input::read_recording_summary(path)
+        .ok()
+        .and_then(|summary| manta_input::unfinished_recording_warning(path, &summary))
+    {
+        errln!("{warning}");
+    }
 }

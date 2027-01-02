@@ -16,14 +16,12 @@
 use crate::calibrate::{
     geometric_half_width, ppm_half_width, DEFAULT_SEARCH_PPM, MAX_SEARCH_PPM, MIN_SEARCH_PPM,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use manta_dsp::tone::{snr_2500_offset_db, Downconverter, ToneMeter, NOISE_OUTER_HZ};
-use manta_input::recording_format::MetadataRecord;
 use manta_spot::ncdxf::{self, BANDS, DASH_WATTS, ROSTER};
 use manta_spot::observation::Finding;
 use num_complex::Complex32;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::BufRead;
 use std::path::Path;
 
 /// The report's schema name.
@@ -305,26 +303,12 @@ impl Stretch {
 }
 
 /// The recording's gap records: (before stored sample, missing samples,
-/// spliced), in order.
-fn read_gaps(path: &Path) -> Result<Vec<(u64, u64, bool)>> {
-    let meta = manta_input::metadata_path(path);
-    let file = std::fs::File::open(&meta).with_context(|| format!("opening {}", meta.display()))?;
+/// spliced), in order. MAN-625: from the validated view, so an unfinished
+/// recording yields only the gaps inside the prefix it replays.
+fn read_gaps(view: &mut manta_input::RecordingMetadata) -> Result<Vec<(u64, u64, bool)>> {
     let mut gaps = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line.with_context(|| format!("reading {}", meta.display()))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record: MetadataRecord =
-            serde_json::from_str(&line).with_context(|| format!("parsing {}", meta.display()))?;
-        if let MetadataRecord::Gap {
-            before_sample,
-            missing_samples,
-            spliced,
-        } = record
-        {
-            gaps.push((before_sample, missing_samples, spliced));
-        }
+    while let Some(g) = view.next_gap()? {
+        gaps.push((g.before_sample, g.missing_samples, g.spliced));
     }
     gaps.sort_unstable();
     Ok(gaps)
@@ -436,7 +420,8 @@ pub fn analyze(path: &Path, opts: &BeaconOptions) -> Result<BeaconReport> {
              --record-iq PATH"
         );
     }
-    let summary = manta_input::read_recording_summary(path)?;
+    let mut view = manta_input::RecordingMetadata::open(path)?;
+    let summary = view.summary().clone();
     let header = &summary.header;
     let center = header.center_freq_hz;
     if !(center.is_finite() && center > 0.0) {
@@ -446,7 +431,7 @@ pub fn analyze(path: &Path, opts: &BeaconOptions) -> Result<BeaconReport> {
         );
     }
     let fs = header.sample_rate_hz;
-    let gaps = read_gaps(path)?;
+    let gaps = read_gaps(&mut view)?;
     let runs = stretches(summary.sample_count, &gaps);
     let total_time = summary.sample_count + gaps.iter().map(|g| g.1).sum::<u64>();
     let start_wall = header.start_unix_seconds as f64 + f64::from(header.start_nanoseconds) / 1e9;

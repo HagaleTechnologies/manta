@@ -174,7 +174,7 @@ fn a_native_recordings_nonce_covers_its_metadata_but_not_its_name() {
     std::fs::write(&plain, [0u8; 80]).unwrap();
     assert_eq!(
         session_nonce_for_replay_path(&plain).unwrap(),
-        u128::from(fnv1a_file(0xcbf29ce484222325, &plain).unwrap())
+        u128::from(fnv1a_file(0xcbf29ce484222325, &plain, u64::MAX).unwrap())
     );
     assert_ne!(session_nonce_for_replay_path(&plain).unwrap(), nonce);
 }
@@ -223,7 +223,7 @@ fn a_copied_recording_with_a_new_mtime_keeps_its_epoch_and_nonce() {
     std::fs::write(&meta, text).unwrap();
     assert_eq!(
         manta_input::read_recording_summary(&copy).unwrap().reason,
-        manta_input::EndReason::Eof
+        Some(manta_input::EndReason::Eof)
     );
     assert_eq!(session_nonce_for_replay_path(&copy).unwrap(), nonce);
 }
@@ -398,4 +398,53 @@ fn a_native_recording_that_starts_after_2100_is_refused_naming_its_start() {
             );
         }
     }
+}
+
+/// MAN-625 (AC9): an unfinished recording's nonce covers only what it
+/// replays (whole frames, gaps inside them), so it equals its finalized
+/// equivalent's; a retained gap still changes it, and MAN-791's start check
+/// reads the partial sidecar.
+#[test]
+fn an_unfinished_recording_hashes_only_its_replayable_prefix() {
+    use manta_input::recording_format::MetadataRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let unfinished = |name: &str, start: i64, gap: u64| {
+        let finished = native_pair(dir.path(), name, start, gap);
+        let meta = manta_input::metadata_path(&finished);
+        let text = std::fs::read_to_string(&meta).unwrap();
+        let end = text.lines().last().unwrap().len() + 1;
+        let kept = &text[..text.len() - end];
+        let extra = MetadataRecord::Gap {
+            before_sample: 11,
+            missing_samples: 3,
+            spliced: false,
+        }
+        .to_line();
+        std::fs::write(
+            manta_input::partial_metadata_path(&finished),
+            format!("{kept}{extra}{{\"type\":\"gap\",\"bef"),
+        )
+        .unwrap();
+        std::fs::remove_file(&meta).unwrap();
+        let mut payload = std::fs::read(&finished).unwrap();
+        payload.extend_from_slice(&[1, 2, 3, 4, 5]);
+        std::fs::write(&finished, payload).unwrap();
+        finished
+    };
+    let control = native_pair(dir.path(), "control.cf32", 1_792_407_600, 7);
+    let partial = unfinished("partial.cf32", 1_792_407_600, 7);
+    assert_eq!(
+        manta_input::read_recording_summary(&partial)
+            .unwrap()
+            .reason,
+        None
+    );
+    let nonce = session_nonce_for_replay_path(&control).unwrap();
+    assert_eq!(session_nonce_for_replay_path(&partial).unwrap(), nonce);
+    let other_gap = unfinished("other.cf32", 1_792_407_600, 8);
+    assert_ne!(session_nonce_for_replay_path(&other_gap).unwrap(), nonce);
+    // MAN-791: the recorded start is checked in the partial sidecar too.
+    let late = unfinished("late.cf32", MAX_REPLAY_EPOCH_SECS + 1, 7);
+    let err = format!("{:#}", check_recorded_start(&late, i64::MIN).unwrap_err());
+    assert!(err.contains("pass --replay-epoch explicitly"), "{err}");
 }

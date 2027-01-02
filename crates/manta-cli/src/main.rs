@@ -2540,7 +2540,7 @@ fn open_decode_source(
         if !native && (sample_rate_hz.is_none() || center_freq_hz.is_none()) {
             bail!("headerless IQ requires --sample-rate-hz and --center-freq-hz");
         }
-        let src = manta_input::open_iq_file(
+        let (src, summary) = manta_input::open_iq_file_with_summary(
             path,
             manta_input::IqFileOptions {
                 raw_format: iq_format,
@@ -2549,6 +2549,13 @@ fn open_decode_source(
             },
         )?;
         if warn {
+            // MAN-625: an interrupted recording replays its complete prefix.
+            if let Some(warning) = summary
+                .as_ref()
+                .and_then(|s| manta_input::unfinished_recording_warning(path, s))
+            {
+                errln!("{warning}");
+            }
             if native && center_freq_hz.is_none() && src.center_freq_hz() <= 0.0 {
                 errln!(
                     "warning: IQ recording {} has no RF centre frequency in its \
@@ -3782,15 +3789,18 @@ fn run_command() -> Result<std::process::ExitCode> {
             // MAN-309: a manta IQ recording opens through the same reader as
             // `decode`; the oracle reads one continuous capture, so a
             // recording with gaps is refused rather than spliced.
-            if manta_input::is_native_recording(&path)
-                && manta_input::read_recording_summary(&path)?.has_gaps()
-            {
+            // MAN-625: checked on the summary of the source it reads, so a
+            // recording still being written cannot add a gap in between.
+            let (mut src, summary) = manta_input::open_iq_file_with_summary(
+                &path,
+                manta_input::IqFileOptions::default(),
+            )?;
+            if summary.is_some_and(|s| s.has_gaps()) {
                 bail!(
                     "IQ recording {} has input gaps; manta oracle needs one continuous capture",
                     path.display()
                 );
             }
-            let mut src = manta_input::open_iq_file(&path, manta_input::IqFileOptions::default())?;
             let (fs, center) = (src.sample_rate(), src.center_freq_hz());
             let iq = manta_input::read_all(src.as_mut())?;
             let spots = manta_testkit::oracle::parse_rbn_spots(&rbn_csv, &spotter, capture_start)?;

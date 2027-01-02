@@ -41,8 +41,9 @@ pub use raw::{RawIqFormat, RawIqSource};
 
 pub mod recording_format;
 pub use recording_format::{
-    is_native_recording, metadata_path, partial_metadata_path, read_recording_summary, ChunkInfo,
-    EndReason, RecordedIqSource, RecordingHeader, RecordingSummary,
+    is_native_recording, metadata_path, partial_metadata_path, read_recording_summary,
+    selected_metadata_path, ChunkInfo, EndReason, RecordedGap, RecordedIqSource, RecordingHeader,
+    RecordingMetadata, RecordingSummary,
 };
 
 pub mod recording;
@@ -612,8 +613,19 @@ pub struct IqFileOptions {
 /// from its metadata; explicit values must agree with it, so they cannot
 /// discard its gaps or guards. A centre override changes only the RF origin.
 pub fn open_iq_file(path: &Path, opts: IqFileOptions) -> Result<Box<dyn IqSource + Send>> {
+    Ok(open_iq_file_with_summary(path, opts)?.0)
+}
+
+/// MAN-625: `open_iq_file`, plus the validated summary when `path` is a
+/// manta recording, so a caller can warn about an unfinished one from the
+/// same open.
+pub fn open_iq_file_with_summary(
+    path: &Path,
+    opts: IqFileOptions,
+) -> Result<(Box<dyn IqSource + Send>, Option<RecordingSummary>)> {
     if is_native_recording(path) {
         let src = RecordedIqSource::open(path)?;
+        let summary = src.summary().clone();
         if opts.raw_format.is_some_and(|f| f != RawIqFormat::Cf32) {
             bail!(
                 "{} is a manta IQ recording (cf32); --iq-format {} does not match its metadata",
@@ -631,19 +643,20 @@ pub fn open_iq_file(path: &Path, opts: IqFileOptions) -> Result<Box<dyn IqSource
                 );
             }
         }
-        return Ok(match opts.center_freq_hz {
+        let src: Box<dyn IqSource + Send> = match opts.center_freq_hz {
             Some(hz) => {
                 raw::check_iq_file_center(path, hz)?;
                 Box::new(src.with_center_freq_hz(hz))
             }
             None => Box::new(src),
-        });
+        };
+        return Ok((src, Some(summary)));
     }
     if let Some(format) = opts.raw_format {
         let (Some(fs), Some(center)) = (opts.sample_rate_hz, opts.center_freq_hz) else {
             bail!("headerless IQ requires a sample rate and a centre frequency");
         };
-        return Ok(Box::new(RawIqSource::open(path, format, fs, center)?));
+        return Ok((Box::new(RawIqSource::open(path, format, fs, center)?), None));
     }
     if opts.sample_rate_hz.is_some() {
         bail!(
@@ -651,9 +664,23 @@ pub fn open_iq_file(path: &Path, opts: IqFileOptions) -> Result<Box<dyn IqSource
             path.display()
         );
     }
-    Ok(match opts.center_freq_hz {
+    let src: Box<dyn IqSource + Send> = match opts.center_freq_hz {
         Some(hz) => Box::new(WavIqSource::open_with_center_freq_hz(path, hz)?),
         None => Box::new(WavIqSource::open(path)?),
+    };
+    Ok((src, None))
+}
+
+/// MAN-625: the stderr warning for a recording with no end record, `None`
+/// for a finished one.
+pub fn unfinished_recording_warning(path: &Path, summary: &RecordingSummary) -> Option<String> {
+    summary.reason.is_none().then(|| {
+        format!(
+            "warning: IQ recording {} has no end record. Reading {} complete samples. The \
+             recorder may still be running.",
+            path.display(),
+            summary.sample_count
+        )
     })
 }
 

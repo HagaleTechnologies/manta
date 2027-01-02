@@ -1,5 +1,7 @@
 # Required IQ recordings: stop the run when the recording cannot continue
 
+> **Amended by MAN-625** ([2027-01-02-man625-crash-interrupted-iq-recordings.md](2027-01-02-man625-crash-interrupted-iq-recordings.md)): a `.partial` sidecar with a header and no end record now replays as its complete prefix.
+
 Date: 2026-12-17. Amends MAN-309 D3
 ([2026-10-19-man309-iq-recording-and-replay.md](2026-10-19-man309-iq-recording-and-replay.md)).
 

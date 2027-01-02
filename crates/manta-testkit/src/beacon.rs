@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(h.rf_passband_hz, [-8000.0, 12_000.0]);
         assert_eq!(h.trusted_band_hz, Some([-7000.0, 11_000.0]));
         assert_eq!(summary.sample_count, 1000);
-        assert_eq!(summary.reason, EndReason::Stopped);
+        assert_eq!(summary.reason, Some(EndReason::Stopped));
         assert!(!summary.has_gaps());
         let mut src =
             manta_input::open_iq_file(&path, manta_input::IqFileOptions::default()).unwrap();
