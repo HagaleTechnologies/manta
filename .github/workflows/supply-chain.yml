@@ -105,7 +105,7 @@ jobs:
 
       # MAN-156: a prebuilt, checksum-verified cargo-deny (taiki-e/install-action's manifest carries
       # its SHA-256), not a 4-minute source build; this workflow keeps no build cache (MAN-243).
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         if: needs.changes.result == 'success' && needs.changes.outputs.deps == 'true'
         with:
           tool: cargo-deny@0.20.2
