@@ -20,6 +20,14 @@ pub mod skimmer_line;
 pub mod wsjtx;
 pub mod wsjtx_proto;
 
+/// MAN-801: the most Unicode scalar values of a peer-chosen string (a
+/// WSJT-X instance `Id` or mode, a skimmer's `DX de` spotter) a log line
+/// shows, through [`crate::human::quoted_truncated`]. It covers the
+/// 23-character station call with its SSID and typical WSJT-X rig names,
+/// and bounds each field at 206 bytes. Matching and instance state always
+/// use the full string.
+pub(crate) const PEER_LOG_MAX_CHARS: usize = 32;
+
 /// One spot another local program decoded, on its way to the RBN uplink
 /// only (MAN-320 D4).
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +67,67 @@ pub fn plausible_relayed_call(call: &str) -> bool {
         && call.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/')
         && call.bytes().any(|b| b.is_ascii_alphabetic())
         && call.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// MAN-801: a scoped text log capture for the relay unit tests, built as
+/// `manta-cli`'s default subscriber is (`tracing_subscriber::fmt()`) with
+/// ANSI off (`tests/uplink_startup_log.rs`'s harness). The dispatcher
+/// `with_default` installs is thread-local, so parallel tests do not see
+/// each other's records.
+#[cfg(test)]
+pub(crate) mod test_log {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// Runs `f` with INFO-level text logging captured; returns its result
+    /// and everything it logged.
+    pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let bytes = capture.0.lock().unwrap().clone();
+        (out, String::from_utf8(bytes).unwrap())
+    }
+
+    /// The captured records that contain `needle`, one per line.
+    pub(crate) fn lines_with<'a>(log: &'a str, needle: &str) -> Vec<&'a str> {
+        log.lines().filter(|l| l.contains(needle)).collect()
+    }
+
+    /// Asserts `log` is exactly one record: one trailing newline, and no
+    /// other control character anywhere.
+    pub(crate) fn assert_one_clean_record(log: &str) {
+        assert_eq!(log.matches('\n').count(), 1, "one record: {log:?}");
+        assert!(log.ends_with('\n'), "{log:?}");
+        assert!(
+            !log.trim_end_matches('\n').chars().any(char::is_control),
+            "raw control in {log:?}"
+        );
+    }
 }
 
 #[cfg(test)]

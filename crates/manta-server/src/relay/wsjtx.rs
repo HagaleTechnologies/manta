@@ -26,14 +26,21 @@
 //! `manta_relay_up` is 1 while any WSJT-X datagram (heartbeats included,
 //! manta's own output excluded) arrived within [`UP_WINDOW`]. See
 //! `docs/DECISIONS/2026-10-27-man320-relay-local-skimmers-and-wsjtx.md`.
+//!
+//! MAN-801: an untracked instance's `Id` and mode are logged quoted and cut
+//! to [`super::PEER_LOG_MAX_CHARS`], and a listener logs at most
+//! [`NEW_INSTANCE_NOTICES`] such notices per rolling
+//! [`NEW_INSTANCE_NOTICE_WINDOW`]; see
+//! `docs/DECISIONS/2027-01-02-man801-relay-log-bounds.md`.
 
 use super::wsjtx_proto::{self, Decode, Message, Status};
-use super::{plausible_relayed_call, RelayMode, RelaySpot};
+use super::{plausible_relayed_call, RelayMode, RelaySpot, PEER_LOG_MAX_CHARS};
 use crate::band::band_for_freq_hz;
 use crate::bus::SpotBus;
+use crate::human::quoted_truncated;
 use crate::metrics::{DropReason, RelayStats};
 use crate::rbn_compare::Clock;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -48,6 +55,12 @@ pub const MAX_INSTANCES: usize = 64;
 pub const MAX_DEDUPE_ENTRIES: usize = 20_000;
 /// `manta_relay_up` drops to 0 after this long without a datagram.
 pub const UP_WINDOW: Duration = Duration::from_secs(60);
+/// MAN-801: new-instance notices one listener logs within any rolling
+/// [`NEW_INSTANCE_NOTICE_WINDOW`]; the rest are counted, and the next one
+/// logged reports the count.
+pub const NEW_INSTANCE_NOTICES: usize = 8;
+/// MAN-801: the rolling interval [`NEW_INSTANCE_NOTICES`] applies over.
+pub const NEW_INSTANCE_NOTICE_WINDOW: Duration = Duration::from_secs(60);
 
 /// One `[[wsjtx_relay]]` block, as the worker needs it.
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +200,11 @@ struct Relay {
     instances: HashMap<String, Instance>,
     seq: u64,
     dedupe: Dedupe,
+    /// When each new-instance notice logged within the last
+    /// [`NEW_INSTANCE_NOTICE_WINDOW`] went out, oldest first (MAN-801).
+    notice_times: VecDeque<Instant>,
+    /// New-instance notices skipped since the last one logged.
+    notices_suppressed: u64,
 }
 
 impl Relay {
@@ -230,13 +248,24 @@ impl Relay {
                 self.instances.remove(&oldest);
             }
         }
-        tracing::info!(
-            "wsjtx_relay {}: hearing WSJT-X instance \"{}\" ({}, dial {} Hz)",
-            self.cfg.label,
-            s.id,
-            s.mode,
-            s.dial_freq_hz
-        );
+        // MAN-801: every untracked Id (an evicted one too) asks the
+        // listener's budget; only an admitted notice is formatted. The Id
+        // and mode are the peer's text, so they are quoted and cut.
+        if let Some(skipped) = self.admit_notice() {
+            let skipped = if skipped > 0 {
+                format!(" [{skipped} new-instance notices suppressed]")
+            } else {
+                String::new()
+            };
+            tracing::info!(
+                "wsjtx_relay {}: hearing WSJT-X instance {} ({}, dial {} Hz){}",
+                self.cfg.label,
+                quoted_truncated(&s.id, PEER_LOG_MAX_CHARS),
+                quoted_truncated(&s.mode, PEER_LOG_MAX_CHARS),
+                s.dial_freq_hz,
+                skipped
+            );
+        }
         self.instances.insert(
             s.id,
             Instance {
@@ -245,6 +274,27 @@ impl Relay {
                 heard: self.seq,
             },
         );
+    }
+
+    /// MAN-801: takes a slot in the rolling new-instance notice budget.
+    /// `Some(n)` admits the notice, with the `n` notices skipped since the
+    /// last one logged (the count restarts); `None` counts this one as
+    /// skipped. It gates logging only, never the instance map.
+    fn admit_notice(&mut self) -> Option<u64> {
+        let now = Instant::now();
+        while self
+            .notice_times
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) >= NEW_INSTANCE_NOTICE_WINDOW)
+        {
+            self.notice_times.pop_front();
+        }
+        if self.notice_times.len() >= NEW_INSTANCE_NOTICES {
+            self.notices_suppressed = self.notices_suppressed.saturating_add(1);
+            return None;
+        }
+        self.notice_times.push_back(now);
+        Some(std::mem::take(&mut self.notices_suppressed))
     }
 
     fn decode(&mut self, d: Decode) {
@@ -347,6 +397,8 @@ pub async fn run(
         instances: HashMap::new(),
         seq: 0,
         dedupe: Dedupe::default(),
+        notice_times: VecDeque::new(),
+        notices_suppressed: 0,
     };
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_heard: Option<Instant> = None;
@@ -451,6 +503,8 @@ mod tests {
             instances: HashMap::new(),
             seq: 0,
             dedupe: Dedupe::default(),
+            notice_times: VecDeque::new(),
+            notices_suppressed: 0,
         }
     }
 
@@ -508,6 +562,197 @@ mod tests {
         assert!(r.instances.contains_key("WSJT-X"));
         assert_eq!(r.stats.spots_total(), 1);
         assert_eq!(relay_rx.try_recv().unwrap().callsign, "K1ABC");
+    }
+
+    /// A `Status` from `[[wsjtx_output]]`'s encoder, which writes `mode`
+    /// twice (Mode and Tx Mode).
+    fn status_datagram(id: &str, mode: &str, dial_freq_hz: u64) -> Vec<u8> {
+        crate::wsjtx_output::status(&crate::wsjtx_output::StatusFields {
+            id: id.to_string(),
+            dial_freq_hz,
+            mode: mode.to_string(),
+            de_call: "W5AU".to_string(),
+            de_grid: "EM10dh".to_string(),
+        })
+    }
+
+    #[test]
+    fn status_logs_a_quoted_bounded_instance_name() {
+        use crate::relay::test_log::{assert_one_clean_record, capture};
+        let mut r = relay();
+        let id = format!(
+            "Desk\nABCDEFGHIJKLMNOPQRSTUVWXYZ012{}",
+            "x".repeat(60 * 1024)
+        );
+        let datagram = status_datagram(&id, "FT8", 14_074_000);
+        assert!(datagram.len() < 64 * 1024, "fits the receive buffer");
+        let (heard, log) = capture(|| r.handle(&datagram));
+        assert!(heard);
+        assert_one_clean_record(&log);
+        assert!(
+            log.contains(" INFO manta_server::relay::wsjtx: "),
+            "{log:?}"
+        );
+        assert!(
+            log.ends_with(concat!(
+                r#"wsjtx_relay 127.0.0.1:2237: hearing WSJT-X instance "Desk\nABCDEFGHIJKLMNOPQRSTUVWXYZ0" [truncated] ("FT8", dial 14074000 Hz)"#,
+                "\n"
+            )),
+            "{log:?}"
+        );
+        assert!(log.len() < 300, "{} bytes", log.len());
+        assert!(
+            r.instances.contains_key(&id),
+            "the full Id keys the instance"
+        );
+    }
+
+    #[test]
+    fn status_logs_a_quoted_bounded_mode() {
+        use crate::relay::test_log::{assert_one_clean_record, capture};
+        let mut r = relay();
+        let mode = format!("FT8\r\n\u{1b}[2J\u{7f}\"{}", "M".repeat(4 * 1024));
+        let datagram = status_datagram("WSJT-X", &mode, 14_074_000);
+        assert!(datagram.len() < 64 * 1024, "fits the receive buffer");
+        let (heard, log) = capture(|| r.handle(&datagram));
+        assert!(heard);
+        assert_one_clean_record(&log);
+        assert!(
+            log.ends_with(concat!(
+                r#"wsjtx_relay 127.0.0.1:2237: hearing WSJT-X instance "WSJT-X" ("FT8\r\n\u001b[2J\u{7f}\"MMMMMMMMMMMMMMMMMMMMM" [truncated], dial 14074000 Hz)"#,
+                "\n"
+            )),
+            "{log:?}"
+        );
+        assert_eq!(r.instances["WSJT-X"].mode, mode, "the full mode is kept");
+    }
+
+    /// Feeds one `Status` per id under a scoped log capture and returns
+    /// the new-instance notices it logged. Time only moves between calls.
+    fn hear<I: IntoIterator<Item = String>>(r: &mut Relay, ids: I) -> Vec<String> {
+        use crate::relay::test_log::{capture, lines_with};
+        let ((), log) = capture(|| {
+            for id in ids {
+                assert!(r.handle(&status_datagram(&id, "FT8", 14_074_000)));
+            }
+        });
+        lines_with(&log, "hearing WSJT-X instance")
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn ids(prefix: &str, range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("{prefix}-{i}")).collect()
+    }
+
+    fn notice(id: &str) -> String {
+        format!(r#": hearing WSJT-X instance "{id}" ("FT8", dial 14074000 Hz)"#)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_instance_notices_obey_the_rolling_listener_budget() {
+        let mut a = relay();
+        // 1,000 distinct ids at one instant. `rot-0` repeats before the
+        // budget fills: a known id spends no slot.
+        let mut burst = vec!["rot-0".to_string(); 20];
+        burst.extend(ids("rot", 1..1000));
+        let notices = hear(&mut a, burst);
+        assert_eq!(notices.len(), 8, "{notices:#?}");
+        for (i, line) in notices.iter().enumerate() {
+            assert!(line.ends_with(&notice(&format!("rot-{i}"))), "{line}");
+        }
+        assert_eq!(a.notices_suppressed, 992);
+        assert_eq!(a.instances.len(), MAX_INSTANCES, "every id was tracked");
+
+        // Each listener has its own budget: `b` logs while `a`'s is spent.
+        let mut b = relay();
+        let first = hear(&mut b, vec!["b-0".to_string()]);
+        assert_eq!(first.len(), 1, "{first:#?}");
+        assert!(first[0].ends_with(&notice("b-0")), "{}", first[0]);
+        assert_eq!(hear(&mut b, ids("b", 1..20)).len(), 7);
+
+        // One millisecond before the first notices are 60 s old, no slot
+        // has opened (checked on `b`, so `a`'s count stays 992).
+        tokio::time::advance(NEW_INSTANCE_NOTICE_WINDOW - Duration::from_millis(1)).await;
+        assert!(hear(&mut b, vec!["b-late".to_string()]).is_empty());
+
+        // At 60 s they expire: `a`'s next new id is logged with the
+        // pending count, and the count is reported once.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let resumed = hear(&mut a, vec!["Studio".to_string(), "Shack".to_string()]);
+        assert_eq!(resumed.len(), 2, "{resumed:#?}");
+        assert!(
+            resumed[0].ends_with(&format!(
+                "{} [992 new-instance notices suppressed]",
+                notice("Studio")
+            )),
+            "{}",
+            resumed[0]
+        );
+        assert!(resumed[1].ends_with(&notice("Shack")), "{}", resumed[1]);
+        assert_eq!(a.notices_suppressed, 0);
+
+        // Staggered batches: at the first boundary only the older half of
+        // the budget expires.
+        let mut c = relay();
+        assert_eq!(hear(&mut c, ids("early", 0..4)).len(), 4);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(hear(&mut c, ids("late", 0..5)).len(), 4);
+        assert_eq!(c.notices_suppressed, 1);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let next = hear(&mut c, ids("next", 0..5));
+        assert_eq!(next.len(), 4, "{next:#?}");
+        assert!(
+            next[0].ends_with(&format!(
+                "{} [1 new-instance notices suppressed]",
+                notice("next-0")
+            )),
+            "{}",
+            next[0]
+        );
+        assert!(
+            next[1..].iter().all(|l| !l.contains("suppressed")),
+            "{next:#?}"
+        );
+        assert_eq!(c.notices_suppressed, 1, "next-4 found the budget spent");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instance_can_relay_when_its_notice_is_suppressed() {
+        use crate::relay::test_log::{capture, lines_with};
+        let mut r = relay();
+        let mut relay_rx = r.bus.subscribe_relay();
+        assert_eq!(hear(&mut r, ids("rig", 0..8)).len(), 8);
+        let decode = crate::wsjtx_output::decode(&crate::wsjtx_output::DecodeFields {
+            id: "Late".to_string(),
+            new: true,
+            time_ms: 72_421_000,
+            snr: -7,
+            delta_time_s: 0.1,
+            delta_freq_hz: 1_520,
+            mode: "+".to_string(),
+            message: "CQ K1ABC FN42".to_string(),
+            low_confidence: false,
+            off_air: false,
+        });
+        let ((), log) = capture(|| {
+            assert!(r.handle(&status_datagram("Late", "JT65", 7_076_000)));
+            // The repeat updates the tracked instance's dial and mode.
+            assert!(r.handle(&status_datagram("Late", "FT4", 14_080_000)));
+            assert!(r.handle(&decode));
+        });
+        assert!(
+            lines_with(&log, "hearing WSJT-X instance").is_empty(),
+            "{log}"
+        );
+        assert_eq!(r.notices_suppressed, 1, "the repeat is not a new instance");
+        let spot = relay_rx.try_recv().expect("the decode was relayed");
+        assert_eq!(spot.callsign, "K1ABC");
+        assert_eq!(spot.mode, RelayMode::Ft4);
+        assert_eq!(spot.freq_hz, 14_081_520.0);
+        assert_eq!(spot.snr_db, -7);
+        assert_eq!(r.stats.spots_total(), 1);
     }
 
     #[test]
