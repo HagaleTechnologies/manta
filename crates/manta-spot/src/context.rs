@@ -17,8 +17,8 @@ use std::sync::LazyLock;
 /// The context a decoded callsign was found in. Carried on `Spot` as the
 /// RBN spot-type flag (ARCHITECTURE §7).
 ///
-/// JSON: `cq`, `de`, `beacon`, `unknown`, the live-state `spotType` and
-/// `/metrics` `type` labels (MAN-139).
+/// JSON: `cq`, `de`, `beacon`, `unknown`, `heard`, the live-state
+/// `spotType` and `/metrics` `type` labels (MAN-139).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpotType {
@@ -26,6 +26,11 @@ pub enum SpotType {
     De,
     Beacon,
     Unknown,
+    /// A MASTER.SCP call copied bare (never framed by CQ or DE) in
+    /// `[spot] heard_call_copies` separate copies on one track within 600 s
+    /// (MAN-618). Always permissive: canonical outputs (telnet, the RBN
+    /// uplink, PSKReporter, the default JSON stream) never carry it.
+    Heard,
 }
 
 impl std::fmt::Display for SpotType {
@@ -35,6 +40,7 @@ impl std::fmt::Display for SpotType {
             Self::De => "DE",
             Self::Beacon => "BEACON",
             Self::Unknown => "unknown",
+            Self::Heard => "HEARD",
         })
     }
 }
@@ -248,9 +254,14 @@ mod tests {
             (SpotType::De, "DE"),
             (SpotType::Beacon, "BEACON"),
             (SpotType::Unknown, "unknown"),
+            (SpotType::Heard, "HEARD"),
         ] {
             assert_eq!(kind.to_string(), label);
         }
+        assert_eq!(
+            serde_json::to_string(&SpotType::Heard).unwrap(),
+            "\"heard\""
+        );
         assert_eq!(format!("{:>4}", SpotType::Cq), "  CQ");
     }
 

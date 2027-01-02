@@ -29,6 +29,8 @@ pub struct SpotTuning {
     pub bust_suppression: bool,
     pub signoff_self_id_copies: u32,
     pub known_call_copies: u32,
+    /// `[spot] heard_call_copies` (MAN-618).
+    pub heard_call_copies: u32,
     pub misread_hold: bool,
     pub contest_names: bool,
 }
@@ -74,6 +76,7 @@ impl PipelineConfig {
             bust_suppression: self.bust_suppression,
             signoff_self_id_copies: self.signoff_self_id_copies,
             known_call_copies: self.known_call_copies,
+            heard_call_copies: self.heard_call_copies,
             misread_hold: self.misread_hold,
             contest_names: self.contest_names,
         }
@@ -91,6 +94,7 @@ impl PipelineConfig {
             bust_suppression,
             signoff_self_id_copies,
             known_call_copies,
+            heard_call_copies,
             misread_hold,
             contest_names,
         } = tuning;
@@ -103,6 +107,7 @@ impl PipelineConfig {
         self.bust_suppression = bust_suppression;
         self.signoff_self_id_copies = signoff_self_id_copies;
         self.known_call_copies = known_call_copies;
+        self.heard_call_copies = heard_call_copies;
         self.misread_hold = misread_hold;
         self.contest_names = contest_names;
         self
@@ -313,6 +318,7 @@ mod tests {
             bust_suppression: true,
             signoff_self_id_copies: 2,
             known_call_copies: 2,
+            heard_call_copies: 4,
             misread_hold: true,
             contest_names: true,
         };

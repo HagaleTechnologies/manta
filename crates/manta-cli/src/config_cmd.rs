@@ -758,6 +758,11 @@ fn summary(origin_line: &str, loaded: &Loaded) -> Vec<String> {
         if spot.known_call_copies > 0 {
             line.push_str(&format!(" known_call_copies={}", spot.known_call_copies));
         }
+        // MAN-618: shown only when set, so every existing summary is
+        // unchanged.
+        if spot.heard_call_copies > 0 {
+            line.push_str(&format!(" heard_call_copies={}", spot.heard_call_copies));
+        }
         // MAN-673: shown only when set, so every existing summary is
         // unchanged.
         if spot.misread_hold {
@@ -1798,6 +1803,29 @@ mod tests {
             both.ends_with(" signoff_self_id_copies=3 known_call_copies=2"),
             "{both}"
         );
+    }
+
+    /// MAN-618: `heard_call_copies` is printed only when set, after
+    /// `known_call_copies`, so every existing summary is unchanged.
+    #[test]
+    fn spot_line_shows_heard_call_copies_only_when_set() {
+        let base = "[spot]\nrepetition_count = \"every_copy\"\nknown_call_copies = 2\n";
+        let without = line(&lines_of(base), "spot:");
+        assert!(!without.contains("heard_call_copies"), "{without}");
+        assert!(
+            without.ends_with(" repetition_count=every_copy known_call_copies=2"),
+            "{without}"
+        );
+        let off = line(
+            &lines_of(&format!("{base}heard_call_copies = 0\n")),
+            "spot:",
+        );
+        assert_eq!(off, without);
+        let with = line(
+            &lines_of(&format!("{base}heard_call_copies = 4\n")),
+            "spot:",
+        );
+        assert_eq!(with, format!("{without} heard_call_copies=4"));
     }
 
     /// MAN-673: `misread_hold=on` follows `known_call_copies` and

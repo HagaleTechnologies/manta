@@ -1388,6 +1388,7 @@ fn build_pipeline_config(
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
         known_call_copies: spot.known_call_copies,
+        heard_call_copies: spot.heard_call_copies,
         misread_hold: spot.misread_hold,
         contest_names: spot.contest_names,
         detector,

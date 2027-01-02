@@ -366,6 +366,7 @@ pub(crate) fn spot_type_metric_label(t: SpotType) -> &'static str {
         SpotType::De => "de",
         SpotType::Beacon => "beacon",
         SpotType::Unknown => "unknown",
+        SpotType::Heard => "heard",
     }
 }
 

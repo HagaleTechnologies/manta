@@ -310,11 +310,13 @@ fn reason_effect(r: Reason) -> ReasonEffect {
         // MAN-635: W1AW passed self-ID and evidence; only canonical output
         // withholds it.
         // MAN-673: a held misread passed self-ID and evidence too.
+        // MAN-618: a heard spot is admitted at permissive only.
         Reason::LookupPending
         | Reason::LookupNotFound
         | Reason::Bust
         | Reason::W1aw
-        | Reason::Misread => ReasonEffect::Withholds,
+        | Reason::Misread
+        | Reason::Heard => ReasonEffect::Withholds,
         Reason::Dedupe => ReasonEffect::Duplicate,
     }
 }
@@ -1287,7 +1289,8 @@ mod tests {
                 | Reason::LookupNotFound
                 | Reason::Bust
                 | Reason::W1aw
-                | Reason::Misread => ReasonEffect::Withholds,
+                | Reason::Misread
+                | Reason::Heard => ReasonEffect::Withholds,
                 Reason::Dedupe => ReasonEffect::Duplicate,
             };
             assert_eq!(reason_effect(r), expected, "{r:?}");

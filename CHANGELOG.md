@@ -67,6 +67,18 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-618: `[spot] heard_call_copies` (`MANTA_SPOT_HEARD_CALL_COPIES`)
+  spots a MASTER.SCP call that never self-identifies, such as `W3VD W3VD`
+  answering a POTA station, once that many separate bare copies of it were
+  heard on one track within 600 s. The spot has the new type `heard`
+  (`"spotType": "heard"` in CLI JSON, `(HEARD)` on the `SPOT:` line) and is
+  permissive only: CLI output, local WSJT-X and a `json_spot_policy =
+  "permissive"` stream carry it, while telnet, the RBN uplink, PSKReporter
+  and the default JSON stream never do. Its `candidateDecision` is
+  `withheld`/`heard`, a new reason. `0` (off, the default) or `3` to `10`;
+  `4` is recommended. Off by default, so decoder output is unchanged unless
+  set. See
+  [the decision record](docs/DECISIONS/2027-01-02-man618-heard-call-spots.md).
 - MAN-647: the release workflow can sign the macOS arm64 binary with a
   Developer ID certificate under the hardened runtime and notarize it with
   Apple before `SHA256SUMS` and the build-provenance attestation are

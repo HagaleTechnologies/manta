@@ -1040,6 +1040,62 @@ async fn spot_types_all_forwards_every_type() {
     let _ = harness.shutdown_tx.send(true);
 }
 
+/// MAN-618 (AC2): a `heard` spot never reaches the RBN uplink, even with
+/// `spot_types = "all"` and even forged at `canonical`. The uplink is
+/// connected and forwarding (the canonical CQ published last arrives), and
+/// the CQ is the first and only line it sends.
+#[tokio::test]
+async fn heard_spots_never_reach_the_uplink_even_with_spot_types_all() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = uplink_config(addr.port(), false);
+    cfg.spot_types = UplinkSpotTypes::All;
+    let harness = spawn_uplinks(vec![cfg]);
+
+    let (_login_line, mut reader, _wr) = mock_rbn_accept_and_login(&listener).await;
+
+    let heard = |policy_level| Spot {
+        callsign: "W3VD".to_string(),
+        spot_type: SpotType::Heard,
+        policy_level,
+        ..sample_spot()
+    };
+    let cq = Spot {
+        callsign: "JA1CQ".to_string(),
+        sample_ts: 96_000,
+        ..sample_spot()
+    };
+    let expected = rbn::format_line(
+        &cq,
+        STATION_CALL,
+        harness.bus.unix_ts_for(cq.sample_ts),
+        rbn::LineFormat::Rbn,
+    );
+    harness
+        .bus
+        .publish(heard(manta_spot::SpotPolicy::Permissive));
+    harness
+        .bus
+        .publish(heard(manta_spot::SpotPolicy::Canonical));
+    harness.bus.publish(cq);
+
+    let first = read_forwarded_line(&mut reader).await;
+    assert_eq!(first, expected, "the canonical CQ is the first line sent");
+    assert!(!first.contains("W3VD"));
+    // Nothing follows it: the heard spots were never forwarded.
+    let mut rest = String::new();
+    let more = tokio::time::timeout(Duration::from_millis(300), reader.read_line(&mut rest)).await;
+    assert!(
+        more.is_err() || rest.is_empty(),
+        "no further line after the CQ, got {rest:?}"
+    );
+
+    assert_eq!(harness.metrics.uplink_sent_total(), 1);
+    assert_eq!(harness.metrics.uplink_suppressed_total(), 0);
+
+    let _ = harness.shutdown_tx.send(true);
+}
+
 // MAN-248 acceptance scenarios:
 //   Scenario: Forwarding stops at the ceiling
 //     Given the uplink is live and a per-minute ceiling is configured

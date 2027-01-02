@@ -2604,6 +2604,8 @@ bust_suppression = false
 signoff_self_id_copies = 0
 # Strong (6 dB) CQ/DE transmissions of a MASTER.SCP call (1 h, 100 Hz) that confirm it; 0 = off, else 2-5.
 known_call_copies = 0
+# MAN-618: separate bare copies (one track, 600 s) of a MASTER.SCP call that spot as permissive "heard"; 0 = off, else 3-10.
+heard_call_copies = 0
 # MAN-673: cap a probable misread of a known active call (one edit, 100 Hz, 1 h) at permissive (opt-in).
 misread_hold = false
 # MAN-673: calls active in the hour before the run, "CALL FREQ_KHZ" per line; read only with misread_hold.

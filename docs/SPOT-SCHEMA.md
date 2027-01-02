@@ -84,7 +84,14 @@ the quality of what it publishes. Publish only canonical spots (MAN-610):
   broadcasts, so the stream omits it unless `[server] json_spot_policy =
   "permissive"` is set. Telnet, the RBN uplink and PSKReporter always omit
   it. With `[spot] misread_hold` on, a probable misread of a known active
-  call is `permissive` too, and omitted the same way (MAN-673).
+  call is `permissive` too, and omitted the same way (MAN-673). With
+  `[spot] heard_call_copies` on, a `heard` spot (a MASTER.SCP call copied
+  bare, never framed by CQ or DE, in that many separate copies on one
+  track within 600 s) is always `permissive` and follows
+  `json_spot_policy` the same way (MAN-618). This stream carries no spot
+  type, so a `permissive` stream cannot mark a heard spot as heard; CLI
+  `--json` carries `"spotType": "heard"`. Adding a type field is a
+  spots.v1 (dispensa ADR-0011) change and is out of scope.
   The validator withholds a call's first copy below its tier's
   repetition bar (`[spot] validation_level`) unless the allowlist or beacon
   exemption applies. The call reaches the stream only when a later copy

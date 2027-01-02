@@ -18,8 +18,8 @@ use crate::lattice::{self, EvidenceLattice, LatticeCounts};
 use crate::lookup::{CallsignLookup, Existence, LookupStatus};
 use crate::memory::{
     ActivityLedger, BustLedger, KnownCallMemory, SignOffMemory, StationMemory,
-    KNOWN_CALL_MIN_SNR_DB, KNOWN_CALL_WINDOW_SECONDS, MISREAD_CLEAR_CONFIDENCE,
-    MISREAD_RELEASE_REPS, SIGNOFF_WINDOW_SECONDS,
+    HEARD_WINDOW_SECONDS, KNOWN_CALL_MIN_SNR_DB, KNOWN_CALL_WINDOW_SECONDS,
+    MISREAD_CLEAR_CONFIDENCE, MISREAD_RELEASE_REPS, SIGNOFF_WINDOW_SECONDS,
 };
 use crate::message;
 use crate::notch::NotchList;
@@ -380,6 +380,13 @@ struct Word {
     /// never a candidate and never a ledger observation: blocking
     /// `W5AU/P` must not let `W5AU` spot instead.
     slash_blocked: bool,
+    /// MAN-618: this bare (uncertain, unframed) MASTER.SCP word was counted
+    /// as a copy toward `[spot] heard_call_copies`; each word counts once.
+    heard_recorded: bool,
+    /// MAN-618: the track's separate copies of this word's call within
+    /// [`HEARD_WINDOW_SECONDS`] when it was counted, the `reps` a heard
+    /// candidate from it carries. 0 when never counted.
+    heard_count: u32,
 }
 
 impl Word {
@@ -802,6 +809,11 @@ struct TrackState {
     /// Set once any completed word on this track was `QRL?`; sticky until
     /// this state is removed on `TrackClosed` (MAN-272 decision D4).
     qrl_query: bool,
+    /// `[spot] heard_call_copies` (MAN-618): each MASTER.SCP call's bare
+    /// copies on this track, as `(word seq, end sample)`, pruned to
+    /// [`HEARD_WINDOW_SECONDS`] at each new copy. Dropped with the track
+    /// and never carried across a merge: copies on two tracks never combine.
+    heard: BTreeMap<String, Vec<(u64, u64)>>,
 }
 
 /// A `freq_correction_ppm` value that doesn't yield a finite, positive
@@ -1112,6 +1124,13 @@ pub struct Validator {
     /// `[spot] known_call_copies` (MAN-684): separate strong transmissions
     /// a MASTER.SCP call's self-ID needs before it is confirmed; 0 is off.
     known_call_copies: u32,
+    /// `[spot] heard_call_copies` (MAN-618): separate bare copies of a
+    /// MASTER.SCP call on one track within [`HEARD_WINDOW_SECONDS`] that
+    /// publish a permissive `heard` spot; 0 is off.
+    heard_copies: u32,
+    /// MAN-618: the heard spots' own re-spot suppression, apart from the
+    /// main dedupe so a heard spot never holds a later canonical one.
+    heard_dedupe: Dedupe,
     /// MAN-207: the bounded observation record. Counts every decision at
     /// every detail level; keeps records only when `with_observations`
     /// asks for them.
@@ -1355,6 +1374,8 @@ impl Validator {
             signoff_copies: 0,
             known_call: None,
             known_call_copies: 0,
+            heard_copies: 0,
+            heard_dedupe: Dedupe::new(fs),
             observations: ObservationLog::new(fs, ObservationPolicy::summary()),
             fs,
         }
@@ -1580,6 +1601,21 @@ impl Validator {
         self
     }
 
+    /// `[spot] heard_call_copies` (MAN-618, decision record
+    /// `docs/DECISIONS/2027-01-02-man618-heard-call-spots.md`): a
+    /// MASTER.SCP call copied bare (latched role uncertain, never framed by
+    /// CQ or DE) in `copies` separate copies on one track within
+    /// [`HEARD_WINDOW_SECONDS`] publishes a `SpotType::Heard` spot capped at
+    /// permissive, so canonical outputs never carry it. Copies are counted
+    /// as the repetition gate counts messages, with the configured
+    /// `repetition_count` word gap. 0 (the default) turns it off; the
+    /// config layer accepts 0 or 3 to 10. Independent of builder order
+    /// with [`Validator::with_repetition_count`].
+    pub fn with_heard_call_copies(mut self, copies: u32) -> Self {
+        self.heard_copies = copies;
+        self
+    }
+
     /// MAN-684: records a qualifying copy in the known-call memory and
     /// says whether the call now has `known_call_copies` separate strong
     /// transmissions. A copy qualifies when it is a CQ/DE self-ID of a
@@ -1738,6 +1774,14 @@ impl Validator {
         at: At,
         misread: Option<Rival>,
     ) -> Spot {
+        // MAN-618: a heard spot is permissive only, decided as withheld by
+        // the heard rule, and never noted for bust suppression or activity.
+        if spot.spot_type == SpotType::Heard {
+            spot.policy_level = spot.policy_level.min(SpotPolicy::Permissive);
+            let reason = Reason::Heard;
+            self.decide(at, Some(reason), || lookup_decision(&spot, reason, reps));
+            return spot;
+        }
         if is_w1aw(&spot.callsign) {
             spot.policy_level = spot.policy_level.min(SpotPolicy::Permissive);
             let reason = Reason::W1aw;
@@ -2623,10 +2667,14 @@ impl Validator {
         // deferred-beacon path, without doing pattern lookups when logging is off.
         if decision.spot_type != SpotType::Beacon && !self.allowlist.contains(&decision.call) {
             // MAN-638: the log keeps the list's own tier; the requirement
-            // uses the admission tier.
-            decision.required_reps = self
-                .level
-                .required_reps(self.admission_tier(&decision.call));
+            // uses the admission tier. MAN-618: a heard decision's
+            // requirement is the configured number of bare copies.
+            decision.required_reps = if decision.spot_type == SpotType::Heard {
+                self.heard_copies
+            } else {
+                self.level
+                    .required_reps(self.admission_tier(&decision.call))
+            };
             decision.pattern_tier = Some(self.patterns.tier(&decision.call));
         }
         let for_log = if keep {
@@ -2775,6 +2823,7 @@ impl Validator {
             }
             self.observations.sweep(self.now_ts);
             self.dedupe.sweep(self.dedupe_floor());
+            self.heard_dedupe.sweep(self.dedupe_floor());
             // `merged_into` bounded the same way, on the same cadence, as
             // a memory-bound backstop for a root that lives past this
             // window without ever closing (its own `SignalEnded` retires
@@ -3668,10 +3717,58 @@ impl Validator {
             let Some((role, frame, involved)) = *entry else {
                 continue;
             };
-            let word = &track.words[index];
-            if word.slash_blocked {
+            if track.words[index].slash_blocked {
                 continue;
             }
+            // MAN-618 `[spot] heard_call_copies`: a settled bare copy of a
+            // MASTER.SCP call (latched uncertain, no CQ/DE frame) counts
+            // once toward a permissive `heard` spot. The copy that reaches
+            // the configured count, and each later one, is a `Heard`
+            // candidate. Addressees, relayed mentions and `TU <call>`
+            // sign-offs have other roles and never count, nor do corrected,
+            // power-step or allowlisted words (the allowlist already spots
+            // a bare call as `Unknown`).
+            if self.heard_copies > 0 {
+                let word = &mut track.words[index];
+                if role == Role::Uncertain
+                    && word.basis == Some(Basis::NoFrame)
+                    && !word.heard_recorded
+                    && !word.attempted
+                    && !word.corrected
+                    && !word.power_step_suppressed
+                    && !power_step_seqs.contains(&word.seq)
+                    && !self.allowlist.contains(&word.text)
+                    && self.scp.as_ref().is_some_and(|s| s.contains(&word.text))
+                {
+                    word.heard_recorded = true;
+                    let (seq, end) = (word.seq, word.end_ts);
+                    let window = (f64::from(HEARD_WINDOW_SECONDS) * self.fs) as u64;
+                    let copies = track.heard.entry(word.text.clone()).or_default();
+                    copies.retain(|&(_, e)| e <= end && end - e <= window);
+                    copies.push((seq, end));
+                    let occurrences: Vec<(u64, u64, u32)> =
+                        copies.iter().map(|&(s, e)| (s, e, track_id)).collect();
+                    let count = crate::gate::message_distinct_indices(
+                        &occurrences,
+                        (crate::gate::MIN_MESSAGE_TIME_GAP_SECONDS * self.fs) as u64,
+                        self.repetition_count.word_gap(),
+                        &|_| true,
+                    )
+                    .len() as u32;
+                    word.heard_count = count;
+                    if count >= self.heard_copies {
+                        candidates.push((
+                            word.text.clone(),
+                            SpotType::Heard,
+                            involved,
+                            Some(seq),
+                            end,
+                        ));
+                    }
+                    continue;
+                }
+            }
+            let word = &track.words[index];
             // `[spot] signoff_self_id_copies`: every settled `TU <call>`
             // self-ID is remembered; one whose call has reached the
             // configured number of sign-off transmissions by its own end
@@ -4131,6 +4228,17 @@ impl Validator {
         involved_max_seq: u64,
         exact_seq: Option<u64>,
     ) -> Option<Spot> {
+        // MAN-618: a heard candidate has its own, read-only path: it never
+        // writes the repetition gate, the lattice or any memory.
+        if spot_type == SpotType::Heard {
+            return self.evaluate_heard(
+                track_id,
+                sample_ts,
+                candidate,
+                involved_max_seq,
+                exact_seq,
+            );
+        }
         // Round 7 redesign: a non-allowlisted Beacon candidate is NEVER
         // evaluated/emitted opportunistically here -- only captured (once
         // blocklist/notch/grammar/cty confirm it isn't a permanent
@@ -4653,6 +4761,144 @@ impl Validator {
             Confirmation::KnownCall
         };
         self.admit(spot, reps, is_allowlisted, how, at, misread)
+    }
+
+    /// MAN-618 `[spot] heard_call_copies`: decides a `Heard` candidate, the
+    /// bare copy of a MASTER.SCP call that reached the configured number of
+    /// separate copies on its track. Checks, in order: blocklist, notch,
+    /// grammar, `cty.dat`, acoustic evidence, bust (read-only), a spot of
+    /// the call already in the main dedupe's window (read-only, so a
+    /// canonical spot keeps its place), then the heard spots' own dedupe.
+    /// An admitted spot is `Heard`, `Confirmed` and capped at permissive;
+    /// `accept` decides it as withheld by the heard rule. Reads, and never
+    /// writes, the repetition gate, the fusion lattice, the memories and
+    /// the main dedupe, so turning the rule on changes no other spot.
+    fn evaluate_heard(
+        &mut self,
+        track_id: u32,
+        sample_ts: u64,
+        candidate: String,
+        involved_max_seq: u64,
+        exact_seq: Option<u64>,
+    ) -> Option<Spot> {
+        let spot_type = SpotType::Heard;
+        let freq_calibration = self.freq_calibration;
+        let (freq_hz, snr_db, wpm, char_confidences, word_seq, reps) = {
+            let track = self.tracks.get_mut(&track_id)?;
+            let (freq_hz, snr_db, wpm) =
+                (track.freq_hz * freq_calibration, track.snr_db, track.wpm);
+            let word = track.words.iter_mut().find(|w| Some(w.seq) == exact_seq)?;
+            if word.attempted {
+                return None;
+            }
+            // `record_not_candidates` skips an attempted word: this copy is
+            // decided here, not recorded as a role skip.
+            word.attempted = true;
+            word.last_spot_type = Some(spot_type);
+            word.classified_max_seq = involved_max_seq.max(word.seq);
+            (
+                freq_hz,
+                snr_db,
+                wpm,
+                word.confidences.clone(),
+                word.seq,
+                word.heard_count,
+            )
+        };
+        let withheld = |reason: Reason| {
+            Decision::withheld(track_id, sample_ts, &candidate, freq_hz, spot_type, reason)
+                .with_reps(reps)
+        };
+        let at = At::new(track_id, word_seq, Cause::Decided);
+        if self.blocklist.contains(&candidate) {
+            self.suppression_counts.blocklist += 1;
+            let reason = Reason::Blocklist;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        if self.notch.contains(freq_hz) {
+            self.suppression_counts.notch += 1;
+            let reason = Reason::Notch;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        if !grammar::is_plausible(&candidate) {
+            let reason = Reason::Grammar;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        if !self.cty.is_allocated(&candidate) {
+            let reason = Reason::Cty;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        if !confidence::has_acoustic_evidence(&char_confidences) {
+            let reason = Reason::NoEvidence;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        if self
+            .bust_rival(&candidate, freq_hz, sample_ts, false, spot_type)
+            .is_some()
+        {
+            self.suppression_counts.bust += 1;
+            let reason = Reason::Bust;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        let input = self.input_of(track_id);
+        // A spot of this call already published near here (a CQ/DE
+        // self-ID, or a misread hold) covers the heard copy. Read-only, so
+        // the canonical path's dedupe state is exactly as with the rule off.
+        let spotted = self.dedupe.holds_in_window(&candidate, freq_hz, sample_ts);
+        // As the main path does, an occurrence older than this call's last
+        // heard spot here never rewinds the heard dedupe's watermark.
+        let stale = self
+            .heard_dedupe
+            .last_sample_ts(&candidate, freq_hz, input)
+            .is_some_and(|last| sample_ts < last);
+        if spotted || stale {
+            let reason = Reason::Dedupe;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        let outcome = self.heard_dedupe.assess_at(
+            &candidate,
+            freq_hz,
+            snr_db,
+            spot_type,
+            sample_ts,
+            input,
+            SpotPolicy::Permissive,
+        );
+        if outcome != DedupeOutcome::Emit {
+            self.count_cross_input_dedupe(outcome, input);
+            let reason = Reason::Dedupe;
+            self.decide(at, Some(reason), || withheld(reason));
+            return None;
+        }
+        let mut confidence = confidence::c_call(&char_confidences, reps);
+        if let Some(scp) = &self.scp {
+            confidence = confidence::apply_scp_boost(confidence, scp.contains(&candidate));
+        }
+        let (rst, qrl_query) = self.track_annotations(track_id);
+        let spot = Spot {
+            callsign: candidate,
+            freq_hz,
+            snr_db,
+            wpm,
+            spot_type,
+            confidence,
+            emission_state: EmissionState::Confirmed,
+            policy_level: SpotPolicy::Permissive,
+            track_id,
+            sample_ts,
+            rst,
+            qrl_query,
+            mode: SpotMode::Cw,
+            baud: None,
+        };
+        self.admit(spot, reps, false, Confirmation::ExactRepeat, at, None)
     }
 
     /// MAN-200 D8/D9: the episode's confirmed winner, if every position is

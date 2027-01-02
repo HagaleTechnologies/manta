@@ -50,6 +50,13 @@ pub const BUST_WINDOW_SECONDS: f64 = 300.0;
 /// How long strong self-IDs of a known call are remembered (`[spot]
 /// known_call_copies`, MAN-684).
 pub const KNOWN_CALL_WINDOW_SECONDS: u32 = 3600;
+
+/// `[spot] heard_call_copies` (MAN-618): the window, in seconds, within
+/// which separate bare copies of a MASTER.SCP call on one track count
+/// toward a permissive `heard` spot. Inclusive: copies whose ends span
+/// exactly 600 s still count together. Fixed, with no key, like
+/// [`SIGNOFF_WINDOW_SECONDS`].
+pub const HEARD_WINDOW_SECONDS: u32 = 600;
 /// The weakest track SNR (dB, 2500 Hz reference) at which a known call's
 /// self-ID counts toward `[spot] known_call_copies` (MAN-684).
 pub const KNOWN_CALL_MIN_SNR_DB: f32 = 6.0;

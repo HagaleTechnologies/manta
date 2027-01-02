@@ -403,10 +403,21 @@ mod tests {
             (SpotType::De, "DE", "de"),
             (SpotType::Beacon, "BEACON", "beacon"),
             (SpotType::Unknown, "unknown", "unknown"),
+            (SpotType::Heard, "HEARD", "heard"),
         ] {
             assert_eq!(value.to_string(), human);
             assert_eq!(serde_json::to_value(value).unwrap(), json);
         }
+        // MAN-618: a heard spot names its type in the human line.
+        let heard = manta_spot::Spot {
+            callsign: "W3VD".into(),
+            spot_type: SpotType::Heard,
+            ..annotated.clone()
+        };
+        assert_eq!(
+            spot_line(&heard),
+            "SPOT: W3VD (HEARD) 14000.8 kHz 29 dB 20 WPM conf=0.79 rst=599 QRL?"
+        );
         assert_eq!(wpm_opt(None), "unknown");
         assert_eq!(wpm_opt(Some(17.647_058)), "18 WPM");
     }

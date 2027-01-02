@@ -212,11 +212,11 @@ always arrives first.
 | `call` | string | never | The candidate callsign. On a spotted decision it is the spot's `dxCall`. |
 | `frequency` | integer | never | The validator's calibrated frequency for the candidate, Hz. On a spotted decision it is the spot's `frequency`. |
 | `band` | string | never | The band of `frequency`. |
-| `spotType` | string | never | `cq`, `de`, `beacon` or `unknown`: the same labels as `manta_spots_by_band_total`'s `type`. |
+| `spotType` | string | never | `cq`, `de`, `beacon`, `unknown` or `heard`: the same labels as `manta_spots_by_band_total`'s `type`. `heard` is a MASTER.SCP call copied bare, never framed by CQ or DE, in `[spot] heard_call_copies` separate copies on one track within 600 s (MAN-618). |
 | `decision` | string | never | `spotted`, `withheld` or `deferred`. |
-| `reason` | string or null | when spotted | Why the candidate was withheld or deferred; `null` when `decision` is `spotted`. One of the twenty strings below. |
+| `reason` | string or null | when spotted | Why the candidate was withheld or deferred; `null` when `decision` is `spotted`. One of the twenty-one strings below. |
 | `reps` | integer or null | when the gate did not run | The repetition gate's count for this decode: message-distinct decodes of the call near this frequency within the last 90 s, this one included, which can span nearby tracks. `null` when the decision came before the gate ran: reasons `blocklist`, `notch`, `grammar`, `cty`, `powerStepGuard`, `beaconPending`, `beaconSpeed`, `beaconOverflow` and `beaconDiscarded`. Set for `lookupPending`, `lookupNotFound` and `noiseTrack`, which come after the gate. |
-| `requiredReps` | integer | never | Repetitions this candidate needs to spot: 1 for an allowlisted call or beacon; otherwise 2, 3 or 5 by pattern tier at `normal`, or 2 at `minimal`. |
+| `requiredReps` | integer | never | Repetitions this candidate needs to spot: 1 for an allowlisted call or beacon; `[spot] heard_call_copies` for a `heard` candidate (MAN-618), whose `reps` is its bare copy count on the track; otherwise 2, 3 or 5 by pattern tier at `normal`, or 2 at `minimal`. |
 | `patternTier` | string or null | for an allowlisted call or beacon | `"common"`, `"listed"` or `"unlisted"`: the candidate's callsign-pattern tier. An unlisted US 1x1 call (`K`, `N` or `W`, a digit, a letter) still reports `"unlisted"`, with `requiredReps` 3 (MAN-638). |
 | `rival` | object or null | unless variant or misread | When `reason` is `variant`, the better-supported variant that wins on this track, as `{"call", "reps", "confSum"}`: its callsign, its message-distinct repetitions on this track within the last 90 s, and its `confSum`. When `reason` is `misread`, the known active call one character away, with its `reps` and `confSum` on this track (0 when it was heard elsewhere or only listed as active). `null` for every other reason. |
 | `spotId` | string or null | unless spotted | When `decision` is `spotted`, the `id` of the spot published on the `:7301` stream, so a dashboard can join the two streams. `null` otherwise. |
@@ -277,17 +277,20 @@ candidate's later decision can follow its track's closure.
 | `withheld` | `"noiseTrack"` | A tentative, non-beacon allowlist candidate with at most one counted copy. At least three retained words are made entirely of E and T, and they form a strict majority after excluding the candidate's own word (MAN-639). A later copy can pass this gate with repetition support or a window below the noise threshold. |
 | `withheld` | `"w1aw"` | The candidate passed every other gate, but its call is exactly W1AW (any case, any frequency). RBN does not spot W1AW's scheduled code-practice and bulletin broadcasts, so canonical outputs omit it. The spot still reaches permissive outputs: CLI output, local WSJT-X, and the JSON stream with `[server] json_spot_policy = "permissive"`. A portable form such as `W1AW/4` is an ordinary call. Decided once per admission, after the lookup settles when `[callsign_lookup]` is on (MAN-635). |
 | `withheld` | `"misread"` | `[spot] misread_hold` is on and the call is a probable misread of a known active call (MAN-673): it is on no known-call list (MASTER.SCP, the `[spot] active_calls_path` snapshot, this node's canonical spots in the last hour), it is one character from a call active within 100 Hz in the last hour of sample time, it was copied in fewer than three separate transmissions, and the differing character was copied below 0.80 confidence. `rival` names the active call. The spot is admitted at `permissive`: canonical outputs omit it and permissive outputs keep it, as for `w1aw`, and a later canonical copy promotes it once. W1AW stays `w1aw`. |
+| `withheld` | `"heard"` | `[spot] heard_call_copies` is on and a MASTER.SCP call never framed by CQ or DE was copied bare in that many separate copies on one track within 600 s (MAN-618). `spotType` is `heard`, `reps` is the copy count and `requiredReps` is `heard_call_copies`. The spot passed blocklist, notch, grammar, `cty`, evidence and bust checks and is admitted at `permissive`: CLI output, local WSJT-X and the JSON stream with `[server] json_spot_policy = "permissive"` carry it; telnet, the RBN uplink, PSKReporter and the default JSON stream never do. Copies 1 to N-1 stay not-candidates. A later copy within 600 s and 300 Hz is `dedupe`, as is a heard copy of a call already spotted there. |
 
-The twenty `reason` strings are `blocklist`, `notch`, `grammar`, `cty`,
+The twenty-one `reason` strings are `blocklist`, `notch`, `grammar`, `cty`,
 `repetition`, `variant`, `dedupe`, `powerStepGuard`, `beaconNoEvidence`,
 `beaconPending`, `beaconSpeed`, `beaconOverflow`, `beaconDiscarded`,
 `noEvidence`, `lookupPending`, `lookupNotFound`, `bust`, `noiseTrack`,
-`w1aw` and `misread`.
+`w1aw`, `misread` and `heard`.
 
 `spotted` means published to canonical outputs (telnet, the RBN uplink and
 the default JSON stream). A W1AW admission is `withheld`/`w1aw` instead, even
 though permissive outputs still carry its spot (MAN-635), and so is a probable
-misread held by `[spot] misread_hold`, as `withheld`/`misread` (MAN-673).
+misread held by `[spot] misread_hold`, as `withheld`/`misread` (MAN-673),
+and a heard spot from `[spot] heard_call_copies`, as `withheld`/`heard`
+(MAN-618).
 
 With `[callsign_lookup]` on (MAN-318), `spotted` still means published: a
 candidate held for its lookup first gets `deferred`/`lookupPending`, and its

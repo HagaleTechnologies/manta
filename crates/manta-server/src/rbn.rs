@@ -36,6 +36,10 @@ fn spot_type_label(spot_type: SpotType, callsign: &str) -> &'static str {
         SpotType::Beacon if manta_spot::ncdxf::is_member(callsign) => "NCDXF B",
         SpotType::Beacon => "BEACON",
         SpotType::Unknown => "",
+        // MAN-618: RBN's own type for a station heard in a QSO. No canonical
+        // output receives a heard spot (it is permissive only), so this arm
+        // only completes the match.
+        SpotType::Heard => "DX",
     }
 }
 
@@ -482,6 +486,7 @@ mod tests {
             (SpotType::De, "DE"),
             (SpotType::Beacon, "BEACON"),
             (SpotType::Unknown, ""),
+            (SpotType::Heard, "DX"),
         ] {
             let mut spot = capture_spot();
             spot.spot_type = spot_type;

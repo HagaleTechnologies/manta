@@ -138,6 +138,28 @@ impl Dedupe {
         own.max(across_edge)
     }
 
+    /// MAN-618: read-only check whether `callsign` was spotted near
+    /// `freq_hz` inside the suppression window before `sample_ts`: a stored
+    /// spot in this 300 Hz bucket from any input, or one across the bucket
+    /// edge within one channel ([`CROSS_INPUT_MAX_HZ`]). Records nothing,
+    /// so a heard candidate can defer to a spot already published for the
+    /// call without touching this dedupe's state.
+    pub(crate) fn holds_in_window(&self, callsign: &str, freq_hz: f64, sample_ts: u64) -> bool {
+        let bucket = Self::bucket(freq_hz);
+        let window = self.suppression_window_samples;
+        let in_window = |prev: &LastSpot| sample_ts.saturating_sub(prev.sample_ts) < window;
+        let own = self
+            .last
+            .get(&(callsign.to_string(), bucket))
+            .is_some_and(in_window);
+        let across_edge = self
+            .last
+            .get(&(callsign.to_string(), Self::neighbour(freq_hz, bucket)))
+            .filter(|prev| (freq_hz - prev.freq_hz).abs() < CROSS_INPUT_MAX_HZ)
+            .is_some_and(in_window);
+        own || across_edge
+    }
+
     /// The bucket across the 300 Hz edge nearer to `freq_hz`.
     fn neighbour(freq_hz: f64, bucket: i64) -> i64 {
         if freq_hz / FREQ_BUCKET_HZ >= bucket as f64 {
