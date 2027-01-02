@@ -303,6 +303,229 @@ fn handshake_timed_out(host: &str, port: u16, timeout: Duration) -> String {
     )
 }
 
+/// MAN-739 D3: the most redirects the WebSocket upgrade follows. The next
+/// redirect answer ends `connect` with the named error, so a host that
+/// redirects in a loop is sent 6 requests (1 initial + 5 followed).
+const MAX_UPGRADE_REDIRECTS: usize = 5;
+
+/// MAN-739: what one redirect chain shares across its hops.
+struct UpgradeChain<'a> {
+    /// The configured host and port. Every error names these, never a
+    /// redirect's target, which is peer text (D8).
+    host: &'a str,
+    port: u16,
+    center_freq_hz: f64,
+    /// manta's own `/<ts>/SND` path, requested on every hop (D5).
+    path: &'a str,
+    /// MAN-804's one handshake deadline, shared by every hop (D7).
+    deadline: Instant,
+}
+
+/// MAN-739: a redirect answer to the upgrade request, for the chain to
+/// follow.
+type RedirectAnswer = Box<tungstenite::handshake::client::Response>;
+
+/// MAN-739: the WebSocket upgrade, following up to
+/// [`MAX_UPGRADE_REDIRECTS`] 301/302/307/308 answers (D1, D2). Public
+/// KiwiSDR list entries of the form `<NNNNN>.proxy.kiwisdr.com` are
+/// receivers behind NAT; their proxy answers the upgrade on port 80 with
+/// a 307 to the receiver's real port. `tcp` is the first hop's
+/// connection, already open to the configured target; each later hop
+/// opens its own. A redirect's connection is dropped (closed) before the
+/// next one opens, so manta never holds two connections to a proxy at
+/// once (D10). The returned flag permits sending the configured password
+/// only to the configured host at the first hop's peer IP.
+fn follow_upgrade_redirects(
+    chain: UpgradeChain<'_>,
+    tcp: TcpStream,
+) -> Result<(WebSocket<DeadlineStream>, bool)> {
+    let UpgradeChain {
+        host,
+        port,
+        center_freq_hz,
+        path,
+        deadline,
+    } = chain;
+    let mut hop_host = host.to_string();
+    let mut hop_port = port;
+    let first_ip = tcp.peer_addr().ok().map(|addr| addr.ip());
+    let mut first = Some(tcp);
+    let mut redirects = 0;
+    loop {
+        let tcp = match first.take() {
+            Some(tcp) => tcp,
+            None => {
+                // `connect`'s `timed_out` names the deadline for it.
+                if Instant::now() >= deadline {
+                    bail!("redirect not followed: the handshake deadline has passed");
+                }
+                resolve_and_connect(&hop_host, hop_port, center_freq_hz)
+                    .map_err(|e| redirect_unreachable(host, port, &e))?
+            }
+        };
+        let answer = match open_upgraded_socket(tcp, &hop_host, hop_port, path, deadline)? {
+            Ok(socket) => {
+                let may_send_password = redirects == 0
+                    || (hop_host.eq_ignore_ascii_case(host)
+                        && first_ip.is_some_and(|ip| {
+                            socket
+                                .get_ref()
+                                .peer_addr()
+                                .is_ok_and(|addr| addr.ip() == ip)
+                        }));
+                return Ok((socket, may_send_password));
+            }
+            Err(answer) => answer,
+        };
+        if redirects == MAX_UPGRADE_REDIRECTS {
+            bail!(
+                "KiwiSDR {host}:{port} redirected too many times \
+                 (more than {MAX_UPGRADE_REDIRECTS} redirects)"
+            );
+        }
+        let location = answer
+            .headers()
+            .get(tungstenite::http::header::LOCATION)
+            .and_then(|value| value.to_str().ok());
+        match redirect_target(location, &hop_host, hop_port) {
+            RedirectTarget::Follow(next_host, next_port) => {
+                hop_host = next_host;
+                hop_port = next_port;
+            }
+            RedirectTarget::Tls => bail!(
+                "KiwiSDR {host}:{port} redirected to an https:// address, \
+                 which manta cannot follow (no TLS support)"
+            ),
+            RedirectTarget::Unsupported => {
+                bail!("KiwiSDR {host}:{port} redirected to an unsupported address")
+            }
+            RedirectTarget::Unusable => bail!(
+                "KiwiSDR {host}:{port} redirected ({}) without a usable Location",
+                answer.status().as_u16()
+            ),
+        }
+        redirects += 1;
+    }
+}
+
+/// MAN-739: one WebSocket upgrade request over `tcp` to `host:port` at
+/// `path`, bounded by MAN-804's write timeout, MAN-600's per-read upgrade
+/// timeout and the handshake `deadline`. `Ok(Err(answer))` is a
+/// 301/302/307/308 answer for the caller to follow; any other failure
+/// keeps the pre-MAN-739 `KiwiSDR WebSocket handshake` text (D2).
+fn open_upgraded_socket(
+    tcp: TcpStream,
+    host: &str,
+    port: u16,
+    path: &str,
+    deadline: Instant,
+) -> Result<std::result::Result<WebSocket<DeadlineStream>, RedirectAnswer>> {
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT))
+        .context("set TCP write timeout")?;
+    // MAN-600: each upgrade read waits up to 10 s; the streaming poll
+    // timeout is set once the upgrade has completed.
+    let mut tcp = DeadlineStream::new(tcp, UPGRADE_READ_TIMEOUT).context("set TCP read timeout")?;
+    tcp.set_deadline(Some(deadline));
+    // A redirect can name an IPv6 literal, which a URL must bracket.
+    let url = if host.contains(':') {
+        format!("ws://[{host}]:{port}{path}")
+    } else {
+        format!("ws://{host}:{port}{path}")
+    };
+    let ws_config = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_FRAME_BYTES))
+        .max_frame_size(Some(MAX_WS_FRAME_BYTES));
+    match tungstenite::client::client_with_config(url, tcp, Some(ws_config)) {
+        Ok((socket, _resp)) => Ok(Ok(socket)),
+        Err(tungstenite::handshake::HandshakeError::Failure(tungstenite::Error::Http(answer)))
+            if is_followed_redirect(answer.status().as_u16()) =>
+        {
+            Ok(Err(answer))
+        }
+        Err(e) => Err(anyhow::Error::new(e).context("KiwiSDR WebSocket handshake")),
+    }
+}
+
+/// MAN-739 D2: the redirect statuses the upgrade follows.
+fn is_followed_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 307 | 308)
+}
+
+/// MAN-739: where a redirect's `Location` sends the next hop.
+#[derive(Debug, PartialEq, Eq)]
+enum RedirectTarget {
+    /// Open the next hop to this host and port, at manta's own path (D5).
+    Follow(String, u16),
+    /// An `https`/`wss` target: refused, manta has no TLS (D4).
+    Tls,
+    /// Any other scheme (D4).
+    Unsupported,
+    /// No `Location`, or one that does not parse (D8).
+    Unusable,
+}
+
+/// MAN-739 D5: only the host and port of `location` are used; the path
+/// stays manta's own. A path-relative `Location` keeps the current hop's host
+/// and port, a missing port means 80, and an IPv6 literal loses its
+/// brackets so it resolves.
+fn redirect_target(location: Option<&str>, host: &str, port: u16) -> RedirectTarget {
+    let Some(location) = location.filter(|location| !location.is_empty()) else {
+        return RedirectTarget::Unusable;
+    };
+    // http::Uri expects an HTTP request target. A bare relative path can
+    // parse as an authority or fail outright, so validate it as a path.
+    let first_segment = location.split(['/', '?', '#']).next().unwrap_or_default();
+    if !first_segment.contains(':') {
+        let path = format!("/{location}");
+        if path.parse::<tungstenite::http::uri::PathAndQuery>().is_ok() {
+            return RedirectTarget::Follow(host.to_string(), port);
+        }
+        return RedirectTarget::Unusable;
+    }
+
+    let Ok(uri) = location.parse::<tungstenite::http::Uri>() else {
+        return RedirectTarget::Unusable;
+    };
+    let (scheme, authority) = match (uri.scheme_str(), uri.authority()) {
+        (Some(scheme), Some(authority)) => (scheme.to_ascii_lowercase(), authority),
+        _ => return RedirectTarget::Unusable,
+    };
+    match scheme.as_str() {
+        "http" | "ws" => {}
+        "https" | "wss" => return RedirectTarget::Tls,
+        _ => return RedirectTarget::Unsupported,
+    }
+    let raw_host = authority.host();
+    // `Authority::port_u16` reads an out-of-range port as no port; only an
+    // absent (or empty) port means 80.
+    let host_port = authority.as_str().rsplit('@').next().unwrap_or_default();
+    let next_port = match host_port.get(raw_host.len()..) {
+        Some("" | ":") => 80,
+        Some(rest) => match rest.strip_prefix(':').map(str::parse::<u16>) {
+            Some(Ok(p)) if p != 0 => p,
+            _ => return RedirectTarget::Unusable,
+        },
+        None => return RedirectTarget::Unusable,
+    };
+    let next_host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if next_host.is_empty() {
+        return RedirectTarget::Unusable;
+    }
+    RedirectTarget::Follow(next_host.to_string(), next_port)
+}
+
+/// MAN-739 D8: a redirect hop that could not be opened, named for the
+/// configured host. The hop's own address came from the redirect, so it is
+/// not echoed; the operating system's connect error is kept when there is
+/// one.
+fn redirect_unreachable(host: &str, port: u16, e: &anyhow::Error) -> anyhow::Error {
+    let what = format!("KiwiSDR {host}:{port} redirected to an address manta could not connect to");
+    match e.root_cause().downcast_ref::<std::io::Error>() {
+        Some(io) => anyhow!("{what}: {io}"),
+        None => anyhow!(what),
+    }
+}
+
 /// TCP read timeout: bounds how long a single `socket.read()` call blocks,
 /// keeping `read()` responsive to repeated calls (and, at the engine layer,
 /// to Ctrl-C) rather than blocking indefinitely on a stalled network.
@@ -342,6 +565,9 @@ const UPGRADE_READ_TIMEOUT: Duration = READ_TIMEOUT.saturating_mul(MAX_CONSECUTI
 /// held `connect` (and, at startup, every input and the listeners) for
 /// ever. It starts once `resolve_and_connect` returns, which has its own
 /// [`OVERALL_CONNECT_TIMEOUT`], so one attempt is bounded at 30 s + 20 s.
+/// MAN-739 D7: a redirect chain shares this deadline, which is checked
+/// before each later hop opens, but each hop's TCP connect keeps its own
+/// 30 s bound, so a slow or hostile chain can take about 30 + 20 + 30 s.
 /// 20 s is today's two per-phase bounds added together (10 s per upgrade
 /// read, then 10 s of silence), so a receiver that connected before with
 /// one slow phase still connects. The 40-timeout silence check stays and
@@ -485,15 +711,8 @@ impl KiwiIqSource {
         let tcp = resolve_and_connect(host, port, center_freq_hz)?;
         // MAN-804: from here to `sample_rate`, one overall deadline; every
         // send, the upgrade request included, is bounded by the write
-        // timeout.
+        // timeout. MAN-739 D7: the same deadline covers every redirect hop.
         let handshake_deadline = Instant::now() + handshake_timeout;
-        tcp.set_write_timeout(Some(WRITE_TIMEOUT))
-            .context("set TCP write timeout")?;
-        // MAN-600: each upgrade read waits up to 10 s; the streaming poll
-        // timeout is set once the upgrade has completed.
-        let mut tcp =
-            DeadlineStream::new(tcp, UPGRADE_READ_TIMEOUT).context("set TCP read timeout")?;
-        tcp.set_deadline(Some(handshake_deadline));
         // MAN-804: a handshake failure at or after the deadline is named
         // for it, with the failure it caused kept in the chain.
         let timed_out = |e: anyhow::Error| {
@@ -508,16 +727,24 @@ impl KiwiIqSource {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let url = format!("ws://{host}:{port}/{timestamp}/SND");
-        let ws_config = tungstenite::protocol::WebSocketConfig::default()
-            .max_message_size(Some(MAX_WS_FRAME_BYTES))
-            .max_frame_size(Some(MAX_WS_FRAME_BYTES));
-        let (mut socket, _resp) =
-            tungstenite::client::client_with_config(url, tcp, Some(ws_config))
-                .context("KiwiSDR WebSocket handshake")
-                .map_err(timed_out)?;
+        // MAN-739 D5: every hop requests manta's own path.
+        let path = format!("/{timestamp}/SND");
+        let (mut socket, may_send_password) = follow_upgrade_redirects(
+            UpgradeChain {
+                host,
+                port,
+                center_freq_hz,
+                path: &path,
+                deadline: handshake_deadline,
+            },
+            tcp,
+        )
+        .map_err(timed_out)?;
         socket.get_mut().set_poll(READ_TIMEOUT);
 
+        // Keep the public Kiwi handshake on redirects to a different host
+        // or IP while limiting where the configured password goes.
+        let password = if may_send_password { password } else { "" };
         socket
             .send(Message::Text(
                 format!("SET auth t=kiwi p={password}").into(),
@@ -1410,6 +1637,392 @@ mod tests {
             elapsed < Duration::from_secs(15),
             "connect failed after {elapsed:?}: {err}"
         );
+    }
+
+    /// MAN-739: reads an HTTP request head and returns its request path.
+    fn read_request_path(stream: &mut std::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match std::io::Read::read(stream, &mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+        let head = String::from_utf8_lossy(&head);
+        head.split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// MAN-739: a fake that answers every upgrade request with the raw
+    /// HTTP response `answer(request_index, own_port, path)` returns, and
+    /// records each request's path.
+    struct FakeRedirector {
+        port: u16,
+        paths: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeRedirector {
+        fn spawn(answer: impl Fn(usize, u16, &str) -> String + Send + 'static) -> Self {
+            use std::io::Write as _;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let paths = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let (paths, stop) = (Arc::clone(&paths), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Ok(mut stream) = stream else { continue };
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(10)))
+                            .unwrap();
+                        let path = read_request_path(&mut stream);
+                        let index = {
+                            let mut seen = paths.lock().unwrap();
+                            seen.push(path.clone());
+                            seen.len() - 1
+                        };
+                        let _ = stream.write_all(answer(index, port, &path).as_bytes());
+                        // Dropped here: the redirect's connection closes.
+                    }
+                })
+            };
+            Self {
+                port,
+                paths,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        /// The requests this fake answered, in order.
+        fn paths(&self) -> Vec<String> {
+            self.paths.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeRedirector {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Wakes the accept loop so it sees the stop flag.
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// MAN-739: `status` with `Location: location`.
+    fn redirect_answer(status: &str, location: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    fn accept_redirected_receiver(
+        listener: &std::net::TcpListener,
+        timeout: Duration,
+    ) -> std::io::Result<TcpStream> {
+        use std::io::{Error, ErrorKind};
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // BSD/macOS sockets inherit the listener's mode.
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::new(ErrorKind::TimedOut, "no redirected connection"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn the_fake_redirect_receiver_times_out_without_a_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = accept_redirected_receiver(&listener, Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    struct RedirectedSession {
+        path: String,
+        host: String,
+        auth: tungstenite::Utf8Bytes,
+    }
+
+    /// MAN-739: a fake receiver behind a redirect. It records the upgrade
+    /// path, `Host` header and authentication command, and reports
+    /// `sample_rate=12000`.
+    fn spawn_redirected_receiver() -> (u16, std::thread::JoinHandle<RedirectedSession>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let stream = accept_redirected_receiver(&listener, CONNECT_TIMEOUT).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut seen = (String::new(), String::new());
+            let mut ws = tungstenite::accept_hdr(stream, CapturePathAndHost(&mut seen)).unwrap();
+            let auth = ws.read().unwrap().into_text().unwrap();
+            ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()))
+                .unwrap();
+            while ws.read().is_ok() {}
+            let (path, host) = seen;
+            RedirectedSession { path, host, auth }
+        });
+        (port, server)
+    }
+
+    /// MAN-739: records the accepted upgrade's path and `Host` header.
+    struct CapturePathAndHost<'a>(&'a mut (String, String));
+
+    impl tungstenite::handshake::server::Callback for CapturePathAndHost<'_> {
+        fn on_request(
+            self,
+            request: &tungstenite::handshake::server::Request,
+            response: tungstenite::handshake::server::Response,
+        ) -> std::result::Result<
+            tungstenite::handshake::server::Response,
+            tungstenite::handshake::server::ErrorResponse,
+        > {
+            let host = request
+                .headers()
+                .get("Host")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            *self.0 = (request.uri().path().to_owned(), host.to_owned());
+            Ok(response)
+        }
+    }
+
+    /// MAN-739: `connect` to the fake at `port`, mapped to text; a
+    /// connected source's socket is shut down so a fake receiver exits.
+    fn connect_through(port: u16) -> std::result::Result<(), String> {
+        KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+            .map(|src| {
+                let _ = src.socket.get_ref().shutdown(std::net::Shutdown::Both);
+            })
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// MAN-739 AC1: a KiwiSDR proxy host answers the upgrade with a 307 to
+    /// the receiver's real port. manta follows it with its own path, the
+    /// receiver sees its own `host:port` as `Host`, and the Kiwi
+    /// handshake completes.
+    #[test]
+    fn a_proxy_host_that_redirects_the_upgrade_still_connects() {
+        let (receiver_port, receiver) = spawn_redirected_receiver();
+        let proxy = FakeRedirector::spawn(move |_, _, path| {
+            redirect_answer(
+                "307 Temporary Redirect",
+                &format!("http://127.0.0.1:{receiver_port}{path}"),
+            )
+        });
+        connect_through(proxy.port).unwrap();
+        let RedirectedSession { path, host, .. } = receiver.join().unwrap();
+        let proxy_paths = proxy.paths();
+        assert_eq!(proxy_paths.len(), 1, "one request to the proxy");
+        assert!(proxy_paths[0].ends_with("/SND"), "{proxy_paths:?}");
+        assert_eq!(path, proxy_paths[0], "the receiver sees manta's own path");
+        assert_eq!(host, format!("127.0.0.1:{receiver_port}"));
+    }
+
+    #[test]
+    fn path_relative_locations_keep_the_current_hop_and_request_path() {
+        let proxy = FakeRedirector::spawn(|index, _, _| {
+            let location = ["next/SND", "next", "../next/SND", "?next", "#next", "/next"][index];
+            redirect_answer("307 Temporary Redirect", location)
+        });
+        let err = connect_through(proxy.port).expect_err("the relative redirects form a loop");
+        assert!(err.contains("redirected too many times"), "{err}");
+        let paths = proxy.paths();
+        assert_eq!(paths.len(), 1 + MAX_UPGRADE_REDIRECTS);
+        assert!(paths.iter().all(|path| path == &paths[0]), "{paths:?}");
+    }
+
+    #[test]
+    fn redirects_only_send_the_password_to_the_configured_host() {
+        for (target_host, expected_auth) in [
+            ("127.0.0.1", "SET auth t=kiwi p=test-password"),
+            ("localhost", "SET auth t=kiwi p="),
+        ] {
+            let (receiver_port, receiver) = spawn_redirected_receiver();
+            let proxy = FakeRedirector::spawn(move |_, _, path| {
+                redirect_answer(
+                    "307 Temporary Redirect",
+                    &format!("http://{target_host}:{receiver_port}{path}"),
+                )
+            });
+            let src = KiwiIqSource::connect(
+                "127.0.0.1",
+                proxy.port,
+                14_025_000.0,
+                "test-password",
+                DEFAULT_STREAM_RATE_HZ,
+            )
+            .unwrap();
+            drop(src);
+            assert_eq!(receiver.join().unwrap().auth.as_str(), expected_auth);
+        }
+    }
+
+    /// MAN-739 AC6: 301, 302 and 308 are followed the same way as 307.
+    #[test]
+    fn redirects_301_302_and_308_are_followed_like_307() {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "308 Permanent Redirect",
+        ] {
+            let (receiver_port, receiver) = spawn_redirected_receiver();
+            let proxy = FakeRedirector::spawn(move |_, _, path| {
+                redirect_answer(status, &format!("http://127.0.0.1:{receiver_port}{path}"))
+            });
+            connect_through(proxy.port)
+                .unwrap_or_else(|e| panic!("{status} was not followed: {e}"));
+            receiver.join().unwrap();
+        }
+    }
+
+    /// MAN-739 AC3: a host that keeps redirecting stops `connect` after 6
+    /// requests (1 initial + 5 followed), naming the configured host and
+    /// port.
+    #[test]
+    fn a_redirect_chain_past_five_hops_fails_naming_the_host() {
+        let looping = FakeRedirector::spawn(|_, own_port, path| {
+            redirect_answer(
+                "307 Temporary Redirect",
+                &format!("http://127.0.0.1:{own_port}{path}"),
+            )
+        });
+        let err = connect_through(looping.port).expect_err("a redirect loop must not connect");
+        assert!(
+            err.contains(&format!("127.0.0.1:{}", looping.port)),
+            "{err}"
+        );
+        assert!(err.contains("redirected too many times"), "{err}");
+        assert_eq!(looping.paths().len(), 1 + MAX_UPGRADE_REDIRECTS, "{err}");
+    }
+
+    /// MAN-739 AC4: exactly 5 followed redirects, then a real receiver,
+    /// still connects: the boundary just below AC3's.
+    #[test]
+    fn a_redirect_chain_of_exactly_five_hops_still_connects() {
+        let (receiver_port, receiver) = spawn_redirected_receiver();
+        let chain = FakeRedirector::spawn(move |index, own_port, path| {
+            // Requests 0..=3 redirect back to this fake, request 4 (the
+            // 5th redirect) to the receiver.
+            let next = if index + 1 < MAX_UPGRADE_REDIRECTS {
+                own_port
+            } else {
+                receiver_port
+            };
+            redirect_answer(
+                "307 Temporary Redirect",
+                &format!("http://127.0.0.1:{next}{path}"),
+            )
+        });
+        connect_through(chain.port).unwrap();
+        receiver.join().unwrap();
+        assert_eq!(chain.paths().len(), MAX_UPGRADE_REDIRECTS);
+    }
+
+    /// MAN-739 AC5: an `https`/`wss` redirect target is refused with a
+    /// named error, and no connection is opened to it.
+    #[test]
+    fn an_https_redirect_target_is_refused_without_a_second_connection() {
+        for scheme in ["https", "wss"] {
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            target.set_nonblocking(true).unwrap();
+            let target_port = target.local_addr().unwrap().port();
+            let proxy = FakeRedirector::spawn(move |_, _, path| {
+                redirect_answer(
+                    "307 Temporary Redirect",
+                    &format!("{scheme}://127.0.0.1:{target_port}{path}"),
+                )
+            });
+            let err = connect_through(proxy.port).expect_err("an https target must not connect");
+            assert!(
+                err.contains(&format!(
+                    "KiwiSDR 127.0.0.1:{} redirected to an https:// address, \
+                     which manta cannot follow (no TLS support)",
+                    proxy.port
+                )),
+                "{err}"
+            );
+            assert!(
+                matches!(target.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "{scheme}: the redirect target must not be connected to"
+            );
+        }
+    }
+
+    /// MAN-739 AC5: a redirect with no `Location`, or one that does not
+    /// parse, fails with a named error instead of a guess.
+    #[test]
+    fn a_redirect_without_a_usable_location_fails_with_a_named_error() {
+        for answer in [
+            "HTTP/1.1 307 Temporary Redirect\r\nContent-Length: 0\r\n\r\n".to_string(),
+            redirect_answer("307 Temporary Redirect", "http://bad host/SND"),
+        ] {
+            let proxy = FakeRedirector::spawn(move |_, _, _| answer.clone());
+            let err = connect_through(proxy.port).expect_err("no usable Location");
+            assert!(
+                err.contains(&format!(
+                    "KiwiSDR 127.0.0.1:{} redirected (307) without a usable Location",
+                    proxy.port
+                )),
+                "{err}"
+            );
+            assert_eq!(proxy.paths().len(), 1);
+        }
+    }
+
+    /// MAN-739 AC6 (D2): a non-redirect failure keeps today's text.
+    #[test]
+    fn a_non_redirect_status_keeps_the_handshake_error_text() {
+        let fake = FakeRedirector::spawn(|_, _, _| {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+        });
+        let err = connect_through(fake.port).expect_err("a 404 must not connect");
+        assert!(
+            err.contains("KiwiSDR WebSocket handshake: HTTP error: 404 Not Found"),
+            "{err}"
+        );
+        assert_eq!(fake.paths().len(), 1, "a 404 is not retried");
+    }
+
+    /// MAN-739 D5: only a `Location`'s host and port are used.
+    #[test]
+    fn redirect_target_reads_only_the_host_and_port() {
+        use RedirectTarget::*;
+        let here = |loc| redirect_target(Some(loc), "proxy.example", 80);
+        assert_eq!(
+            here("http://rx.example:8073/1/SND"),
+            Follow("rx.example".into(), 8073)
+        );
+        assert_eq!(here("WS://rx.example/x"), Follow("rx.example".into(), 80));
+        assert_eq!(here("http://[::1]:8073/"), Follow("::1".into(), 8073));
+        assert_eq!(here("/elsewhere"), Follow("proxy.example".into(), 80));
+        assert_eq!(here("HTTPS://rx.example/"), Tls);
+        assert_eq!(here("ftp://rx.example/"), Unsupported);
+        assert_eq!(here("http://rx.example:99999/"), Unusable);
+        assert_eq!(here(""), Unusable);
+        assert_eq!(redirect_target(None, "proxy.example", 80), Unusable);
     }
 
     /// MAN-334/MAN-758: `manta calibrate` plans on the passband before it
@@ -2664,6 +3277,27 @@ mod tests {
             steady_max_norm > 1e-4,
             "expected non-trivial real RF amplitude past the startup transient, got {steady_max_norm}"
         );
+    }
+
+    /// MAN-739: live check through KiwiSDR's own reverse proxy. The host
+    /// comes from `MANTA_KIWI_PROXY_HOST` (a public-list entry of the form
+    /// `<NNNNN>.proxy.kiwisdr.com`, port 80 unless `MANTA_KIWI_PROXY_PORT`
+    /// says otherwise) so no receiver number is committed (MAN-249).
+    /// #[ignore]'d: network-dependent, third-party infrastructure.
+    #[test]
+    #[ignore]
+    fn connects_through_a_real_kiwisdr_proxy_host_and_streams_iq() {
+        let host = std::env::var("MANTA_KIWI_PROXY_HOST")
+            .expect("set MANTA_KIWI_PROXY_HOST=<NNNNN>.proxy.kiwisdr.com to run this test");
+        let port = std::env::var("MANTA_KIWI_PROXY_PORT")
+            .ok()
+            .map(|p| p.parse::<u16>().expect("MANTA_KIWI_PROXY_PORT is a port"))
+            .unwrap_or(80);
+        let mut src = KiwiIqSource::connect(&host, port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+            .expect("connect through a KiwiSDR proxy host");
+        let mut buf = vec![Complex32::new(0.0, 0.0); 4096];
+        let n = src.read(&mut buf).expect("read real IQ samples");
+        assert!(n > 0, "expected real samples through the proxy");
     }
 
     /// MAN-804 AC5: a streaming source whose receiver starts trickling a

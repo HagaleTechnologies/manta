@@ -82,6 +82,12 @@ a publicly listed receiver does not imply permission for a permanent service.
    service against a public receiver without the owner's agreement, and stop
    manta if the owner asks.
 
+Public-list entries of the form `<NNNNN>.proxy.kiwisdr.com` are receivers behind
+NAT reached through KiwiSDR's reverse proxy, and the list shows them on port 80.
+Set `host` to the proxy name and `port = 80`: manta follows the proxy's redirect to
+the receiver's real port itself, following up to five redirects before giving up
+with an error that names the host.
+
 The admin's User exemption password for time limits is different from the User
 password that manta sends. Supplying it as `[input].password` does not implement
 the separate exemption protocol. Stop a foreground process with Ctrl+C. For the
