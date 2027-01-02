@@ -6,6 +6,8 @@ The RBN truth CSV is RBN's own raw daily-dump format (see
 `data.reversebeacon.net/rbn_history/<YYYYMMDD>.zip`), pre-filtered to the
 recording's time/frequency window -- e.g.
 `crates/manta-testkit/audio-corpus/ground-truth/B2_20251129_000000_7080kHz.rbn.csv`.
+It may keep the dump's closing `(N rows)` line, which is skipped as
+`manta bench rbn-busts` skips it.
 
 Matches manta spots to RBN truth by callsign + frequency (within
 --freq-tol-hz, checked against the nearest kHz bins) AND time (within
@@ -205,6 +207,10 @@ def load_rbn_truth(path, capture_start, spotters=None, min_spotters=1):
     with open(path) as f:
         reader = csv.DictReader(f)
         for row in reader:
+            # RBN's daily dump ends with a `(N rows)` line, which csv reads as a row whose
+            # other fields are None; skip it as Rust's `is_trailer` does (MAN-702).
+            if _RBN_TRAILER.match(row["callsign"].strip()):
+                continue
             spotter = row["callsign"].upper()
             if spotters and spotter not in spotters:
                 continue

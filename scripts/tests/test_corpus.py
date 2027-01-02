@@ -976,6 +976,25 @@ class BustRateTests(unittest.TestCase):
                          [("PX2V", "PX2W", 6)])
         self.assertEqual((len(bust["day"]["spots"]), bust["day"]["spotters"]), (45, 11))
 
+    def test_grade_reads_a_csv_that_keeps_rbns_row_count_trailer(self):
+        # MAN-702: the positional CSV may keep RBN's `(48 rows)` last line.
+        start = scorer.parse_iso(HOUR_START)
+        self.assertEqual(scorer.load_rbn_truth(self.day, start),
+                         scorer.load_rbn_truth(self.hour_csv, start))
+        for extra in ([], ["--spotter", "N1AA"], ["--min-spotters", "2"]):
+            with self.subTest(extra=extra):
+                code, out, err = self.run_main(self.report, self.day, "--capture-start",
+                                               HOUR_START, "--sample-rate-hz", "192000",
+                                               "--show-samples", "0", *extra)
+                self.assertEqual((code, err), (0, ""))
+                _, plain, _ = self.run_main(*self.main_args(), "--show-samples", "0", *extra)
+                self.assertEqual(out, plain)
+        # The committed real-data excerpt keeps `(398234 rows)`.
+        code, out, err = self.run_main(self.report, EXCERPT_DAY, "--capture-start", HOUR_START,
+                                       "--sample-rate-hz", "192000", "--show-samples", "0")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("precision: ", out)
+
     def test_port_matches_the_rust_benchmark_goldens(self):
         with open(os.path.join(BUSTS, "expected-synthetic.json")) as f:
             golden = json.load(f)
