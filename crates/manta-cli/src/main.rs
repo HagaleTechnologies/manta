@@ -1639,8 +1639,10 @@ fn validate_decode_config(
     origin: &str,
 ) -> Result<manta_decode::decoder::DecodeConfig> {
     // MAN-208: the `[decode.refine]` sub-table's ranges, in the same
-    // single-choke-point style as every check below.
-    if let Err(note) = cfg.refine.validate() {
+    // single-choke-point style as every check below. MAN-868: the weights
+    // a learned mode needs are checked on the final settings instead, so
+    // `--learned-weights` and `--learned off` still reach the table.
+    if let Err(note) = cfg.refine.validate_table() {
         bail!("[decode.refine] {note} in {origin}");
     }
     if !cfg.prior_weight.is_finite() || cfg.prior_weight < 0.0 {
@@ -3916,9 +3918,19 @@ fn run_command() -> Result<std::process::ExitCode> {
                 build_pipeline_config(0.0, &spot, loaded.detector, decode.engine)?;
             pipeline.decode = decode;
             attach_language_prior(&mut pipeline, &spot, None)?;
-            // MAN-645: the reader loads wherever the prior attaches, so
-            // the oracle honors `[decode.refine] learned` too.
-            let _ = attach_learned_reader(&mut pipeline.decode, &loaded.origin)?;
+            // MAN-868: the per-spot scoring feeds `TrackDecoder` directly
+            // and never runs the refinement scheduler, so only `--funnel`'s
+            // production pass reads with the learned reader. Load it for
+            // that pass alone, before any decoding, and say so otherwise.
+            if funnel.is_some() {
+                let _ = attach_learned_reader(&mut pipeline.decode, &loaded.origin)?;
+            } else if pipeline.decode.refine.learned != manta_decode::decoder::LearnedMode::Off {
+                errln!(
+                    "note: oracle ignores [decode.refine] learned from {}; only --funnel runs \
+                     the learned reader",
+                    loaded.origin
+                );
+            }
             let cfg = pipeline.decode.clone();
             let (results, summary) =
                 manta_testkit::oracle::run_oracle(&iq, fs, center, &spots, window_s, &cfg)?;

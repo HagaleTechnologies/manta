@@ -81,6 +81,18 @@ fn fixture(dir: &Path) -> PathBuf {
     manta_testkit::wav::write_fixture(dir, "man645", &acc, FS, CENTER_HZ).unwrap()
 }
 
+/// MAN-868: `p` as a quoted TOML basic string with backslashes and quotes
+/// escaped, so a Windows temp path's `\U` is not read as a unicode escape.
+fn toml_str(p: &Path) -> String {
+    format!(
+        "\"{}\"",
+        p.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
+}
+
 fn decode(wav: &Path, extra: &[&std::ffi::OsStr]) -> Output {
     manta().arg("decode").arg(wav).args(extra).output().unwrap()
 }
@@ -108,9 +120,9 @@ fn default_report_has_no_learned_key() {
     std::fs::write(
         &cfg,
         format!(
-            "[decode.refine]\nlearned = \"off\"\nlearned_weights = \"{}\"\n\
+            "[decode.refine]\nlearned = \"off\"\nlearned_weights = {}\n\
              learned_admit_below = 1.0\n",
-            weights.display()
+            toml_str(&weights)
         ),
     )
     .unwrap();
@@ -142,8 +154,8 @@ fn learned_flags_override_config() {
     std::fs::write(
         &cfg,
         format!(
-            "[decode.refine]\nlearned = \"off\"\nlearned_weights = \"{}\"\n",
-            weights.display()
+            "[decode.refine]\nlearned = \"off\"\nlearned_weights = {}\n",
+            toml_str(&weights)
         ),
     )
     .unwrap();
@@ -199,8 +211,8 @@ fn learned_with_refinement_disabled_is_a_config_error() {
         &cfg,
         format!(
             "[decode.refine]\nenabled = false\nlearned = \"observe\"\n\
-             learned_weights = \"{}\"\n",
-            weights.display()
+             learned_weights = {}\n",
+            toml_str(&weights)
         ),
     )
     .unwrap();
@@ -229,9 +241,9 @@ fn admit_below_out_of_range_is_rejected() {
     std::fs::write(
         &cfg,
         format!(
-            "[decode.refine]\nlearned = \"observe\"\nlearned_weights = \"{}\"\n\
+            "[decode.refine]\nlearned = \"observe\"\nlearned_weights = {}\n\
              learned_admit_below = 1.5\n",
-            weights.display()
+            toml_str(&weights)
         ),
     )
     .unwrap();
@@ -449,9 +461,9 @@ fn learned_off_output_is_byte_identical_to_default() {
     std::fs::write(
         &cfg,
         format!(
-            "[decode.refine]\nlearned = \"off\"\nlearned_weights = \"{}\"\n\
+            "[decode.refine]\nlearned = \"off\"\nlearned_weights = {}\n\
              learned_admit_below = 1.0\n",
-            weights.display()
+            toml_str(&weights)
         ),
     )
     .unwrap();
@@ -483,8 +495,8 @@ fn run_config_with_learned_mode_loads_the_weights() {
     std::fs::write(
         &cfg,
         format!(
-            "[decode.refine]\nlearned = \"apply\"\nlearned_weights = \"{}\"\n",
-            missing.display()
+            "[decode.refine]\nlearned = \"apply\"\nlearned_weights = {}\n",
+            toml_str(&missing)
         ),
     )
     .unwrap();
@@ -535,5 +547,248 @@ fn relative_learned_weights_resolve_beside_the_config() {
         .unwrap();
     let report = json(&out);
     assert_eq!(report["learned"]["weightsSha256"], sha.as_str());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MAN-868: the helper's output parses back to the path it was given, for
+/// a Windows path (whose `\U` would be a bad unicode escape unescaped) and
+/// a path holding a double quote, on every platform.
+#[test]
+fn toml_str_round_trips_windows_and_quoted_paths() {
+    for raw in [
+        r"C:\Users\runneradmin\AppData\Local\Temp\man645-identity-1\cwn-s.mlw",
+        "/tmp/a \"quoted\" dir/cwn-s.mlw",
+    ] {
+        let p = Path::new(raw);
+        let table: toml::Table = toml::from_str(&format!("learned_weights = {}\n", toml_str(p)))
+            .unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(table["learned_weights"].as_str(), Some(raw));
+    }
+    // The interpolation the tests used before MAN-868 (the path's
+    // `display()` between bare quotes) does not parse.
+    let windows = Path::new(r"C:\Users\runneradmin\AppData\Local\Temp\x\cwn-s.mlw");
+    let unescaped = format!("\"{}\"", windows.display());
+    assert!(toml::from_str::<toml::Table>(&format!("learned_weights = {unescaped}\n")).is_err());
+}
+
+/// A config that names a learned mode and no weights file: the table a
+/// command-line flag has to complete or turn off.
+const OBSERVE_NO_WEIGHTS: &str = "[decode.refine]\nlearned = \"observe\"\n";
+
+/// The text every command prints for [`OBSERVE_NO_WEIGHTS`] with no flag.
+const NEEDS_WEIGHTS: &str =
+    "[decode.refine] learned = \"observe\" needs learned_weights, the path of a .mlw weights file";
+
+/// MAN-868 (AC2): `--learned-weights` supplies the file a config's learned
+/// mode needs, so the run reads with those weights instead of failing at
+/// config load.
+#[test]
+fn learned_weights_flag_completes_a_profile_without_weights() {
+    let dir = std::env::temp_dir().join(format!("man868-complete-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = fixture(&dir);
+    let (weights, sha) = write_weights(&dir);
+    let cfg = dir.join("observe.toml");
+    std::fs::write(&cfg, OBSERVE_NO_WEIGHTS).unwrap();
+    let out = decode(
+        &wav,
+        &[
+            "--json".as_ref(),
+            "--config".as_ref(),
+            cfg.as_os_str(),
+            "--learned-weights".as_ref(),
+            weights.as_os_str(),
+        ],
+    );
+    let report = json(&out);
+    assert_eq!(report["learned"]["mode"], "observe");
+    assert_eq!(report["learned"]["weightsSha256"], sha.as_str());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MAN-868 (AC3): `--learned off` turns off a config's learned mode that
+/// names no weights, and the report is the default one, byte for byte.
+#[test]
+fn learned_off_flag_disables_a_profile_without_weights() {
+    let dir = std::env::temp_dir().join(format!("man868-off-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = fixture(&dir);
+    let cfg = dir.join("observe.toml");
+    std::fs::write(&cfg, OBSERVE_NO_WEIGHTS).unwrap();
+    let plain = decode(&wav, &["--json".as_ref()]);
+    assert!(plain.status.success());
+    let off = decode(
+        &wav,
+        &[
+            "--json".as_ref(),
+            "--config".as_ref(),
+            cfg.as_os_str(),
+            "--learned".as_ref(),
+            "off".as_ref(),
+        ],
+    );
+    assert!(
+        off.status.success(),
+        "{}",
+        String::from_utf8_lossy(&off.stderr)
+    );
+    assert_eq!(
+        plain.stdout, off.stdout,
+        "--learned off must keep the report byte-identical to the default"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MAN-868 (AC4): with no flag to complete it, the same config still fails
+/// on `decode`, `run` and `config check`, with the text it had before.
+#[test]
+fn a_profile_without_weights_still_fails_with_no_flags() {
+    let dir = std::env::temp_dir().join(format!("man868-noflag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = fixture(&dir);
+    let cfg = dir.join("observe.toml");
+    std::fs::write(&cfg, OBSERVE_NO_WEIGHTS).unwrap();
+    let runs = [
+        (
+            "decode",
+            decode(
+                &wav,
+                &["--json".as_ref(), "--config".as_ref(), cfg.as_os_str()],
+            ),
+        ),
+        (
+            "run",
+            manta()
+                .args(["run", "--source"])
+                .arg(&wav)
+                .args(["--json", "--config"])
+                .arg(&cfg)
+                .output()
+                .unwrap(),
+        ),
+        (
+            "config check",
+            manta()
+                .args(["config", "check", "--config"])
+                .arg(&cfg)
+                .output()
+                .unwrap(),
+        ),
+    ];
+    for (name, out) in runs {
+        assert!(!out.status.success(), "{name} must refuse the config");
+        let err = String::from_utf8(out.stderr.clone()).unwrap();
+        assert!(err.contains(NEEDS_WEIGHTS), "{name}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One K5TR row for the fixture's W1AW at 14012.34 kHz, 25 s in.
+const RBN_CSV: &str = "\
+callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx_mode
+K5TR,K,NA,14012.3,20m,W1AW,K,NA,CW,25,2026-10-19 00:00:25,20,CQ
+";
+
+fn oracle(wav: &Path, csv: &Path, extra: &[&std::ffi::OsStr]) -> Output {
+    manta()
+        .arg("oracle")
+        .arg(wav)
+        .arg(csv)
+        .args([
+            "--spotter",
+            "K5TR",
+            "--capture-start",
+            "2026-10-19T00:00:00Z",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// `dir/missing.toml`: a learned mode whose weights file does not exist.
+fn missing_weights_config(dir: &Path) -> PathBuf {
+    let cfg = dir.join("missing.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[decode.refine]\nlearned = \"observe\"\nlearned_weights = {}\n",
+            toml_str(&dir.join("missing.mlw"))
+        ),
+    )
+    .unwrap();
+    cfg
+}
+
+/// MAN-868 (AC6): the oracle's per-spot scoring never runs the learned
+/// reader, so without `--funnel` it does not read the weights file, says
+/// it ignores the learned mode, and prints the summary it prints with no
+/// config.
+#[test]
+fn oracle_without_funnel_ignores_the_learned_weights() {
+    let dir = std::env::temp_dir().join(format!("man868-oracle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = fixture(&dir);
+    let csv = dir.join("rbn.csv");
+    std::fs::write(&csv, RBN_CSV).unwrap();
+    let cfg = missing_weights_config(&dir);
+    let plain = oracle(&wav, &csv, &[]);
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let plain_err = String::from_utf8(plain.stderr.clone()).unwrap();
+    assert!(
+        !plain_err.contains("[decode.refine] learned"),
+        "{plain_err}"
+    );
+    let with_cfg = oracle(&wav, &csv, &["--config".as_ref(), cfg.as_os_str()]);
+    let err = String::from_utf8(with_cfg.stderr.clone()).unwrap();
+    assert!(with_cfg.status.success(), "{err}");
+    assert_eq!(
+        plain.stdout, with_cfg.stdout,
+        "the oracle's summary must not depend on the learned mode"
+    );
+    assert!(
+        err.contains("note: oracle ignores [decode.refine] learned from"),
+        "{err}"
+    );
+    assert!(
+        err.contains("only --funnel runs the learned reader"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MAN-868 (AC7): `--funnel` runs the production pipeline, learned reader
+/// included, so it still loads the weights before any decoding and fails
+/// on a missing file without writing the funnel.
+#[test]
+fn oracle_funnel_still_loads_the_learned_weights() {
+    let dir = std::env::temp_dir().join(format!("man868-funnel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = fixture(&dir);
+    let csv = dir.join("rbn.csv");
+    std::fs::write(&csv, RBN_CSV).unwrap();
+    let cfg = missing_weights_config(&dir);
+    let funnel = dir.join("funnel.jsonl");
+    let out = oracle(
+        &wav,
+        &csv,
+        &[
+            "--config".as_ref(),
+            cfg.as_os_str(),
+            "--funnel".as_ref(),
+            funnel.as_os_str(),
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr.clone()).unwrap();
+    assert!(
+        err.contains("cannot read learned weights") && err.contains("missing.mlw"),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty(), "no summary before the weights load");
+    assert!(!funnel.exists(), "no funnel file before the weights load");
     let _ = std::fs::remove_dir_all(&dir);
 }
