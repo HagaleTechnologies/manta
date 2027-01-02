@@ -13,7 +13,7 @@ use crate::refine::{RefineBuffers, ReplayEntry};
 use manta_decode::decoder::{LearnedMode, RefineConfig};
 use manta_decode::learned::{select_word, Hop, Reader};
 use manta_spot::{RefinedWord, Validator, LEARNED_HYPOTHESIS};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 /// A candidate is eligible once the stream is this far past its span
@@ -64,12 +64,15 @@ pub struct LearnedPass {
     mode: LearnedMode,
     admit_below: f32,
     fs: f64,
-    /// `(track_id, word_seq)` already taken on, whatever the outcome:
-    /// a word is read at most once (AC10).
-    read_once: BTreeSet<(u32, u64)>,
+    /// `(track_id, word_seq)` already taken on, whatever the outcome,
+    /// with its span end: a word is read at most once (AC10). A key
+    /// leaves once its span end falls behind the lookback window, where
+    /// `learned_candidates` can no longer offer that word.
+    read_once: BTreeMap<(u32, u64), u64>,
     /// Window seconds charged to the global budget, oldest first.
     global: Spends,
-    /// Window seconds charged per track, oldest first.
+    /// Window seconds charged per track, oldest first. A track leaves
+    /// once every charge has rolled off the budget window.
     per_track: BTreeMap<u32, Spends>,
     totals: LearnedTotals,
     attempts: Vec<LearnedAttempt>,
@@ -86,7 +89,7 @@ impl LearnedPass {
             mode,
             admit_below,
             fs,
-            read_once: BTreeSet::new(),
+            read_once: BTreeMap::new(),
             global: Spends::new(),
             per_track: BTreeMap::new(),
             totals: LearnedTotals::default(),
@@ -107,6 +110,12 @@ impl LearnedPass {
             totals: std::mem::take(&mut self.totals),
             attempts: std::mem::take(&mut self.attempts),
         }
+    }
+
+    /// The bookkeeping still held: `(read-once keys, tracks with budget
+    /// charges)`. Both stay within the lookback and budget windows.
+    pub fn retained(&self) -> (usize, usize) {
+        (self.read_once.len(), self.per_track.len())
     }
 
     /// The D7 window around a span: run-up then look-ahead, together at
@@ -156,10 +165,21 @@ impl LearnedPass {
         let mut spots = Vec::new();
         let lookback_samples = (cfg.lookback_secs * self.fs) as u64;
         let eligible_after = (ELIGIBLE_AFTER_SECS * self.fs) as u64;
+        // Bound a long-running decode by the lookback and budget windows,
+        // not its uptime: a word whose span ended before the cutoff is
+        // never a candidate again (`learned_candidates` uses the same
+        // cutoff), and a track with no charge left spends nothing.
+        let cutoff = now_ts.saturating_sub(lookback_samples);
+        self.read_once.retain(|_, end_ts| *end_ts >= cutoff);
+        let fs = self.fs;
+        self.per_track.retain(|_, s| {
+            Self::spend(s, now_ts, fs);
+            !s.is_empty()
+        });
         let candidates = validator.learned_candidates(now_ts, lookback_samples, self.admit_below);
         for cand in &candidates {
             let key = (cand.track_id, cand.word_seq);
-            if self.read_once.contains(&key) {
+            if self.read_once.contains_key(&key) {
                 continue;
             }
             // A word is read only once the stream is 1 s past its span
@@ -182,7 +202,7 @@ impl LearnedPass {
             let over_budget = global + window_s > GLOBAL_WINDOW_CAP_SECS
                 || track + window_s > TRACK_WINDOW_CAP_SECS;
             if over_budget {
-                self.read_once.insert(key);
+                self.read_once.insert(key, cand.span.1);
                 self.record(AttemptRecord {
                     track_id: cand.track_id,
                     span: cand.span,
@@ -207,7 +227,7 @@ impl LearnedPass {
                 .entry(cand.track_id)
                 .or_default()
                 .push_back((now_ts, window_s));
-            self.read_once.insert(key);
+            self.read_once.insert(key, cand.span.1);
             // The window must be retained; the margins are best effort.
             let entries: Option<Vec<ReplayEntry>> =
                 buffers.window(cand.track_id, cand.span, window.0, window.1);

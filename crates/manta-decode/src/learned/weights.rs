@@ -147,8 +147,9 @@ struct P<'a> {
 }
 
 impl<'a> P<'a> {
+    /// Skips JSON's insignificant whitespace: space, tab, LF and CR.
     fn ws(&mut self) {
-        while self.i < self.b.len() && (self.b[self.i] == b' ' || self.b[self.i] == b'\n') {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
             self.i += 1;
         }
     }
@@ -192,6 +193,9 @@ impl<'a> P<'a> {
                     return Ok(Json::Obj(map));
                 }
                 loop {
+                    // A serializer may put whitespace after the `,`:
+                    // skip it before choosing the quoted-key parser.
+                    self.ws();
                     let key = if self.i < self.b.len() && self.b[self.i] == b'"' {
                         self.string()?
                     } else {
@@ -590,6 +594,44 @@ mod tests {
             err.contains("truncated: the file ends inside the parameters"),
             "{err}"
         );
+    }
+
+    /// Frames `json` as a `.mlw` v1 file around `n` zero parameters,
+    /// with a valid length word and checksum.
+    fn file_with_header(json: &str, n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MLW_MAGIC);
+        out.extend_from_slice(&MLW_VERSION.to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(json.as_bytes());
+        for _ in 0..n {
+            out.extend_from_slice(&0f32.to_le_bytes());
+        }
+        let sum = fnv1a64(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    /// A header written by an ordinary JSON serializer, with whitespace
+    /// (space, tab, CR, LF) after every `,` and `:`, loads to the same
+    /// header as the compact form.
+    #[test]
+    fn loader_accepts_whitespace_between_header_tokens() {
+        let h = header();
+        let spaced = format!(
+            "{{\r\n\t\"arch\": \"cwn-v1\", \"c1\": {}, \"c2\": {},\n \"hidden\": {}, \
+             \"classes\": {}, \"featureVersion\": {}, \"temperature\": 0.75, \
+             \"alphabet\": {}, \"provenance\": {{ \"generator\": \"test\" }}\r\n}}",
+            h.c1,
+            h.c2,
+            h.hidden,
+            h.classes,
+            h.feature_version,
+            escape(&h.alphabet),
+        );
+        let bytes = file_with_header(&spaced, param_count(h.c1, h.c2, h.hidden));
+        let back = MlwWeights::from_bytes(&bytes).unwrap();
+        assert_eq!(back.header, h);
     }
 
     /// FNV-1a-64 against the published test vectors.

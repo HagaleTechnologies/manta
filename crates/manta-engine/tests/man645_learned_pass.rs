@@ -226,11 +226,23 @@ fn replay(
     events: &[manta_decode::events::DecoderEvent],
     pass: &mut LearnedPass,
 ) -> Vec<(u64, manta_engine::learned::LearnedRun)> {
-    use manta_decode::events::DecoderEvent as E;
     let cfg = PipelineConfig::default();
     let refine = cfg.decode.refine.clone();
     let buffers = RefineBuffers::new(&refine);
     let mut validator = cfg.validator(FS).unwrap();
+    replay_into(events, pass, &buffers, &mut validator, &refine)
+}
+
+/// [`replay`] over a caller's buffers and validator, so a test can run
+/// the pass again afterwards.
+fn replay_into(
+    events: &[manta_decode::events::DecoderEvent],
+    pass: &mut LearnedPass,
+    buffers: &RefineBuffers,
+    validator: &mut manta_spot::Validator,
+    refine: &manta_decode::decoder::RefineConfig,
+) -> Vec<(u64, manta_engine::learned::LearnedRun)> {
+    use manta_decode::events::DecoderEvent as E;
     let mut now = 0u64;
     let mut runs = Vec::new();
     for ev in events {
@@ -246,7 +258,7 @@ fn replay(
         now = now.max(ts);
         let _ = validator.ingest(ev);
         if matches!(ev, E::WordBoundary { .. }) {
-            let _ = pass.run(&buffers, &mut validator, &refine, now);
+            let _ = pass.run(buffers, validator, refine, now);
             runs.push((now, pass.take_run()));
         }
     }
@@ -323,6 +335,32 @@ fn a_word_is_read_at_most_once() {
         }
     }
     assert!(!seen.is_empty());
+}
+
+/// A long-running decode keeps the read-once keys and per-track budget
+/// state only while they can matter: once the stream is past the
+/// lookback window and the budget window, a run drops both.
+#[test]
+fn bookkeeping_expires_behind_the_lookback_and_budget_windows() {
+    let events = fixture_events();
+    let mut pass = fake_pass();
+    let cfg = PipelineConfig::default();
+    let refine = cfg.decode.refine.clone();
+    let buffers = RefineBuffers::new(&refine);
+    let mut validator = cfg.validator(FS).unwrap();
+    let runs = replay_into(&events, &mut pass, &buffers, &mut validator, &refine);
+    assert!(total_attempts(&runs) > 0);
+    let (keys, tracks) = pass.retained();
+    assert!(
+        keys > 0 && tracks > 0,
+        "nothing held: {keys} keys, {tracks} tracks"
+    );
+    let last = runs.last().map(|(t, _)| *t).unwrap();
+    let later = last + ((refine.lookback_secs + BUDGET_WINDOW_SECS + 1.0) * FS) as u64;
+    let _ = pass.run(&buffers, &mut validator, &refine, later);
+    let after = pass.take_run();
+    assert_eq!(after.totals.attempts, 0);
+    assert_eq!(pass.retained(), (0, 0));
 }
 
 /// AC10: a candidate is taken on only once the stream is 1 s past its
