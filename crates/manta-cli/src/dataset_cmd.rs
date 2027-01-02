@@ -661,6 +661,9 @@ fn pipeline_config(args: &ExportArgs) -> Result<manta_engine::PipelineConfig> {
     )?;
     pipeline.decode = decode;
     crate::attach_language_prior(&mut pipeline, &spot, None)?;
+    // MAN-645: the reader loads wherever the prior attaches, so the
+    // dataset exports honor `[decode.refine] learned`.
+    let _ = crate::attach_learned_reader(&mut pipeline.decode, &loaded.origin)?;
     Ok(pipeline)
 }
 

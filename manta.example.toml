@@ -668,7 +668,10 @@ station_callsign = "N0CALL"
 #    max_refinements_per_episode = 2  # attempt cap per episode, 1 through 4
 #    replay_hops_per_batch = 1500     # re-decode work per input batch, in hops
 #    backlog = 16                     # queued episodes, 1 through 256
-#refine = { enabled = true, lookback_secs = 10.0, max_refinements_per_episode = 2, replay_hops_per_batch = 1500, backlog = 16 }
+#    learned = "off"                  # experimental second reader: off, observe or apply
+#    learned_weights = "/opt/manta/models/cwn-b1.mlw"  # .mlw weights; required unless learned = "off"
+#    learned_admit_below = 0.5        # weak-word admission threshold, 0.0 through 1.0
+#refine = { enabled = true, lookback_secs = 10.0, max_refinements_per_episode = 2, replay_hops_per_batch = 1500, backlog = 16, learned = "off", learned_admit_below = 0.5 }
 
 # CW coverage example, under your input table:
 # [input]

@@ -119,6 +119,14 @@ the git history and `docs/DECISIONS/`.
   unchanged. See
   [the decision record](docs/DECISIONS/2026-12-27-man765-distinct-track-verdict.md).
 
+- MAN-645: an experimental learned second reader can re-read weak, fading
+  and hand-keyed words, off by default (`[decode.refine] learned = "off"`).
+  `observe` reports what it read without changing spots; `apply` lets a
+  reading replace a word only when another copy of the same call already
+  supports it, and a `learned` object joins the `decode --json` report.
+  Default output is byte-identical. See
+  [docs/DECISIONS/](docs/DECISIONS/) once the record lands.
+
 ### Changed
 
 - MAN-735: `scripts/score-against-rbn.py` now scores canonical spots by

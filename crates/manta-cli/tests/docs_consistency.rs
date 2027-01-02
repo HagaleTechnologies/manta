@@ -4830,6 +4830,15 @@ fn cli_json_doc_lists_every_field_both_ways() {
         }),
         // MAN-755: `manta decode --without` fills it.
         without: vec!["turn-recheck", "split-copies"],
+        // MAN-645: `manta decode --learned` fills it; every field is
+        // set so the both-ways check below sees the whole object.
+        learned: Some(manta_engine::learned::LearnedReport {
+            mode: "observe".into(),
+            weights_sha256: Some("3b9f0c".into()),
+            admit_below: 0.5,
+            totals: Default::default(),
+            attempts: Vec::new(),
+        }),
         sample_rate_hz: 96_000.0,
     };
     let doctor = DoctorReport {
@@ -4892,6 +4901,7 @@ fn cli_json_doc_lists_every_field_both_ways() {
             "`ensemble` members",
             object_keys(&report["ensemble"]["members"][0]),
         ),
+        ("`learned`", object_keys(&report["learned"])),
         ("`doctor --json`", doctor_keys),
         ("`checks` entries", checks_keys),
     ] {
@@ -5342,12 +5352,19 @@ fn docs_consistency_lists_refine_options() {
         ),
         format!("replay_hops_per_batch = {}", defaults.replay_hops_per_batch),
         format!("backlog = {}", defaults.backlog),
+        // MAN-645: the learned second reader's three keys.
+        format!("learned = {}", defaults.learned.key()),
+        format!("learned_admit_below = {:.1}", defaults.learned_admit_below),
     ] {
         assert!(
             config.contains(&setting),
             "missing config default: {setting}"
         );
     }
+    assert!(
+        config.contains("learned_weights"),
+        "missing config key: learned_weights"
+    );
     assert!(doc("ARCHITECTURE.md").contains("TrackManager::refine_step"));
     assert!(doc("README.md").contains("[decode.refine]"));
 }

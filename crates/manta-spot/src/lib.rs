@@ -44,9 +44,9 @@ pub use observation::{Detail, Observation, ObservationId, ObservationLog, Observ
 pub use pattern::{PatternTier, ValidationLevel};
 pub use support::Support;
 pub use validator::{
-    calibration_factor_from_ppm, round_ppm, EmissionState, InvalidCalibration, RefineCandidate,
-    RefinedWord, RefinementOutcome, Spot, SpotMode, SpotPolicy, SuppressionCounts, Validator,
-    MAX_ABS_PPM, STABLE_SPEED_WORDS,
+    calibration_factor_from_ppm, round_ppm, EmissionState, InvalidCalibration, LearnedAdmission,
+    LearnedCandidate, RefineCandidate, RefinedWord, RefinementOutcome, Spot, SpotMode, SpotPolicy,
+    SuppressionCounts, Validator, LEARNED_HYPOTHESIS, MAX_ABS_PPM, STABLE_SPEED_WORDS,
 };
 
 /// AD1C's `cty.dat` country/prefix table, vendored under `data/` -- see

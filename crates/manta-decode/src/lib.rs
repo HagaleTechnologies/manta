@@ -10,6 +10,7 @@ pub mod envelope;
 pub mod events;
 pub mod evidence;
 pub mod hsmm;
+pub mod learned;
 pub mod noise;
 pub mod prior;
 mod readings;

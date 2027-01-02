@@ -1762,7 +1762,7 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
     }
     let decode_toml =
         take_typed::<DecodeConfigToml>(&doc, "decode", &origin, &overlay)?.unwrap_or_default();
-    let decode = crate::validate_decode_config(decode_toml.into_decode_config(), &origin)?;
+    let mut decode = crate::validate_decode_config(decode_toml.into_decode_config(), &origin)?;
     let detector = take_typed::<DetectorConfigToml>(&doc, "detector", &origin, &overlay)?
         .unwrap_or_default()
         .into_detector_config()
@@ -1775,6 +1775,14 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
             _ => p,
         }
     };
+    // MAN-645: a relative `learned_weights` sits beside the config file,
+    // as every other path key does, so a daemon started from `/` reads
+    // the file `config check` read.
+    decode.refine.learned_weights = decode
+        .refine
+        .learned_weights
+        .take()
+        .map(|p| resolve_path("decode.refine", "learned_weights", p));
     let spot_toml = take_typed::<SpotToml>(&doc, "spot", &origin, &overlay)?.unwrap_or_default();
     let spot_err = |e: String| anyhow!("{origin}: [spot]: {e}{}", overlay.suffix("spot"));
     let spot = SpotFile {

@@ -58,6 +58,7 @@ pub mod dataset;
 mod digital_windows;
 pub mod ftx;
 pub mod funnel;
+pub mod learned;
 pub mod refine;
 #[cfg(test)]
 mod static_crash_tests;
@@ -416,6 +417,13 @@ pub struct DecodeReport {
     /// before printing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<&'static str>,
+    /// MAN-645: what the learned second reader did, `learned` in JSON,
+    /// omitted when learned is off (the default) or no reader ran, so a
+    /// default report keeps its shape byte for byte. The engine fills the
+    /// mode, the admission threshold, the totals and any collected
+    /// attempts; the CLI adds the weights file's SHA-256.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learned: Option<crate::learned::LearnedReport>,
     /// Input sample rate, for turning `rtty` sample timestamps into
     /// seconds; not serialized.
     #[serde(skip)]
@@ -890,6 +898,10 @@ pub fn decode_source_observed(
     let fs = bands.fs;
     let center_freq_hz = bands.center_freq_hz;
     let mut seg = bands.segment(cfg, 0, 1)?;
+    // MAN-645 (D10): this is the one path that collects attempt
+    // records; each later segment's manager is switched on below at
+    // its own gap handling.
+    seg.tm.set_learned_collect(true);
     // MAN-208: the validator consumes each batch as it is produced, as
     // `listen`'s `emit` does, so the refinement scheduler can run after
     // every batch while the batch's tracks still hold their retained
@@ -899,6 +911,10 @@ pub fn decode_source_observed(
     let mut validator = cfg.validator(fs)?.with_observations(policy);
     let mut spots = Vec::new();
     let mut records = Vec::new();
+    // MAN-645 (D10): attempts are collected only here, by the offline
+    // decode the report belongs to; live and ensemble paths keep only
+    // the fixed-size totals.
+    let mut learned: Option<crate::learned::LearnedRun> = None;
     let mut validate = |batch: &[DecoderEvent],
                         tm: &mut track::TrackManager,
                         validator: &mut manta_spot::Validator| {
@@ -911,6 +927,14 @@ pub fn decode_source_observed(
         spots.extend(tm.refine_step(validator));
         if validator.observations().keeps_records() {
             records.extend(validator.observations_mut().take_appended());
+        }
+        // Folded per batch, so a gapped recording reports one object
+        // covering every segment.
+        if let Some(run) = tm.take_learned_run() {
+            match &mut learned {
+                Some(acc) => acc.merge(run),
+                None => learned = Some(run),
+            }
         }
     };
     // Feed the channelizer/track-manager in bounded chunks rather than one
@@ -1046,6 +1070,7 @@ pub fn decode_source_observed(
             .checked_add(missing)
             .context("input discontinuity overflows the sample clock")?;
         seg = bands.segment(cfg, base, seg.tm.next_track_id())?;
+        seg.tm.set_learned_collect(true);
         // MAN-207: each later segment starts a new observation epoch.
         validator.observations_mut().note_discontinuity();
         pad_left = seg.pad_samples;
@@ -1139,6 +1164,16 @@ pub fn decode_source_observed(
             _ => {}
         }
     }
+    // MAN-645: the `learned` object exists exactly when a pass ran
+    // (`observe` or `apply` with a reader); `off` (the default) keeps the
+    // report's shape byte for byte.
+    let learned = learned.map(|run| {
+        crate::learned::LearnedReport::from_run(
+            cfg.decode.refine.learned.key(),
+            cfg.decode.refine.learned_admit_below,
+            run,
+        )
+    });
     let report = DecodeReport {
         freq_hz,
         wpm,
@@ -1151,6 +1186,7 @@ pub fn decode_source_observed(
         input_conditioning,
         ensemble: None,
         without: Vec::new(),
+        learned,
         sample_rate_hz: fs,
     };
     Ok((report, observed))
@@ -1559,6 +1595,7 @@ fn decode_source_ensemble(
             members: report_members,
         }),
         without: Vec::new(),
+        learned: None,
         sample_rate_hz: fs,
     };
     Ok((report, observed))
@@ -2094,6 +2131,7 @@ mod tests {
             input_conditioning: None,
             ensemble: None,
             without: Vec::new(),
+            learned: None,
             sample_rate_hz: 96_000.0,
         };
         let s = serde_json::to_string(&report).unwrap();

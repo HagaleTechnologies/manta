@@ -74,6 +74,7 @@ lowest-numbered track that sent any event besides `TrackPromoted` and
 | `inputConditioning` | object | when a conditioning stage is on | What the input-conditioning chain did (MAN-496): `impulse` and `dc` stage objects (always both, their `mode` saying `off`), `spans` and `spansDropped` from the bounded span log. Counts are exact. Omitted when every `[input]` stage is `off`, so a clean run's JSON keeps its pre-MAN-496 shape. |
 | `ensemble` | object | without `[ensemble]` | Present only when the config has an `[ensemble]` table (MAN-729). Then `spots` is the agreement stage's output: a call `agree` distinct members spotted is published once at `canonical`, and a call fewer members spotted is published at `permissive`. `events`, `text`, `timing` and `rtty` stay the `primary` member's. See [`ensemble`](#ensemble). Omitted otherwise, so a single-config decode keeps its shape. |
 | `without` | array of strings | never | The `--without` values this decode ran with (MAN-755, MAN-825, MAN-765), each once, in the order `turn-recheck`, `split-copies`, `trailer-split`, `prefix-gap`, `short-breaks`, `exact-pairs`, `contest-splits`, `adjacent-cap`, `turn-gap-check`, `final-element`, `distinct-tracks`. Spots can differ from a default decode. Omitted when the flag was not given, so a default report keeps its shape. |
+| `learned` | object | when the second reader is off | What the experimental learned second reader did (MAN-645): present only when `[decode.refine] learned` is `observe` or `apply` and a weights file loaded, so a default report keeps its shape. An `[ensemble]` decode omits it: its members' passes run but are not reported yet. See [`learned`](#learned). |
 
 ## `ensemble`
 
@@ -95,6 +96,31 @@ order.
 | `name` | string | never | `primary`, or the member's `name`. |
 | `decoderGroup` | integer | never | The member's decoder group: members whose `[detector]` and `[decode]` settings match share one track manager, so their spots share track ids. `primary` is group 0. |
 | `spots` | array | never | The member's own validated spots before agreement, in emission order. Equal to a decode with that member's profile alone, except that `trackId` carries the decoder group's offset (`group × 500000000`). See [Spots](#spots). |
+
+## `learned`
+
+What the learned second reader did in one `manta decode --json` (MAN-645,
+`learned = "observe"` or `"apply"`). Attempts are collected by the offline
+decode only; `run` and `listen` never collect them. An `[ensemble]`
+decode runs each member's pass but reports no `learned` object yet. Two
+decodes of one input report byte-identical objects.
+
+| Field | JSON type | Null? | Meaning |
+|---|---|---|---|
+| `mode` | string | never | `observe` or `apply`. |
+| `weightsSha256` | string | when the engine alone ran the pass | The weights file's SHA-256, naming the trained model that read. |
+| `admitBelow` | number | never | The admission threshold in force. |
+| `totals` | object | never | The per-outcome counts of `attempts`, plus `read` and `windowSeconds`. `attempts` is the sum of `read`, `budget` and `bufferMiss`. |
+| `attempts` | array | never | One record per attempt, in emission order. |
+
+Each `attempts` entry carries `trackId`, `span` (the occurrence's sample
+span), `window` (what the reader was handed), `hops`, `admittedBy`
+(`ambiguous` or `lowConfidence`), `classical` and `classicalConfidence`
+(the word's decoded reading), `reading` and `readingConfidence` (what the
+reader read), `outcome`, and `applied` (true only in apply mode when the
+outcome is `changed`). An `outcome` is one of the guard's verdicts
+(`changed`, `unchanged`, `uncorroborated`, `rejected`, `orphaned`) or why
+there was no reading (`budget`, `bufferMiss`, `noReading`).
 
 ## `run --json` and `listen --json`
 
