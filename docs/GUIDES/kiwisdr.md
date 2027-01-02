@@ -95,6 +95,12 @@ The password travels unencrypted (`ws://`). Use one that isn't used anywhere
 else. `config check` prints `password=set`, never the value. Keep the config at
 mode 0600; the systemd kit already does this
 ([packaging/README.md](../../packaging/README.md#linux-systemd)).
+If the file stays readable by every user, `config check` says so and `manta run`
+logs it as a warning at startup:
+
+```text
+note: manta.toml holds a password ([input] password) that other users on this machine can read -- run chmod 600 manta.toml
+```
 
 In the tutorial's existing `[input]` table, uncomment
 `password = "<receiver-password>"` and replace the placeholder. Don't add a second

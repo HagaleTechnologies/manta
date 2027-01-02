@@ -121,6 +121,13 @@ fn config_inspection_keeps_quotes_exact_values_and_redaction() {
         "[input]\ntype = 'kiwi'\nhost = 'localhost'\nfreq_hz = 14012349.9\npassword = 'SECRET'\n",
     )
     .unwrap();
+    // MAN-774: a password file every user can read gets a note on stderr;
+    // this test wants the quiet, private file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let out = manta()
         .args(["config", "check", "--config"])
         .arg(&path)
@@ -130,6 +137,7 @@ fn config_inspection_keeps_quotes_exact_values_and_redaction() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("freq_hz=14012349.9 password=set"));
     assert!(!text.contains("SECRET"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET"));
     assert!(out.stderr.is_empty());
 }
 

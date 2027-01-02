@@ -110,6 +110,21 @@ and two servers on one port. Without `--config` or `MANTA_CONFIG` it checks
 `init` will not replace an existing file without `--force`. See
 [DECISIONS/2026-10-07-man76-config-check-init.md](DECISIONS/2026-10-07-man76-config-check-init.md).
 
+On Unix, when the file sets `[input]` `password` or `[callsign_lookup]`
+`qrz_password` and any user on the machine can read it (the other-read bit, as
+in mode 0644), `config check` prints a note and `run` logs the same text once as
+a warning at startup. Neither changes the exit code, and neither prints the
+password or its length. A group-readable file (0640, the Docker and macOS
+setups in [packaging/README.md](../packaging/README.md)) and a password set only
+through `MANTA_*` get no note. Only the file's own other-read bit is examined:
+group bits, ACLs and the parent directory are not, so a 0644 file inside a 0700
+directory still gets the note. See
+[DECISIONS/2027-01-02-man774-readable-config-password-note.md](DECISIONS/2027-01-02-man774-readable-config-password-note.md).
+
+```text
+note: manta.toml holds a password ([input] password) that other users on this machine can read -- run chmod 600 manta.toml
+```
+
 **Reloading without a restart.** On Unix, `SIGHUP` to a `run` daemon (a config
 with a `[server]` table) re-reads the file and applies `[spot]` `allowlist`,
 `blocklist_path` and `notch_path`, and each `[[rbn_uplink]]` block's `dry_run`.
@@ -447,7 +462,7 @@ failures are never kept. A held spot is published up to 10 s after its
 |---|---|---|---|
 | `enabled` | `false` | live: `run` | `true` withholds spots whose callsign QRZ.com does not list. |
 | `qrz_username` | `""` | live: `run` | Your QRZ.com user name; required when enabled. `MANTA_CALLSIGN_LOOKUP_QRZ_USERNAME` sets it. |
-| `qrz_password` | `""` | live: `run` | Required when enabled. `config check` prints only `set` or `none`. Keep it out of the file with `MANTA_CALLSIGN_LOOKUP_QRZ_PASSWORD`. |
+| `qrz_password` | `""` | live: `run` | Required when enabled. `config check` prints only `set` or `none`. Keep it out of the file with `MANTA_CALLSIGN_LOOKUP_QRZ_PASSWORD`. On Unix, `config check` and `run` warn when the file holds it and any user can read the file. |
 | `qrz_url` | `"https://xmldata.qrz.com/xml/current/"` | live: `run` | QRZ.com's XML service. Must be `https://`; `http://` is accepted only to a loopback address (`127.0.0.0/8`, `::1`, `localhost`), for tests and local proxies. |
 
 ## [input]

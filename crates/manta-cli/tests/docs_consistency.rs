@@ -5592,3 +5592,50 @@ fn iq_recording_guide_states_the_min_free_gb_floor() {
     assert!(guide.contains(&format!("`min_free_gb` defaults to `{floor}`")));
     assert!(!guide.contains("No length cap applies; the free disk space does."));
 }
+
+/// MAN-774: both operator docs quote, on one line, the note the binary
+/// prints for a 0644 `manta.toml` holding a KiwiSDR password.
+#[cfg(unix)]
+#[test]
+fn config_docs_quote_the_readable_password_note() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manta.toml");
+    fs::write(
+        &path,
+        "[input]\ntype = \"kiwi\"\nhost = \"127.0.0.1\"\nport = 9\nfreq_hz = 14025000.0\n\
+         password = \"s3cret\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let out = manta()
+        .args(["config", "check", "--config", "manta.toml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("other users on this machine can read"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    let config = doc("docs/CONFIG.md");
+    let kiwi = doc("docs/GUIDES/kiwisdr.md");
+    for (what, text) in [
+        (
+            "docs/CONFIG.md `## Checking a file`",
+            section(&config, "Checking a file"),
+        ),
+        (
+            "docs/GUIDES/kiwisdr.md `## The password`",
+            section(&kiwi, "The password"),
+        ),
+    ] {
+        assert!(
+            text.lines().any(|l| l == notes[0]),
+            "{what} does not quote {:?}",
+            notes[0]
+        );
+    }
+}
