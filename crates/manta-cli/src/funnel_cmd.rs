@@ -66,15 +66,9 @@ pub(crate) fn sha256_file(p: &Path) -> Result<String> {
         .collect())
 }
 
-/// The recording's sidecar: `PATH.meta.jsonl` for a manta IQ recording
-/// (MAN-625: or `PATH.meta.jsonl.partial` when only that exists), else the
-/// `<name>.json` next to a WAV; `None` when there is none.
-fn sidecar_sha256(recording: &Path) -> Result<Option<String>> {
-    let sidecar = if manta_input::is_native_recording(recording) {
-        manta_input::selected_metadata_path(recording)
-    } else {
-        manta_input::sidecar_path(recording)
-    };
+/// The digest of the optional JSON sidecar next to a WAV.
+fn wav_sidecar_sha256(recording: &Path) -> Result<Option<String>> {
+    let sidecar = manta_input::sidecar_path(recording);
     if sidecar.is_file() {
         sha256_file(&sidecar).map(Some)
     } else {
@@ -131,7 +125,10 @@ pub(crate) fn run(args: &FunnelArgs, pipeline: &PipelineConfig, duration_s: f64)
             wpm: e.rows.iter().find_map(|r| r.wpm),
         })
         .collect();
-    let src = manta_input::open_iq_file(args.recording, manta_input::IqFileOptions::default())?;
+    let (src, native_sidecar_sha256) = manta_input::open_iq_file_with_sidecar_sha256(
+        args.recording,
+        manta_input::IqFileOptions::default(),
+    )?;
     let center_hz = src.center_freq_hz();
     let report = funnel::run_funnel(src, pipeline, &opportunities, &args.tol, duration_s)?;
     let geo = report.geometry;
@@ -150,7 +147,10 @@ pub(crate) fn run(args: &FunnelArgs, pipeline: &PipelineConfig, duration_s: f64)
         capture_start: utc_iso(args.capture_start_unix_s),
         recording_file: file_name(args.recording),
         recording_sha256: sha256_file(args.recording)?,
-        sidecar_sha256: sidecar_sha256(args.recording)?,
+        sidecar_sha256: match native_sidecar_sha256 {
+            Some(digest) => Some(digest),
+            None => wav_sidecar_sha256(args.recording)?,
+        },
         reference_file: file_name(args.rbn_csv),
         reference_sha256: sha256_file(args.rbn_csv)?,
         config_sha256: args.config.map(sha256_file).transpose()?,
@@ -251,7 +251,9 @@ mod tests {
     /// when both do.
     #[test]
     fn funnel_hashes_the_selected_recording_sidecar() {
+        use manta_input::{metadata_path, open_iq_file_with_sidecar_sha256, partial_metadata_path};
         use sha2::{Digest, Sha256};
+        use std::io::Write as _;
         let hex = |b: &[u8]| -> String {
             Sha256::digest(b)
                 .iter()
@@ -260,16 +262,42 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let rec = dir.path().join("crash.cf32");
-        std::fs::write(&rec, [0u8; 16]).unwrap();
-        let partial = b"{\"type\":\"header\"}\n{\"torn";
-        std::fs::write(manta_input::partial_metadata_path(&rec), partial).unwrap();
+        manta_testkit::beacon::write_recording(
+            &rec,
+            &[num_complex::Complex32::default(); 2],
+            &manta_testkit::beacon::RecordingSpec {
+                sample_rate_hz: 48_000.0,
+                center_freq_hz: 14_000_000.0,
+                start_unix_seconds: 1_797_512_400,
+                start_nanoseconds: 0,
+                rf_passband_hz: [-24_000.0, 24_000.0],
+                trusted_band_hz: None,
+            },
+            &[],
+        )
+        .unwrap();
+        let finished = std::fs::read_to_string(metadata_path(&rec)).unwrap();
+        let (header, end) = finished.split_once('\n').unwrap();
+        let torn_end = format!("{header}\n{}", &end[..end.len() / 2]);
+        std::fs::remove_file(metadata_path(&rec)).unwrap();
+        std::fs::write(partial_metadata_path(&rec), &torn_end).unwrap();
+        let (mut src, digest) = open_iq_file_with_sidecar_sha256(&rec, Default::default()).unwrap();
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(partial_metadata_path(&rec))
+            .unwrap()
+            .write_all(&finished.as_bytes()[torn_end.len()..])
+            .unwrap();
+        std::fs::rename(partial_metadata_path(&rec), metadata_path(&rec)).unwrap();
+        assert_eq!(manta_input::read_all(src.as_mut()).unwrap().len(), 2);
         assert_eq!(
-            super::sidecar_sha256(&rec).unwrap(),
-            Some(hex(partial)),
+            digest,
+            Some(hex(torn_end.as_bytes())),
             "partial only, torn tail included"
         );
-        let finished = b"final\n";
-        std::fs::write(manta_input::metadata_path(&rec), finished).unwrap();
-        assert_eq!(super::sidecar_sha256(&rec).unwrap(), Some(hex(finished)));
+        std::fs::write(partial_metadata_path(&rec), torn_end).unwrap();
+        let (_, digest) = open_iq_file_with_sidecar_sha256(&rec, Default::default()).unwrap();
+        assert_eq!(digest, Some(hex(finished.as_bytes())));
     }
 }

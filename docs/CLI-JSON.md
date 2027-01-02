@@ -413,7 +413,7 @@ station storage and is never published.
 | `schema` | string | never | Always `manta-dataset.v1`. |
 | `recordingId` | string | never | The header start time in UTC, whole seconds (`20261217T130000Z`), then `-` and the file stem with any character outside `A-Za-z0-9_-` replaced by `_`. |
 | `recording` | string | never | The recording's file name. |
-| `recordingMetaSha256` | string | never | SHA-256 of the recording's `.meta.jsonl`, 64 hex digits; of its `.meta.jsonl.partial`, torn tail included, for an unfinished recording (MAN-625). With `payloadBytes` and `startUtc` it identifies the recording. |
+| `recordingMetaSha256` | string | never | SHA-256, as 64 hex digits, of the sidecar bytes seen when opening the export's timeline. For an unfinished recording this includes any torn tail of its `.meta.jsonl.partial` (MAN-625). For a stable recording, the digest, `payloadBytes` and `startUtc` identify the input. |
 | `payloadBytes` | integer | never | The payload file's size in bytes. |
 | `startUtc` | string | never | The header start time, ISO-8601 UTC with nanoseconds. |
 | `durationS` | number | never | Seconds the recording covers, gaps included. For an unfinished recording, the complete frames present at open and the gaps inside them. |

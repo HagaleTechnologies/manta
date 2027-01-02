@@ -471,6 +471,19 @@ fn final_sidecar_wins_and_any_complete_end_is_checked() {
     assert_eq!(src.summary().reason, Some(EndReason::Stopped));
     // An invalid final sidecar fails; the valid partial is not consulted.
     let good = std::fs::read_to_string(metadata_path(&path)).unwrap();
+    let trailing_gap = MetadataRecord::Gap {
+        before_sample: 10,
+        missing_samples: 1,
+        spliced: false,
+    }
+    .to_line();
+    for sidecar in [metadata_path(&path), partial_metadata_path(&path)] {
+        for tail in [trailing_gap.as_str(), trailing_gap.trim_end()] {
+            std::fs::write(&sidecar, format!("{good}{tail}")).unwrap();
+            expect_err(&path, "line 4: record after the end record");
+        }
+        std::fs::remove_file(sidecar).unwrap();
+    }
     std::fs::write(partial_metadata_path(&path), &good).unwrap();
     std::fs::write(metadata_path(&path), "not json\n").unwrap();
     expect_err(&path, "meta.jsonl line 1");

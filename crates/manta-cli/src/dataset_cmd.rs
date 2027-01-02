@@ -23,7 +23,7 @@ use manta_engine::dataset::{
 };
 use manta_engine::funnel::{collect_weak_evidence, WeakTolerances};
 use manta_input::recording_format::MetadataRecord;
-use manta_input::{EndReason, RecordingHeader};
+use manta_input::{EndReason, RecordingHeader, RecordingMetadata};
 use num_complex::Complex32;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
@@ -155,8 +155,8 @@ pub(crate) fn run_export(args: ExportArgs) -> Result<()> {
             file_name(rec)
         );
     }
-    let summary = manta_input::read_recording_summary(rec)?;
-    let fs = summary.header.sample_rate_hz;
+    let (mut metadata, sidecar_sha256) = RecordingMetadata::open_with_sidecar_sha256(rec)?;
+    let fs = metadata.summary().header.sample_rate_hz;
     let reaches_1500 = manta_dsp::tone::Downconverter::new(fs, 0.0, 400.0)
         .map(|d| d.fs_out() == 1500.0)
         .unwrap_or(false);
@@ -182,7 +182,7 @@ pub(crate) fn run_export(args: ExportArgs) -> Result<()> {
             return Err(e);
         }
     };
-    let result = export(&args, &summary, &mut written);
+    let result = export(&args, &mut metadata, sidecar_sha256, &mut written);
     if result.is_err() {
         written.remove_all();
     } else {
@@ -199,13 +199,15 @@ pub(crate) fn run_export(args: ExportArgs) -> Result<()> {
 /// The export after the lock: returns the lines to print.
 fn export(
     args: &ExportArgs,
-    summary: &manta_input::RecordingSummary,
+    metadata: &mut RecordingMetadata,
+    sidecar_sha256: String,
     written: &mut Written,
 ) -> Result<Vec<String>> {
     let rules = Rules::default();
     let tol = WeakTolerances::default();
     let rec = &args.recording;
     let out = &args.out;
+    let summary = metadata.summary().clone();
     let header = &summary.header;
 
     // The split first: a --test-day naming a train day is refused before
@@ -236,7 +238,7 @@ fn export(
     let manifest_file = written.create_new(&manifest_path)?;
 
     // The recording's clock, bands and calibration.
-    let timeline = Timeline::read(rec)?;
+    let timeline = Timeline::from_metadata(metadata)?;
     let factor = manta_spot::calibration_factor_from_ppm(args.freq_correction_ppm)
         .map_err(|e| anyhow::anyhow!(e))?;
     let center = header.center_freq_hz;
@@ -486,10 +488,7 @@ fn export(
         schema: MANIFEST_SCHEMA.into(),
         recording_id: id.clone(),
         recording: file_name(rec),
-        // MAN-625: the sidecar read, partial for an unfinished recording.
-        recording_meta_sha256: crate::funnel_cmd::sha256_file(
-            &manta_input::selected_metadata_path(rec),
-        )?,
+        recording_meta_sha256: sidecar_sha256,
         payload_bytes: std::fs::metadata(rec)
             .with_context(|| format!("cannot read {}", rec.display()))?
             .len(),

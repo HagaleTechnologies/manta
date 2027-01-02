@@ -9,6 +9,7 @@ use crate::raw::{check_iq_file_center, check_iq_file_rate, RawIqFormat, RawIqSou
 use crate::IqSource;
 use anyhow::{bail, Context, Result};
 use num_complex::Complex32;
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -42,22 +43,6 @@ pub fn partial_metadata_path(payload: &Path) -> PathBuf {
 /// partial. A partial one opens as an unfinished recording (MAN-625).
 pub fn is_native_recording(payload: &Path) -> bool {
     metadata_path(payload).exists() || partial_metadata_path(payload).exists()
-}
-
-/// MAN-625: the sidecar a reader of `payload` uses: `PATH.meta.jsonl` when
-/// it exists, else `PATH.meta.jsonl.partial` when that exists, else the
-/// final name. For provenance; `RecordingMetadata::open` validates.
-pub fn selected_metadata_path(payload: &Path) -> PathBuf {
-    let meta = metadata_path(payload);
-    if meta.exists() {
-        return meta;
-    }
-    let partial = partial_metadata_path(payload);
-    if partial.exists() {
-        partial
-    } else {
-        meta
-    }
 }
 
 /// Why a recording ended.
@@ -469,6 +454,19 @@ impl RecordingMetadata {
     /// Validates `payload`'s metadata, final or partial, and opens its gaps
     /// for streaming.
     pub fn open(payload: &Path) -> Result<Self> {
+        Self::open_with_hasher(payload, None)
+    }
+
+    /// Opens the metadata and returns its SHA-256 as lowercase hex. The
+    /// digest covers every sidecar byte seen during validation, including
+    /// a torn tail or gaps outside the replayable prefix.
+    pub fn open_with_sidecar_sha256(payload: &Path) -> Result<(Self, String)> {
+        let mut hasher = Sha256::new();
+        let metadata = Self::open_with_hasher(payload, Some(&mut hasher))?;
+        Ok((metadata, sidecar_sha256_hex(hasher)))
+    }
+
+    fn open_with_hasher(payload: &Path, hasher: Option<&mut Sha256>) -> Result<Self> {
         // The payload length is read before the sidecar: the recorder writes
         // a gap to the sidecar before the samples after it, so every gap
         // inside this prefix is already in the sidecar read below.
@@ -479,7 +477,7 @@ impl RecordingMetadata {
             .with_context(|| format!("open IQ recording {}", payload.display()))?
             .len();
         let mut sel = open_sidecar(payload)?;
-        let (summary, limit) = validate_sidecar(&sel, payload, &payload_file, prefix_len)?;
+        let (summary, limit) = validate_sidecar(&sel, payload, &payload_file, prefix_len, hasher)?;
         use std::io::Seek as _;
         sel.file
             .rewind()
@@ -535,6 +533,14 @@ impl RecordingMetadata {
     }
 }
 
+pub(super) fn sidecar_sha256_hex(hasher: Sha256) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// `PATH.meta.jsonl.partial` with no complete header line: a recording
 /// interrupted before manta wrote its header there (MAN-625).
 fn no_header_error(meta: &Path) -> anyhow::Error {
@@ -552,6 +558,7 @@ fn validate_sidecar(
     payload: &Path,
     payload_file: &std::fs::File,
     prefix_len: u64,
+    mut hasher: Option<&mut Sha256>,
 ) -> Result<(RecordingSummary, u64)> {
     let meta = sel.path.as_path();
     // A partial sidecar is read only up to the bytes it held now, so a
@@ -587,6 +594,9 @@ fn validate_sidecar(
         if n == 0 {
             break;
         }
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&buf);
+        }
         let terminated = buf.last() == Some(&b'\n');
         if terminated {
             buf.pop();
@@ -597,7 +607,7 @@ fn validate_sidecar(
                 meta.display()
             );
         }
-        if !terminated && sel.partial {
+        if !terminated && sel.partial && end.is_none() {
             // A torn last line: the recorder was interrupted mid-write.
             break;
         }
@@ -774,7 +784,11 @@ pub struct RecordedIqSource {
 impl RecordedIqSource {
     /// Validates and opens the recording at `payload`.
     pub fn open(payload: &Path) -> Result<Self> {
-        let mut gaps = RecordingMetadata::open(payload)?;
+        Self::open_with_hasher(payload, None)
+    }
+
+    pub(super) fn open_with_hasher(payload: &Path, hasher: Option<&mut Sha256>) -> Result<Self> {
+        let mut gaps = RecordingMetadata::open_with_hasher(payload, hasher)?;
         let summary = gaps.summary.clone();
         let meta_path = gaps.meta_path.clone();
         let file = gaps

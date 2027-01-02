@@ -29,16 +29,16 @@ start were rebuilt by hand.
   `NotFound`. A partial with a complete header and no end record is an
   unfinished recording: `sample_count` is the whole frames the payload
   held at open, `reason` is `None`, and only gaps at or before that count
-  are replayed. A torn last line is ignored; every complete line is still
-  validated. A partial with a complete end record is checked as strictly
-  as a finished one.
+  are replayed. The reader skips an unterminated last line within the
+  line length limit and validates every complete line. A partial with a
+  complete end record gets the same checks as a finished one.
 - **D3: one warning, same identity.** `decode` and `run` print
   `warning: IQ recording PATH has no end record. Reading N complete
   samples. The recorder may still be running.` once per input. The spot
   nonce hashes the replayed prefix, canonical header, retained gaps and
   `end N`, so it equals a finalized copy's. Beacon and dataset timelines
-  use the same view; dataset and funnel provenance digest the sidecar that
-  was read.
+  use the same view. Dataset and funnel provenance digest the sidecar
+  bytes from the corresponding open, including any torn tail.
 - **D4: legacy recordings.** An empty or header-less partial fails with a
   pointer to headerless recovery in `docs/GUIDES/iq-recording.md`.
 

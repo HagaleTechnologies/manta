@@ -4362,11 +4362,10 @@ fn man591_shutdown_docs_bound_the_duplicate_and_forced_exit() {
     let guide = squash_whitespace(&doc("docs/GUIDES/iq-recording.md"));
     assert!(guide.contains("without waiting for finalization"));
     assert!(
-        guide.contains("a forced exit after publication leaves a complete, replayable recording")
+        guide.contains("A forced exit after publication leaves a complete, replayable recording")
     );
-    assert!(guide.contains("whose sidecar was never published"));
-    // MAN-625: a forced exit before publication leaves a replayable partial.
-    assert!(guide.contains("`.meta.jsonl.partial` sidecar that has a header and no end record"));
+    assert!(guide.contains("the partial can already contain an end record"));
+    assert!(guide.contains("there may be no complete header"));
     assert!(!guide.contains("which replay refuses. To recover"));
 }
 
@@ -4377,6 +4376,10 @@ fn man591_shutdown_docs_bound_the_duplicate_and_forced_exit() {
 #[test]
 fn man625_recording_docs_describe_prefix_and_legacy_replay() {
     let guide = squash_whitespace(&doc("docs/GUIDES/iq-recording.md"));
+    assert!(guide.contains(concat!(
+        "`oracle` accept the same partial sidecar. `decode` and ",
+        "`run --source PATH --source-iq` print one warning per unfinished input"
+    )));
     assert!(guide.contains(
         "warning: IQ recording crash.cf32 has no end record. Reading 1048576 complete samples. \
          The recorder may still be running."

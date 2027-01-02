@@ -99,6 +99,11 @@ impl Timeline {
     /// open and the gaps inside them).
     pub fn read(path: &Path) -> Result<Self> {
         let mut view = manta_input::RecordingMetadata::open(path)?;
+        Self::from_metadata(&mut view)
+    }
+
+    /// Builds the timeline from an already opened metadata view.
+    pub fn from_metadata(view: &mut manta_input::RecordingMetadata) -> Result<Self> {
         let mut gaps = Vec::new();
         while let Some(g) = view.next_gap()? {
             gaps.push((g.before_sample, g.missing_samples, g.spliced));

@@ -41,9 +41,8 @@ pub use raw::{RawIqFormat, RawIqSource};
 
 pub mod recording_format;
 pub use recording_format::{
-    is_native_recording, metadata_path, partial_metadata_path, read_recording_summary,
-    selected_metadata_path, ChunkInfo, EndReason, RecordedGap, RecordedIqSource, RecordingHeader,
-    RecordingMetadata, RecordingSummary,
+    is_native_recording, metadata_path, partial_metadata_path, read_recording_summary, ChunkInfo,
+    EndReason, RecordedGap, RecordedIqSource, RecordingHeader, RecordingMetadata, RecordingSummary,
 };
 
 pub mod recording;
@@ -623,8 +622,31 @@ pub fn open_iq_file_with_summary(
     path: &Path,
     opts: IqFileOptions,
 ) -> Result<(Box<dyn IqSource + Send>, Option<RecordingSummary>)> {
+    open_iq_file_inner(path, opts, None)
+}
+
+/// Opens an IQ file and returns the SHA-256 of the sidecar bytes seen
+/// during validation when the source is a native recording.
+pub fn open_iq_file_with_sidecar_sha256(
+    path: &Path,
+    opts: IqFileOptions,
+) -> Result<(Box<dyn IqSource + Send>, Option<String>)> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let (source, summary) = open_iq_file_inner(path, opts, Some(&mut hasher))?;
+    Ok((
+        source,
+        summary.map(|_| recording_format::sidecar_sha256_hex(hasher)),
+    ))
+}
+
+fn open_iq_file_inner(
+    path: &Path,
+    opts: IqFileOptions,
+    sidecar_hasher: Option<&mut sha2::Sha256>,
+) -> Result<(Box<dyn IqSource + Send>, Option<RecordingSummary>)> {
     if is_native_recording(path) {
-        let src = RecordedIqSource::open(path)?;
+        let src = RecordedIqSource::open_with_hasher(path, sidecar_hasher)?;
         let summary = src.summary().clone();
         if opts.raw_format.is_some_and(|f| f != RawIqFormat::Cf32) {
             bail!(
