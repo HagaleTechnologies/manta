@@ -1,5 +1,7 @@
 # MAN-731: a repeat spot between two RBN reports of its call on its frequency is a true positive
 
+> **Partly superseded by MAN-735** (2027-01-02-man735-rbn-grade-scores-canonical-spots.md): the grade scores canonical spots by default and always prints `policy:`.
+
 Date: 2026-12-29. Ticket
 [MAN-731](https://linear.app/hagale/issue/MAN-731): the hourly grade
 credited a manta spot only when an RBN row of the same call lay within

@@ -256,8 +256,18 @@ them.
 
 ## 7. Grading an hour with a second receiver (MAN-636)
 
+**Spots scored (MAN-735).** The grade scores the spots an RBN-style
+(canonical) output sends. By default it leaves out spots whose
+`policyLevel` is `permissive`, such as W1AW's scheduled bulletins and code
+practice (MAN-635), which RBN never spots; a spot with no `policyLevel`
+counts as canonical. Recall counts a truth bin as found only when a scored
+spot matched it. `--policy all` scores every spot, as grades did before
+MAN-735. The header prints `policy:` after `min_spotters:` in every grade.
+The decision is in
+[its record](../DECISIONS/2027-01-02-man735-rbn-grade-scores-canonical-spots.md).
+
 A strict miss is not always a decode error. `score-against-rbn.py` sorts
-every primary spot into one of four outcomes, in this order:
+every scored primary spot into one of four outcomes, in this order:
 
 1. **true positives**: the strict match against the RBN CSV
    (`--time-tol-s`, default 90 s; `--freq-tol-hz`, default 500 Hz), or
@@ -271,7 +281,7 @@ every primary spot into one of four outcomes, in this order:
 3. **corroborated, not in RBN**: an `--also-heard-by` report holds the
    same call in the same amateur band within 120 s and 1000 Hz.
 4. **false positives**: everything left. `false-spot rate` is this count
-   over all primary spots.
+   over the scored primary spots.
 
 The evidence limits are inclusive and fixed: the strict tolerances do not
 move them. `confirmed elsewhere` is the sum of outcomes 2 and 3. Recall and
@@ -333,7 +343,7 @@ scripts/score-against-rbn.py hour-0100.json rbn-0100.csv \
   --rbn-day rbn-20261217.csv
 ```
 
-The grade then prints `bust day:` after `min_spotters:`, and
+The grade then prints `bust day:` after `policy:`, and
 `RBN-consensus busts: B of N canonical CW CQ spots` and `bust rate:`
 after `false-spot rate:`. The other lines do not change. With samples on, a
 `sample RBN-consensus busts` section lists each bust with its rival call and
