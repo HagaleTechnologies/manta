@@ -15,11 +15,12 @@
 use crate::backoff::{sleep_then_climb, AttemptOutcome, INITIAL_BACKOFF};
 use crate::bounded_io::{read_line_bounded, Utf8Tail, MAX_LINE_BYTES};
 use crate::bus::SpotBus;
+use crate::human::quoted_truncated;
 use crate::metrics::{DropReason, RelayStats};
 use crate::rbn_compare::feed::{connect, ends_like_a_prompt, shutdown_signalled};
 use crate::rbn_compare::Clock;
 use crate::relay::skimmer_line::{self, RelayLine};
-use crate::relay::{plausible_relayed_call, RelayMode, RelaySpot};
+use crate::relay::{plausible_relayed_call, RelayMode, RelaySpot, PEER_LOG_MAX_CHARS};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -266,14 +267,23 @@ fn relay_line(
         }
         RelayLine::Cw(spot) => spot,
     };
+    // MAN-801: the parser checks kHz; above `f64::MAX / 1000` kHz the Hz
+    // value the bus carries is infinite, breaking `RelaySpot::freq_hz`'s
+    // invariant. Counted before the spotter and call checks.
+    let freq_hz = spot.freq_khz * 1000.0;
+    if !freq_hz.is_finite() {
+        stats.record_dropped(DropReason::Malformed);
+        return;
+    }
     if spot.spotter != cfg.callsign {
         stats.record_dropped(DropReason::OtherSpotter);
         if !*warned_other_spotter {
             *warned_other_spotter = true;
+            // The spotter is the peer's text: quoted and cut (MAN-801).
             tracing::warn!(
                 "skimmer_relay {label}: skipping spots made by {} -- this relay forwards only \
                  {}'s own spots; set callsign to the call the skimmer spots under",
-                spot.spotter,
+                quoted_truncated(&spot.spotter, PEER_LOG_MAX_CHARS),
                 cfg.callsign
             );
         }
@@ -287,12 +297,127 @@ fn relay_line(
     if bus.publish_relay(RelaySpot {
         spotter: Arc::from(cfg.callsign.as_str()),
         callsign: spot.call,
-        freq_hz: spot.freq_khz * 1000.0,
+        freq_hz,
         mode: RelayMode::Cw { wpm: spot.wpm },
         snr_db: spot.snr_db,
         spot_type: spot.spot_type,
         unix_ts: clock(),
     }) {
         stats.record_spot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::{Metrics, RelayKind};
+    use crate::relay::test_log::{assert_one_clean_record, capture, lines_with};
+
+    const LABEL: &str = "192.168.1.20:7300";
+
+    fn cfg() -> SkimmerRelay {
+        SkimmerRelay {
+            host: "192.168.1.20".to_string(),
+            port: 7300,
+            callsign: "W3XYZ-2".to_string(),
+        }
+    }
+
+    fn clock() -> Clock {
+        Arc::new(|| 1_793_650_021)
+    }
+
+    fn bus() -> SpotBus {
+        SpotBus::new(48_000.0, std::time::SystemTime::UNIX_EPOCH, 1)
+    }
+
+    fn stats() -> Arc<RelayStats> {
+        Metrics::new().register_relay(LABEL.to_string(), RelayKind::Skimmer)
+    }
+
+    #[test]
+    fn other_spotter_warning_quotes_and_bounds_the_name() {
+        let (cfg, clock, bus, stats) = (cfg(), clock(), bus(), stats());
+        let mut relay_rx = bus.subscribe_relay();
+        let spotter = format!("K1ABC\u{1b}ABCDEFGHIJKLMNOPQRSTUVWXYZ0{}", "Z".repeat(900));
+        let line = format!("DX de {spotter}-#: 14027.10 JA1ABC CW 21 dB 25 WPM CQ 0312Z\r\n");
+        assert!(line.len() <= MAX_LINE_BYTES, "fits the TCP line limit");
+        let mut warned = false;
+        let ((), log) = capture(|| {
+            relay_line(&line, &cfg, LABEL, &clock, &bus, &stats, &mut warned);
+            relay_line(&line, &cfg, LABEL, &clock, &bus, &stats, &mut warned);
+        });
+        assert_one_clean_record(&log);
+        assert_eq!(lines_with(&log, "skipping spots made by").len(), 1);
+        assert!(
+            log.contains(" WARN manta_server::relay::skimmer: "),
+            "{log:?}"
+        );
+        assert!(
+            log.ends_with(concat!(
+                r#"skimmer_relay 192.168.1.20:7300: skipping spots made by "K1ABC\u001bABCDEFGHIJKLMNOPQRSTUVWXYZ" [truncated] -- this relay forwards only W3XYZ-2's own spots; set callsign to the call the skimmer spots under"#,
+                "\n"
+            )),
+            "{log:?}"
+        );
+        assert!(warned);
+        assert_eq!(stats.dropped_total(DropReason::OtherSpotter), 2);
+        assert_eq!(stats.spots_total(), 0);
+        assert!(relay_rx.try_recv().is_err(), "nothing reached the uplink");
+    }
+
+    fn own_spot(freq_khz: &str) -> String {
+        format!("DX de W3XYZ-2-#: {freq_khz} JA1ABC CW 21 dB 25 WPM CQ 0312Z\r\n")
+    }
+
+    #[test]
+    fn skimmer_frequency_overflow_is_counted_and_dropped() {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let (cfg, clock, bus, stats) = (cfg(), clock(), bus(), stats());
+        let mut relay_rx = bus.subscribe_relay();
+        let mut warned = false;
+        let mut feed =
+            |line: &str| relay_line(line, &cfg, LABEL, &clock, &bus, &stats, &mut warned);
+        let others = [
+            DropReason::OtherSpotter,
+            DropReason::NotCw,
+            DropReason::BadCall,
+        ];
+
+        // Finite and positive in kHz, infinite in Hz.
+        feed(&own_spot("1e306"));
+        assert!(matches!(relay_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(stats.spots_total(), 0);
+        assert_eq!(stats.dropped_total(DropReason::Malformed), 1);
+        for reason in others {
+            assert_eq!(stats.dropped_total(reason), 0, "{reason:?}");
+        }
+
+        // An ordinary spot and a large but finite one still go out.
+        feed(&own_spot("14027.10"));
+        let spot = relay_rx.try_recv().expect("14 MHz spot");
+        assert_eq!(spot.callsign, "JA1ABC");
+        assert!(
+            (spot.freq_hz - 14_027_100.0).abs() < 1e-3,
+            "{}",
+            spot.freq_hz
+        );
+        feed(&own_spot("1e305"));
+        let spot = relay_rx.try_recv().expect("1e305 kHz spot");
+        assert!(
+            spot.freq_hz.is_finite() && spot.freq_hz > 0.0,
+            "{}",
+            spot.freq_hz
+        );
+        assert_eq!(stats.spots_total(), 2);
+
+        // Lines the parser already rejects stay uncounted.
+        feed("Hello W3XYZ-2, this is CW Skimmer\r\n");
+        feed(&own_spot("1e400"));
+        assert!(matches!(relay_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(stats.dropped_total(DropReason::Malformed), 1);
+        for reason in others {
+            assert_eq!(stats.dropped_total(reason), 0, "{reason:?}");
+        }
     }
 }
