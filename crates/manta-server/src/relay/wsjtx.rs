@@ -28,7 +28,7 @@
 //! `docs/DECISIONS/2026-10-27-man320-relay-local-skimmers-and-wsjtx.md`.
 //!
 //! MAN-801: an untracked instance's `Id` and mode are logged quoted and cut
-//! to [`super::PEER_LOG_MAX_CHARS`], and a listener logs at most
+//! to `relay::PEER_LOG_MAX_CHARS` (32 scalars), and a listener logs at most
 //! [`NEW_INSTANCE_NOTICES`] such notices per rolling
 //! [`NEW_INSTANCE_NOTICE_WINDOW`]; see
 //! `docs/DECISIONS/2027-01-02-man801-relay-log-bounds.md`.
