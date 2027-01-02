@@ -297,6 +297,8 @@ scripts/score-against-rbn.py 122-16-1200.json rbn-1145-1315.csv \
 - Give the RBN CSV 15 minutes either side of the hour, or a spot near the
   edge loses its RBN-near evidence. The same padding supplies the bracket
   endpoints (MAN-731) for a spot near the hour edge.
+- The CSV may keep RBN's closing `(N rows)` line. The grade skips it
+  (MAN-702), so there is no need to strip it.
 - The CSV and the strict filters set the recall denominator: `RBN truth
   unique call+kHz bins in window` counts the strict reference's bins in the
   CSV you supplied, so a padded CSV adds bins from outside the hour and
