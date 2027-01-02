@@ -807,4 +807,61 @@ mod tests {
             "expected 429 (budget already spent by the EOF connection), got {status_line:?}"
         );
     }
+    #[test]
+    fn route_never_panics_on_arbitrary_request_lines() {
+        let mut state: u64 = 0x6d65_7431_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let metrics = Metrics::new();
+        let now = std::time::Instant::now();
+        let pieces = [
+            "GET ", "GET", "POST ", " ", "/metrics", "/healthz", "/status", "/", "//", "?", "&",
+            "=", "x", "HTTP/1.1", "\r\n", "\u{0}", "\u{e9}",
+        ];
+        for i in 0..10_000 {
+            // Half the lines start with `GET /`, so the path splitting runs.
+            let mut line = if i % 2 == 0 {
+                "GET /".to_string()
+            } else {
+                String::new()
+            };
+            for _ in 0..next() % 8 {
+                line.push_str(pieces[next() as usize % pieces.len()]);
+            }
+            let _ = route(&line, &metrics, now);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_headers_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6d65_7432_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let special = [
+            b'G', b'E', b'T', b' ', b'/', b'\r', b'\n', 0xc3, 0xa9, 0xff, 0,
+        ];
+        for _ in 0..2_000 {
+            let bytes: Vec<u8> = (0..next() % 300)
+                .map(|_| {
+                    if next() % 2 == 0 {
+                        special[next() as usize % special.len()]
+                    } else {
+                        next() as u8
+                    }
+                })
+                .collect();
+            let mut reader =
+                tokio::io::BufReader::with_capacity(1 + (next() % 32) as usize, &bytes[..]);
+            let mut request_line = String::new();
+            let _ = read_headers(&mut reader, &mut request_line).await;
+        }
+    }
 }

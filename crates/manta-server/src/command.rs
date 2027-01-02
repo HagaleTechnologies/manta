@@ -539,4 +539,72 @@ mod tests {
             query(minutes(max_minutes), None, None)
         );
     }
+    #[test]
+    fn parse_never_panics_on_arbitrary_lines() {
+        let mut state: u64 = 0x636d_6431_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let pieces = [
+            "sh",
+            "show",
+            "dx",
+            "/",
+            "set",
+            "filter",
+            "unique",
+            ">",
+            "cq",
+            "band",
+            "snr",
+            "off",
+            "20m",
+            "20",
+            "160",
+            "1",
+            "0",
+            "-1",
+            "99999999999999999999",
+            "18446744073709551615m",
+            "307445734561825861m",
+            "5m",
+            "m",
+            "CW",
+            "rtty",
+            "bye",
+            "sett",
+            "skimmer",
+            "version",
+            ",",
+            "20m,40m",
+            ",,",
+            " ",
+            "\t",
+            "\r",
+            "\n",
+            "\u{0}",
+            "\u{e9}",
+            "\u{df}",
+        ];
+        for i in 0..10_000 {
+            // Half the lines start with a real command, so the argument
+            // parsers run.
+            let mut line = match i % 6 {
+                0 => "sh/dx ".to_string(),
+                2 => "set dx filter ".to_string(),
+                4 => "set dx filter unique > ".to_string(),
+                _ => String::new(),
+            };
+            for _ in 0..next() % 8 {
+                line.push_str(pieces[next() as usize % pieces.len()]);
+                if next() % 2 == 0 {
+                    line.push(' ');
+                }
+            }
+            let _ = parse(&line);
+        }
+    }
 }
