@@ -6998,6 +6998,80 @@ Malta:  15:  28:  EU:  35.9:  -14.4:  -1.0:  9H:
         );
     }
 
+    // ---- MAN-735: a W1AW bulletin is never a canonical spot ----
+
+    /// The opening of an ARRL bulletin from `call`: `QST` and `DE <call>`,
+    /// no CQ and no exchange.
+    fn man735_bulletin(call: &str) -> Vec<&str> {
+        vec![
+            "QST",
+            "QST",
+            "QST",
+            "DE",
+            call,
+            call,
+            call,
+            "ARLB001",
+            "ARRL",
+            "BULLETIN",
+            "1",
+            "ARLB001",
+            "FROM",
+            "ARRL",
+            "HEADQUARTERS",
+        ]
+    }
+
+    #[test]
+    fn man735_bulletin_frame_caps_w1aw_not_other_calls() {
+        // W1AW sends the bulletin on 21.0675 MHz (track 1). The same words
+        // with K5ARH in W1AW's place go out on 21.030 MHz (track 2): the
+        // cap follows the call, not the bulletin frame.
+        let mut v = recording(CTY_FIXTURE);
+        man635_meta(&mut v, 1, 21_067_500.0);
+        man635_meta(&mut v, 2, 21_030_000.0);
+        let mut spots = Vec::new();
+        for (track_id, call) in [(1, "W1AW"), (2, "K5ARH")] {
+            let words = man735_bulletin(call);
+            for start in [0, 400_000] {
+                spots.extend(run(&transmission_events(track_id, &words, start), &mut v));
+            }
+        }
+
+        let w1aw: Vec<_> = spots.iter().filter(|s| s.callsign == "W1AW").collect();
+        assert_eq!(w1aw.len(), 1, "{spots:?}");
+        assert_eq!(w1aw[0].policy_level, SpotPolicy::Permissive);
+        assert_eq!(w1aw[0].spot_type, SpotType::De);
+        assert!((w1aw[0].freq_hz - 21_067_500.0).abs() < 1_000.0);
+        let k5arh: Vec<_> = spots.iter().filter(|s| s.callsign == "K5ARH").collect();
+        assert_eq!(k5arh.len(), 1, "{spots:?}");
+        assert_eq!(k5arh[0].policy_level, SpotPolicy::Canonical);
+        assert!(
+            spots
+                .iter()
+                .all(|s| s.callsign == "W1AW" || s.callsign == "K5ARH"),
+            "{spots:?}"
+        );
+
+        let log = v.take_decisions();
+        let w1aw_log = decisions_for(&log, "W1AW");
+        let capped: Vec<_> = w1aw_log
+            .iter()
+            .filter(|d| d.verdict == Verdict::Withheld && d.reason == Some(Reason::W1aw))
+            .collect();
+        assert_eq!(capped.len(), 1, "decided once: {log:?}");
+        assert!(
+            w1aw_log.iter().all(|d| d.verdict != Verdict::Spotted),
+            "{log:?}"
+        );
+        assert!(
+            decisions_for(&log, "K5ARH")
+                .iter()
+                .any(|d| d.verdict == Verdict::Spotted),
+            "{log:?}"
+        );
+    }
+
     #[test]
     fn a_held_spot_newly_allowlisted_spots_even_if_not_found() {
         let lookup = Arc::new(ScriptedLookup::default());

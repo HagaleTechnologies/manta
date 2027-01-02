@@ -164,6 +164,7 @@ PEER_SPOTS = [("W0RH", 14041000.0, 160)]
 
 DESIGN_STDOUT = """spotters: all
 min_spotters: 1
+policy: canonical
 manta spots: 4
 RBN truth rows excluded (callsign shape manta's grammar can never accept): 0
 RBN truth unique call+kHz bins in window: 2
@@ -413,7 +414,7 @@ class ReceiverEvidenceTests(unittest.TestCase):
                                 "--sample-rate-hz", "192000", "--show-samples", "0"])
         self.assertEqual(code, 0)
         self.assertEqual(out.getvalue(), (
-            "spotters: all\nmin_spotters: 1\nmanta spots: 0\n"
+            "spotters: all\nmin_spotters: 1\npolicy: canonical\nmanta spots: 0\n"
             "RBN truth rows excluded (callsign shape manta's grammar can never accept): 0\n"
             "RBN truth unique call+kHz bins in window: 0\ntrue positives: 0\n"
             "  between RBN reports on its frequency: 0\n"
@@ -561,6 +562,7 @@ MIXED_SPOTS = BRACKET_SPOTS + [
 
 BRACKET_DESIGN_STDOUT = """spotters: all
 min_spotters: 1
+policy: canonical
 manta spots: 6
 RBN truth rows excluded (callsign shape manta's grammar can never accept): 0
 RBN truth unique call+kHz bins in window: 4
@@ -786,12 +788,13 @@ class BracketTests(unittest.TestCase):
         code, out, _ = self.run_main(*args, "--bracket-s", "0")
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        self.assertEqual(lines[:3], ["spotters: all", "min_spotters: 1", "bracket_s: 0"])
+        self.assertEqual(lines[:4], ["spotters: all", "min_spotters: 1", "policy: canonical",
+                                     "bracket_s: 0"])
         for line in ("true positives: 2", "  between RBN reports on its frequency: 0",
                      "precision: 33.333%", "recall:    50.000%"):
             self.assertIn(line, lines)
         code, out, _ = self.run_main(*args, "--bracket-s", "600")
-        self.assertEqual((code, out.splitlines()[2]), (0, "bracket_s: 600"))
+        self.assertEqual((code, out.splitlines()[3]), (0, "bracket_s: 600"))
         for extra in ((), ("--bracket-s", "900")):
             with self.subTest(extra=extra):
                 code, out, _ = self.run_main(*args, *extra)
@@ -856,6 +859,7 @@ BUST_ARGS = ["hour-0100.json", "rbn-0100.csv", "--capture-start", HOUR_START,
              "--sample-rate-hz", "192000"]
 BUST_DESIGN_COUNTS = """spotters: all
 min_spotters: 1
+policy: canonical
 bust day: rbn-20261217.csv, 45 CW CQ and DX spots from 11 spotters, 2026-12-17 01:00:00Z to 02:01:20Z
 manta spots: 7
 RBN truth rows excluded (callsign shape manta's grammar can never accept): 0

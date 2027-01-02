@@ -119,6 +119,18 @@ the git history and `docs/DECISIONS/`.
   unchanged. See
   [the decision record](docs/DECISIONS/2026-12-27-man765-distinct-track-verdict.md).
 
+### Changed
+
+- MAN-735: `scripts/score-against-rbn.py` now scores canonical spots by
+  default, the spots an RBN-style output sends. A `permissive` spot, such
+  as a W1AW bulletin or code-practice copy (MAN-635), no longer counts as a
+  false RBN spot, and recall counts only what a scored spot matched.
+  `--policy all` scores every spot, as before. Every grade
+  now prints `policy:` after `min_spotters:`. `score_report()` still
+  defaults to all, so `scripts/corpus.py` and `scripts/progress-trend.py`
+  keep their numbers. Decoder output is unchanged. See
+  [the decision record](docs/DECISIONS/2027-01-02-man735-rbn-grade-scores-canonical-spots.md).
+
 ### Fixed
 
 - MAN-770: a server that accepts manta's login and then hangs up is no longer retried once a second forever. Every reconnect loop reset its wait to 1 s as soon as a session reached login, its first spot line, its first sample or its first valid packet, so such a server got up to 86,400 logins and WARN lines a day. Now only a session that stayed up for at least 60 s restarts the wait at 1 s; a shorter one grows it like a failed connect (1, 2, 4 ... 60 s). The rule is shared by the `[[rbn_uplink]]` uplink, the `[rbn_compare]` feed, the skimmer relay, live input reconnects and the HPSDR group. A connection that had been healthy for a minute is still retried after 1 s. See [the decision record](docs/DECISIONS/2026-12-28-man770-reconnect-stable-uptime.md).
