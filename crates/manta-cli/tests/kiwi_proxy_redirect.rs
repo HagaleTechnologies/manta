@@ -7,8 +7,8 @@
 //! These tests drive the real `manta listen` binary against a loopback fake
 //! proxy that answers every upgrade with a 307, in front of
 //! `common::fake_kiwi_streaming`, and assert what an operator sees: startup
-//! passing the source open to `manta: listening;` with the receiver behind
-//! the proxy serving the Kiwi session, or a redirect loop ending startup
+//! reaching `ready: decoding` with the receiver behind the proxy serving IQ,
+//! or a redirect loop ending startup
 //! with an error that names the configured host. `kiwi.rs`'s unit tests pin the hop
 //! limit, the statuses followed and the refused targets.
 //! (docs/DECISIONS/2027-01-02-man739-kiwi-proxy-redirect.md)
@@ -18,6 +18,7 @@ mod common;
 use common::{expect_line, line_channel, wait_bounded, KillOnDrop};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -28,18 +29,22 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(60);
 
 /// Runs `manta listen` against the fake proxy on `kiwi_port`, stderr piped.
-fn spawn_manta(kiwi_port: u16) -> KillOnDrop {
+fn spawn_manta(kiwi_port: u16, config: Option<&Path>) -> KillOnDrop {
+    let mut command = common::manta();
+    command.args([
+        "listen",
+        "--kiwi-host",
+        "127.0.0.1",
+        "--kiwi-port",
+        &kiwi_port.to_string(),
+        "--kiwi-freq-hz",
+        "14025000",
+    ]);
+    if let Some(config) = config {
+        command.arg("--config").arg(config);
+    }
     KillOnDrop(
-        common::manta()
-            .args([
-                "listen",
-                "--kiwi-host",
-                "127.0.0.1",
-                "--kiwi-port",
-                &kiwi_port.to_string(),
-                "--kiwi-freq-hz",
-                "14025000",
-            ])
+        command
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -107,13 +112,8 @@ fn spawn_redirecting_proxy(
 }
 
 /// AC2: `manta listen` pointed at a proxy that 307s the upgrade to a
-/// receiver gets past startup. The first source open is fatal at startup
-/// and runs before `manta: listening;` (`run_cmd.rs`), so that line means
-/// the handshake through the proxy completed; the fake receiver's own
-/// result confirms it served the Kiwi session. `ready: decoding` is not
-/// awaited: it follows the live calibration window, which a real-time
-/// fake does not fill inside this test's bound. Before MAN-739 startup
-/// failed with `HTTP error: 307 Temporary Redirect`.
+/// receiver reaches its first decode batch. The spot server must be enabled
+/// for the daemon to report `ready: decoding`.
 #[test]
 fn manta_connects_through_a_redirecting_kiwi_proxy() {
     let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -125,9 +125,17 @@ fn manta_connects_through_a_redirecting_kiwi_proxy() {
     };
     let (proxy_port, requests, proxy) = spawn_redirecting_proxy(&done, move |_| receiver_port);
 
-    let mut child = spawn_manta(proxy_port);
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("manta.toml");
+    std::fs::write(
+        &config,
+        "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\n\
+         metrics_bind_addr = \"127.0.0.1\"\ntelnet_port = 0\njson_port = 0\nmetrics_port = 0\n",
+    )
+    .unwrap();
+    let mut child = spawn_manta(proxy_port, Some(&config));
     let stderr = line_channel(child.0.stderr.take().expect("stderr piped"));
-    expect_line(&stderr, &["manta: listening;"], WAIT);
+    expect_line(&stderr, &["ready: decoding", "source=kiwi"], WAIT);
     done.store(true, Ordering::Relaxed);
     drop(child);
     // `Err` when manta never completed the Kiwi handshake with it.
@@ -150,7 +158,7 @@ fn a_redirect_loop_stops_startup_with_the_named_error() {
     let done = Arc::new(AtomicBool::new(false));
     let (proxy_port, requests, proxy) = spawn_redirecting_proxy(&done, |own_port| own_port);
 
-    let mut child = spawn_manta(proxy_port);
+    let mut child = spawn_manta(proxy_port, None);
     let stderr = line_channel(child.0.stderr.take().expect("stderr piped"));
     let status = wait_bounded(&mut child.0, WAIT);
     done.store(true, Ordering::Relaxed);

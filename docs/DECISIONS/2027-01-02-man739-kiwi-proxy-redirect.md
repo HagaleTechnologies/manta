@@ -52,13 +52,18 @@ entry first.
 - **D5. Keep manta's own `/<ts>/SND` path on every hop; take only host and
   port from `Location`.** The real proxy echoes the path, so this equals
   following `Location` for the known case, and a hostile `Location` cannot
-  choose what manta requests. A relative `Location` keeps the current hop's
-  host and port; a missing port means 80; an out-of-range port is unusable;
-  an IPv6 literal loses its brackets to resolve and gets them back in the
+  choose what manta requests. A relative `Location` without an explicit
+  scheme keeps the current hop's host and port. For an absolute target,
+  a missing port means 80 and an out-of-range port is unusable.
+  An IPv6 literal loses its brackets to resolve and gets them back in the
   request URL.
 - **D6. Follow to any host, not only the same host.** The ticket says to
   follow `Location`, and a same-host rule would fail closed on a layout this
-  work cannot rule out. The risk is the STRIDE row below.
+  work cannot rule out. The configured password is sent after a redirect
+  only when the final hostname matches the configured host and the final
+  TCP peer IP matches the first connection. The port can change. Other
+  destinations receive the public Kiwi authentication command with an empty
+  password. The STRIDE row describes the remaining network risk.
 - **D7. One handshake deadline for all hops.** MAN-804's 20 s
   `HANDSHAKE_TIMEOUT` starts after the first TCP connect and covers every hop
   and the `sample_rate` wait; it is checked before each later hop opens.
@@ -68,10 +73,6 @@ entry first.
   attempt for about 30 + 20 + 30 = 80 s instead of MAN-804's 50 s; a
   direct receiver keeps the 50 s bound. A hop refused because the deadline
   has passed is reported as MAN-804's `KiwiSDR handshake timed out` error.
-- **D6 note (self-review).** Limiting redirect targets to public addresses
-  or to `*.proxy.kiwisdr.com` was considered and not built: D6 follows the
-  ticket, the target gets one blind GET, and a hostile listed host gains no
-  password it could not already read by accepting the upgrade itself.
 - **D8. Errors name the configured host and port, never peer text.** No
   error echoes a `Location` value. A later hop that cannot be opened reports
   `KiwiSDR <host>:<port> redirected to an address manta could not connect
@@ -91,7 +92,7 @@ entry first.
 
 | # | Category | Finding | Disposition |
 |---|---|---|---|
-| 11 | Spoofing / Tampering | A hostile listed receiver can redirect manta's upgrade to any host and port it names (D6). | **Accepted risk (bounded)**: at most 5 hops (D3); the path is fixed to `/<ts>/SND` (D5), so each hop sees one blind GET with upgrade headers and its answer reaches only the operator's log; `https`/`wss` targets are refused before any connection (D4); errors never echo the target (D8). No new password exposure: the listed host could already accept the upgrade and read `SET auth` itself. |
+| 11 | Spoofing / Tampering / Information Disclosure | A redirect can make manta contact a different host or port, including services on private networks. If that destination upgrades, manta sends Kiwi authentication and tuning commands and can consume its IQ data. | Up to five redirects use manta's fixed upgrade path (D3, D5). TLS targets are refused before connecting (D4). The configured password is limited to the host and peer IP in D6. Restricting which network destinations can receive the upgrade requires a change to D6. |
 
 ## Live check
 
@@ -106,7 +107,7 @@ had been cut off the same way after three probes. The redirect itself rests on
 research's probes (307 to the same host on 8073, then 101) and on the fakes
 below. Run the test by hand when a proxy receiver is reachable.
 
-## Before and after (implement phase, Linux)
+## Regression checks
 
 - `cargo test -p manta-input --locked --lib kiwi`: 63 passed, 1 ignored
   before the live test was added (55 existing plus 8 new: AC1
@@ -118,14 +119,12 @@ below. Run the test by hand when a proxy receiver is reachable.
   `a_non_redirect_status_keeps_the_handshake_error_text` and
   `redirects_301_302_and_308_are_followed_like_307`, and
   `redirect_target_reads_only_the_host_and_port`).
-- `cargo test -p manta-cli --test kiwi_proxy_redirect`: `manta listen`
-  against a fake proxy that 307s to `common::fake_kiwi_streaming` gets past
-  the fatal first open to `manta: listening;`, and the fake receiver serves
-  the Kiwi session; a proxy that redirects to itself ends startup non-zero
+- `cargo test -p manta-cli --test kiwi_proxy_redirect`: a configured
+  `manta listen` behind a fake proxy that 307s to
+  `common::fake_kiwi_streaming` reaches `ready: decoding` after processing
+  its first batch of IQ. A proxy that redirects to itself ends startup non-zero
   with `127.0.0.1:<port> redirected too many times (more than 5 redirects)`
-  after 6 requests. The daemon test waits for `manta: listening;`, not
-  `ready: decoding`: the ready line follows the live calibration window,
-  which the real-time fake did not fill within the test's 60 s bound.
+  after 6 requests.
 
 ## Consequences
 

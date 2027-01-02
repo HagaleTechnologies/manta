@@ -333,11 +333,12 @@ type RedirectAnswer = Box<tungstenite::handshake::client::Response>;
 /// connection, already open to the configured target; each later hop
 /// opens its own. A redirect's connection is dropped (closed) before the
 /// next one opens, so manta never holds two connections to a proxy at
-/// once (D10).
+/// once (D10). The returned flag permits sending the configured password
+/// only to the configured host at the first hop's peer IP.
 fn follow_upgrade_redirects(
     chain: UpgradeChain<'_>,
     tcp: TcpStream,
-) -> Result<WebSocket<DeadlineStream>> {
+) -> Result<(WebSocket<DeadlineStream>, bool)> {
     let UpgradeChain {
         host,
         port,
@@ -347,6 +348,7 @@ fn follow_upgrade_redirects(
     } = chain;
     let mut hop_host = host.to_string();
     let mut hop_port = port;
+    let first_ip = tcp.peer_addr().ok().map(|addr| addr.ip());
     let mut first = Some(tcp);
     let mut redirects = 0;
     loop {
@@ -362,7 +364,17 @@ fn follow_upgrade_redirects(
             }
         };
         let answer = match open_upgraded_socket(tcp, &hop_host, hop_port, path, deadline)? {
-            Ok(socket) => return Ok(socket),
+            Ok(socket) => {
+                let may_send_password = redirects == 0
+                    || (hop_host.eq_ignore_ascii_case(host)
+                        && first_ip.is_some_and(|ip| {
+                            socket
+                                .get_ref()
+                                .peer_addr()
+                                .is_ok_and(|addr| addr.ip() == ip)
+                        }));
+                return Ok((socket, may_send_password));
+            }
             Err(answer) => answer,
         };
         if redirects == MAX_UPGRADE_REDIRECTS {
@@ -453,15 +465,28 @@ enum RedirectTarget {
 }
 
 /// MAN-739 D5: only the host and port of `location` are used; the path
-/// stays manta's own. A relative `Location` keeps the current hop's host
+/// stays manta's own. A path-relative `Location` keeps the current hop's host
 /// and port, a missing port means 80, and an IPv6 literal loses its
 /// brackets so it resolves.
 fn redirect_target(location: Option<&str>, host: &str, port: u16) -> RedirectTarget {
-    let Some(uri) = location.and_then(|l| l.parse::<tungstenite::http::Uri>().ok()) else {
+    let Some(location) = location.filter(|location| !location.is_empty()) else {
+        return RedirectTarget::Unusable;
+    };
+    // http::Uri expects an HTTP request target. A bare relative path can
+    // parse as an authority or fail outright, so validate it as a path.
+    let first_segment = location.split(['/', '?', '#']).next().unwrap_or_default();
+    if !first_segment.contains(':') {
+        let path = format!("/{location}");
+        if path.parse::<tungstenite::http::uri::PathAndQuery>().is_ok() {
+            return RedirectTarget::Follow(host.to_string(), port);
+        }
+        return RedirectTarget::Unusable;
+    }
+
+    let Ok(uri) = location.parse::<tungstenite::http::Uri>() else {
         return RedirectTarget::Unusable;
     };
     let (scheme, authority) = match (uri.scheme_str(), uri.authority()) {
-        (None, None) => return RedirectTarget::Follow(host.to_string(), port),
         (Some(scheme), Some(authority)) => (scheme.to_ascii_lowercase(), authority),
         _ => return RedirectTarget::Unusable,
     };
@@ -704,7 +729,7 @@ impl KiwiIqSource {
             .as_millis();
         // MAN-739 D5: every hop requests manta's own path.
         let path = format!("/{timestamp}/SND");
-        let mut socket = follow_upgrade_redirects(
+        let (mut socket, may_send_password) = follow_upgrade_redirects(
             UpgradeChain {
                 host,
                 port,
@@ -717,6 +742,9 @@ impl KiwiIqSource {
         .map_err(timed_out)?;
         socket.get_mut().set_poll(READ_TIMEOUT);
 
+        // Keep the public Kiwi handshake on redirects to a different host
+        // or IP while limiting where the configured password goes.
+        let password = if may_send_password { password } else { "" };
         socket
             .send(Message::Text(
                 format!("SET auth t=kiwi p={password}").into(),
@@ -1698,23 +1726,63 @@ mod tests {
         format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
     }
 
-    /// MAN-739: a fake receiver behind a redirect. It records the path and
-    /// `Host` header of the upgrade it accepts, then plays a Kiwi that
-    /// reports `sample_rate=12000`.
-    fn spawn_redirected_receiver() -> (u16, std::thread::JoinHandle<(String, String)>) {
+    fn accept_redirected_receiver(
+        listener: &std::net::TcpListener,
+        timeout: Duration,
+    ) -> std::io::Result<TcpStream> {
+        use std::io::{Error, ErrorKind};
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // BSD/macOS sockets inherit the listener's mode.
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::new(ErrorKind::TimedOut, "no redirected connection"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn the_fake_redirect_receiver_times_out_without_a_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = accept_redirected_receiver(&listener, Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    struct RedirectedSession {
+        path: String,
+        host: String,
+        auth: tungstenite::Utf8Bytes,
+    }
+
+    /// MAN-739: a fake receiver behind a redirect. It records the upgrade
+    /// path, `Host` header and authentication command, and reports
+    /// `sample_rate=12000`.
+    fn spawn_redirected_receiver() -> (u16, std::thread::JoinHandle<RedirectedSession>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept_redirected_receiver(&listener, CONNECT_TIMEOUT).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             let mut seen = (String::new(), String::new());
             let mut ws = tungstenite::accept_hdr(stream, CapturePathAndHost(&mut seen)).unwrap();
-            let _ = ws.read(); // SET auth
-            let _ = ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()));
+            let auth = ws.read().unwrap().into_text().unwrap();
+            ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()))
+                .unwrap();
             while ws.read().is_ok() {}
-            seen
+            let (path, host) = seen;
+            RedirectedSession { path, host, auth }
         });
         (port, server)
     }
@@ -1764,14 +1832,52 @@ mod tests {
                 &format!("http://127.0.0.1:{receiver_port}{path}"),
             )
         });
-        let result = connect_through(proxy.port);
-        let (path, host) = receiver.join().unwrap();
-        result.unwrap();
+        connect_through(proxy.port).unwrap();
+        let RedirectedSession { path, host, .. } = receiver.join().unwrap();
         let proxy_paths = proxy.paths();
         assert_eq!(proxy_paths.len(), 1, "one request to the proxy");
         assert!(proxy_paths[0].ends_with("/SND"), "{proxy_paths:?}");
         assert_eq!(path, proxy_paths[0], "the receiver sees manta's own path");
         assert_eq!(host, format!("127.0.0.1:{receiver_port}"));
+    }
+
+    #[test]
+    fn path_relative_locations_keep_the_current_hop_and_request_path() {
+        let proxy = FakeRedirector::spawn(|index, _, _| {
+            let location = ["next/SND", "next", "../next/SND", "?next", "#next", "/next"][index];
+            redirect_answer("307 Temporary Redirect", location)
+        });
+        let err = connect_through(proxy.port).expect_err("the relative redirects form a loop");
+        assert!(err.contains("redirected too many times"), "{err}");
+        let paths = proxy.paths();
+        assert_eq!(paths.len(), 1 + MAX_UPGRADE_REDIRECTS);
+        assert!(paths.iter().all(|path| path == &paths[0]), "{paths:?}");
+    }
+
+    #[test]
+    fn redirects_only_send_the_password_to_the_configured_host() {
+        for (target_host, expected_auth) in [
+            ("127.0.0.1", "SET auth t=kiwi p=test-password"),
+            ("localhost", "SET auth t=kiwi p="),
+        ] {
+            let (receiver_port, receiver) = spawn_redirected_receiver();
+            let proxy = FakeRedirector::spawn(move |_, _, path| {
+                redirect_answer(
+                    "307 Temporary Redirect",
+                    &format!("http://{target_host}:{receiver_port}{path}"),
+                )
+            });
+            let src = KiwiIqSource::connect(
+                "127.0.0.1",
+                proxy.port,
+                14_025_000.0,
+                "test-password",
+                DEFAULT_STREAM_RATE_HZ,
+            )
+            .unwrap();
+            drop(src);
+            assert_eq!(receiver.join().unwrap().auth.as_str(), expected_auth);
+        }
     }
 
     /// MAN-739 AC6: 301, 302 and 308 are followed the same way as 307.
@@ -1786,9 +1892,9 @@ mod tests {
             let proxy = FakeRedirector::spawn(move |_, _, path| {
                 redirect_answer(status, &format!("http://127.0.0.1:{receiver_port}{path}"))
             });
-            let result = connect_through(proxy.port);
+            connect_through(proxy.port)
+                .unwrap_or_else(|e| panic!("{status} was not followed: {e}"));
             receiver.join().unwrap();
-            result.unwrap_or_else(|e| panic!("{status} was not followed: {e}"));
         }
     }
 
@@ -1830,9 +1936,8 @@ mod tests {
                 &format!("http://127.0.0.1:{next}{path}"),
             )
         });
-        let result = connect_through(chain.port);
+        connect_through(chain.port).unwrap();
         receiver.join().unwrap();
-        result.unwrap();
         assert_eq!(chain.paths().len(), MAX_UPGRADE_REDIRECTS);
     }
 
