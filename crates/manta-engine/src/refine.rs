@@ -542,7 +542,8 @@ impl RefineScheduler {
                 decode_cfg.refine.learned_admit_below,
                 fs,
             )),
-            // Every CLI path attaches a reader for a non-off mode, and
+            // Every CLI path that runs this scheduler attaches a reader
+            // for a non-off mode, and
             // `RefineConfig::validate` demands the weights, so only a
             // library caller that skipped the attach lands here: say so
             // rather than run without the reader in silence.

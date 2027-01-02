@@ -5,7 +5,7 @@
 
 use crate::config::{EnsembleFile, Loaded};
 use crate::resolve::SpotResolved;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use manta_decode::decoder::DecodeConfig;
 use manta_engine::ensemble::{EnsembleConfig, EnsembleMember, SpotTuning};
 use manta_engine::{DetectorConfig, PipelineConfig};
@@ -111,6 +111,13 @@ fn load_profile(name: &str, path: &std::path::Path) -> Result<(MemberProfile, Op
         )
     });
     let decode = crate::merge_cli_prior(None, loaded.decode.clone(), &shown.to_string())
+        .with_context(|| context.clone())?;
+    // MAN-868: no command-line flag reaches a member's `[decode.refine]`,
+    // so its learned keys are final here and get the full check.
+    decode
+        .refine
+        .validate()
+        .map_err(|note| anyhow!("[decode.refine] {note} in {}", loaded.origin))
         .with_context(|| context.clone())?;
     Ok((
         MemberProfile {
@@ -315,6 +322,24 @@ mod tests {
             )),
             "{err}"
         );
+    }
+
+    /// MAN-868 (AC5): no flag reaches a member's `[decode.refine]`, so a
+    /// member profile that names a learned mode without weights is still
+    /// refused when it loads, with the text it had before.
+    #[test]
+    fn a_profile_with_a_learned_mode_and_no_weights_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = main_with(dir.path(), Some("[decode.refine]\nlearned = \"observe\"\n"));
+        let err = err_of(&loaded);
+        assert!(
+            err.starts_with(
+                "[[ensemble.member]] \"v11dw\": [decode.refine] learned = \"observe\" needs \
+                 learned_weights, the path of a .mlw weights file in "
+            ),
+            "{err}"
+        );
+        assert!(err.ends_with("v11dw.toml"), "{err}");
     }
 
     #[test]

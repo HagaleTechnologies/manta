@@ -236,10 +236,28 @@ impl RefineConfig {
         (self.lookback_secs * 375.0).round() as usize
     }
 
-    /// Range-checks the table, in the repo's unchanged error style. `Ok`
-    /// for the defaults and for every legal override; the note names the
-    /// offending key and its legal range.
+    /// Range-checks the final settings, in the repo's unchanged error
+    /// style. `Ok` for the defaults and for every legal override; the note
+    /// names the offending key and its legal range. A non-off `learned`
+    /// needs `learned_weights` here.
     pub fn validate(&self) -> Result<(), String> {
+        self.check(true)
+    }
+
+    /// MAN-868: [`validate`](Self::validate) for a table as a config file
+    /// gives it, before command-line overrides. Every check but one: a
+    /// non-off `learned` without `learned_weights` passes, because
+    /// `--learned-weights` can still name the file and `--learned off` can
+    /// still turn the reader off. The final settings get `validate`.
+    pub fn validate_table(&self) -> Result<(), String> {
+        self.check(false)
+    }
+
+    /// The checks behind [`validate`](Self::validate) and
+    /// [`validate_table`](Self::validate_table), in one fixed order so no
+    /// message or precedence differs between them. `final_settings` gates
+    /// the one check a command-line flag can still satisfy.
+    fn check(&self, final_settings: bool) -> Result<(), String> {
         let lookback_ok = self.lookback_secs == 0.0
             || (self.lookback_secs.is_finite() && (4.0..=10.0).contains(&self.lookback_secs));
         if !self.lookback_secs.is_finite() || !lookback_ok {
@@ -268,8 +286,9 @@ impl RefineConfig {
         }
         // MAN-645: the three learned keys, in the same single-choke-point
         // style. `<origin>` is appended by the CLI's
-        // `validate_decode_config`, as for every message above.
-        if self.learned != LearnedMode::Off && self.learned_weights.is_none() {
+        // `validate_decode_config`, as for every message above. MAN-868:
+        // the weights check runs on the final settings only.
+        if final_settings && self.learned != LearnedMode::Off && self.learned_weights.is_none() {
             return Err(format!(
                 "learned = \"{}\" needs learned_weights, the path of a .mlw weights file",
                 self.learned.key()
@@ -3110,6 +3129,40 @@ mod tests {
     impl WordPrior for NoBonus {
         fn reading_bonus(&self, _reading: &str) -> f32 {
             0.0
+        }
+    }
+
+    /// MAN-868 (AC4): a table as a config file gives it may name a learned
+    /// mode without weights, because a command-line flag can still supply
+    /// them or turn the reader off. The final settings still need them,
+    /// and every other learned check still fails on the table.
+    #[test]
+    fn refine_validate_table_leaves_the_weights_to_the_final_settings() {
+        for mode in [LearnedMode::Observe, LearnedMode::Apply] {
+            let no_weights = RefineConfig {
+                learned: mode,
+                ..RefineConfig::default()
+            };
+            assert_eq!(no_weights.validate_table(), Ok(()));
+            assert!(no_weights.validate().is_err());
+            let disabled = RefineConfig {
+                learned: mode,
+                enabled: false,
+                ..RefineConfig::default()
+            };
+            assert_eq!(
+                disabled.validate_table().unwrap_err(),
+                format!(
+                    "learned = \"{}\" needs enabled = true and lookback_secs of at least 4.0",
+                    mode.key()
+                )
+            );
+            let out_of_range = RefineConfig {
+                learned: mode,
+                learned_admit_below: 1.5,
+                ..RefineConfig::default()
+            };
+            assert!(out_of_range.validate_table().is_err());
         }
     }
 
