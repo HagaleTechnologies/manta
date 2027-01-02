@@ -434,3 +434,75 @@ fn learned_report_is_byte_identical_across_runs() {
     assert_eq!(outs[0], outs[1]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AC1: `learned = "off"` with the other keys set prints the same
+/// bytes as a default decode with no config at all.
+#[test]
+fn learned_off_output_is_byte_identical_to_default() {
+    let dir = std::env::temp_dir().join(format!("man645-identity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = fixture(&dir);
+    let (weights, _) = write_weights(&dir);
+    let plain = decode(&wav, &["--json".as_ref()]);
+    assert!(plain.status.success());
+    let cfg = dir.join("off.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[decode.refine]\nlearned = \"off\"\nlearned_weights = \"{}\"\n\
+             learned_admit_below = 1.0\n",
+            weights.display()
+        ),
+    )
+    .unwrap();
+    let off = decode(
+        &wav,
+        &["--json".as_ref(), "--config".as_ref(), cfg.as_os_str()],
+    );
+    assert!(off.status.success());
+    assert_eq!(
+        plain.stdout, off.stdout,
+        "learned = \"off\" must keep the report byte-identical to the default"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MAN-645 code review: the live paths share the decode path's config
+/// seam, so `run` (and `listen`, the same `prepare` core, and every
+/// SIGHUP reload of it) loads the weights file too. A run config with
+/// `learned = "apply"` and a missing weights file fails before the
+/// source opens, instead of validating and then quietly running with
+/// no second reader.
+#[test]
+fn run_config_with_learned_mode_loads_the_weights() {
+    let dir = std::env::temp_dir().join(format!("man645-run-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = fixture(&dir);
+    let missing = dir.join("missing.mlw");
+    let cfg = dir.join("run-learned.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[decode.refine]\nlearned = \"apply\"\nlearned_weights = \"{}\"\n",
+            missing.display()
+        ),
+    )
+    .unwrap();
+    let out = manta()
+        .args(["run", "--source"])
+        .arg(&wav)
+        .args(["--json", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "a run config naming a missing weights file must fail, not run without the reader"
+    );
+    let err = String::from_utf8(out.stderr.clone()).unwrap();
+    assert!(
+        err.contains("cannot read learned weights") && err.contains("missing.mlw"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

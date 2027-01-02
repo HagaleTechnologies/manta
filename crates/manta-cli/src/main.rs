@@ -3388,6 +3388,12 @@ fn prepare_config_for(
     }
     pipeline.decode = decode;
     attach_language_prior(&mut pipeline, &resolved.spot, None)?;
+    // MAN-645: every live path loads the reader here too, so
+    // `[decode.refine] learned` works in `run`/`listen` (totals only,
+    // D10) and a bad or missing weights file fails before any source
+    // opens. A SIGHUP reload re-runs this, so `config check` keeps
+    // meaning "a reload passes".
+    let _ = attach_learned_reader(&mut pipeline.decode, &loaded.origin)?;
     Ok(Prepared {
         config_path,
         loaded,
@@ -3900,6 +3906,9 @@ fn run_command() -> Result<std::process::ExitCode> {
                 build_pipeline_config(0.0, &spot, loaded.detector, decode.engine)?;
             pipeline.decode = decode;
             attach_language_prior(&mut pipeline, &spot, None)?;
+            // MAN-645: the reader loads wherever the prior attaches, so
+            // the oracle honors `[decode.refine] learned` too.
+            let _ = attach_learned_reader(&mut pipeline.decode, &loaded.origin)?;
             let cfg = pipeline.decode.clone();
             let (results, summary) =
                 manta_testkit::oracle::run_oracle(&iq, fs, center, &spots, window_s, &cfg)?;
