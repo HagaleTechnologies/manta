@@ -111,6 +111,7 @@ else
   suite ci_failure_summary
   suite socket_test_repeat
   suite ensemble_tools
+  suite spot_bench_score
   step "cargo test --workspace --locked"
 fi
 

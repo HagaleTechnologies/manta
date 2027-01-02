@@ -13,6 +13,9 @@ To be ported to manta-testkit; until then they run from here with `python3 -I`.
   error rate (spaces ignored), word-boundary precision/recall, spot recall and
   false spots. `LISTEN_STDERR` is `manta listen --source OUT.cf32 --source-iq`
   stderr; `OBS.jsonl` is `manta decode OUT.cf32 --observations OBS.jsonl`.
+  A slot's decoded text is every line whose kHz label is within 60 Hz of
+  the slot, joined in the order `listen` printed them; a label that flips
+  between lines does not reorder the text (MAN-615).
 - `attribute.py DECODE.json OBS.jsonl RBN.csv --capture-start T --fs RATE
   [--spotter CALL]`: for every call a reference skimmer spotted that manta did
   not, the phase that lost it (no track, not decoded, garbled, segmentation,
