@@ -152,9 +152,13 @@ pub struct Spot {
     /// `confirmed` when the pattern tier's repetition requirement is met,
     /// otherwise `tentative`. CLI JSON only (MAN-106).
     pub emission_state: EmissionState,
-    /// The admission level this spot was published at (MAN-610): every spot
-    /// the validator publishes today meets the canonical bar and is stamped
-    /// [`SpotPolicy::Canonical`]. `policyLevel` in CLI JSON.
+    /// The admission level this spot was published at (MAN-610):
+    /// [`SpotPolicy::Canonical`] unless a rule caps it at
+    /// [`SpotPolicy::Permissive`]. A call that is exactly W1AW is always
+    /// permissive (MAN-635), as are a probable misread under `[spot]
+    /// misread_hold` (MAN-673) and a call fewer than `agree` ensemble
+    /// settings spotted (MAN-729). Canonical outputs omit permissive spots.
+    /// `policyLevel` in CLI JSON.
     pub policy_level: SpotPolicy,
     pub track_id: u32,
     pub sample_ts: u64,

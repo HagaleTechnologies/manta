@@ -5678,3 +5678,25 @@ fn config_docs_quote_the_readable_password_note() {
         );
     }
 }
+
+/// MAN-681: the MAN-610 record's MAN-624 plan keeps the `json_spot_policy`
+/// default MAN-635 shipped, so a cqdx node with no key stays canonical-only.
+#[test]
+fn man610_record_plans_the_shipped_json_spot_policy_default() {
+    let record = doc("docs/DECISIONS/2026-12-16-man610-per-output-spot-policies.md");
+    let plan = squash_whitespace(section(&record, "Follow-up scope (MAN-624)"));
+    let server: manta_server::config::ServerConfig =
+        toml::from_str("station_callsign = \"K1AW\"").unwrap();
+    let default = serde_json::to_string(&server.json_spot_policy).unwrap();
+    let default = default.trim_matches('"');
+    assert!(
+        plan.contains(&format!(
+            "`[server] json_spot_policy` already ships (MAN-635) and keeps its `{default}` default"
+        )),
+        "the MAN-624 plan must keep json_spot_policy's shipped default, {default}"
+    );
+    assert!(
+        !plan.contains("json_spot_policy` defaults to `permissive`"),
+        "the MAN-624 plan still defaults json_spot_policy to permissive"
+    );
+}

@@ -1163,9 +1163,10 @@ sample time. See
   spot in a pure `Grader`, one runs the feed client (§7), and a 5 s tick
   grades every spot whose window has closed and publishes the record with
   `SpotBus::publish_grade`. The bus has a second broadcast channel for the
-  JSON stream only: `subscribe_json()` carries every spot plus grade lines
-  in publish order, and telnet and the uplink keep `subscribe()`, which
-  carries spots only. Every `[rbn_compare]` key needs a restart; a SIGHUP
+  JSON stream only: `subscribe_json()` carries each spot at or above
+  `[server] json_spot_policy` (canonical by default, MAN-635) plus grade
+  lines in publish order, and telnet and the uplink keep `subscribe()`,
+  which carries canonical spots only. Every `[rbn_compare]` key needs a restart; a SIGHUP
   reload names a changed one in its restart warning. The comparator runs
   in the async server layer, not the decode loop, so decode determinism
   and the CPU-budget benches are untouched. Metrics, rendered only when

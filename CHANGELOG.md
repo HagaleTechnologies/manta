@@ -517,9 +517,22 @@ acceptance gates.
   [docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md](docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md).
 - MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
   `canonical` or `permissive`: the admission level the spot was published
-  at. Every spot is `canonical` for now, an exempt single-copy `tentative`
-  spot included. The decoded spot set is unchanged. Per-output policies
-  follow in MAN-624.
+  at. A spot is `canonical`, an exempt single-copy `tentative` spot
+  included, unless a rule caps it at `permissive`: W1AW (MAN-635, below),
+  a probable misread under `[spot] misread_hold` (MAN-673) or a call fewer
+  than `agree` `[ensemble]` settings spotted (MAN-729). The decoded spot
+  set is unchanged. First-copy `permissive` spots and the remaining
+  per-output policies follow in MAN-624.
+- MAN-635: W1AW is admitted at `permissive` only, at every frequency; a
+  portable form such as `W1AW/4` is an ordinary call. Canonical outputs
+  (telnet live and `sh/dx`, the RBN uplink, live RBN comparison and
+  PSKReporter) omit it; CLI output and local WSJT-X keep it, and its
+  `candidateDecision` is `withheld`/`w1aw`. `[server].json_spot_policy`
+  (`"canonical"` or `"permissive"`, restart-only) sets the lowest level
+  the JSON Lines and WebSocket stream carries, live and on resume. It
+  defaults to `"canonical"`, so a cqdx node with no key still receives
+  canonical spots only. See
+  [docs/DECISIONS/2026-12-18-man635-w1aw-permissive-only.md](docs/DECISIONS/2026-12-18-man635-w1aw-permissive-only.md).
 - MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
   `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
   `/usr/bin/manta`, the systemd service (enabled, not started) and
