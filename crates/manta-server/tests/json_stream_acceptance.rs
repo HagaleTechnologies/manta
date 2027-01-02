@@ -658,9 +658,10 @@ async fn a_websocket_handshake_flooded_past_65536_bytes_is_rejected_not_buffered
 }
 
 /// MAN-322 scenario "JSON consumers see the mode": an RTTY spot is
-/// emitted with `mode` "RTTY", `wpm` null and `baud` 45.45 on raw TCP and
-/// WebSocket alike; a CW spot published next keeps `mode` "CW", an integer
-/// `wpm` and `baud` null. Both carry all 30 keys.
+/// emitted with `mode` "RTTY" and `baud` 45.45 on raw TCP and WebSocket
+/// alike; a CW spot published next keeps `mode` "CW", an integer `wpm` and
+/// `baud` null. MAN-629: the RTTY spot has no `wpm` key and 29 keys; the
+/// CW spot carries all 30.
 #[tokio::test]
 async fn an_rtty_spot_carries_mode_rtty_and_baud_not_wpm() {
     let (addr, bus, _metrics, _shutdown_tx) = spawn_server().await;
@@ -688,9 +689,9 @@ async fn an_rtty_spot_carries_mode_rtty_and_baud_not_wpm() {
     ] {
         assert_eq!(rtty["dxCall"], "W1AW", "{rtty}");
         assert_eq!(rtty["mode"], "RTTY", "{rtty}");
-        assert!(rtty.get("wpm").is_some_and(|w| w.is_null()), "{rtty}");
+        assert!(rtty.get("wpm").is_none(), "{rtty}");
         assert_eq!(rtty["baud"], 45.45, "{rtty}");
-        assert_eq!(rtty.as_object().unwrap().len(), 30, "{rtty}");
+        assert_eq!(rtty.as_object().unwrap().len(), 29, "{rtty}");
 
         assert_eq!(cw["dxCall"], "JA1ABC", "{cw}");
         assert_eq!(cw["mode"], "CW", "{cw}");
@@ -738,8 +739,8 @@ async fn tcp_and_websocket_clients_share_the_same_port() {
 }
 
 /// MAN-323: an FT8 spot published with `publish_ftx` reaches a TCP client
-/// and a WebSocket client on the same port as a 30-key spot line labelled
-/// FT8. The telnet server and the uplink read `SpotBus::subscribe`, which
+/// and a WebSocket client on the same port as a spot line labelled FT8.
+/// MAN-629: it has 29 keys, with no `wpm` key. The telnet server and the uplink read `SpotBus::subscribe`, which
 /// receives nothing.
 #[tokio::test]
 async fn an_ft8_spot_reaches_the_json_stream_labelled_ft8() {
@@ -769,10 +770,13 @@ async fn an_ft8_spot_reaches_the_json_stream_labelled_ft8() {
         assert_eq!(value["snrRefHz"], 2500);
         assert_eq!(value["timestamp"], 1_730_462_415);
         assert_eq!(value["seq"], 1);
-        assert!(value["wpm"].is_null(), "{value}");
-        assert!(value["baud"].is_null(), "{value}");
-        assert!(value["decodeConfidence"].is_null(), "{value}");
-        assert_eq!(value.as_object().unwrap().len(), 30, "{value}");
+        assert!(value.get("wpm").is_none(), "{value}");
+        assert!(value.get("baud").is_some_and(|b| b.is_null()), "{value}");
+        assert!(
+            value.get("decodeConfidence").is_some_and(|c| c.is_null()),
+            "{value}"
+        );
+        assert_eq!(value.as_object().unwrap().len(), 29, "{value}");
     }
     assert!(matches!(
         telnet_channel.try_recv(),

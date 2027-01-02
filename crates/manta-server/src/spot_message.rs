@@ -220,7 +220,11 @@ pub struct SpotMessage {
     pub snr: Option<i32>,
     /// The reference bandwidth `snr` is quoted in. MAN-102 / D3.
     pub snr_ref_hz: u32,
-    /// CW keying speed; `null` on an RTTY spot, which carries `baud` (MAN-322).
+    /// CW keying speed. MAN-629: the key is absent on RTTY, FT8 and FT4
+    /// spots (dispensa Q-0093); an RTTY spot carries `baud` (MAN-322). cqdx
+    /// drops a CW spot with no `wpm`, and `wire_wpm` is `Some` for every CW
+    /// spot, so a CW spot always has the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wpm: Option<i32>,
     /// RTTY symbol rate in baud, two decimals; `null` on a CW spot.
     /// MAN-322; agreed for spots.v1 in dispensa Q-0085.
@@ -256,7 +260,9 @@ pub fn wire_frequency_hz(spot: &Spot) -> i64 {
 }
 
 /// A spot's JSON `wpm`: the decoder's estimate rounded to whole WPM, or
-/// `None` on a non-CW spot, whose speed is `baud` (MAN-322).
+/// `None` on a non-CW spot, whose speed is `baud` (MAN-322) and which
+/// omits the key (MAN-629). It must stay `Some` for every CW spot, or the
+/// key would vanish from a CW line and cqdx would drop it.
 /// MAN-301: shared with the live comparator for the same reason as
 /// [`wire_frequency_hz`].
 pub fn wire_wpm(spot: &Spot) -> Option<i32> {
@@ -382,11 +388,12 @@ impl SpotMessage {
     }
 
     /// MAN-323: the wire message for one FT8/FT4 `CQ` decoded from an IQ
-    /// stream. The same 30 keys as [`SpotMessage::from_spot`], with the
-    /// geography and `de*` fields resolved the same way. `timestamp` is the
-    /// slot's UTC start in whole seconds, `snr` the decoder's own estimate
-    /// (WSJT-X's 2500 Hz reference), `dxGrid` the grid the `CQ` carried, and
-    /// `wpm`/`baud`/`rst`/`decodeConfidence`/`channelizerResolutionHz` are `null`.
+    /// stream. The keys of a CW [`SpotMessage::from_spot`] less `wpm`,
+    /// which a non-CW spot omits (MAN-629), so 29, with the geography and
+    /// `de*` fields resolved the same way. `timestamp` is the slot's UTC
+    /// start in whole seconds, `snr` the decoder's own estimate (WSJT-X's
+    /// 2500 Hz reference), `dxGrid` the grid the `CQ` carried, and
+    /// `baud`/`rst`/`decodeConfidence`/`channelizerResolutionHz` are `null`.
     pub fn from_ftx(
         spot: &FtxSpot,
         station_call: &str,
@@ -423,6 +430,7 @@ impl SpotMessage {
             de_continent: de.continent,
             snr: Some(spot.snr_db),
             snr_ref_hz: SNR_REF_HZ,
+            // MAN-629: omitted from the line, not `null`.
             wpm: None,
             baud: None,
             rst: None,
@@ -1185,7 +1193,7 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
     }
 
     /// MAN-272: a spot whose track decoded neither annotation still sends
-    /// both keys -- SPOT-SCHEMA's keys-are-never-omitted invariant.
+    /// both keys. Only `wpm` on a non-CW spot is ever omitted (MAN-629).
     #[test]
     fn a_spot_without_message_content_sends_null_rst_and_false_qrl() {
         let cty = cty::Table::parse(CTY_FIXTURE);
@@ -1207,17 +1215,50 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
     }
 
     /// MAN-322, the ticket's JSON scenario at the message level: an RTTY
-    /// spot is labelled `RTTY` and carries baud, never WPM.
+    /// spot is labelled `RTTY` and carries baud, never WPM. MAN-629: the
+    /// `wpm` key is absent, not `null`, so `baud` follows `snrRefHz`.
     #[test]
-    fn an_rtty_spot_is_mode_rtty_with_baud_and_null_wpm() {
+    fn an_rtty_spot_serializes_baud_and_omits_wpm() {
         let cty = cty::Table::parse(CTY_FIXTURE);
         let msg = SpotMessage::from_spot(&rtty_spot(), "W1AW", None, &cty, "v", 0, 1, 0);
         let line = serde_json::to_string(&msg).unwrap();
         assert!(line.contains(r#""mode":"RTTY""#), "got {line}");
         assert!(
-            line.contains(r#""wpm":null,"baud":45.45,"rst":null"#),
+            line.contains(r#""snrRefHz":2500,"baud":45.45,"rst":null"#),
             "got {line}"
         );
+        let value = serde_json::to_value(&msg).unwrap();
+        assert!(value.get("wpm").is_none(), "{value}");
+        assert_eq!(value.as_object().unwrap().len(), 29, "{value}");
+    }
+
+    /// MAN-629: cqdx drops a CW spot with no `wpm` key, so every CW spot
+    /// keeps it, whatever speed the decoder reported. Omission on the wire
+    /// rests on `wire_wpm` never returning `None` for CW.
+    #[test]
+    fn cw_wpm_is_present_for_edge_case_speeds() {
+        let cty = cty::Table::parse(CTY_FIXTURE);
+        for (wpm, wire) in [
+            (0.0_f32, 0_i64),
+            (f32::NAN, 0),
+            (1.0e10, i64::from(i32::MAX)),
+            (28.0, 28),
+        ] {
+            let spot = Spot {
+                wpm,
+                ..sample_spot()
+            };
+            assert!(wire_wpm(&spot).is_some(), "wpm {wpm}");
+            let msg = SpotMessage::from_spot(&spot, "W1AW", None, &cty, "v", 0, 1, 0);
+            let value = serde_json::to_value(&msg).unwrap();
+            assert_eq!(value["mode"], "CW", "{value}");
+            assert_eq!(
+                value.get("wpm").and_then(serde_json::Value::as_i64),
+                Some(wire),
+                "wpm {wpm}: {value}"
+            );
+            assert_eq!(value.as_object().unwrap().len(), 30, "{value}");
+        }
     }
 
     /// MAN-322: `baud` is never omitted; a CW spot sends it as `null`,
@@ -1265,8 +1306,9 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
         }
     }
 
-    /// MAN-323 devex 3: an FT8 spot keeps the 30 keys in their order, with
-    /// the FTx-specific values and nulls.
+    /// MAN-323 devex 3: an FT8 spot keeps the CW keys in their order, with
+    /// the FTx-specific values and nulls. MAN-629: less `wpm`, which a
+    /// non-CW spot omits, so 29 keys.
     #[test]
     fn an_ft8_spot_renders_as_devex_3() {
         let cty = cty::Table::parse(manta_spot::CTY_DAT);
@@ -1287,7 +1329,10 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
         let keys = |v: &serde_json::Value| -> Vec<String> {
             v.as_object().unwrap().keys().cloned().collect()
         };
-        assert_eq!(keys(&json), keys(&cw));
+        let cw_without_wpm: Vec<String> = keys(&cw).into_iter().filter(|k| k != "wpm").collect();
+        assert_eq!(keys(&json), cw_without_wpm);
+        assert_eq!(keys(&json).len(), 29);
+        assert!(json.get("wpm").is_none(), "{json}");
         assert_eq!(json["mode"], "FT8");
         assert_eq!(json["dxCall"], "W1AW");
         assert_eq!(json["dxGrid"], "FN31");
@@ -1300,14 +1345,8 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
         assert_eq!(json["seq"], 42);
         assert_eq!(json["qrlQuery"], false);
         assert_eq!(json["dxDxcc"], 291);
-        for key in [
-            "wpm",
-            "baud",
-            "rst",
-            "decodeConfidence",
-            "channelizerResolutionHz",
-        ] {
-            assert!(json[key].is_null(), "{key}: {json}");
+        for key in ["baud", "rst", "decodeConfidence", "channelizerResolutionHz"] {
+            assert!(json.get(key).is_some_and(|v| v.is_null()), "{key}: {json}");
         }
     }
 
@@ -1347,5 +1386,10 @@ Japan:            25: 45: AS:  36.0: 138.0:  9.0:  JA:
         assert_eq!(msg.mode, "FT4");
         assert_eq!(msg.dx_grid, None);
         assert_eq!(msg.id, "W3XYZ:1:FT4:1730462407:W1AW");
+        // MAN-629: an FT4 spot omits `wpm`, like FT8 and RTTY.
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["mode"], "FT4", "{value}");
+        assert!(value.get("wpm").is_none(), "{value}");
+        assert_eq!(value.as_object().unwrap().len(), 29, "{value}");
     }
 }
