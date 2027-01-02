@@ -7,16 +7,18 @@
 //! `RecvError::Lagged` instead of stalling the sender -- callers should
 //! treat `Lagged` as "disconnect this client," not "catch up."
 //!
-//! Two channels carry the same spots (MAN-301): telnet and the RBN uplink
-//! read [`SpotBus::subscribe`], spots only; the JSON stream reads
-//! [`SpotBus::subscribe_json`], which carries every spot plus, with
-//! `[rbn_compare]` enabled, each `spotGrade` record in publish order. With
-//! no grades published the JSON channel carries exactly the spots.
+//! Telnet and the RBN uplink read [`SpotBus::subscribe`], canonical spots
+//! only (MAN-301, MAN-635). The JSON stream reads
+//! [`SpotBus::subscribe_json`], which carries each spot at or above
+//! `[server] json_spot_policy` plus, with `[rbn_compare]` enabled, each
+//! `spotGrade` record in publish order. With no grades published and the
+//! default canonical policy, the JSON channel carries exactly the spots
+//! [`SpotBus::subscribe`] carries.
 //! FT8/FT4 spots decoded from the IQ streams (MAN-323,
 //! [`SpotBus::publish_ftx`]) are JSON-only records too: they share the
 //! stream's `seq` and resume history and never reach telnet or the uplink.
 //!
-//! A fourth channel carries relayed spots (MAN-320) to the RBN uplink only:
+//! Another channel carries relayed spots (MAN-320) to the RBN uplink only:
 //! [`SpotBus::publish_relay`] / [`SpotBus::subscribe_relay`]. Telnet, the
 //! JSON stream and the live-state stream never read it, so another local
 //! program's spots never appear on manta's own outputs.
@@ -366,7 +368,12 @@ impl SpotBus {
         self
     }
 
-    /// Publishes one validated spot to every current subscriber. No-op
+    /// Publishes one validated spot to the subscribers its admission level
+    /// reaches (MAN-635). [`SpotBus::subscribe_permissive`] (local WSJT-X)
+    /// gets every spot. [`SpotBus::subscribe`] and the `sh/dx` history get
+    /// canonical spots only, so a W1AW spot never reaches them. The JSON
+    /// stream, live and resume, gets a spot at or above `[server]
+    /// json_spot_policy`, and only such a spot takes a `seq`. No-op
     /// (not an error) when there are zero subscribers -- a spot server
     /// with no connected clients is the common case, not a failure.
     /// Returns ceiling evictions still inside the window, for the caller to count.
