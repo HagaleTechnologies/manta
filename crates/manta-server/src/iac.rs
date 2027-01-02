@@ -267,4 +267,33 @@ mod tests {
         );
         assert!(!replies.is_empty());
     }
+    #[test]
+    fn iac_filter_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6961_6331_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        // IAC, the verbs, SB, SE, NOP, and the line bytes.
+        let special = [255u8, 255, 251, 252, 253, 254, 250, 240, 241, 0, 13, 10];
+        let mut filter = IacFilter::new();
+        for i in 0..200_000 {
+            // One filter for the whole stream, as a connection has, half the
+            // bytes framing, so every state and the reply bound are reached.
+            let b = if next() % 2 == 0 {
+                special[next() as usize % special.len()]
+            } else {
+                next() as u8
+            };
+            if let Some(app) = filter.push(b) {
+                assert_ne!(app, 255, "0xFF must never reach the line");
+            }
+            if i % 20_000 == 0 {
+                assert!(filter.take_replies().len() <= MAX_NEGOTIATION_REPLY_BYTES);
+            }
+            assert!(filter.has_replies() || filter.take_replies().is_empty());
+        }
+    }
 }

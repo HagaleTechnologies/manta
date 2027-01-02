@@ -160,4 +160,93 @@ mod tests {
     fn a_message_shorter_than_its_type_is_malformed() {
         assert_eq!(parse_binary(&[2]), Binary::Malformed);
     }
+    #[test]
+    fn parse_binary_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x7364_7231_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            let len = (next() % 64) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Half the inputs carry the primary-IQ type, so the payload
+            // check and the sample decoder run.
+            if i % 2 == 0 && bytes.len() >= 2 {
+                bytes[..2].copy_from_slice(&2u16.to_le_bytes());
+            }
+            if let Binary::PrimaryIq(payload) = parse_binary(&bytes) {
+                decode_iq(payload, &mut Vec::new());
+            }
+        }
+    }
+
+    #[test]
+    fn parse_text_never_panics_on_arbitrary_text() {
+        let mut state: u64 = 0x7364_7232_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let values = [
+            "\"x\"",
+            "7",
+            "-1.5e300",
+            "true",
+            "null",
+            "[]",
+            "{}",
+            "[[[[1]]]]",
+            "\"\\ud800\"",
+            "99999999999999999999999",
+        ];
+        let pieces = [
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            ":",
+            "\"",
+            "\\",
+            "event_type",
+            "property",
+            "value",
+            "device",
+            "\"primary\"",
+            "true",
+            "null",
+            "1e999",
+            "-0",
+            "\u{e9}",
+            "\u{0}",
+        ];
+        for i in 0..10_000 {
+            let text: String = if i % 2 == 0 {
+                // Half the inputs are a well-formed envelope around an
+                // arbitrary value, so the value coercion runs.
+                format!(
+                    r#"{{"event_type":"property_changed","property":"p","value":{}}}"#,
+                    values[next() as usize % values.len()]
+                )
+            } else {
+                (0..next() % 24)
+                    .map(|_| pieces[next() as usize % pieces.len()])
+                    .collect()
+            };
+            let _ = parse_text(&text);
+        }
+        // Nesting far past serde_json's recursion limit is an error, not a
+        // stack overflow.
+        let deep = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(parse_text(&deep).is_err());
+        assert!(parse_text(&format!(
+            r#"{{"event_type":"e","property":"p","value":{deep}}}"#
+        ))
+        .is_err());
+    }
 }

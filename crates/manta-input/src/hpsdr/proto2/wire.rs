@@ -935,4 +935,76 @@ mod tests {
         assert_eq!(t.observe(1101 - 65), SeqEvent::Restart);
         assert_eq!(t.observe(1101 - 64), SeqEvent::InOrder);
     }
+    #[test]
+    fn parse_iq_datagram_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6870_3231_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            // Three in four inputs declare 24-bit samples and 238 per frame,
+            // so the sample decoder runs. The odd-numbered inputs are then
+            // resized to any length, so a quarter are cut short with both
+            // fields intact as far as they reach.
+            let mut bytes: Vec<u8> = (0..IQ_DATAGRAM_LEN).map(|_| next() as u8).collect();
+            if i % 4 != 3 {
+                bytes[IQ_BITS..IQ_BITS + 2].copy_from_slice(&BITS_PER_SAMPLE.to_be_bytes());
+                bytes[IQ_SAMPLES..IQ_SAMPLES + 2]
+                    .copy_from_slice(&(SAMPLES_PER_DATAGRAM as u16).to_be_bytes());
+            }
+            if i % 2 == 1 {
+                bytes.resize((next() % 1500) as usize, next() as u8);
+            }
+            let mut out = Vec::new();
+            match parse_iq_datagram(&bytes, &mut out) {
+                Ok(_) => assert_eq!(out.len(), SAMPLES_PER_DATAGRAM),
+                Err(_) => assert!(out.is_empty()),
+            }
+        }
+    }
+
+    #[test]
+    fn adc_overload_bits_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6870_3232_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            let len = if i % 2 == 0 {
+                STATUS_LEN
+            } else {
+                (next() % 100) as usize
+            };
+            let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            assert_eq!(adc_overload_bits(&bytes).is_some(), len == STATUS_LEN);
+        }
+    }
+
+    #[test]
+    fn seq_tracker_never_panics_on_arbitrary_sequence_numbers() {
+        let mut state: u64 = 0x6870_3233_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let mut tracker = SeqTracker::new();
+        let mut seq = 0u32;
+        for _ in 0..10_000 {
+            seq = match next() % 6 {
+                0 => next(),
+                1 => 0,
+                2 => seq.wrapping_sub(next() % 100),
+                _ => seq.wrapping_add(next() % 4),
+            };
+            let _ = tracker.observe(seq);
+        }
+    }
 }

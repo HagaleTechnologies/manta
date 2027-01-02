@@ -3207,4 +3207,72 @@ mod tests {
             "{text}"
         );
     }
+    #[test]
+    fn parse_snd_frame_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6b69_7769_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let counters = InputHealthCounters::new();
+        let mut tracker = SndSeqTracker::default();
+        for i in 0..10_000 {
+            // Half the inputs reach the fixed 17-byte header, so the sample
+            // reader runs.
+            let len = if i % 2 == 0 {
+                17 + (next() % 80) as usize
+            } else {
+                (next() % 96) as usize
+            };
+            let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            assert_eq!(parse_snd_frame(&bytes).is_none(), len < 17);
+            // One tracker across frames, so the sequence arithmetic sees
+            // arbitrary jumps.
+            let _ = account_snd_frame(&counters, &mut tracker, &bytes);
+        }
+    }
+
+    #[test]
+    fn parse_kv_f64_never_panics_on_arbitrary_text() {
+        let mut state: u64 = 0x6b69_7770_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let pieces = [
+            "sample_rate",
+            "audio_rate",
+            "=",
+            " ",
+            "\t",
+            "\u{0}",
+            "12000",
+            "-1",
+            "1e999",
+            "NaN",
+            "inf",
+            ".",
+            "\u{e9}",
+            "audio_init=0",
+            "load_cfg",
+        ];
+        for i in 0..10_000 {
+            let text: String = if i % 2 == 0 {
+                (0..next() % 12)
+                    .map(|_| pieces[next() as usize % pieces.len()])
+                    .collect()
+            } else {
+                // As `handle_frame` builds it: lossy text from raw bytes.
+                let bytes: Vec<u8> = (0..next() % 64).map(|_| next() as u8).collect();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            for key in ["sample_rate", "audio_rate"] {
+                let _ = parse_kv_f64(&text, key);
+            }
+        }
+    }
 }
