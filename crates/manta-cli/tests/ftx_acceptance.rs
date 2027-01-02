@@ -159,7 +159,10 @@ mod enabled {
         assert_eq!(spot["timestamp"], BOUNDARY);
         assert_eq!(spot["timestamp"].as_u64().unwrap() % 15, 0);
         assert!((14_075_230..=14_075_238).contains(&spot["frequency"].as_u64().unwrap()));
-        assert!(spot["wpm"].is_null());
+        // MAN-629: a non-CW spot omits `wpm`; `spot["wpm"]` would read a
+        // missing key as `null` too, so test for the key itself.
+        assert!(spot.get("wpm").is_none(), "{spot}");
+        assert_eq!(spot.as_object().unwrap().len(), 29, "{spot}");
         // Publication and metric accounting occur on the decode thread.
         // Allow the counter update to complete after the socket gets the spot.
         let metric_deadline = Instant::now() + Duration::from_secs(5);

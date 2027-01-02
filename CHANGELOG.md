@@ -121,6 +121,13 @@ the git history and `docs/DECISIONS/`.
 
 ### Changed
 
+- MAN-629: RTTY, FT8 and FT4 spots on the `:7301` JSON Lines and WebSocket
+  stream no longer carry a `wpm` key. They used to send `"wpm":null`; now
+  they have 29 keys and `baud` follows `snrRefHz`. A CW spot keeps all 30
+  keys and its integer `wpm`. A consumer that required `wpm` on every spot
+  must accept it missing on a non-CW spot, as dispensa's `spots.v1` and
+  cqdx (since CQD-985) do. Decoder output is unchanged. See
+  [the decision record](docs/DECISIONS/2027-01-02-man629-non-cw-spot-wpm.md).
 - MAN-735: `scripts/score-against-rbn.py` now scores canonical spots by
   default, the spots an RBN-style output sends. A `permissive` spot, such
   as a W1AW bulletin or code-practice copy (MAN-635), no longer counts as a
