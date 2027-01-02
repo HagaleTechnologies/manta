@@ -98,6 +98,14 @@ pub(crate) fn check(config_flag: Option<PathBuf>) -> Result<()> {
     for note in notes(&prepared.loaded, &prepared.resolved, source) {
         eprintln!("{note}");
     }
+    // MAN-774: outside `notes()`, which has no path and returns early without `[server]`.
+    if let Some(text) = prepared
+        .config_path
+        .as_deref()
+        .and_then(|p| crate::config::readable_secrets(&prepared.loaded, p))
+    {
+        eprintln!("note: {text}");
+    }
     if prepared.loaded.ensemble.is_some() {
         eprintln!("{RUN_REFUSES_ENSEMBLE_NOTE}");
     }

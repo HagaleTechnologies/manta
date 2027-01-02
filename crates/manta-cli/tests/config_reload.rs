@@ -486,3 +486,103 @@ fn sighup_does_not_drop_a_kiwisdr_source() {
     drop(daemon);
     fake.join().unwrap().unwrap();
 }
+
+/// MAN-774 scenario "The daemon says so once at startup": a 0644 config
+/// holding a KiwiSDR password logs one `warning:` before `manta: listening;`,
+/// a SIGHUP reload does not repeat it, and the run continues.
+#[test]
+fn a_world_readable_config_with_a_password_warns_once_at_startup() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const NOTE: &str = "other users on this machine can read";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let kiwi_port = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("manta.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{}\n[input]\ntype = \"kiwi\"\nhost = \"127.0.0.1\"\nport = {kiwi_port}\n\
+             freq_hz = 14025000.0\npassword = \"s3cret\"\n",
+            server_toml("", "")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(dir.path().join("bl.txt"), "K1AW\n").unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let fake = std::thread::spawn({
+        let done = done.clone();
+        move || fake_kiwi(listener, done)
+    });
+
+    let mut daemon = KillOnDrop(
+        common::manta()
+            .args(["run", "--config"])
+            .arg(&config)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = line_channel(daemon.0.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + LINE_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = stderr
+            .recv_timeout(left)
+            .unwrap_or_else(|e| panic!("no `manta: listening;` ({e}); stderr so far: {seen:#?}"));
+        let listening = line.contains("manta: listening;");
+        seen.push(line);
+        if listening {
+            break;
+        }
+    }
+    let warnings: Vec<&String> = seen.iter().filter(|l| l.contains(NOTE)).collect();
+    assert_eq!(warnings.len(), 1, "stderr: {seen:#?}");
+    let warning = warnings[0];
+    assert!(warning.starts_with("warning: "), "{warning}");
+    assert!(warning.contains(&config.display().to_string()), "{warning}");
+    assert!(warning.contains("chmod 600"), "{warning}");
+    std::thread::sleep(Duration::from_millis(500));
+
+    for _ in 0..2 {
+        assert_eq!(
+            unsafe { libc::kill(daemon.0.id() as i32, libc::SIGHUP) },
+            0,
+            "kill(SIGHUP) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let deadline = Instant::now() + LINE_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = stderr
+                .recv_timeout(left)
+                .unwrap_or_else(|e| panic!("no `reload: applied` ({e}); stderr so far: {seen:#?}"));
+            let applied = line.contains("reload: applied");
+            seen.push(line);
+            if applied {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(
+        seen.iter().filter(|l| l.contains(NOTE)).count(),
+        1,
+        "a reload repeated the warning; stderr: {seen:#?}"
+    );
+    assert!(
+        !seen.iter().any(|l| l.contains("s3cret")),
+        "stderr: {seen:#?}"
+    );
+    assert!(
+        daemon.0.try_wait().unwrap().is_none(),
+        "manta exited; stderr: {seen:#?}"
+    );
+
+    done.store(true, Ordering::Relaxed);
+    drop(daemon);
+    fake.join().unwrap().unwrap();
+}

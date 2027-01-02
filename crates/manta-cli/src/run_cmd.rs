@@ -486,6 +486,14 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
         pipeline: cfg,
         lists_in_use,
     } = prepare_live(cli, config, engine, false, None)?;
+    // MAN-774: a config file that holds a password every local user can
+    // read. Once per process: a SIGHUP reload runs `prepare_config`, not this.
+    if let Some(text) = config_path
+        .as_deref()
+        .and_then(|p| config::readable_secrets(&loaded, p))
+    {
+        logging::warning(&format!("warning: {text}"));
+    }
     let scheduled_single = loaded.inputs.len() == 1
         && (loaded.recording.is_some()
             || loaded
