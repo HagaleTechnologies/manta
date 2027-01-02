@@ -537,6 +537,15 @@
 # to 5. Changes need a restart.
 #known_call_copies = 0
 
+# Spot a MASTER.SCP call that is never framed by CQ or DE, such as
+# "W3VD W3VD" answering a station, once this many separate copies of it
+# were heard on one track within 600 s. The spot has type "heard" and is
+# permissive only: CLI output, local WSJT-X and a json_spot_policy =
+# "permissive" stream carry it, while telnet, the RBN uplink, PSKReporter
+# and the default JSON stream never do. 0 is off (the default); otherwise
+# 3 to 10. 4 is the recommended value. Changes need a restart.
+#heard_call_copies = 0
+
 # Keep a probable misread of a known active call off canonical output
 # (telnet, RBN uplink): an unknown call one character from a call active
 # within 100 Hz in the last hour, copied in fewer than 3 transmissions with

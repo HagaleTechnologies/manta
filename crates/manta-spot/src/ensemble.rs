@@ -50,11 +50,19 @@
 //! - Clusters whose latest report is more than `window_s` older than the
 //!   newest spot seen are pruned.
 //!
+//! MAN-618: a `heard` spot (a MASTER.SCP call copied bare, never framed)
+//! passes through at `permissive` without joining a cluster, so it never
+//! counts toward `agree` and never becomes `canonical`, however many
+//! members hear it. A call the stage already published near here withholds
+//! it, and heard reports have their own dedupe, so they never change how a
+//! framed report is judged.
+//!
 //! The spot that completes agreement is the one published (plan decision
 //! D8): a live stream cannot wait to learn which member copies a call most.
 //! Callers offer spots in member order within each batch, so the output is
 //! deterministic for a deterministic input.
 
+use crate::context::SpotType;
 use crate::dedupe::{Dedupe, DedupeOutcome, SUPPRESSION_SECONDS};
 use crate::validator::{Spot, SpotPolicy};
 use std::collections::BTreeMap;
@@ -136,6 +144,10 @@ pub struct Agreement {
     pin_window_samples: u64,
     newest_ts: u64,
     dedupe: Dedupe,
+    /// MAN-618: heard spots' own dedupe, apart from `dedupe`, so a heard
+    /// report never changes the stored type a framed report is judged
+    /// against and turning `heard_call_copies` on changes no other spot.
+    heard_dedupe: Dedupe,
     counts: AgreementCounts,
 }
 
@@ -175,6 +187,7 @@ impl Agreement {
             pin_window_samples: (SUPPRESSION_SECONDS * fs) as u64,
             newest_ts: 0,
             dedupe: Dedupe::new(fs),
+            heard_dedupe: Dedupe::new(fs),
             counts: AgreementCounts::default(),
         }
     }
@@ -195,6 +208,37 @@ impl Agreement {
         let ts = spot.sample_ts;
         self.newest_ts = self.newest_ts.max(ts);
         self.prune();
+        // MAN-618: a heard spot is permissive only, so it joins no cluster
+        // and never counts toward agreement.
+        if spot.spot_type == SpotType::Heard {
+            let level = SpotPolicy::Permissive;
+            // A call the stage already published near here covers the
+            // heard report. Read-only, so the main dedupe is exactly as
+            // with the rule off.
+            if self
+                .dedupe
+                .holds_in_window(&spot.callsign, spot.freq_hz, ts)
+            {
+                self.counts.withheld += 1;
+                return None;
+            }
+            let outcome = self.heard_dedupe.assess_at(
+                &spot.callsign,
+                spot.freq_hz,
+                spot.snr_db,
+                spot.spot_type,
+                ts,
+                input,
+                level,
+            );
+            if outcome != DedupeOutcome::Emit {
+                self.counts.withheld += 1;
+                return None;
+            }
+            self.counts.permissive += 1;
+            spot.policy_level = level;
+            return Some(spot);
+        }
         let (cluster, agreed) = self.join(member, &spot);
         let level = if agreed {
             SpotPolicy::Canonical
@@ -358,13 +402,13 @@ impl Agreement {
             !pins.is_empty()
         });
         self.dedupe.sweep(cutoff);
+        self.heard_dedupe.sweep(cutoff);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::SpotType;
     use crate::validator::{EmissionState, SpotMode};
 
     const FS: f64 = 96_000.0;
@@ -413,6 +457,68 @@ mod tests {
 
     const P: Option<SpotPolicy> = Some(SpotPolicy::Permissive);
     const C: Option<SpotPolicy> = Some(SpotPolicy::Canonical);
+
+    /// MAN-618 (AC8): every member hears W3VD bare and spots it `heard`. The
+    /// first report publishes at `permissive` (a forged `canonical` level is
+    /// capped too), the rest are repeats, and no report joins agreement, so
+    /// W3VD is never `canonical`. A later framed `de` spot from one member
+    /// still needs a second member to agree before it is `canonical`.
+    #[test]
+    fn man618_heard_spots_never_join_agreement() {
+        let mut a = stage(2);
+        let heard = |freq_hz, ts| Spot {
+            spot_type: SpotType::Heard,
+            ..spot("W3VD", freq_hz, ts)
+        };
+        let published = [
+            a.offer(V10DW, heard(14_025_000.0, 0), 0),
+            a.offer(V11DW, heard(14_025_010.0, secs(5)), 0),
+            a.offer(PRIMARY, heard(14_025_020.0, secs(10)), 0),
+        ];
+        let levels: Vec<_> = published.iter().cloned().map(level).collect();
+        assert_eq!(levels, [P, None, None]);
+        assert_eq!(published[0].as_ref().unwrap().spot_type, SpotType::Heard);
+        assert_eq!(
+            a.counts(),
+            AgreementCounts {
+                canonical: 0,
+                permissive: 1,
+                withheld: 2
+            }
+        );
+        assert!(
+            !a.clusters.contains_key("W3VD"),
+            "a heard spot opens no cluster"
+        );
+        // The heard reports counted toward nothing: one member's framed
+        // spot is still permissive, and a second member's makes it canonical.
+        let de = |freq_hz, ts| Spot {
+            spot_type: SpotType::De,
+            ..spot("W3VD", freq_hz, ts)
+        };
+        assert_eq!(level(a.offer(V10DW, de(14_025_000.0, secs(20)), 0)), P);
+        assert_eq!(level(a.offer(V11DW, de(14_025_010.0, secs(25)), 0)), C);
+    }
+
+    /// MAN-618: a heard report between two framed reports of one call from
+    /// one member changes nothing. The second `de` is still a repeat, as
+    /// with no heard report, and the heard report itself is covered by the
+    /// `de` already published.
+    #[test]
+    fn man618_a_heard_report_never_reopens_a_framed_repeat() {
+        let mut a = stage(2);
+        let de = |ts| Spot {
+            spot_type: SpotType::De,
+            ..spot("W3VD", 14_025_000.0, ts)
+        };
+        let heard = Spot {
+            spot_type: SpotType::Heard,
+            ..spot("W3VD", 14_025_010.0, secs(10))
+        };
+        assert_eq!(level(a.offer(V10DW, de(0), 0)), P);
+        assert_eq!(level(a.offer(V11DW, heard, 0)), None);
+        assert_eq!(level(a.offer(V10DW, de(secs(30)), 0)), None);
+    }
 
     /// AC1: `v10dw` and `v11dw` both spot K9JB within 150 Hz and 120 s. The
     /// first report goes out at `permissive`, the second at `canonical`,

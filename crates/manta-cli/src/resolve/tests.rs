@@ -68,6 +68,27 @@ fn known_call_copies_reaches_the_pipeline_config() {
     assert_eq!(off.known_call_copies, 0);
 }
 
+/// MAN-618: `heard_call_copies` reaches the pipeline config, and is 0 (off)
+/// when unset.
+#[test]
+fn heard_call_copies_reaches_the_pipeline_config() {
+    let spot = config::SpotFile {
+        heard_call_copies: 4,
+        ..Default::default()
+    };
+    let r = resolve_spot(vec![], None, None, None, None, None, &spot);
+    let (cfg, _) = build_pipeline_config(0.0, &r, Default::default(), Engine::Legacy).unwrap();
+    assert_eq!(cfg.heard_call_copies, 4);
+    let (off, _) = build_pipeline_config(
+        0.0,
+        &resolve_spot(vec![], None, None, None, None, None, &Default::default()),
+        Default::default(),
+        Engine::Legacy,
+    )
+    .unwrap();
+    assert_eq!(off.heard_call_copies, 0);
+}
+
 /// MAN-673: `misread_hold` reaches the pipeline config, and with it on the
 /// active-calls file is loaded; a missing file loads none and the key off
 /// reads no file at all.

@@ -438,6 +438,10 @@ pub(crate) struct SpotFile {
     /// self-ID within the hour that confirm it; 0 (default) is off,
     /// otherwise 2 to 5. Restart-only.
     pub known_call_copies: u32,
+    /// MAN-618: separate bare copies of a MASTER.SCP call on one track
+    /// within 600 s that publish a permissive `heard` spot; 0 (default) is
+    /// off, otherwise 3 to 10. Restart-only.
+    pub heard_call_copies: u32,
     /// MAN-673: cap a probable misread of a known active call at
     /// permissive. Restart-only, default off.
     pub misread_hold: bool,
@@ -489,6 +493,7 @@ struct SpotToml {
     bust_suppression: Option<bool>,
     signoff_self_id_copies: Option<u32>,
     known_call_copies: Option<u32>,
+    heard_call_copies: Option<u32>,
     misread_hold: Option<bool>,
     active_calls_path: Option<PathBuf>,
     contest_names: Option<bool>,
@@ -555,6 +560,19 @@ fn check_known_call_copies(copies: u32) -> std::result::Result<u32, String> {
         0 | 2..=5 => Ok(copies),
         n => Err(format!(
             "known_call_copies must be 0 (off) or 2 to 5, got {n}"
+        )),
+    }
+}
+
+/// MAN-618: `[spot] heard_call_copies` is 0 (off) or 3 to 10. Two copies
+/// would admit every doubled call (`W3VD W3VD`) from a single
+/// transmission under `repetition_count = "every_copy"`; 3 is the lowest
+/// rule the ticket measured (79% precision on B2), 4 the recommended one.
+fn check_heard_call_copies(copies: u32) -> std::result::Result<u32, String> {
+    match copies {
+        0 | 3..=10 => Ok(copies),
+        n => Err(format!(
+            "heard_call_copies must be 0 (off) or 3 to 10, got {n}"
         )),
     }
 }
@@ -1824,6 +1842,8 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         signoff_self_id_copies: spot_toml.signoff_self_id_copies.unwrap_or(0),
         contest_names: spot_toml.contest_names.unwrap_or(false),
         known_call_copies: check_known_call_copies(spot_toml.known_call_copies.unwrap_or(0))
+            .map_err(&spot_err)?,
+        heard_call_copies: check_heard_call_copies(spot_toml.heard_call_copies.unwrap_or(0))
             .map_err(&spot_err)?,
         misread_hold: spot_toml.misread_hold.unwrap_or(false),
         active_calls_path: spot_toml
@@ -3673,6 +3693,28 @@ mod tests {
         }
     }
 
+    /// MAN-618: `heard_call_copies` defaults off, reads 0 and 3 to 10, and
+    /// refuses 1, 2 and anything above 10.
+    #[test]
+    fn heard_call_copies_loads_and_checks_its_range() {
+        assert_eq!(load_file("[spot]\n").unwrap().spot.heard_call_copies, 0);
+        for n in [0, 3, 4, 10] {
+            let s = load_file(&format!("[spot]\nheard_call_copies = {n}\n"))
+                .unwrap()
+                .spot;
+            assert_eq!(s.heard_call_copies, n);
+        }
+        for n in [1, 2, 11] {
+            let err = err_of(&format!("[spot]\nheard_call_copies = {n}\n"));
+            assert!(
+                err.contains(&format!(
+                    "[spot]: heard_call_copies must be 0 (off) or 3 to 10, got {n}"
+                )),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn contest_names_loads() {
         assert!(!load_file("[spot]\n").unwrap().spot.contest_names);
@@ -3713,6 +3755,25 @@ mod tests {
             .to_string();
         assert!(
             err.contains("known_call_copies must be 0 (off) or 2 to 5"),
+            "{err}"
+        );
+    }
+
+    /// MAN-618: `MANTA_SPOT_HEARD_CALL_COPIES` overrides the file and is
+    /// range-checked like the file key.
+    #[test]
+    fn env_heard_call_copies_overrides_the_file() {
+        let loaded = load_env(
+            Some("[spot]\nheard_call_copies = 0\n"),
+            &[("MANTA_SPOT_HEARD_CALL_COPIES", "4")],
+        )
+        .unwrap();
+        assert_eq!(loaded.spot.heard_call_copies, 4);
+        let err = load_env(None, &[("MANTA_SPOT_HEARD_CALL_COPIES", "2")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("heard_call_copies must be 0 (off) or 3 to 10"),
             "{err}"
         );
     }

@@ -61,7 +61,7 @@ is one observation record, in `seq` order. Each line has a `kind`
 | `frequency` | number | The calibrated track frequency in Hz when decided. |
 | `frequencySpan` | array or null | `[low, high]` Hz: the track frequencies read while the word was decoded. A span, not an uncertainty. |
 | `call` | string | The candidate callsign, or the role-skipped call. |
-| `spotType` | string or null | The pattern that made it a candidate: `cq`, `de`, `beacon` or `unknown`; `null` for a `notCandidate`. |
+| `spotType` | string or null | The pattern that made it a candidate: `cq`, `de`, `beacon`, `unknown` or `heard` (MAN-618); `null` for a `notCandidate`. |
 | `role` | string or null | The MAN-201 role the exchange grammar gave the call (below); `null` when no role was latched on the word or it left the window. |
 | `frame` | string or null | For a `self_id` role, the exchange form it was heard in (below); else `null`. |
 | `basis` | string or null | The rule that decided the role (below). |

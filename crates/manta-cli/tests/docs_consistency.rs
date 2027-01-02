@@ -2350,6 +2350,7 @@ fn spec_documents_every_input_and_spot_key() {
                 "bust_suppression",
                 "signoff_self_id_copies",
                 "known_call_copies",
+                "heard_call_copies",
                 "misread_hold",
                 "active_calls_path",
                 "contest_names",

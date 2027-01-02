@@ -186,6 +186,8 @@ pub(crate) struct SpotResolved {
     pub(crate) signoff_self_id_copies: u32,
     /// `[spot] known_call_copies` (MAN-684).
     pub(crate) known_call_copies: u32,
+    /// `[spot] heard_call_copies` (MAN-618).
+    pub(crate) heard_call_copies: u32,
     /// `[spot] misread_hold` (MAN-673).
     pub(crate) misread_hold: bool,
     /// `[spot] active_calls_path` (MAN-673); read only with `misread_hold`.
@@ -267,6 +269,7 @@ pub(crate) fn resolve_spot_pinned(
         bust_suppression: spot.bust_suppression,
         signoff_self_id_copies: spot.signoff_self_id_copies,
         known_call_copies: spot.known_call_copies,
+        heard_call_copies: spot.heard_call_copies,
         misread_hold: spot.misread_hold,
         active_calls_path: spot.active_calls_path.clone(),
         contest_names: spot.contest_names,

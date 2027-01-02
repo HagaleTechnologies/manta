@@ -31,7 +31,7 @@
 
 use crate::relay::RelaySpot;
 use crate::spot_message::FtxSpot;
-use manta_spot::{Spot, SpotMode, SpotPolicy};
+use manta_spot::{Spot, SpotMode, SpotPolicy, SpotType};
 use std::collections::{HashMap, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -383,8 +383,16 @@ impl SpotBus {
         // RBN uplink, live RBN comparison, PSKReporter) see canonical spots
         // only; the JSON stream applies its configured policy; the
         // permissive subscription (local WSJT-X) sees every admitted spot.
-        let canonical = spot.policy_level >= SpotPolicy::Canonical;
-        let to_json = spot.policy_level >= self.json_policy;
+        // MAN-618: a `heard` spot is permissive whatever level it carries,
+        // so no canonical output ever receives one (defence in depth: the
+        // validator already caps it).
+        let level = if spot.spot_type == SpotType::Heard {
+            SpotPolicy::Permissive
+        } else {
+            spot.policy_level
+        };
+        let canonical = level >= SpotPolicy::Canonical;
+        let to_json = level >= self.json_policy;
         // Increment and read back under one lock acquisition -- this *is*
         // the fix: the occurrence count a spot carries is fixed at the
         // instant of this publish, before any subscriber can observe it.
@@ -812,6 +820,60 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["K5ARH"]
         );
+    }
+
+    /// MAN-618 (AC2): a `heard` spot reaches the permissive subscription and
+    /// a `json_spot_policy = "permissive"` stream, and never the canonical
+    /// subscription, `sh/dx` history or the default (canonical) JSON stream,
+    /// even when forged at `Canonical`.
+    #[test]
+    fn man618_heard_spots_route_permissive_only() {
+        let heard = |ts, policy_level| Spot {
+            callsign: "W3VD".to_string(),
+            spot_type: SpotType::Heard,
+            policy_level,
+            ..sample_spot(ts)
+        };
+        let calls = |rx: &mut broadcast::Receiver<BusSpot>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|b| b.spot.callsign)
+                .collect::<Vec<_>>()
+        };
+        let json_calls = |rx: &mut broadcast::Receiver<JsonItem>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|item| match item {
+                    JsonItem::Spot { spot, .. } => Some(spot.spot.callsign),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for json_policy in [SpotPolicy::Canonical, SpotPolicy::Permissive] {
+            let bus = live_bus().with_json_policy(json_policy);
+            let mut spots = bus.subscribe();
+            let mut json = bus.subscribe_json();
+            let mut local = bus.subscribe_permissive();
+            bus.publish(heard(0, SpotPolicy::Permissive));
+            bus.publish(heard(1, SpotPolicy::Canonical));
+            bus.publish(sample_spot(2));
+            assert_eq!(calls(&mut spots), ["K5ARH"], "{json_policy:?}");
+            assert_eq!(
+                calls(&mut local),
+                ["W3VD", "W3VD", "K5ARH"],
+                "{json_policy:?}"
+            );
+            let history: Vec<_> = bus
+                .recent(10)
+                .into_iter()
+                .map(|b| b.spot.callsign)
+                .collect();
+            assert_eq!(history, ["K5ARH"], "sh/dx history, {json_policy:?}");
+            let expected: &[&str] = if json_policy == SpotPolicy::Permissive {
+                &["W3VD", "W3VD", "K5ARH"]
+            } else {
+                &["K5ARH"]
+            };
+            assert_eq!(json_calls(&mut json), expected, "{json_policy:?}");
+        }
     }
 
     /// MAN-680 (AC7): an ensemble's agreement stage publishes a call one

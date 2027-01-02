@@ -77,6 +77,11 @@ pub enum Reason {
     /// A probable misread of a known active call one edit away within
     /// 100 Hz, capped at permissive (`[spot] misread_hold`, MAN-673).
     Misread,
+    /// A MASTER.SCP call heard bare in `[spot] heard_call_copies` separate
+    /// copies on one track, admitted as a `heard` spot capped at permissive:
+    /// canonical outputs omit it while permissive (local) outputs carry it
+    /// (MAN-618).
+    Heard,
 }
 
 impl Reason {
@@ -106,11 +111,12 @@ impl Reason {
             Reason::NoiseTrack => "noiseTrack",
             Reason::W1aw => "w1aw",
             Reason::Misread => "misread",
+            Reason::Heard => "heard",
         }
     }
 
     /// Every reason, in declaration order (MAN-207's counters index by it).
-    pub const ALL: [Reason; 20] = [
+    pub const ALL: [Reason; 21] = [
         Reason::Blocklist,
         Reason::Notch,
         Reason::Grammar,
@@ -131,6 +137,7 @@ impl Reason {
         Reason::NoiseTrack,
         Reason::W1aw,
         Reason::Misread,
+        Reason::Heard,
     ];
 
     /// The verdict a decision with this reason carries: `Deferred` while a
@@ -168,6 +175,7 @@ impl Reason {
             Reason::NoiseTrack => 17,
             Reason::W1aw => 18,
             Reason::Misread => 19,
+            Reason::Heard => 20,
         }
     }
 }
@@ -344,6 +352,7 @@ mod tests {
             (Reason::NoiseTrack, "noiseTrack"),
             (Reason::W1aw, "w1aw"),
             (Reason::Misread, "misread"),
+            (Reason::Heard, "heard"),
         ];
         assert_eq!(all.len(), Reason::ALL.len());
         for (r, label) in all {
