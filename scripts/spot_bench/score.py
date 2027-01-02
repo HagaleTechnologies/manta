@@ -14,11 +14,14 @@ for r in truth:
     key = round(r["freq_hz"])
     slots.setdefault(key, []).append(r)
 
-decoded = collections.defaultdict(list)
+# (label_hz, text) in the order listen printed them.  A track's label is its
+# latest estimate rounded to 0.1 kHz, so it can flip between lines; grouping by
+# label would reorder a slot's text (MAN-615).
+decoded = []
 for line in open(listen_err):
     m = re.match(r"\[track \d+ ([\d.]+) kHz \d+ WPM\] (.*)", line)
     if m:
-        decoded[float(m.group(1)) * 1000].append(m.group(2))
+        decoded.append((float(m.group(1)) * 1000, m.group(2)))
 
 
 def lev(a, b):
@@ -43,7 +46,7 @@ def strip(text):
 rows = []
 for f, recs in slots.items():
     t_text = " ".join(r["text"] for r in recs)
-    d_text = " ".join(t for df, ts in decoded.items() if abs(df - f) <= 60 for t in ts)
+    d_text = " ".join(t for df, t in decoded if abs(df - f) <= 60)
     tc, tb = strip(t_text)
     dc, db = strip(d_text)
     cer = lev(tc, dc) / max(1, len(tc))

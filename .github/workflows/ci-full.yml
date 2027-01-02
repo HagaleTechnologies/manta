@@ -983,6 +983,8 @@ jobs:
       - run: python3 -m unittest scripts.tests.test_socket_test_repeat -v
       # MAN-680: scoring an agreement ensemble's reports at canonical.
       - run: python3 -m unittest scripts.tests.test_ensemble_tools -v
+      # MAN-615: the spot-yield bench scores a slot's text in decode order.
+      - run: python3 -m unittest scripts.tests.test_spot_bench_score -v
       - name: Record support and doctest results
         if: always()
         env:
@@ -1581,6 +1583,8 @@ jobs:
       - run: python3 -m unittest scripts.tests.test_socket_test_repeat -v
       # MAN-680: scoring an agreement ensemble's reports at canonical.
       - run: python3 -m unittest scripts.tests.test_ensemble_tools -v
+      # MAN-615: the spot-yield bench scores a slot's text in decode order.
+      - run: python3 -m unittest scripts.tests.test_spot_bench_score -v
       - name: Record support and doctest results
         if: always()
         env:
