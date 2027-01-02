@@ -320,6 +320,10 @@ impl LiveSourceSpec {
     /// therefore also starts a fresh decimator, with no filter state carried
     /// across the outage. A reopen runs on `ReconnectingSource`'s reopen
     /// thread (MAN-252), so everything this builds must be `Send`.
+    ///
+    /// It takes no replay nonce. MAN-625: a run that serves spot ids opens
+    /// each recording the first time through `open_with_replay_nonce`, so the
+    /// ids hash the snapshot that source replays, in both `run` paths.
     pub(crate) fn open(
         &self,
         capture_rate_hz: Option<f64>,
