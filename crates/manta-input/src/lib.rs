@@ -54,6 +54,8 @@ pub use recording::{
 
 mod overflow;
 
+mod deadline_stream;
+
 mod loss_marks;
 
 mod stall;
