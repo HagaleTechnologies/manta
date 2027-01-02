@@ -3,7 +3,9 @@
 `score-against-rbn.py --policy canonical` leaves `permissive` spots (W1AW,
 and the calls only one ensemble member spotted) out of the matched and
 false counts, so an ensemble report scores as canonical output reads it.
-The default, `--policy all`, scores every spot exactly as before.
+Since MAN-735 that is the command line's default, and the header always
+prints `policy:`; `--policy all` scores every spot, as grades did before.
+`score_report()` itself still defaults to all.
 `scripts/ensemble.py gate` sums each setting's score and applies the
 precision-floor verdict; `scripts/ensemble.py run-check` judges a live run
 from two `/metrics` scrapes; `scripts/ensemble.py paired` (MAN-673) passes a
@@ -114,20 +116,33 @@ class ScorePolicyTests(unittest.TestCase):
         return subprocess.run([sys.executable, SCORE] + args, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
 
-    def test_the_policy_flag_reaches_the_score_and_the_header(self):
+    def test_the_cli_scores_canonical_spots_by_default(self):
+        # MAN-735: a canonical K9JB that RBN heard and a permissive W1AW
+        # bulletin copy on 21.0675 MHz, which RBN never spots.
         path = self.report([
             spot("K9JB", 14025.0, 20, "canonical"),
-            spot("W6RIF", 14005.0, 30, "permissive"),
+            spot("W1AW", 21067.5, 40, "permissive"),
         ])
         base = [path, self.csv, "--capture-start", "2026-10-11T12:00:00Z",
                 "--sample-rate-hz", "96000"]
         default = self.run_script(base)
         canonical = self.run_script(base + ["--policy", "canonical"])
-        self.assertEqual(default.returncode, 0, default.stderr)
-        self.assertEqual(canonical.returncode, 0, canonical.stderr)
-        self.assertNotIn("policy:", default.stdout)
-        self.assertIn("policy: canonical", canonical.stdout)
-        self.assertNotEqual(default.stdout, canonical.stdout)
+        every = self.run_script(base + ["--policy", "all"])
+        for result in (default, canonical, every):
+            self.assertEqual(result.returncode, 0, result.stderr)
+        lines = default.stdout.splitlines()
+        self.assertEqual(lines[:3], ["spotters: all", "min_spotters: 1", "policy: canonical"])
+        self.assertIn("manta spots: 1", lines)
+        self.assertIn("false positives: 0", lines)
+        self.assertNotIn("W1AW", default.stdout)
+        self.assertEqual(default.stdout, canonical.stdout)
+
+        lines = every.stdout.splitlines()
+        self.assertEqual(lines[:3], ["spotters: all", "min_spotters: 1", "policy: all"])
+        self.assertIn("manta spots: 2", lines)
+        self.assertIn("false positives: 1", lines)
+        samples = every.stdout.split("--- sample false positives", 1)[1]
+        self.assertIn("W1AW", samples)
 
     def test_the_policy_flag_is_refused_with_a_node_log(self):
         result = self.run_script(["--node-log", self.tmp, "--rbn", self.csv,

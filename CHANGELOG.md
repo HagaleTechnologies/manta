@@ -67,6 +67,15 @@ the git history and `docs/DECISIONS/`.
 
 ### Added
 
+- MAN-647: the release workflow can sign the macOS arm64 binary with a
+  Developer ID certificate under the hardened runtime and notarize it with
+  Apple before `SHA256SUMS` and the build-provenance attestation are
+  written. It is off until the owner switches it on
+  (`MACOS_SIGNING_QUALIFIED` in `release-publish.yml`; see "Signing and
+  notarizing the macOS binary (MAN-647)" in `docs/RUNBOOKS/release.md`), and
+  macOS releases stay unsigned until then. The Raspberry Pi download remains
+  `manta-linux-arm64.tar.gz` or `manta-linux-arm64.deb`. See
+  [docs/DECISIONS/2027-01-01-man647-macos-signing-and-notarization.md](docs/DECISIONS/2027-01-01-man647-macos-signing-and-notarization.md).
 - MAN-732: `[input] type = "rtl_tcp"` reads an RTL-SDR dongle from an
   rtl_tcp server on another machine, with no SoapySDR. Set `host`,
   `freq_hz` and `rate_hz` (`port` defaults to 1234); `gain_db` sets a
@@ -110,6 +119,7 @@ the git history and `docs/DECISIONS/`.
   unchanged. See
   [the decision record](docs/DECISIONS/2026-12-27-man765-distinct-track-verdict.md).
 
+<<<<<<< HEAD
 - MAN-645: an experimental learned second reader can re-read weak, fading
   and hand-keyed words, off by default (`[decode.refine] learned = "off"`).
   `observe` reports what it read without changing spots; `apply` lets a
@@ -117,11 +127,26 @@ the git history and `docs/DECISIONS/`.
   supports it, and a `learned` object joins the `decode --json` report.
   Default output is byte-identical. See
   [docs/DECISIONS/](docs/DECISIONS/) once the record lands.
+=======
+### Changed
+
+- MAN-735: `scripts/score-against-rbn.py` now scores canonical spots by
+  default, the spots an RBN-style output sends. A `permissive` spot, such
+  as a W1AW bulletin or code-practice copy (MAN-635), no longer counts as a
+  false RBN spot, and recall counts only what a scored spot matched.
+  `--policy all` scores every spot, as before. Every grade
+  now prints `policy:` after `min_spotters:`. `score_report()` still
+  defaults to all, so `scripts/corpus.py` and `scripts/progress-trend.py`
+  keep their numbers. Decoder output is unchanged. See
+  [the decision record](docs/DECISIONS/2027-01-02-man735-rbn-grade-scores-canonical-spots.md).
+
+>>>>>>> 31e9e058762341fe79427e1e701f2688935d51f5
 ### Fixed
 
 - MAN-770: a server that accepts manta's login and then hangs up is no longer retried once a second forever. Every reconnect loop reset its wait to 1 s as soon as a session reached login, its first spot line, its first sample or its first valid packet, so such a server got up to 86,400 logins and WARN lines a day. Now only a session that stayed up for at least 60 s restarts the wait at 1 s; a shorter one grows it like a failed connect (1, 2, 4 ... 60 s). The rule is shared by the `[[rbn_uplink]]` uplink, the `[rbn_compare]` feed, the skimmer relay, live input reconnects and the HPSDR group. A connection that had been healthy for a minute is still retried after 1 s. See [the decision record](docs/DECISIONS/2026-12-28-man770-reconnect-stable-uptime.md).
 - MAN-794: a long gap in an input's stream no longer costs work in proportion to its length. With `digital_modes` on, the FT8/FT4 tap built one record per slot a gap spanned, so a claimed gap of ten million slots meant ten million records; it now reports the run as one record and adds all of its slots to `manta_ftx_cycles_total{outcome="incomplete"}` at once. With the live-state stream on, the band tick stepped one stream second at a time across a gap, so a recording's 2^53-sample gap held the decode thread for about half a minute at 96 kS/s, and a stream clock near 2^64 never returned; it now finds the next tick by division with checked arithmetic. For a stream that ran to completion before, spots, metric values and live-state records are unchanged. See [the decision record](docs/DECISIONS/2026-12-28-man794-long-gaps-cost-constant-work.md).
 - MAN-797: with `[spot].refresh_lists` on, a downloaded `cty.dat` can no longer exhaust memory or put arbitrary text into every JSON spot. A download is now rejected, and the list in use stays, if it is over 8 times the built-in copy's size, has over 8 times its prefix count in aliases, or has a header field that is too long or out of range. Out of range means a continent other than `AF`, `AN`, `AS`, `EU`, `NA`, `OC` or `SA`, a CQ zone outside 1 to 40, a latitude outside -90 to 90 or a longitude outside -180 to 180. The `warning: list refresh: cty download rejected:` line names the field. The parser also stores each entity's details once instead of once per alias, so an explicit `--cty` file no longer costs memory per alias either. Spots from a valid file are unchanged. See [the decision record](docs/DECISIONS/2026-12-28-man797-cty-download-plausibility.md).
+- MAN-805: an IQ recording or headerless IQ file that declares a sample rate below 375 Hz is now refused at open with a file error that names 375 Hz as the lowest rate. Before, a 93.75 or 187.5 Hz file built a channelizer with a hop of 0: `decode` and `run` panicked dividing by it, and `oracle` never returned while its memory grew without limit. The channelizer now refuses fewer than 4 channels too, so no other path can build one. See [the decision record](docs/DECISIONS/2027-01-02-man805-iq-file-rate-floor.md).
 
 ## [0.2.0] - 2026-12-25
 
@@ -514,9 +539,22 @@ acceptance gates.
   [docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md](docs/DECISIONS/2026-12-18-man619-noise-run-attribution.md).
 - MAN-610: CLI `--json` spots carry `policyLevel` after `emissionState`,
   `canonical` or `permissive`: the admission level the spot was published
-  at. Every spot is `canonical` for now, an exempt single-copy `tentative`
-  spot included. The decoded spot set is unchanged. Per-output policies
-  follow in MAN-624.
+  at. A spot is `canonical`, an exempt single-copy `tentative` spot
+  included, unless a rule caps it at `permissive`: W1AW (MAN-635, below),
+  a probable misread under `[spot] misread_hold` (MAN-673) or a call fewer
+  than `agree` `[ensemble]` settings spotted (MAN-729). The decoded spot
+  set is unchanged. First-copy `permissive` spots and the remaining
+  per-output policies follow in MAN-624.
+- MAN-635: W1AW is admitted at `permissive` only, at every frequency; a
+  portable form such as `W1AW/4` is an ordinary call. Canonical outputs
+  (telnet live and `sh/dx`, the RBN uplink, live RBN comparison and
+  PSKReporter) omit it; CLI output and local WSJT-X keep it, and its
+  `candidateDecision` is `withheld`/`w1aw`. `[server].json_spot_policy`
+  (`"canonical"` or `"permissive"`, restart-only) sets the lowest level
+  the JSON Lines and WebSocket stream carries, live and on resume. It
+  defaults to `"canonical"`, so a cqdx node with no key still receives
+  canonical spots only. See
+  [docs/DECISIONS/2026-12-18-man635-w1aw-permissive-only.md](docs/DECISIONS/2026-12-18-man635-w1aw-permissive-only.md).
 - MAN-540: Debian packages for x86-64 and arm64 (`manta-linux-x86_64.deb`,
   `manta-linux-arm64.deb`). `sudo apt install ./<file>` installs
   `/usr/bin/manta`, the systemd service (enabled, not started) and

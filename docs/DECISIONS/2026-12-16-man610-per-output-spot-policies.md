@@ -8,6 +8,13 @@ every spot and the dedupe promotion rule. Every spot is still `canonical`,
 so no output changes what it sends. MAN-624 makes the validator publish
 first copies at `permissive` and gives each output its policy.
 
+**Update (MAN-681, 2027-01-02):** MAN-635 made W1AW `permissive` only and
+shipped `[server] json_spot_policy` with a `canonical` default
+(docs/DECISIONS/2026-12-18-man635-w1aw-permissive-only.md).
+`[spot] misread_hold` (MAN-673) and `[ensemble]` (MAN-729) publish other
+`permissive` spots. Where this record says every spot is `canonical`, it
+describes the MAN-610 slice as it landed.
+
 ## Problem
 
 One manta node serves two audiences. The RBN uplink and the clusters fed
@@ -70,9 +77,12 @@ files, the limit. MAN-624 builds the rest of the plan with its named tests:
    ordinary and refined paths, after the rival, stale-guard and dedupe
    gates. The own-text fused-winner short-circuit stays (MAN-200 D10).
 2. Output policies. `[server] telnet_spot_policy` defaults to `canonical`,
-   live and in `sh/dx`. `[server] json_spot_policy` defaults to
-   `permissive`, applied live and on `?since=` resume, with
-   `policyLevel` on the `:7301` stream. `[[rbn_uplink]]` and
+   live and in `sh/dx`. `[server] json_spot_policy` already ships
+   (MAN-635) and keeps its `canonical` default, applied live and on
+   `?since=` resume, so a cqdx node with no key stays canonical-only.
+   Changing that default needs its own decision record and a cqdx
+   migration that sets the key on every node first. MAN-624 adds
+   `policyLevel` to the `:7301` stream. `[[rbn_uplink]]` and
    `[pskreporter]` take `spot_policy = "canonical"` only, and `permissive`
    fails config load. `[[wsjtx_output]] spot_policy` defaults to
    `permissive`. Relayed spots keep MAN-320 D6 forwarding.

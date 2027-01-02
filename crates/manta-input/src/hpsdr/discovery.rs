@@ -1475,4 +1475,60 @@ mod tests {
         assert_eq!(result, Discovery::NoAnswer);
         assert!(took >= fast().window, "{took:?}");
     }
+    #[test]
+    fn parse_reply_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6469_7331_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            let len = (next() % 80) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Half the inputs start like a protocol-1 or protocol-2 reply
+            // with a real status byte, cut wherever the input ends, so the
+            // field readers run and every length guard is met.
+            let status = 2 + (next() % 2) as u8;
+            let prefix: &[u8] = match i % 4 {
+                0 => &[0xef, 0xfe, status],
+                2 => &[0, 0, 0, 0, status],
+                _ => &[],
+            };
+            let n = prefix.len().min(bytes.len());
+            bytes[..n].copy_from_slice(&prefix[..n]);
+            let _ = parse_reply(&bytes);
+        }
+    }
+
+    #[test]
+    fn classify_reply_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6469_7332_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            let len = (next() % 80) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let status = if next() % 2 == 0 {
+                STATUS_IDLE
+            } else {
+                STATUS_BUSY
+            };
+            // Half the inputs start like a protocol-1 or protocol-2 reply,
+            // cut wherever the input ends.
+            let prefix: &[u8] = match i % 4 {
+                0 => &[0xef, 0xfe, status],
+                2 => &[0, 0, 0, 0, status],
+                _ => &[],
+            };
+            let n = prefix.len().min(bytes.len());
+            bytes[..n].copy_from_slice(&prefix[..n]);
+            let _ = classify_reply(&bytes);
+        }
+    }
 }

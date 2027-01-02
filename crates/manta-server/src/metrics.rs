@@ -796,11 +796,14 @@ pub enum DropReason {
     /// WSJT-X (MAN-142): a datagram from manta's own `[[wsjtx_output]]`
     /// (an `Id` starting `manta-`); not counted as heard.
     OwnOutput,
+    /// Skimmer (MAN-801): a CW spot line whose frequency, finite and
+    /// positive in kHz, is not a finite number of Hz.
+    Malformed,
 }
 
 impl DropReason {
     /// Every reason, in render order (the `dropped` array's index order).
-    pub const ALL: [DropReason; 13] = [
+    pub const ALL: [DropReason; 14] = [
         DropReason::OtherSpotter,
         DropReason::NotCw,
         DropReason::BadCall,
@@ -814,6 +817,7 @@ impl DropReason {
         DropReason::NoCall,
         DropReason::Duplicate,
         DropReason::OwnOutput,
+        DropReason::Malformed,
     ];
 
     /// The `reason` label value.
@@ -832,6 +836,7 @@ impl DropReason {
             DropReason::NoCall => "no_call",
             DropReason::Duplicate => "duplicate",
             DropReason::OwnOutput => "own_output",
+            DropReason::Malformed => "malformed",
         }
     }
 
@@ -840,7 +845,10 @@ impl DropReason {
     pub fn applies_to(self, kind: RelayKind) -> bool {
         let skimmer = matches!(
             self,
-            DropReason::OtherSpotter | DropReason::NotCw | DropReason::BadCall
+            DropReason::OtherSpotter
+                | DropReason::NotCw
+                | DropReason::BadCall
+                | DropReason::Malformed
         );
         match kind {
             RelayKind::Skimmer => skimmer,
@@ -953,7 +961,7 @@ pub struct RelayStats {
     kind: RelayKind,
     up: AtomicBool,
     spots: AtomicU64,
-    dropped: [AtomicU64; 13],
+    dropped: [AtomicU64; DropReason::ALL.len()],
 }
 
 impl RelayStats {
@@ -6479,11 +6487,27 @@ mod tests {
         assert_eq!(count("manta_relay_spots_total{relay=\"127.0.0.1:2237\""), 1);
         assert_eq!(
             count("manta_relay_dropped_total{relay=\"192.168.1.20:7300\",kind=\"skimmer\""),
-            3
+            4
         );
         assert_eq!(
             count("manta_relay_dropped_total{relay=\"127.0.0.1:2237\",kind=\"wsjtx\""),
             10
+        );
+        // MAN-801: the skimmer's `malformed` series exists from zero; a
+        // WSJT-X relay has none.
+        assert_eq!(
+            count(
+                "manta_relay_dropped_total{relay=\"192.168.1.20:7300\",kind=\"skimmer\",\
+                 reason=\"malformed\"} 0"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                "manta_relay_dropped_total{relay=\"127.0.0.1:2237\",kind=\"wsjtx\",\
+                 reason=\"malformed\""
+            ),
+            0
         );
     }
 

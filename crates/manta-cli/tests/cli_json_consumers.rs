@@ -282,11 +282,17 @@ fn score_against_rbn_reads_real_decode_json() {
             "96000",
             "--show-samples",
             "0",
+            // MAN-735: the grade scores canonical spots by default, and V1's
+            // only station, W1AW, is permissive (MAN-635). `--policy all`
+            // scores it, so the real report's fields are still read.
+            "--policy",
+            "all",
         ])
         .output()
         .unwrap();
     assert_success("score-against-rbn.py", &out);
     let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("policy: all\n"), "{stdout}");
     assert!(stdout.contains("true positives: 1\n"), "{stdout}");
 }
 

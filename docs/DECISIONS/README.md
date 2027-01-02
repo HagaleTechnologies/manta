@@ -22,6 +22,13 @@ conflicts in a merge, regenerate it:
 
 | Date | Ticket | Title |
 |---|---|---|
+| 2027-01-02 | MAN-805 | [MAN-805: an IQ file that declares a rate below 375 Hz is refused at open](2027-01-02-man805-iq-file-rate-floor.md) |
+| 2027-01-02 | MAN-804 | [MAN-804: a KiwiSDR that stalls mid-handshake, mid-frame or mid-write is dropped on a deadline](2027-01-02-man804-kiwi-stall-deadlines.md) |
+| 2027-01-02 | MAN-625 | [MAN-625: crash-interrupted IQ recordings replay as their complete prefix](2027-01-02-man625-crash-interrupted-iq-recordings.md) |
+| 2027-01-01 | MAN-654 | [MAN-654: the doctor_checks tests run one at a time behind a file-local serial guard](2027-01-01-man654-doctor-test-serialization.md) |
+| 2027-01-01 | MAN-652 | [MAN-652: a per-sender character-gap floor under the word threshold](2027-01-01-man652-char-gap-floor.md) |
+| 2027-01-01 | MAN-647 | [MAN-647: macOS releases can be signed and notarized](2027-01-01-man647-macos-signing-and-notarization.md) |
+| 2027-01-01 | MAN-514 | [MAN-514: an ignored test and a hand run check that the macOS multicast relay receives its group](2027-01-01-man514-macos-multicast-relay-delivery.md) |
 | 2026-12-31 | MAN-831 | [MAN-831: each channel's floor push waits on one cache miss instead of three, and the quartile cache covers a bin range](2026-12-31-man831-floor-miss-chain.md) |
 | 2026-12-31 | MAN-754 | [MAN-754: each input decodes its tracks on its own thread, not in a shared pool](2026-12-31-man754-decode-tracks-on-the-input-thread.md) |
 | 2026-12-31 | MAN-753 | [MAN-753: the detector's hop sweep converts channel power to dB without a libm logarithm](2026-12-31-man753-detector-power-db.md) |

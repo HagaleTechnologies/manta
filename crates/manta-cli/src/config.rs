@@ -220,6 +220,12 @@ pub(crate) struct Loaded {
     /// Stderr notes about the file itself (an inert table), printed by the
     /// caller with `resolve`'s merge notes.
     pub notes: Vec<String>,
+    /// MAN-774: which secret keys the file itself sets to a non-empty value
+    /// (`"[input] password"`, `"[[input]] password"`,
+    /// `"[callsign_lookup] qrz_password"`), read before the `MANTA_*`
+    /// overlay. Labels only, never a value: `readable_secrets` names them
+    /// when every local user can read the file.
+    pub file_secrets: Vec<&'static str>,
 }
 
 /// MAN-538: every field except `raw`, which would print `input.password`
@@ -249,6 +255,7 @@ impl std::fmt::Debug for Loaded {
             raw: _,
             env_vars,
             notes,
+            file_secrets,
         } = self;
         f.debug_struct("Loaded")
             .field("origin", origin)
@@ -272,6 +279,7 @@ impl std::fmt::Debug for Loaded {
             .field("raw", &format_args!("<redacted>"))
             .field("env_vars", env_vars)
             .field("notes", notes)
+            .field("file_secrets", file_secrets)
             .finish()
     }
 }
@@ -1663,6 +1671,9 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         _ => PathBuf::from("."),
     });
     check_top_level(&doc, &origin)?;
+    // MAN-774: before the collapse and the overlay, which make a file value
+    // indistinguishable from an environment one.
+    let file_secrets = file_secret_keys(&doc);
     // MAN-13: a one-entry `[[input]]` is the single form.
     if let Some(toml::Value::Array(entries)) = doc.get("input") {
         if entries.len() == 1 && entries[0].is_table() {
@@ -1907,7 +1918,90 @@ pub(crate) fn load(path: Option<&Path>, env: Env<'_>) -> Result<Loaded> {
         raw: doc,
         env_vars,
         notes,
+        file_secrets,
     })
+}
+
+/// MAN-774: the secret keys the file sets to a non-empty string, as labels.
+/// `doc` is the file as written: before the one-entry `[[input]]` collapse
+/// and the `MANTA_*` overlay. A disabled `[callsign_lookup]` still counts:
+/// its password is in the file all the same.
+fn file_secret_keys(doc: &toml::Table) -> Vec<&'static str> {
+    fn set(table: &toml::Table, key: &str) -> bool {
+        matches!(table.get(key), Some(toml::Value::String(s)) if !s.is_empty())
+    }
+    let mut keys = Vec::new();
+    match doc.get("input") {
+        Some(toml::Value::Table(t)) if set(t, "password") => keys.push("[input] password"),
+        Some(toml::Value::Array(entries))
+            if entries
+                .iter()
+                .any(|e| e.as_table().is_some_and(|t| set(t, "password"))) =>
+        {
+            keys.push("[[input]] password");
+        }
+        _ => {}
+    }
+    if let Some(toml::Value::Table(t)) = doc.get("callsign_lookup") {
+        if set(t, "qrz_password") {
+            keys.push("[callsign_lookup] qrz_password");
+        }
+    }
+    keys
+}
+
+/// MAN-774: one line saying that `path` holds `secrets` and that every
+/// local user can read it, or `None` when there is no secret or the
+/// other-read bit (`mode & 0o004`) is clear. Group bits are not examined:
+/// a 0640 file is the documented Docker and macOS setup. Never a value or
+/// a length. The caller prefixes `note: ` or `warning: `.
+pub(crate) fn readable_secrets_text(secrets: &[&str], path: &Path, mode: u32) -> Option<String> {
+    if secrets.is_empty() || mode & 0o004 == 0 {
+        return None;
+    }
+    let what = if secrets.len() == 1 {
+        "a password"
+    } else {
+        "passwords"
+    };
+    Some(format!(
+        "{} holds {what} ({}) that other users on this machine can read -- run chmod 600 {}",
+        path.display(),
+        secrets.join(", "),
+        shell_word(&path.display().to_string()),
+    ))
+}
+
+/// `word` as one POSIX shell word: bare when every character is safe,
+/// otherwise single-quoted with `'` written as `'\''`.
+fn shell_word(word: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
+    if !word.is_empty() && word.chars().all(safe) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// MAN-774: the file's permission bits, following a symlink (a link's own
+/// mode is always 0777 and says nothing). `None` when it cannot be read.
+#[cfg(unix)]
+fn file_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).ok().map(|m| m.permissions().mode())
+}
+
+/// MAN-774: no Unix mode bits to read; Windows stays silent.
+#[cfg(not(unix))]
+fn file_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// MAN-774: `readable_secrets_text` for the file `loaded` came from, with
+/// its mode read from disk. `config check` prints it as a note; `run` logs
+/// it once as a warning at startup.
+pub(crate) fn readable_secrets(loaded: &Loaded, path: &Path) -> Option<String> {
+    readable_secrets_text(&loaded.file_secrets, path, file_mode(path)?)
 }
 
 /// MAN-301: an enabled `[rbn_compare]` (from the file, the environment or
@@ -7588,6 +7682,146 @@ mod tests {
             assert!(!debug.contains("p&ss"), "{debug}");
         }
         assert!(format!("{loaded:?}").contains("raw: <redacted>"));
+        // MAN-774: the labels are listed; the values stay out.
+        assert!(format!("{loaded:?}")
+            .contains(r#"file_secrets: ["[input] password", "[callsign_lookup] qrz_password"]"#));
+    }
+
+    const KIWI_PW: &str =
+        "[input]\ntype = \"kiwi\"\nhost = \"h\"\nfreq_hz = 7030000\npassword = \"s3cret\"\n";
+    const KIWI_NO_PW: &str = "[input]\ntype = \"kiwi\"\nhost = \"h\"\nfreq_hz = 7030000\n";
+
+    /// MAN-774: each secret key the file sets is recorded once, by label.
+    #[test]
+    fn file_secrets_name_each_password_the_file_sets() {
+        let secrets = |body: &str| load_file(body).unwrap().file_secrets;
+        assert_eq!(secrets(KIWI_PW), ["[input] password"]);
+        assert_eq!(
+            secrets("[callsign_lookup]\nqrz_password = \"hunter2\"\n"),
+            ["[callsign_lookup] qrz_password"]
+        );
+        assert_eq!(
+            secrets(&format!("{KIWI_PW}{LOOKUP_ON}")),
+            ["[input] password", "[callsign_lookup] qrz_password"]
+        );
+        assert_eq!(
+            secrets(
+                "[[input]]\ntype = \"kiwi\"\nhost = \"h\"\nfreq_hz = 7030000\n\
+                 password = \"s3cret\"\n"
+            ),
+            ["[[input]] password"]
+        );
+        let two = "[[input]]\nname='rx1'\ntype='kiwi'\nhost='h'\nfreq_hz=14025000.0\n\
+                   [[input]]\nname='rx2'\ntype='kiwi'\nhost='h2'\nfreq_hz=7025000.0\n\
+                   password='s3cret'\n";
+        assert_eq!(secrets(two), ["[[input]] password"]);
+        assert!(secrets(&format!("{KIWI_NO_PW}password = \"\"\n")).is_empty());
+        assert!(secrets("[callsign_lookup]\nqrz_password = \"\"\n").is_empty());
+        assert!(secrets("[server]\nstation_callsign = \"W3XYZ\"\n").is_empty());
+    }
+
+    /// MAN-774: a password only in the environment does not count; a file
+    /// password the environment overrides, or drops with `[input]`, does.
+    #[test]
+    fn file_secrets_ignore_the_environment_overlay() {
+        let secrets =
+            |body: &str, pairs: &[(&str, &str)]| load_env(Some(body), pairs).unwrap().file_secrets;
+        assert!(secrets(KIWI_NO_PW, &[("MANTA_INPUT_PASSWORD", "envpw")]).is_empty());
+        assert!(secrets(
+            "[callsign_lookup]\nenabled = true\nqrz_username = \"N1TEST\"\n",
+            &[("MANTA_CALLSIGN_LOOKUP_QRZ_PASSWORD", "envpw")]
+        )
+        .is_empty());
+        assert_eq!(
+            secrets(KIWI_PW, &[("MANTA_INPUT_PASSWORD", "envpw")]),
+            ["[input] password"]
+        );
+        assert_eq!(
+            secrets(
+                KIWI_PW,
+                &[("MANTA_INPUT_TYPE", "file"), ("MANTA_INPUT_PATH", "x.wav")]
+            ),
+            ["[input] password"]
+        );
+    }
+
+    /// MAN-774: only the other-read bit matters; group bits never do.
+    #[test]
+    fn readable_secrets_text_needs_the_other_read_bit() {
+        let one = ["[input] password"];
+        let path = Path::new("manta.toml");
+        for mode in [0o600, 0o640, 0o660, 0o400, 0o100_640] {
+            assert_eq!(readable_secrets_text(&one, path, mode), None, "{mode:o}");
+        }
+        for mode in [0o644, 0o604, 0o664, 0o777, 0o100_644] {
+            assert!(
+                readable_secrets_text(&one, path, mode).is_some(),
+                "{mode:o}"
+            );
+        }
+        assert_eq!(readable_secrets_text(&[], path, 0o644), None);
+    }
+
+    /// MAN-774: the exact text: the path, the labels, a quoted `chmod`.
+    #[test]
+    fn readable_secrets_text_names_the_file_and_keys() {
+        assert_eq!(
+            readable_secrets_text(
+                &["[callsign_lookup] qrz_password"],
+                Path::new("manta.toml"),
+                0o644
+            )
+            .unwrap(),
+            "manta.toml holds a password ([callsign_lookup] qrz_password) that other users \
+             on this machine can read -- run chmod 600 manta.toml"
+        );
+        let both = readable_secrets_text(
+            &["[input] password", "[callsign_lookup] qrz_password"],
+            Path::new("manta.toml"),
+            0o644,
+        )
+        .unwrap();
+        assert!(
+            both.contains("holds passwords ([input] password, [callsign_lookup] qrz_password)"),
+            "{both}"
+        );
+        let spaced =
+            readable_secrets_text(&["[input] password"], Path::new("my dir/manta.toml"), 0o644)
+                .unwrap();
+        assert!(spaced.starts_with("my dir/manta.toml holds"), "{spaced}");
+        assert!(
+            spaced.ends_with("chmod 600 'my dir/manta.toml'"),
+            "{spaced}"
+        );
+        let quoted =
+            readable_secrets_text(&["[input] password"], Path::new("it's.toml"), 0o644).unwrap();
+        assert!(quoted.ends_with(r"chmod 600 'it'\''s.toml'"), "{quoted}");
+    }
+
+    /// MAN-774: the wrapper reads the real mode and follows a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn readable_secrets_reads_the_mode_and_follows_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("manta.toml");
+        std::fs::write(&file, KIWI_PW).unwrap();
+        let chmod =
+            |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        chmod(0o644);
+        let loaded = load(Some(&file), Env::Ignore).unwrap();
+        let text = readable_secrets(&loaded, &file).unwrap();
+        assert!(text.contains("([input] password)"), "{text}");
+        assert!(!text.contains("s3cret"), "{text}");
+        chmod(0o600);
+        assert_eq!(readable_secrets(&loaded, &file), None);
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(readable_secrets(&loaded, &link), None);
+        assert_eq!(
+            readable_secrets(&loaded, &dir.path().join("missing.toml")),
+            None
+        );
     }
 
     /// MAN-538: the hand-written `Debug` prints every other source exactly

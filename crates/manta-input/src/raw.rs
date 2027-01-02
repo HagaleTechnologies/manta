@@ -3,7 +3,7 @@
 //! file says its rate or centre, so the caller supplies both. A manta IQ
 //! recording is a `cf32` payload plus metadata; see `recording_format`.
 
-use crate::{IqSource, MAX_IQ_WAV_RATE_HZ};
+use crate::{IqSource, MAX_IQ_WAV_RATE_HZ, MIN_IQ_FILE_RATE_HZ};
 use anyhow::{bail, Context, Result};
 use num_complex::Complex32;
 use std::io::{BufReader, Read};
@@ -70,13 +70,15 @@ impl std::fmt::Display for RawIqFormat {
     }
 }
 
-/// The rate check every IQ file reader applies before any rate-sized
-/// allocation downstream (MAN-269's `MAX_IQ_WAV_RATE_HZ` bound).
+/// The rate check every IQ file reader applies at open: at least
+/// `MIN_IQ_FILE_RATE_HZ` (MAN-805: below it the channelizer's hop is 0) and
+/// at most `MAX_IQ_WAV_RATE_HZ` (MAN-269: before any rate-sized allocation
+/// downstream). NaN and infinities are refused too.
 pub fn check_iq_file_rate(path: &Path, sample_rate_hz: f64) -> Result<()> {
-    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 || sample_rate_hz > MAX_IQ_WAV_RATE_HZ {
+    if !(MIN_IQ_FILE_RATE_HZ..=MAX_IQ_WAV_RATE_HZ).contains(&sample_rate_hz) {
         bail!(
-            "IQ file {} has a sample rate of {sample_rate_hz} Hz; IQ replay needs a rate above 0 \
-             and at most {} Hz",
+            "IQ file {} has a sample rate of {sample_rate_hz} Hz; IQ replay needs a rate of at \
+             least {MIN_IQ_FILE_RATE_HZ} Hz and at most {} Hz",
             path.display(),
             MAX_IQ_WAV_RATE_HZ as u64
         );
@@ -99,7 +101,7 @@ pub fn check_iq_file_center(path: &Path, center_freq_hz: f64) -> Result<()> {
 /// A headerless cf32/ci16 file as an `IqSource`. Streams through a buffered
 /// reader, so memory does not grow with the file.
 pub struct RawIqSource {
-    reader: BufReader<std::fs::File>,
+    reader: BufReader<std::io::Take<std::fs::File>>,
     path: PathBuf,
     format: RawIqFormat,
     fs: f64,
@@ -135,7 +137,31 @@ impl RawIqSource {
             );
         }
         Ok(RawIqSource {
-            reader: BufReader::with_capacity(1 << 16, file),
+            reader: BufReader::with_capacity(1 << 16, file.take(u64::MAX)),
+            path: path.to_path_buf(),
+            format,
+            fs: sample_rate_hz,
+            center_freq_hz,
+            bytes: Vec::new(),
+        })
+    }
+
+    /// MAN-625: reads at most `limit_bytes` (whole frames) of an already
+    /// open file, so a recording still being written replays only the
+    /// prefix its metadata validated.
+    pub(crate) fn from_open_file(
+        file: std::fs::File,
+        path: &Path,
+        format: RawIqFormat,
+        sample_rate_hz: f64,
+        center_freq_hz: f64,
+        limit_bytes: u64,
+    ) -> Result<Self> {
+        check_iq_file_rate(path, sample_rate_hz)?;
+        check_iq_file_center(path, center_freq_hz)?;
+        debug_assert_eq!(limit_bytes % format.frame_bytes() as u64, 0);
+        Ok(RawIqSource {
+            reader: BufReader::with_capacity(1 << 16, file.take(limit_bytes)),
             path: path.to_path_buf(),
             format,
             fs: sample_rate_hz,

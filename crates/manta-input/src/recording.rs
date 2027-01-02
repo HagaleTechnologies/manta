@@ -551,7 +551,10 @@ fn write_stream(
     meta: &mut Box<dyn Write + Send>,
     shared: &Shared,
 ) -> std::result::Result<(u64, EndReason, u64), Fault> {
+    // MAN-625: the header reaches the OS before any payload is written, so
+    // a process killed mid-recording leaves a readable partial sidecar.
     meta.write_all(MetadataRecord::Header(header).to_line().as_bytes())
+        .and_then(|()| meta.flush())
         .map_err(Fault::Sidecar)?;
     let mut samples: u64 = 0;
     let mut lost_samples: u64 = 0;
@@ -597,6 +600,9 @@ fn write_stream(
                 .to_line()
                 .as_bytes(),
             )
+            // MAN-625: flushed before the samples after it, so a reader of
+            // an unfinished recording sees every gap inside its prefix.
+            .and_then(|()| meta.flush())
             .map_err(Fault::Sidecar)
         }
         None => Ok(()),
@@ -2894,7 +2900,7 @@ mod tests {
             assert!(!partial_metadata_path(&path).exists(), "case {i}");
             let summary = crate::read_recording_summary(&path).unwrap();
             assert_eq!(summary.sample_count, kept, "case {i}");
-            assert_eq!(summary.reason, EndReason::Stopped, "case {i}");
+            assert_eq!(summary.reason, Some(EndReason::Stopped), "case {i}");
             assert_eq!(summary.gap_count, kept_gaps, "case {i}");
             assert_eq!(
                 std::fs::read(&path).unwrap(),
@@ -2916,7 +2922,7 @@ mod tests {
 
     fn start_required(
         payload: Sink,
-        meta: Sink,
+        meta: impl Write + Send + 'static,
         publish: Publish,
         required: Required,
         notice: Option<RecordingNotice>,
@@ -2961,9 +2967,16 @@ mod tests {
         assert!(!metadata_path(&path).exists());
 
         // Payload fault, then the metadata cannot be flushed: no recovery.
+        // MAN-625: the header's flush (the first) succeeds; recovery's
+        // flush (the second) fails.
         let stop = Arc::new(AtomicBool::new(false));
         let (payload, _) = sink(None, true);
-        let (meta, _, _) = kept_sink(None, false, true);
+        let (kept, _, _) = kept_sink(None, false, false);
+        let meta = FlushFailsAt {
+            inner: Box::new(kept),
+            flushes: 0,
+            fail_on: 2,
+        };
         let recovered = Arc::new(AtomicBool::new(false));
         let probe = recovered.clone();
         let published = Arc::new(AtomicBool::new(false));
@@ -2991,7 +3004,7 @@ mod tests {
             handle.finish(Duration::from_secs(10), Duration::ZERO),
             RecordingOutcome::RequiredFailure {
                 cause: "write failed: disk on fire".into(),
-                closure: Err("flush lost".into()),
+                closure: Err("metadata flush lost".into()),
             }
         );
         assert!(stop.load(Ordering::Acquire));
@@ -3120,5 +3133,255 @@ mod tests {
         release.send(()).unwrap();
         wait_until_dropped(&published);
         assert!(!published.load(Ordering::Acquire));
+    }
+
+    /// MAN-625: a payload sink that snapshots the partial sidecar on disk at
+    /// each payload write, while the writer is running.
+    struct Observe {
+        partial: PathBuf,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Write for Observe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let now = std::fs::read_to_string(&self.partial)?;
+            self.seen.lock().unwrap().push(now);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// MAN-625: records `reads` blocks of `src` to a real partial file behind
+    /// a production-style `BufWriter`; returns what the partial held at each
+    /// payload write and the header line.
+    fn record_observed<S: IqSource + 'static>(src: S, reads: usize) -> (Vec<String>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observed.cf32");
+        let partial = partial_metadata_path(&path);
+        let meta = std::io::BufWriter::new(std::fs::File::create(&partial).unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
+        let header_line = MetadataRecord::Header(header.clone()).to_line();
+        let (mut rec, handle) = start_with_sinks(
+            Box::new(src),
+            &path,
+            header,
+            Box::new(Observe {
+                partial: partial.clone(),
+                seen: seen.clone(),
+            }),
+            Box::new(meta),
+            Box::new(|| Ok(())),
+            None,
+            None,
+            spawn_writer,
+        )
+        .unwrap();
+        let mut one = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+        for _ in 0..reads {
+            assert_eq!(rec.read(&mut one).unwrap(), one.len());
+        }
+        drop(rec);
+        match handle.finish(Duration::from_secs(10), Duration::ZERO) {
+            RecordingOutcome::Finished { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        let seen = seen.lock().unwrap().clone();
+        (seen, header_line)
+    }
+
+    /// MAN-625 (AC1): the header reaches the partial file before the first
+    /// payload byte, so a killed recorder leaves a readable header.
+    #[test]
+    fn recording_header_is_flushed_before_payload() {
+        let (seen, header) = record_observed(Endless, 2);
+        assert!(!seen.is_empty(), "no payload write observed");
+        assert_eq!(seen[0], header, "the partial at the first payload write");
+        let parsed: MetadataRecord = serde_json::from_str(header.trim()).unwrap();
+        assert!(matches!(parsed, MetadataRecord::Header(_)));
+    }
+
+    /// MAN-625 (AC2): a break or a splice reaches the partial file before
+    /// the payload bytes that follow it.
+    #[test]
+    fn recording_gap_is_flushed_before_following_payload() {
+        for spliced in [false, true] {
+            let src = GapOnce {
+                reads: 0,
+                gap_after: 2,
+                missing: 9_600,
+                pending: None,
+                unknown: false,
+                pending_unknown: false,
+                spliced,
+            };
+            let (seen, header) = record_observed(src, 3);
+            let gap = MetadataRecord::Gap {
+                before_sample: RECORDING_BLOCK_FRAMES as u64,
+                missing_samples: 9_600,
+                spliced,
+            }
+            .to_line();
+            assert!(seen.len() >= 2, "spliced {spliced}: {seen:?}");
+            assert_eq!(seen[0], header, "spliced {spliced}: before the gap");
+            assert_eq!(
+                seen[1],
+                format!("{header}{gap}"),
+                "spliced {spliced}: the write after the gap"
+            );
+        }
+    }
+
+    /// MAN-625: a metadata sink whose flush number `fail_on` (1-based)
+    /// fails; it keeps every byte written to it.
+    struct FlushFailsAt {
+        inner: Box<dyn Write + Send>,
+        flushes: usize,
+        fail_on: usize,
+    }
+
+    impl Write for FlushFailsAt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            if self.flushes == self.fail_on {
+                return Err(std::io::Error::other("metadata flush lost"));
+            }
+            self.inner.flush()
+        }
+    }
+
+    /// MAN-625 (AC4): a failed header or gap flush follows the optional
+    /// recording's failure notice and the required recording's stop, and a
+    /// failed recovery flush after a payload fault (MAN-617) is its closure
+    /// error.
+    #[test]
+    fn header_flush_failure_uses_recording_failure_policy() {
+        // Optional: flush 1 is the header's, flush 2 the gap's.
+        for fail_on in [1, 2] {
+            let (payload, _, _) = kept_sink(None, false, false);
+            let (kept, _, _) = kept_sink(None, false, false);
+            let meta = FlushFailsAt {
+                inner: Box::new(kept),
+                flushes: 0,
+                fail_on,
+            };
+            let src = GapOnce {
+                reads: 0,
+                gap_after: 1,
+                missing: 7,
+                pending: None,
+                unknown: false,
+                pending_unknown: false,
+                spliced: false,
+            };
+            let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
+            let (notices, notice) = Notices::new();
+            let published = Arc::new(AtomicBool::new(false));
+            let flag = published.clone();
+            let (mut rec, handle) = start_with_sinks(
+                Box::new(src),
+                Path::new("optional.cf32"),
+                header,
+                Box::new(payload),
+                Box::new(meta),
+                Box::new(move || {
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                Some(notice),
+                None,
+                spawn_writer,
+            )
+            .unwrap();
+            let mut one = vec![Complex32::new(0.0, 0.0); RECORDING_BLOCK_FRAMES];
+            for _ in 0..4 {
+                // Reading continues after the recording fails.
+                assert_eq!(rec.read(&mut one).unwrap(), one.len());
+            }
+            drop(rec);
+            match handle.finish(Duration::from_secs(10), Duration::ZERO) {
+                RecordingOutcome::Failed(msg) => {
+                    assert!(msg.contains("metadata flush lost"), "{fail_on}: {msg}")
+                }
+                other => panic!("flush {fail_on}: {other:?}"),
+            }
+            assert_eq!(
+                notices.get().len(),
+                1,
+                "flush {fail_on}: {:?}",
+                notices.get()
+            );
+            assert!(!published.load(Ordering::Acquire), "flush {fail_on}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let create = |p: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(p)
+                .unwrap()
+        };
+        // Required: (payload fault byte, expected cause prefix). Without a
+        // payload fault the header flush fails; with one, the header flush
+        // passes and MAN-617's recovery flush (the second) fails.
+        for (i, (fail_at, fail_on, cause)) in [
+            (u64::MAX, 1, CLOSE_FAILURE),
+            (5, 2, "write failed: disk full"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("required{i}.cf32"));
+            let payload = std::io::BufWriter::with_capacity(
+                64,
+                FailOnceAt {
+                    file: create(&path),
+                    written: 0,
+                    fail_at,
+                    failed: false,
+                },
+            );
+            let meta = FlushFailsAt {
+                inner: Box::new(std::io::BufWriter::new(create(&partial_metadata_path(
+                    &path,
+                )))),
+                flushes: 0,
+                fail_on,
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let (payload, required) = required_file_sinks(payload, &path, stop.clone());
+            let src = Counting::new(Vec::new(), Some(2 * RECORDING_BLOCK_FRAMES as u64));
+            let header = RecordingHeader::for_source(&src, std::time::UNIX_EPOCH);
+            let (rec, handle) = start_with_sinks(
+                Box::new(src),
+                &path,
+                header,
+                payload,
+                Box::new(meta),
+                Box::new(|| Ok(())),
+                None,
+                Some(required),
+                spawn_writer,
+            )
+            .unwrap();
+            match drive(rec, handle, 3) {
+                RecordingOutcome::RequiredFailure {
+                    cause: got,
+                    closure,
+                } => {
+                    assert!(got.starts_with(cause), "case {i}: {got}");
+                    let err = closure.unwrap_err();
+                    assert!(err.contains("metadata flush lost"), "case {i}: {err}");
+                }
+                other => panic!("case {i}: {other:?}"),
+            }
+            assert!(stop.load(Ordering::Acquire), "case {i}");
+        }
     }
 }

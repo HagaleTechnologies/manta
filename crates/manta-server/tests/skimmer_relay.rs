@@ -217,6 +217,7 @@ async fn banners_prompts_and_talk_are_ignored_uncounted() {
         DropReason::NotCw,
         DropReason::OtherSpotter,
         DropReason::BadCall,
+        DropReason::Malformed,
     ] {
         assert_eq!(h.stats.dropped_total(reason), 0, "{reason:?}");
     }

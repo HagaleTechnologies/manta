@@ -157,7 +157,25 @@ require "$dispatch" "          tags: \${{ needs.validate-tag.outputs.image }}:\$
 require "$(job_block "$publish_path" validate-tag)" "            VERSION=\"dispatch-\${{ github.run_id }}\"" 'manual branch/tag must derive dispatch version'
 for job in docker-publish-release publish-latest release; do
   block="$(job_block "$publish_path" "$job")"
-  require "$block" "    if: github.event_name == 'push'" "$job: must require successful dependencies and a push event"
+  if [ "$job" = release ]; then
+    # MAN-647: the Release's folded `if:` names every need's result under `!cancelled()`, so a
+    # skipped sign-macos (a run that does not sign) does not skip it.
+    gate_if="$(awk '
+      /^    if:/ { found = 1; print; next }
+      found && /^      / { print; next }
+      found { exit }
+    ' <<< "$block" | tr '\n' ' ')"
+    for needle in '!cancelled()' "github.event_name == 'push'" \
+      "needs.validate-tag.result == 'success'" "needs.build.result == 'success'" \
+      "needs.build-soapy.result == 'success'" "needs.build-soapy-arm64.result == 'success'" \
+      "needs.sign-macos.result == 'success'" "needs.sign-macos.result == 'skipped'"; do
+      if ! grep -Fq -- "$needle" <<< "$gate_if"; then
+        fail "$job: if: must require $needle"
+      fi
+    done
+  else
+    require "$block" "    if: github.event_name == 'push'" "$job: must require successful dependencies and a push event"
+  fi
   if grep -Eq 'continue-on-error:|always\(' <<< "$block"; then
     # Strip comments, since the existing visibility-probe comment discusses always().
     active="$(sed '/^[[:space:]]*#/d' <<< "$block")"
@@ -168,11 +186,20 @@ for job in docker-publish-release publish-latest release; do
     publish-latest) dependency='    needs: [validate-tag, docker-publish-release]' ;;
     # MAN-298: the GitHub Release waits for the owner's approval, not for the image.
     # MAN-82, MAN-539: and for every archive producer, so no Soapy archive is left out.
-    release) dependency='    needs: [validate-tag, build, build-soapy, build-soapy-arm64]' ;;
+    # MAN-647: and for sign-macos, which replaces the macOS archive when the run signs.
+    release) dependency='    needs: [validate-tag, build, build-soapy, build-soapy-arm64, sign-macos]' ;;
   esac
   require "$block" "$dependency" "$job: dependency chain changed"
   require "$block" '    environment: ghcr-publish' "$job: missing production approval environment"
 done
+# MAN-647: the signing job waits for the builds it signs, runs only under the owner's
+# macos-signing approval, and never ignores a failure.
+sign="$(job_block "$publish_path" sign-macos)"
+require "$sign" '    needs: [validate-tag, build]' 'sign-macos: must wait for validation and the build it signs'
+require "$sign" '    environment: macos-signing' 'sign-macos: missing the macos-signing approval environment'
+if sed '/^[[:space:]]*#/d' <<< "$sign" | grep -Eq 'continue-on-error:|always\(|\|\| true'; then
+  fail 'sign-macos: ignores errors'
+fi
 # MAN-298: a failed or re-run image publish must neither skip nor re-run the GitHub Release.
 if sed '/^[[:space:]]*#/d' <<< "$(job_block "$publish_path" release)" | grep -q 'docker-publish-release'; then
   fail 'release: must not depend on docker-publish-release'

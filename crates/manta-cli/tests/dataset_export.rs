@@ -850,3 +850,163 @@ fn the_docs_name_the_command() {
     assert!(read("wiki/INDEX.md")
         .contains("docs/DECISIONS/2026-12-29-man674-learned-reader-clip-set.md"));
 }
+
+/// MAN-625 (AC10, AC11): an unfinished recording (partial sidecar with no
+/// end record, a ragged payload tail and a gap past its payload) exports
+/// the same clips and timing as a finalized copy with the same in-range
+/// gap, and its manifest's `recordingMetaSha256` digests the partial
+/// sidecar's bytes.
+#[test]
+fn dataset_export_reads_the_unfinished_recording() {
+    use manta_input::recording_format::MetadataRecord;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let control = split_recording(&dir.path().join("a"), T0, "20261217");
+    let text = std::fs::read_to_string(manta_input::metadata_path(&control)).unwrap();
+    let header = text.lines().next().unwrap();
+    let payload = std::fs::read(&control).unwrap();
+    let count = payload.len() as u64 / 8;
+    let gap = MetadataRecord::Gap {
+        before_sample: 480_000,
+        missing_samples: 48_000,
+        spliced: false,
+    }
+    .to_line();
+    let end = MetadataRecord::End {
+        sample_count: count,
+        reason: manta_input::EndReason::Stopped,
+    }
+    .to_line();
+    std::fs::write(
+        manta_input::metadata_path(&control),
+        format!("{header}\n{gap}{end}"),
+    )
+    .unwrap();
+    let crash_dir = dir.path().join("b/20261217");
+    std::fs::create_dir_all(&crash_dir).unwrap();
+    let crash = crash_dir.join("rx1_1300.cf32");
+    let mut ragged = payload.clone();
+    ragged.extend_from_slice(&[9; 5]);
+    std::fs::write(&crash, ragged).unwrap();
+    let ahead = MetadataRecord::Gap {
+        before_sample: count + 10,
+        missing_samples: 96_000,
+        spliced: false,
+    }
+    .to_line();
+    let partial_text = format!("{header}\n{gap}{ahead}{{\"type\":\"gap\"");
+    std::fs::write(manta_input::partial_metadata_path(&crash), &partial_text).unwrap();
+    let csv = dir.path().join("rbn.csv");
+    write_csv(
+        &csv,
+        &["K5TR,K,NA,14005.0,20m,W1AW,K,NA,CQ,18,2026-12-17 13:00:30,20,CW"],
+    );
+    let out_a = dir.path().join("ds-a");
+    let out_b = dir.path().join("ds-b");
+    ok(&export(&control, &csv, &out_a, &[]));
+    let stdout_b = export(&crash, &csv, &out_b, &[]);
+    ok(&stdout_b);
+    let mut a = manifest(&out_a, ID);
+    let mut b = manifest(&out_b, ID);
+    let digest: String = Sha256::digest(partial_text.as_bytes())
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    assert_eq!(b[0]["recordingMetaSha256"], digest.as_str());
+    for m in [&mut a, &mut b] {
+        let h = m[0].as_object_mut().unwrap();
+        h.remove("recordingMetaSha256");
+        h.remove("payloadBytes");
+    }
+    assert_eq!(a[0]["gaps"], 1);
+    assert_eq!(a, b);
+}
+
+#[cfg(unix)]
+#[test]
+fn dataset_digest_stays_with_the_timeline_when_the_sidecar_is_published() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("rx1_1300.cf32");
+    write_recording(
+        &rec,
+        &vec![Complex32::default(); sample(1.0)],
+        &spec(T0),
+        &[],
+    )
+    .unwrap();
+    let final_path = manta_input::metadata_path(&rec);
+    let partial = manta_input::partial_metadata_path(&rec);
+    let complete = std::fs::read_to_string(&final_path).unwrap();
+    std::fs::remove_file(&final_path).unwrap();
+    let (header, end) = complete.split_once('\n').unwrap();
+    let prefix = format!("{header}\n{}", &end[..end.len() / 2]);
+    std::fs::write(&partial, &prefix).unwrap();
+    let csv = dir.path().join("rbn.csv");
+    write_csv(&csv, &[]);
+    let body = std::fs::read(&csv).unwrap();
+    std::fs::remove_file(&csv).unwrap();
+    assert!(Command::new("mkfifo").arg(&csv).status().unwrap().success());
+
+    let out = dir.path().join("dataset");
+    let mut child = manta()
+        .args(["dataset", "export"])
+        .arg(rec)
+        .arg("--rbn")
+        .arg(&csv)
+        .arg("--out")
+        .arg(&out)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Export reads the CSV after opening the timeline. Hold it there while
+    // the writer finishes the end record and publishes the final name.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut writer = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&csv)
+        {
+            Ok(writer) => break writer,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+                if child.try_wait().unwrap().is_some() {
+                    panic!(
+                        "export exited before reading the CSV: {:?}",
+                        child.wait_with_output()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("export did not open the CSV: {e}");
+            }
+        }
+    };
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&partial)
+        .unwrap()
+        .write_all(&complete.as_bytes()[prefix.len()..])
+        .unwrap();
+    std::fs::rename(partial, final_path).unwrap();
+    std::fs::remove_file(&csv).unwrap();
+    std::fs::write(&csv, &body).unwrap();
+    writer.write_all(&body).unwrap();
+    drop(writer);
+
+    ok(&child.wait_with_output().unwrap());
+    let digest: String = Sha256::digest(prefix.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(manifest(&out, ID)[0]["recordingMetaSha256"], digest);
+}

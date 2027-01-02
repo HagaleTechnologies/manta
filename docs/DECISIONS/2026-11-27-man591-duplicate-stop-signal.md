@@ -1,5 +1,7 @@
 # MAN-591: a stop signal within half a second of the first is the same stop request
 
+> **Amended by MAN-625** ([2027-01-02-man625-crash-interrupted-iq-recordings.md](2027-01-02-man625-crash-interrupted-iq-recordings.md)): a `.partial` sidecar with a header and no end record now replays as its complete prefix.
+
 ## Context
 
 MAN-232 D4 made every second stop signal call `_exit` immediately. GNU

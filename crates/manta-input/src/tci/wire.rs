@@ -450,4 +450,90 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn parse_binary_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x7463_6931_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            let len = HEADER_BYTES + 8 * (next() % 8) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Three in four inputs are a receiver-0 IQ header, so the
+            // format, codec, channel and size checks run. The odd-numbered
+            // inputs are then resized to any length, so a quarter are cut
+            // short with the header intact as far as it reaches.
+            if i % 4 != 3 {
+                let declared = if next() % 2 == 0 {
+                    ((len - HEADER_BYTES) / 4) as u32
+                } else {
+                    next() % 64
+                };
+                for (field, value) in [
+                    (0, 0),
+                    (2, 3 + next() % 2),
+                    (3, 0),
+                    (5, declared),
+                    (6, 0),
+                    (7, 2 * (next() % 2)),
+                ] {
+                    bytes[field * 4..field * 4 + 4].copy_from_slice(&u32::to_le_bytes(value));
+                }
+            }
+            if i % 2 == 1 {
+                bytes.resize((next() % 160) as usize, next() as u8);
+            }
+            if let Frame::Iq { values, .. } = parse_binary(&bytes) {
+                decode_iq(values, &mut Vec::new());
+            }
+        }
+    }
+
+    #[test]
+    fn parse_text_never_panics_on_arbitrary_text() {
+        let mut state: u64 = 0x7463_6932_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let pieces = [
+            "ready",
+            "dds",
+            "iq_samplerate",
+            "protocol",
+            "device",
+            "DDS",
+            ":",
+            ";",
+            ",",
+            "0",
+            "7030000",
+            "7030000.4",
+            "1e999",
+            "-1",
+            "NaN",
+            "99999999999999999999",
+            " ",
+            "\n",
+            "\u{0}",
+            "\u{e9}",
+        ];
+        for i in 0..10_000 {
+            let text: String = if i % 2 == 0 {
+                (0..next() % 16)
+                    .map(|_| pieces[next() as usize % pieces.len()])
+                    .collect()
+            } else {
+                (0..next() % 48)
+                    .map(|_| char::from_u32(next() % 0x3000).unwrap_or('?'))
+                    .collect()
+            };
+            let _ = parse_text(&text);
+        }
+    }
 }

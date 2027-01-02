@@ -5136,6 +5136,90 @@ mod tests {
         let n = sources[0].read(&mut buf).expect("read real IQ samples");
         assert!(n > 0, "expected real samples from a live device");
     }
+    #[test]
+    fn demux_metis_packet_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6870_3173_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            // Three in four inputs carry the IQ-endpoint header and both USB
+            // syncs, so the sample demux runs. The odd-numbered inputs are
+            // then resized to any length, so a quarter are cut short with
+            // their framing intact as far as it reaches.
+            let mut packet: Vec<u8> = (0..METIS_PACKET_LEN).map(|_| next() as u8).collect();
+            if i % 4 != 3 {
+                packet[..4].copy_from_slice(&METIS_IQ_ENDPOINT_HEADER);
+                for frame in 0..USB_FRAMES_PER_PACKET {
+                    let at = METIS_HEADER_LEN + frame * USB_FRAME_LEN;
+                    packet[at..at + 3].copy_from_slice(&USB_SYNC);
+                }
+            }
+            if i % 2 == 1 {
+                packet.resize((next() % 1100) as usize, next() as u8);
+            }
+            let receivers = (next() % 9) as usize;
+            let mut out = vec![Vec::new(); (next() % 10) as usize];
+            let _ = demux_metis_packet(&packet, receivers, &mut out);
+        }
+    }
+
+    #[test]
+    fn parse_receiver_capacity_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6870_3174_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            // Three in four inputs carry a Hermes-Lite 2 reply header, so
+            // the capacity byte is read. The odd-numbered inputs are then
+            // resized to any length, so a quarter are cut short with the
+            // header intact as far as it reaches.
+            let mut reply: Vec<u8> = (0..60).map(|_| next() as u8).collect();
+            if i % 4 != 3 {
+                reply[..2].copy_from_slice(&[0xef, 0xfe]);
+                reply[2] = 2 + (next() % 2) as u8;
+                reply[10] = 6;
+            }
+            if i % 2 == 1 {
+                reply.resize((next() % 80) as usize, next() as u8);
+            }
+            let _ = parse_receiver_capacity(&reply);
+        }
+    }
+
+    #[test]
+    fn metis_seq_tracker_never_panics_on_arbitrary_sequence_numbers() {
+        let mut state: u64 = 0x6870_3175_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let mut tracker = MetisSeqTracker::new(96_000.0, 2);
+        let mut seq = 0u32;
+        for _ in 0..10_000 {
+            // Mostly near the last value (in order, a small gap, a repeat),
+            // sometimes anywhere, so every branch and the wrap run.
+            seq = match next() % 4 {
+                0 => next(),
+                1 => seq.wrapping_sub(next() % 100),
+                _ => seq.wrapping_add(next() % 4),
+            };
+            let since_last = Duration::from_millis(u64::from(next() % 20_000));
+            let _ = tracker.observe(seq, since_last);
+            if next() % 1000 == 0 {
+                tracker.reset();
+            }
+        }
+    }
 }
 
 /// MAN-305 Phase 4: protocol selection in [`open_receiver`], against the

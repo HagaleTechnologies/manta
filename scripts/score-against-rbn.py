@@ -64,6 +64,15 @@ that has left the frequency lends no credit there. The grade prints these
 as `  between RBN reports on its frequency:` under `true positives:`.
 Recall stays strict: did manta spot what RBN heard, when RBN heard it.
 
+Spots scored (MAN-735): the grade scores what an RBN-style (canonical)
+output sends. By default it leaves out spots whose `policyLevel` is
+`permissive`, such as W1AW's scheduled bulletins and code practice
+(MAN-635), which RBN never spots; a spot with no `policyLevel` counts as
+canonical. Recall counts a truth bin as found only when a scored spot
+matched it. `--policy all` scores every spot, as grades did before MAN-735.
+The header always prints `policy:`. The bust rate already counted only
+canonical CW CQ spots, and `score_report()` still defaults to all.
+
 Bust rate (MAN-643): `--rbn-day` names one unzipped RBN daily CSV for the
 recording's UTC day. The report's canonical CW `cq` spots (no `mode` is CW,
 no `policyLevel` is canonical) join that day's CW CQ and DX rows as one more
@@ -685,6 +694,7 @@ def score_report(decode_report, rbn_truth_csv, capture_start, sample_rate_hz,
     is "permissive" (W1AW, and an agreement ensemble's single-member calls),
     so they count in neither matched nor false. A report without
     `policyLevel` is canonical throughout. ValueError for another value.
+    `main` passes "canonical" unless `--policy all` is given (MAN-735).
 
     MAN-731: `bracketed` lists the strict misses that lie between two RBN
     reports of their call on their frequency: the selected reference heard the
@@ -920,8 +930,9 @@ def main(argv=None):
                          "else in between (default: 900; 0 turns it off; MAN-731)")
     ap.add_argument("--show-samples", type=int, default=None)
     ap.add_argument("--policy", choices=SCORE_POLICIES, default=None,
-                    help="Spots to score: all (default) or canonical, which leaves out "
-                         "permissive spots such as an ensemble's single-member calls (MAN-680)")
+                    help="Spots to score: canonical (default), the spots RBN-style outputs "
+                         "send, or all, which adds permissive spots such as W1AW "
+                         "(MAN-680, MAN-735)")
     ap.add_argument("--spotter", action="append", default=None,
                      help="Only use truth rows from this spotter callsign (repeatable), e.g. --spotter K5TR for the co-located reference")
     ap.add_argument("--min-spotters", type=int, default=None,
@@ -974,7 +985,7 @@ def main(argv=None):
     if args.show_samples is None:
         args.show_samples = 10
     if args.policy is None:
-        args.policy = "all"
+        args.policy = "canonical"
     if args.min_spotters is None:
         args.min_spotters = 1
 
@@ -1020,8 +1031,7 @@ def main(argv=None):
     spotters_desc = ", ".join(sorted(spotters)) if spotters else "all"
     print(f"spotters: {spotters_desc}")
     print(f"min_spotters: {args.min_spotters}")
-    if args.policy != "all":
-        print(f"policy: {args.policy}")
+    print(f"policy: {args.policy}")
     if args.bracket_s != BRACKET_S:
         print(f"bracket_s: {args.bracket_s:g}")
     bust = r["bust"]

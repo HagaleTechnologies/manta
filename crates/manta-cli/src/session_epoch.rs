@@ -15,12 +15,25 @@ use std::path::Path;
 pub(crate) fn check_recorded_start(path: &Path, min_secs: i64) -> Result<()> {
     use manta_input::recording_format::{MetadataRecord, MAX_METADATA_LINE_BYTES};
 
-    let meta = manta_input::metadata_path(path);
-    let file = match std::fs::File::open(&meta) {
-        Ok(file) => file,
-        // Let the normal reader distinguish partial and missing metadata.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("open {}", meta.display())),
+    // MAN-625: the final sidecar, else the partial one an interrupted
+    // recording left.
+    let mut opened = None;
+    for meta in [
+        manta_input::metadata_path(path),
+        manta_input::partial_metadata_path(path),
+    ] {
+        match std::fs::File::open(&meta) {
+            Ok(file) => {
+                opened = Some((meta, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("open {}", meta.display())),
+        }
+    }
+    // Let the normal reader report missing metadata.
+    let Some((meta, file)) = opened else {
+        return Ok(());
     };
     let mut line = Vec::new();
     BufReader::new(file)
@@ -199,7 +212,6 @@ pub(crate) fn resolve_ftx_epoch(
 /// real time (nanoseconds-since-Unix-epoch reinterpreted as a wall clock).
 /// A network client's `timestamp` must always be truthful.
 pub(crate) fn session_nonce_for_replay_path(path: &std::path::Path) -> Result<u128> {
-    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     // MAN-632: hashing reads the file to its end, which a pipe never has;
     // callers treat a live stream as a live session instead.
     if is_live_stream_path(path) {
@@ -208,13 +220,28 @@ pub(crate) fn session_nonce_for_replay_path(path: &std::path::Path) -> Result<u1
             path.display()
         );
     }
-    let mut hash = fnv1a_file(OFFSET_BASIS, path)?;
     // MAN-309: a manta IQ recording's metadata (start, gaps, guards) is part
     // of the recording, so it continues the same hash. Its name is not.
+    // MAN-625: an unfinished recording hashes only the prefix it replays,
+    // so it matches a finalized copy of that prefix.
     if manta_input::is_native_recording(path) {
-        hash = fnv1a_recording_metadata(hash, path)?;
+        let mut view = manta_input::RecordingMetadata::open(path)?;
+        return session_nonce_for_recording(path, &mut view);
     }
-    Ok(hash as u128)
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening {} to derive its replay identity", path.display()))?;
+    Ok(fnv1a_reader(path, &mut file)? as u128)
+}
+
+/// Derives the nonce from the same payload and gaps that this view replays.
+pub(crate) fn session_nonce_for_recording(
+    path: &Path,
+    view: &mut manta_input::RecordingMetadata,
+) -> Result<u128> {
+    let hash = view
+        .read_payload_prefix(|prefix| fnv1a_reader(path, prefix))
+        .with_context(|| format!("hashing {} to derive its replay identity", path.display()))?;
+    Ok(fnv1a_recording_metadata(hash, view)? as u128)
 }
 
 /// MAN-632: whether `path` is a live stream (a named pipe, character device
@@ -238,33 +265,36 @@ pub(crate) fn is_live_stream_path(path: &std::path::Path) -> bool {
     }
 }
 
-/// MAN-309: continues `hash` over the replay-relevant content of `payload`'s
-/// metadata: the header and every gap, each re-serialized canonically, and
-/// the stored sample count. The end reason (`eof`, `stopped`,
-/// `backpressure`) says how the capture ended, not what it replays, so it
-/// is left out, as is the formatting of the file itself.
-fn fnv1a_recording_metadata(mut hash: u64, payload: &std::path::Path) -> Result<u64> {
-    use std::io::BufRead;
+/// MAN-309: continues `hash` over the replay-relevant content of a
+/// recording's validated metadata: the header and every gap it replays,
+/// each re-serialized canonically, and the stored sample count. The end
+/// reason (`eof`, `stopped`, `backpressure`, or none for an unfinished
+/// recording) says how the capture ended, not what it replays, so it is
+/// left out, as is the formatting of the file itself.
+fn fnv1a_recording_metadata(
+    mut hash: u64,
+    view: &mut manta_input::RecordingMetadata,
+) -> Result<u64> {
+    use manta_input::recording_format::MetadataRecord;
 
-    // Validates every line (and bounds its length) before the pass below.
-    manta_input::read_recording_summary(payload)?;
-    let meta = manta_input::metadata_path(payload);
-    let file = std::fs::File::open(&meta)
-        .with_context(|| format!("opening {} to derive its replay identity", meta.display()))?;
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line
-            .with_context(|| format!("reading {} to derive its replay identity", meta.display()))?;
-        let record: manta_input::recording_format::MetadataRecord =
-            serde_json::from_str(&line).with_context(|| format!("parsing {}", meta.display()))?;
-        let canonical = match record {
-            manta_input::recording_format::MetadataRecord::End { sample_count, .. } => {
-                format!("end {sample_count}\n")
-            }
-            other => other.to_line(),
-        };
-        hash = fnv1a_bytes(hash, canonical.as_bytes());
+    let header = MetadataRecord::Header(view.summary().header.clone()).to_line();
+    hash = fnv1a_bytes(hash, header.as_bytes());
+    while let Some(gap) = view.next_gap().with_context(|| {
+        format!(
+            "reading {} to derive its replay identity",
+            view.meta_path().display()
+        )
+    })? {
+        let line = MetadataRecord::Gap {
+            before_sample: gap.before_sample,
+            missing_samples: gap.missing_samples,
+            spliced: gap.spliced,
+        }
+        .to_line();
+        hash = fnv1a_bytes(hash, line.as_bytes());
     }
-    Ok(hash)
+    let end = format!("end {}\n", view.summary().sample_count);
+    Ok(fnv1a_bytes(hash, end.as_bytes()))
 }
 
 /// FNV-1a-64 over `bytes`, continuing from `hash`.
@@ -277,15 +307,13 @@ fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// FNV-1a-64 over `path`'s bytes, continuing from `hash`.
-fn fnv1a_file(mut hash: u64, path: &std::path::Path) -> Result<u64> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} to derive its replay identity", path.display()))?;
+/// FNV-1a-64 over the payload bytes.
+fn fnv1a_reader(path: &Path, reader: &mut dyn Read) -> Result<u64> {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    let mut hash = OFFSET_BASIS;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .with_context(|| format!("reading {} to derive its replay identity", path.display()))?;
         if n == 0 {
