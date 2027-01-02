@@ -633,7 +633,17 @@ pub fn open_iq_file_with_summary(
     path: &Path,
     opts: IqFileOptions,
 ) -> Result<(Box<dyn IqSource + Send>, Option<RecordingSummary>)> {
-    open_iq_file_inner(path, opts, None)
+    open_iq_file_inspecting_recording(path, opts, |metadata| Ok(metadata.summary().clone()))
+}
+
+/// Opens an IQ file and runs `inspect` on the validated recording snapshot
+/// used by the source. Headerless IQ and WAV return no inspection result.
+pub fn open_iq_file_inspecting_recording<T>(
+    path: &Path,
+    opts: IqFileOptions,
+    inspect: impl FnOnce(&mut RecordingMetadata) -> Result<T>,
+) -> Result<(Box<dyn IqSource + Send>, Option<T>)> {
+    open_iq_file_inner(path, opts, None, inspect)
 }
 
 /// Opens an IQ file and returns the SHA-256 of the sidecar bytes seen
@@ -644,21 +654,21 @@ pub fn open_iq_file_with_sidecar_sha256(
 ) -> Result<(Box<dyn IqSource + Send>, Option<String>)> {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
-    let (source, summary) = open_iq_file_inner(path, opts, Some(&mut hasher))?;
+    let (source, native) = open_iq_file_inner(path, opts, Some(&mut hasher), |_| Ok(()))?;
     Ok((
         source,
-        summary.map(|_| recording_format::sidecar_sha256_hex(hasher)),
+        native.map(|_| recording_format::sidecar_sha256_hex(hasher)),
     ))
 }
 
-fn open_iq_file_inner(
+fn open_iq_file_inner<T>(
     path: &Path,
     opts: IqFileOptions,
     sidecar_hasher: Option<&mut sha2::Sha256>,
-) -> Result<(Box<dyn IqSource + Send>, Option<RecordingSummary>)> {
+    inspect: impl FnOnce(&mut RecordingMetadata) -> Result<T>,
+) -> Result<(Box<dyn IqSource + Send>, Option<T>)> {
     if is_native_recording(path) {
-        let src = RecordedIqSource::open_with_hasher(path, sidecar_hasher)?;
-        let summary = src.summary().clone();
+        let mut metadata = RecordingMetadata::open_with_hasher(path, sidecar_hasher)?;
         if opts.raw_format.is_some_and(|f| f != RawIqFormat::Cf32) {
             bail!(
                 "{} is a manta IQ recording (cf32); --iq-format {} does not match its metadata",
@@ -666,24 +676,26 @@ fn open_iq_file_inner(
                 opts.raw_format.map_or("", RawIqFormat::as_str)
             );
         }
+        let recorded_rate_hz = metadata.summary().header.sample_rate_hz;
         if let Some(fs) = opts.sample_rate_hz {
-            if fs != src.sample_rate() {
+            if fs != recorded_rate_hz {
                 bail!(
-                    "{} is a manta IQ recording at {} Hz; --sample-rate-hz {fs} does not match \
+                    "{} is a manta IQ recording at {recorded_rate_hz} Hz; --sample-rate-hz {fs} does not match \
                      its metadata",
-                    path.display(),
-                    src.sample_rate()
+                    path.display()
                 );
             }
         }
-        let src: Box<dyn IqSource + Send> = match opts.center_freq_hz {
-            Some(hz) => {
-                raw::check_iq_file_center(path, hz)?;
-                Box::new(src.with_center_freq_hz(hz))
-            }
-            None => Box::new(src),
+        if let Some(hz) = opts.center_freq_hz {
+            raw::check_iq_file_center(path, hz)?;
+        }
+        let observed = inspect(&mut metadata)?;
+        let src = RecordedIqSource::from_metadata(path, metadata)?;
+        let src = match opts.center_freq_hz {
+            Some(hz) => src.with_center_freq_hz(hz),
+            None => src,
         };
-        return Ok((src, Some(summary)));
+        return Ok((Box::new(src), Some(observed)));
     }
     if let Some(format) = opts.raw_format {
         let (Some(fs), Some(center)) = (opts.sample_rate_hz, opts.center_freq_hz) else {

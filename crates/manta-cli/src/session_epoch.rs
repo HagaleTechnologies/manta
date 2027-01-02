@@ -212,7 +212,6 @@ pub(crate) fn resolve_ftx_epoch(
 /// real time (nanoseconds-since-Unix-epoch reinterpreted as a wall clock).
 /// A network client's `timestamp` must always be truthful.
 pub(crate) fn session_nonce_for_replay_path(path: &std::path::Path) -> Result<u128> {
-    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     // MAN-632: hashing reads the file to its end, which a pipe never has;
     // callers treat a live stream as a live session instead.
     if is_live_stream_path(path) {
@@ -227,11 +226,22 @@ pub(crate) fn session_nonce_for_replay_path(path: &std::path::Path) -> Result<u1
     // so it matches a finalized copy of that prefix.
     if manta_input::is_native_recording(path) {
         let mut view = manta_input::RecordingMetadata::open(path)?;
-        let limit = view.summary().sample_count * 8;
-        let hash = fnv1a_file(OFFSET_BASIS, path, limit)?;
-        return Ok(fnv1a_recording_metadata(hash, &mut view)? as u128);
+        return session_nonce_for_recording(path, &mut view);
     }
-    Ok(fnv1a_file(OFFSET_BASIS, path, u64::MAX)? as u128)
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening {} to derive its replay identity", path.display()))?;
+    Ok(fnv1a_reader(path, &mut file)? as u128)
+}
+
+/// Derives the nonce from the same payload and gaps that this view replays.
+pub(crate) fn session_nonce_for_recording(
+    path: &Path,
+    view: &mut manta_input::RecordingMetadata,
+) -> Result<u128> {
+    let hash = view
+        .read_payload_prefix(|prefix| fnv1a_reader(path, prefix))
+        .with_context(|| format!("hashing {} to derive its replay identity", path.display()))?;
+    Ok(fnv1a_recording_metadata(hash, view)? as u128)
 }
 
 /// MAN-632: whether `path` is a live stream (a named pipe, character device
@@ -297,17 +307,13 @@ fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// FNV-1a-64 over the first `limit` bytes of `path`, continuing from
-/// `hash`.
-fn fnv1a_file(mut hash: u64, path: &std::path::Path, limit: u64) -> Result<u64> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} to derive its replay identity", path.display()))?
-        .take(limit);
+/// FNV-1a-64 over the payload bytes.
+fn fnv1a_reader(path: &Path, reader: &mut dyn Read) -> Result<u64> {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    let mut hash = OFFSET_BASIS;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .with_context(|| format!("reading {} to derive its replay identity", path.display()))?;
         if n == 0 {

@@ -174,7 +174,7 @@ fn a_native_recordings_nonce_covers_its_metadata_but_not_its_name() {
     std::fs::write(&plain, [0u8; 80]).unwrap();
     assert_eq!(
         session_nonce_for_replay_path(&plain).unwrap(),
-        u128::from(fnv1a_file(0xcbf29ce484222325, &plain, u64::MAX).unwrap())
+        u128::from(fnv1a_bytes(0xcbf29ce484222325, &[0u8; 80]))
     );
     assert_ne!(session_nonce_for_replay_path(&plain).unwrap(), nonce);
 }
@@ -447,4 +447,53 @@ fn an_unfinished_recording_hashes_only_its_replayable_prefix() {
     let late = unfinished("late.cf32", MAX_REPLAY_EPOCH_SECS + 1, 7);
     let err = format!("{:#}", check_recorded_start(&late, i64::MIN).unwrap_err());
     assert!(err.contains("pass --replay-epoch explicitly"), "{err}");
+}
+
+#[test]
+fn replay_nonce_keeps_the_source_snapshot_when_the_recording_grows() {
+    use manta_input::recording_format::MetadataRecord;
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let control = native_pair(dir.path(), "control.cf32", 1_792_407_600, 7);
+    let growing = native_pair(dir.path(), "growing.cf32", 1_792_407_600, 7);
+    let final_meta = manta_input::metadata_path(&growing);
+    let partial_meta = manta_input::partial_metadata_path(&growing);
+    let meta = std::fs::read_to_string(&final_meta).unwrap();
+    let (prefix, _) = meta.trim_end_matches('\n').rsplit_once('\n').unwrap();
+    std::fs::write(&partial_meta, format!("{prefix}\n")).unwrap();
+    std::fs::remove_file(final_meta).unwrap();
+
+    let (mut source, nonce) =
+        manta_input::open_iq_file_inspecting_recording(&growing, Default::default(), |metadata| {
+            // The writer advances after validation pins the source's prefix.
+            let gap = MetadataRecord::Gap {
+                before_sample: 11,
+                missing_samples: 3,
+                spliced: false,
+            };
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&partial_meta)?
+                .write_all(gap.to_line().as_bytes())?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&growing)?
+                .write_all(&[0u8; 16])?;
+            session_nonce_for_recording(&growing, metadata)
+        })
+        .unwrap();
+
+    let expected_nonce = session_nonce_for_replay_path(&control).unwrap();
+    assert_eq!(nonce, Some(expected_nonce));
+    assert_ne!(
+        session_nonce_for_replay_path(&growing).unwrap(),
+        expected_nonce
+    );
+    let mut buf = [Default::default(); 16];
+    assert_eq!(source.read(&mut buf).unwrap(), 5);
+    assert_eq!(source.read(&mut buf).unwrap(), 5);
+    assert_eq!(source.take_discontinuity(), Some(7));
+    assert_eq!(source.read(&mut buf).unwrap(), 0);
+    assert_eq!(source.take_discontinuity(), None);
 }

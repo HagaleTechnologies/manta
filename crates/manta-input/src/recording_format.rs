@@ -10,7 +10,7 @@ use crate::IqSource;
 use anyhow::{bail, Context, Result};
 use num_complex::Complex32;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// The `schema` value of a v1 header.
@@ -446,6 +446,7 @@ pub struct RecordingMetadata {
     meta_path: PathBuf,
     payload: std::fs::File,
     reader: BufReader<std::io::Take<std::fs::File>>,
+    sidecar_limit: u64,
     line: Vec<u8>,
     line_no: u64,
 }
@@ -466,7 +467,7 @@ impl RecordingMetadata {
         Ok((metadata, sidecar_sha256_hex(hasher)))
     }
 
-    fn open_with_hasher(payload: &Path, hasher: Option<&mut Sha256>) -> Result<Self> {
+    pub(super) fn open_with_hasher(payload: &Path, hasher: Option<&mut Sha256>) -> Result<Self> {
         // The payload length is read before the sidecar: the recorder writes
         // a gap to the sidecar before the samples after it, so every gap
         // inside this prefix is already in the sidecar read below.
@@ -478,7 +479,6 @@ impl RecordingMetadata {
             .len();
         let mut sel = open_sidecar(payload)?;
         let (summary, limit) = validate_sidecar(&sel, payload, &payload_file, prefix_len, hasher)?;
-        use std::io::Seek as _;
         sel.file
             .rewind()
             .with_context(|| format!("read {}", sel.path.display()))?;
@@ -487,6 +487,7 @@ impl RecordingMetadata {
             meta_path: sel.path,
             payload: payload_file,
             reader: BufReader::new(sel.file.take(limit)),
+            sidecar_limit: limit,
             line: Vec::new(),
             line_no: 0,
         })
@@ -506,6 +507,24 @@ impl RecordingMetadata {
     /// Whether the recording has no end record (MAN-625).
     pub fn is_unfinished(&self) -> bool {
         self.summary.reason.is_none()
+    }
+
+    /// Reads the replayable payload from the same open file used for
+    /// validation. The callback must consume the entire prefix.
+    pub fn read_payload_prefix<T>(
+        &mut self,
+        read: impl FnOnce(&mut dyn Read) -> Result<T>,
+    ) -> Result<T> {
+        let mut prefix = (&self.payload)
+            .take(self.summary.sample_count * RawIqFormat::Cf32.frame_bytes() as u64);
+        let result = read(&mut prefix);
+        let unread = prefix.limit();
+        self.payload.rewind()?;
+        let value = result?;
+        if unread != 0 {
+            bail!("IQ recording ended before its validated payload length");
+        }
+        Ok(value)
     }
 
     /// The next gap at or before `sample_count`, in order; `None` after
@@ -784,11 +803,18 @@ pub struct RecordedIqSource {
 impl RecordedIqSource {
     /// Validates and opens the recording at `payload`.
     pub fn open(payload: &Path) -> Result<Self> {
-        Self::open_with_hasher(payload, None)
+        Self::from_metadata(payload, RecordingMetadata::open(payload)?)
     }
 
-    pub(super) fn open_with_hasher(payload: &Path, hasher: Option<&mut Sha256>) -> Result<Self> {
-        let mut gaps = RecordingMetadata::open_with_hasher(payload, hasher)?;
+    pub(super) fn from_metadata(payload: &Path, mut gaps: RecordingMetadata) -> Result<Self> {
+        // An inspector may have streamed the gaps. Replay the same sidecar
+        // bytes from the beginning, including after a publication rename.
+        let mut sidecar = gaps.reader.into_inner().into_inner();
+        sidecar
+            .rewind()
+            .with_context(|| format!("read {}", gaps.meta_path.display()))?;
+        gaps.reader = BufReader::new(sidecar.take(gaps.sidecar_limit));
+        gaps.line_no = 0;
         let summary = gaps.summary.clone();
         let meta_path = gaps.meta_path.clone();
         let file = gaps

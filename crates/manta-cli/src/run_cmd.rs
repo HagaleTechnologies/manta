@@ -846,8 +846,12 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
     // (SETT coverage, crash-live channels, trusted band) and the recording
     // both see the corrected orientation.
     let iq_swap = cfg.conditioning.iq_swap;
-    let first =
-        crate::source_spec::apply_iq_swap_send(spec.open(capture_rate_hz, dial_freq_hz)?, iq_swap)?;
+    let (first, replay_nonce) = spec.open_with_replay_nonce(
+        capture_rate_hz,
+        dial_freq_hz,
+        loaded.server.is_some() && replay_path.is_some(),
+    )?;
+    let first = crate::source_spec::apply_iq_swap_send(first, iq_swap)?;
     let acquired_at = opening_at + first.acquisition_start_offset();
     let iq_warned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let iq_name = spectrum_input.to_string();
@@ -938,13 +942,9 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
 
     // Kept alive for the process lifetime: dropping it would stop
     // the spawned server tasks. `None` when --config wasn't
-    // given, in which case `spot_server` stays None too. `epoch`/
-    // `session_nonce` are deliberately computed IN this branch, not
-    // above it -- `--source`-only replay (no --config) never
-    // consumes either, and computing `session_nonce` means hashing
-    // the entire replayed file a second time after it's already
-    // been opened; skip that full-file pass entirely when nothing
-    // downstream needs it (round-7 review finding).
+    // given, in which case `spot_server` stays None too. File content
+    // is hashed only when the server needs a replay nonce. Native replay
+    // hashes its initial snapshot during the source open.
     // MAN-309: one epoch for the spot servers and the recording, so
     // a live recording starts at the instant its spots are timed
     // from; resolved only when one of them consumes it.
@@ -1020,10 +1020,11 @@ pub(crate) fn run(args: RunArgs) -> Result<std::process::ExitCode> {
                 Some(epoch) => epoch,
                 None => resolve_epoch(replay_path.as_deref(), replay_epoch)?,
             };
-            let session_nonce: u128 = match &replay_path {
-                Some(replay_path) => session_nonce_for_replay_path(replay_path)?,
+            let session_nonce: u128 = match (replay_nonce, &replay_path) {
+                (Some(nonce), _) => nonce,
+                (None, Some(replay_path)) => session_nonce_for_replay_path(replay_path)?,
                 // Live session: `epoch` above is already SystemTime::now().
-                None => epoch
+                (None, None) => epoch
                     .duration_since(std::time::SystemTime::UNIX_EPOCH)
                     .expect("epoch predates the Unix epoch")
                     .as_nanos(),
