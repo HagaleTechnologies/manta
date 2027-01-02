@@ -19,6 +19,7 @@ use anyhow::{bail, Result};
 use manta_engine::{InputSpec, PipelineConfig, RttyObserver, SessionClock, SharedObservers};
 use manta_input::IqSource;
 use manta_server::metrics::Metrics;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -115,10 +116,16 @@ pub(crate) struct ServerSetup {
 
 /// The session nonce for several replayed files: each file's own nonce,
 /// folded in config order, so the same files give the same spot ids.
-fn replay_nonce(paths: &[&std::path::Path]) -> Result<u128> {
+/// MAN-625: use the nonce captured by the first open of a native recording
+/// so appends after that open cannot change the replay identity.
+fn replay_nonce(files: &[(&Path, Option<u128>)]) -> Result<u128> {
     let mut nonce: u128 = 0;
-    for path in paths {
-        nonce = nonce.rotate_left(1) ^ crate::session_epoch::session_nonce_for_replay_path(path)?;
+    for &(path, snapshot_nonce) in files {
+        let file_nonce = match snapshot_nonce {
+            Some(nonce) => nonce,
+            None => crate::session_epoch::session_nonce_for_replay_path(path)?,
+        };
+        nonce = nonce.rotate_left(1) ^ file_nonce;
     }
     Ok(nonce)
 }
@@ -472,6 +479,9 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
     // construction, so only a change of state is an edge worth a log line.
     let healthy: Arc<Vec<AtomicBool>> = Arc::new((0..n).map(|_| AtomicBool::new(true)).collect());
     let opened_at: Arc<Mutex<Vec<Option<Instant>>>> = Arc::new(Mutex::new(vec![None; n]));
+    // Each input opener can publish its native recording's nonce once.
+    let need_nonce = m.server.is_some() && !live;
+    let replay_nonces: Arc<[OnceLock<u128>]> = (0..n).map(|_| OnceLock::new()).collect();
     // Set once the server is up; the health sinks run on input threads.
     let metrics_slot: Arc<OnceLock<Arc<Metrics>>> = Arc::new(OnceLock::new());
     let crashes: Vec<Arc<AtomicU64>> = (0..n).map(|_| Arc::new(AtomicU64::new(0))).collect();
@@ -638,6 +648,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             let stop = stop.clone();
             let healthy = healthy.clone();
             let opened_at = opened_at.clone();
+            let replay_nonces = replay_nonces.clone();
             let health = InputHealthState {
                 healthy: healthy.clone(),
                 tracks: tracks.clone(),
@@ -691,7 +702,10 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
                             return Ok((Box::new(source) as Box<dyn manta_input::IqSource>, acquired_at));
                         }
                         let opening_at = std::time::SystemTime::now();
-                        let first = spec.open(capture, dial)?;
+                        let (first, nonce) = spec.open_with_replay_nonce(capture, dial, need_nonce)?;
+                        if let Some(nonce) = nonce {
+                            let _ = replay_nonces[index].set(nonce);
+                        }
                         let acquired_at = opening_at + first.acquisition_start_offset();
                         crate::warn_iq_mismatch(
                             &iq_cfg,
@@ -867,11 +881,14 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
         None => None,
         Some(setup) => {
             let first = &opened.inputs()[0];
-            let files: Vec<&std::path::Path> = m
+            let files: Vec<_> = m
                 .inputs
                 .iter()
-                .filter_map(|i| match &i.spec {
-                    LiveSourceSpec::File { path, .. } => Some(path.as_path()),
+                .zip(replay_nonces.iter())
+                .filter_map(|(input, nonce)| match &input.spec {
+                    LiveSourceSpec::File { path, .. } => {
+                        Some((path.as_path(), nonce.get().copied()))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -891,7 +908,7 @@ pub(crate) fn run(m: MultiRun<'_>) -> Result<std::process::ExitCode> {
             } else {
                 (
                     crate::session_epoch::resolve_epoch(
-                        files.first().copied(),
+                        files.first().map(|&(path, _)| path),
                         setup.replay_epoch,
                     )?,
                     replay_nonce(&files)?,
@@ -1555,11 +1572,80 @@ mod tests {
         std::fs::write(&a, b"first recording").unwrap();
         std::fs::write(&b, b"second recording").unwrap();
         let one = crate::session_epoch::session_nonce_for_replay_path(&a).unwrap();
-        assert_eq!(replay_nonce(&[&a]).unwrap(), one);
-        let ab = replay_nonce(&[&a, &b]).unwrap();
-        assert_eq!(ab, replay_nonce(&[&a, &b]).unwrap());
+        assert_eq!(replay_nonce(&[(&a, None)]).unwrap(), one);
+        let files = [(a.as_path(), None), (b.as_path(), None)];
+        let ab = replay_nonce(&files).unwrap();
+        assert_eq!(ab, replay_nonce(&files).unwrap());
         assert_ne!(ab, one);
-        assert_ne!(ab, replay_nonce(&[&b, &a]).unwrap());
+        assert_ne!(ab, replay_nonce(&[(&b, None), (&a, None)]).unwrap());
+    }
+
+    /// MAN-625: a replayed recording keeps the nonce of the snapshot its
+    /// source first opened, so one still being written gets the spot ids of
+    /// a finalized copy of the prefix it replays, not of a longer one that a
+    /// later open of the same path would see.
+    #[test]
+    fn replay_nonce_keeps_each_inputs_first_open_snapshot() {
+        use manta_input::recording_format::MetadataRecord;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let header = MetadataRecord::Header(manta_input::RecordingHeader {
+            schema: "manta-iq.v1".into(),
+            sample_format: "cf32_le".into(),
+            sample_rate_hz: 48_000.0,
+            center_freq_hz: 14_000_000.0,
+            start_unix_seconds: 1_792_407_600,
+            start_nanoseconds: 500,
+            rf_passband_hz: [-24_000.0, 24_000.0],
+            trusted_band_hz: None,
+            analytic_guard_hz: 0.0,
+            iq_swapped: false,
+            input: None,
+            band: None,
+            chunk: None,
+        })
+        .to_line();
+        let copy = dir.path().join("copy.cf32");
+        std::fs::write(&copy, [0u8; 80]).unwrap();
+        let end = MetadataRecord::End {
+            sample_count: 10,
+            reason: manta_input::EndReason::Stopped,
+        }
+        .to_line();
+        std::fs::write(manta_input::metadata_path(&copy), format!("{header}{end}")).unwrap();
+        let other = dir.path().join("other.cf32");
+        std::fs::write(&other, [1u8; 80]).unwrap();
+        let growing = dir.path().join("growing.cf32");
+        std::fs::write(&growing, [0u8; 80]).unwrap();
+        std::fs::write(manta_input::partial_metadata_path(&growing), &header).unwrap();
+
+        let spec = LiveSourceSpec::File {
+            path: growing.clone(),
+            source_iq: true,
+            raw: None,
+        };
+        let (mut source, nonce) = spec.open_with_replay_nonce(None, None, true).unwrap();
+        // The recorder appends after the source has opened.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&growing)
+            .unwrap()
+            .write_all(&[0u8; 48])
+            .unwrap();
+
+        let expected = replay_nonce(&[(&copy, None), (&other, None)]).unwrap();
+        let mut samples = [Default::default(); 16];
+        assert_eq!(source.read(&mut samples).unwrap(), 10);
+        assert_eq!(source.read(&mut samples).unwrap(), 0);
+        assert_eq!(
+            replay_nonce(&[(&growing, nonce), (&other, None)]).unwrap(),
+            expected
+        );
+        assert_ne!(
+            replay_nonce(&[(&growing, None), (&other, None)]).unwrap(),
+            expected
+        );
     }
 
     #[test]

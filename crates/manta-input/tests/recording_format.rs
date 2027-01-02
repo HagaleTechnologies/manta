@@ -339,13 +339,258 @@ fn a_decimated_recording_keeps_a_guard_wider_than_its_nyquist() {
     assert_eq!(src.trusted_band_hz(), Some((-2_500.0, 2_500.0)));
 }
 
+/// MAN-625: an unfinished recording: `data` as payload plus `extra` stray
+/// bytes, and a partial sidecar holding the header, `gaps` and `tail`
+/// (no end record).
+fn write_unfinished(
+    dir: &Path,
+    name: &str,
+    data: &[Complex32],
+    extra: &[u8],
+    gaps: &[(u64, u64, bool)],
+    tail: &str,
+) -> PathBuf {
+    let path = dir.join(name);
+    let mut bytes = Vec::new();
+    for s in data {
+        bytes.extend_from_slice(&s.re.to_le_bytes());
+        bytes.extend_from_slice(&s.im.to_le_bytes());
+    }
+    bytes.extend_from_slice(extra);
+    std::fs::write(&path, bytes).unwrap();
+    let mut meta = MetadataRecord::Header(header(48_000.0)).to_line();
+    for &(before_sample, missing_samples, spliced) in gaps {
+        meta += &MetadataRecord::Gap {
+            before_sample,
+            missing_samples,
+            spliced,
+        }
+        .to_line();
+    }
+    meta += tail;
+    std::fs::write(partial_metadata_path(&path), meta).unwrap();
+    path
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+/// MAN-625 (AC5): a header-only partial streams exactly the whole frames
+/// the payload held at open; a short tail and later appends do not extend
+/// it, and zero frames is EOF.
 #[test]
-fn a_partial_marker_is_an_incomplete_recording() {
+fn unfinished_recording_reads_only_the_complete_frames_visible_at_open() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_pair(dir.path(), &header(48_000.0), &samples(10), &[]);
-    std::fs::rename(metadata_path(&path), partial_metadata_path(&path)).unwrap();
-    expect_err(&path, "incomplete IQ recording");
-    assert!(manta_input::is_native_recording(&path));
+    for extra in 0..8usize {
+        let name = format!("rec{extra}.cf32");
+        let path = write_unfinished(dir.path(), &name, &samples(10), &vec![7u8; extra], &[], "");
+        let summary = read_recording_summary(&path).unwrap();
+        assert_eq!(summary.sample_count, 10, "extra {extra}");
+        assert_eq!(summary.reason, None, "extra {extra}");
+        assert_eq!(summary.header, header(48_000.0));
+        let mut src = RecordedIqSource::open(&path).unwrap();
+        assert_eq!(src.meta_path(), partial_metadata_path(&path));
+        // A recorder still appending does not extend what this open reads.
+        append(&path, &[0u8; 80]);
+        append(
+            &partial_metadata_path(&path),
+            MetadataRecord::Gap {
+                before_sample: 5,
+                missing_samples: 3,
+                spliced: false,
+            }
+            .to_line()
+            .as_bytes(),
+        );
+        let (gaps, all) = gaps_and_samples(&trace(&mut src, 3));
+        assert!(gaps.is_empty(), "extra {extra}: {gaps:?}");
+        assert_eq!(all, samples(10), "extra {extra}");
+        // The reader leaves both files in place.
+        assert!(path.exists() && partial_metadata_path(&path).exists());
+        assert!(!metadata_path(&path).exists());
+    }
+    let path = write_unfinished(dir.path(), "zero.cf32", &[], &[1, 2, 3], &[], "");
+    let summary = read_recording_summary(&path).unwrap();
+    assert_eq!((summary.sample_count, summary.reason), (0, None));
+    let mut src = RecordedIqSource::open(&path).unwrap();
+    let mut buf = vec![Complex32::new(0.0, 0.0); 16];
+    assert_eq!(src.read(&mut buf).unwrap(), 0);
+}
+
+/// MAN-625 (AC6): an unfinished replay delivers the breaks and splices
+/// inside its prefix at their offsets (one at EOF included), none past it,
+/// and discards a torn last line.
+#[test]
+fn unfinished_recording_replays_only_gaps_in_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let gaps = [(3, 5, false), (6, 2, true), (10, 4, false), (12, 9, false)];
+    for tail in [
+        "",
+        "{\"type\":\"gap\",\"before_sa",
+        "{\"type\":\"end\",\"sample_count\":10",
+    ] {
+        let path = write_unfinished(dir.path(), "gaps.cf32", &samples(10), &[9; 3], &gaps, tail);
+        let summary = read_recording_summary(&path).unwrap();
+        assert_eq!(summary.sample_count, 10, "{tail}");
+        assert_eq!(
+            summary.gap_count, 3,
+            "the gap past the prefix is left out: {tail}"
+        );
+        let mut breaks = Vec::new();
+        let mut splices = Vec::new();
+        let mut all = Vec::new();
+        for (missing, brk, got) in trace_both(&mut RecordedIqSource::open(&path).unwrap(), 4) {
+            all.extend_from_slice(&got);
+            // A gap is taken on the read that starts at it.
+            let at = (all.len() - got.len()) as u64;
+            if let Some(m) = missing {
+                splices.push((at, m));
+            }
+            if let Some(b) = brk {
+                breaks.push((at, b));
+            }
+        }
+        assert_eq!(breaks, vec![(3, 5), (10, 4)], "{tail}");
+        assert_eq!(splices, vec![(6, 2)], "{tail}");
+        assert_eq!(all, samples(10), "{tail}");
+    }
+}
+
+/// MAN-625 (AC7): the final sidecar wins over the partial, an invalid
+/// final never falls back to the partial, and a partial holding a complete
+/// end record is checked like a finished recording.
+#[test]
+fn final_sidecar_wins_and_any_complete_end_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_pair(dir.path(), &header(48_000.0), &samples(10), &[(4, 2)]);
+    // A stale partial beside the final one is ignored.
+    std::fs::write(partial_metadata_path(&path), "").unwrap();
+    let src = RecordedIqSource::open(&path).unwrap();
+    assert_eq!(src.meta_path(), metadata_path(&path));
+    assert_eq!(src.summary().reason, Some(EndReason::Stopped));
+    // An invalid final sidecar fails; the valid partial is not consulted.
+    let good = std::fs::read_to_string(metadata_path(&path)).unwrap();
+    let trailing_gap = MetadataRecord::Gap {
+        before_sample: 10,
+        missing_samples: 1,
+        spliced: false,
+    }
+    .to_line();
+    for sidecar in [metadata_path(&path), partial_metadata_path(&path)] {
+        for tail in [trailing_gap.as_str(), trailing_gap.trim_end()] {
+            std::fs::write(&sidecar, format!("{good}{tail}")).unwrap();
+            expect_err(&path, "line 4: record after the end record");
+        }
+        std::fs::remove_file(sidecar).unwrap();
+    }
+    std::fs::write(partial_metadata_path(&path), &good).unwrap();
+    std::fs::write(metadata_path(&path), "not json\n").unwrap();
+    expect_err(&path, "meta.jsonl line 1");
+    // A partial with a complete end record: strict, with its own count.
+    std::fs::remove_file(metadata_path(&path)).unwrap();
+    let summary = read_recording_summary(&path).unwrap();
+    assert_eq!(
+        (summary.sample_count, summary.reason),
+        (10, Some(EndReason::Stopped))
+    );
+    append(&path, &[0u8; 8]);
+    expect_err(&path, "is 88 bytes, but");
+    let path = write_unfinished(
+        dir.path(),
+        "ended.cf32",
+        &samples(4),
+        &[],
+        &[(6, 1, false)],
+        &MetadataRecord::End {
+            sample_count: 4,
+            reason: EndReason::Eof,
+        }
+        .to_line(),
+    );
+    expect_err(&path, "a gap lies beyond sample_count 4");
+}
+
+/// MAN-625 (AC7, AC12): an unfinished recording still needs a complete
+/// valid header and valid, ordered, bounded complete records.
+#[test]
+fn unfinished_metadata_still_requires_valid_complete_records() {
+    let dir = tempfile::tempdir().unwrap();
+    // No complete header: empty, or torn mid-line.
+    for (name, text) in [
+        ("empty.cf32", String::new()),
+        ("torn.cf32", {
+            let line = MetadataRecord::Header(header(48_000.0)).to_line();
+            line[..line.len() / 2].to_string()
+        }),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, [0u8; 16]).unwrap();
+        std::fs::write(partial_metadata_path(&path), text).unwrap();
+        expect_err(
+            &path,
+            &format!(
+                "{} has no complete header record. See docs/GUIDES/iq-recording.md for \
+                 headerless IQ recovery.",
+                partial_metadata_path(&path).display()
+            ),
+        );
+    }
+    let mut bad = header(48_000.0);
+    bad.sample_rate_hz = -1.0;
+    let path = dir.path().join("badheader.cf32");
+    std::fs::write(&path, [0u8; 16]).unwrap();
+    std::fs::write(
+        partial_metadata_path(&path),
+        MetadataRecord::Header(bad).to_line(),
+    )
+    .unwrap();
+    expect_err(&path, "has a sample rate of -1 Hz");
+    // (name, gaps, tail, expected error)
+    type Case<'a> = (&'a str, &'a [(u64, u64, bool)], String, &'a str);
+    let cases: [Case; 4] = [
+        (
+            "malformed",
+            &[],
+            "{\"type\":\"gap\"}\n".to_string(),
+            "line 2",
+        ),
+        (
+            "order",
+            &[(5, 1, false), (3, 1, false)],
+            String::new(),
+            "must strictly increase",
+        ),
+        (
+            "span",
+            &[(2, (1u64 << 53) - 5, false)],
+            String::new(),
+            "spans more than",
+        ),
+        (
+            "overlong",
+            &[],
+            "x".repeat(MAX_METADATA_LINE_BYTES + 10),
+            "a line is longer than",
+        ),
+    ];
+    for (name, gaps, tail, needle) in cases {
+        let path = write_unfinished(
+            dir.path(),
+            &format!("{name}.cf32"),
+            &samples(8),
+            &[],
+            gaps,
+            &tail,
+        );
+        expect_err(&path, needle);
+    }
 }
 
 #[test]

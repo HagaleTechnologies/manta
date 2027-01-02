@@ -42,7 +42,7 @@ pub use raw::{RawIqFormat, RawIqSource};
 pub mod recording_format;
 pub use recording_format::{
     is_native_recording, metadata_path, partial_metadata_path, read_recording_summary, ChunkInfo,
-    EndReason, RecordedIqSource, RecordingHeader, RecordingSummary,
+    EndReason, RecordedGap, RecordedIqSource, RecordingHeader, RecordingMetadata, RecordingSummary,
 };
 
 pub mod recording;
@@ -623,8 +623,52 @@ pub struct IqFileOptions {
 /// from its metadata; explicit values must agree with it, so they cannot
 /// discard its gaps or guards. A centre override changes only the RF origin.
 pub fn open_iq_file(path: &Path, opts: IqFileOptions) -> Result<Box<dyn IqSource + Send>> {
+    Ok(open_iq_file_with_summary(path, opts)?.0)
+}
+
+/// MAN-625: `open_iq_file`, plus the validated summary when `path` is a
+/// manta recording, so a caller can warn about an unfinished one from the
+/// same open.
+pub fn open_iq_file_with_summary(
+    path: &Path,
+    opts: IqFileOptions,
+) -> Result<(Box<dyn IqSource + Send>, Option<RecordingSummary>)> {
+    open_iq_file_inspecting_recording(path, opts, |metadata| Ok(metadata.summary().clone()))
+}
+
+/// Opens an IQ file and runs `inspect` on the validated recording snapshot
+/// used by the source. Headerless IQ and WAV return no inspection result.
+pub fn open_iq_file_inspecting_recording<T>(
+    path: &Path,
+    opts: IqFileOptions,
+    inspect: impl FnOnce(&mut RecordingMetadata) -> Result<T>,
+) -> Result<(Box<dyn IqSource + Send>, Option<T>)> {
+    open_iq_file_inner(path, opts, None, inspect)
+}
+
+/// Opens an IQ file and returns the SHA-256 of the sidecar bytes seen
+/// during validation when the source is a native recording.
+pub fn open_iq_file_with_sidecar_sha256(
+    path: &Path,
+    opts: IqFileOptions,
+) -> Result<(Box<dyn IqSource + Send>, Option<String>)> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let (source, native) = open_iq_file_inner(path, opts, Some(&mut hasher), |_| Ok(()))?;
+    Ok((
+        source,
+        native.map(|_| recording_format::sidecar_sha256_hex(hasher)),
+    ))
+}
+
+fn open_iq_file_inner<T>(
+    path: &Path,
+    opts: IqFileOptions,
+    sidecar_hasher: Option<&mut sha2::Sha256>,
+    inspect: impl FnOnce(&mut RecordingMetadata) -> Result<T>,
+) -> Result<(Box<dyn IqSource + Send>, Option<T>)> {
     if is_native_recording(path) {
-        let src = RecordedIqSource::open(path)?;
+        let mut metadata = RecordingMetadata::open_with_hasher(path, sidecar_hasher)?;
         if opts.raw_format.is_some_and(|f| f != RawIqFormat::Cf32) {
             bail!(
                 "{} is a manta IQ recording (cf32); --iq-format {} does not match its metadata",
@@ -632,29 +676,32 @@ pub fn open_iq_file(path: &Path, opts: IqFileOptions) -> Result<Box<dyn IqSource
                 opts.raw_format.map_or("", RawIqFormat::as_str)
             );
         }
+        let recorded_rate_hz = metadata.summary().header.sample_rate_hz;
         if let Some(fs) = opts.sample_rate_hz {
-            if fs != src.sample_rate() {
+            if fs != recorded_rate_hz {
                 bail!(
-                    "{} is a manta IQ recording at {} Hz; --sample-rate-hz {fs} does not match \
+                    "{} is a manta IQ recording at {recorded_rate_hz} Hz; --sample-rate-hz {fs} does not match \
                      its metadata",
-                    path.display(),
-                    src.sample_rate()
+                    path.display()
                 );
             }
         }
-        return Ok(match opts.center_freq_hz {
-            Some(hz) => {
-                raw::check_iq_file_center(path, hz)?;
-                Box::new(src.with_center_freq_hz(hz))
-            }
-            None => Box::new(src),
-        });
+        if let Some(hz) = opts.center_freq_hz {
+            raw::check_iq_file_center(path, hz)?;
+        }
+        let observed = inspect(&mut metadata)?;
+        let src = RecordedIqSource::from_metadata(path, metadata)?;
+        let src = match opts.center_freq_hz {
+            Some(hz) => src.with_center_freq_hz(hz),
+            None => src,
+        };
+        return Ok((Box::new(src), Some(observed)));
     }
     if let Some(format) = opts.raw_format {
         let (Some(fs), Some(center)) = (opts.sample_rate_hz, opts.center_freq_hz) else {
             bail!("headerless IQ requires a sample rate and a centre frequency");
         };
-        return Ok(Box::new(RawIqSource::open(path, format, fs, center)?));
+        return Ok((Box::new(RawIqSource::open(path, format, fs, center)?), None));
     }
     if opts.sample_rate_hz.is_some() {
         bail!(
@@ -662,9 +709,23 @@ pub fn open_iq_file(path: &Path, opts: IqFileOptions) -> Result<Box<dyn IqSource
             path.display()
         );
     }
-    Ok(match opts.center_freq_hz {
+    let src: Box<dyn IqSource + Send> = match opts.center_freq_hz {
         Some(hz) => Box::new(WavIqSource::open_with_center_freq_hz(path, hz)?),
         None => Box::new(WavIqSource::open(path)?),
+    };
+    Ok((src, None))
+}
+
+/// MAN-625: the stderr warning for a recording with no end record, `None`
+/// for a finished one.
+pub fn unfinished_recording_warning(path: &Path, summary: &RecordingSummary) -> Option<String> {
+    summary.reason.is_none().then(|| {
+        format!(
+            "warning: IQ recording {} has no end record. Reading {} complete samples. The \
+             recorder may still be running.",
+            path.display(),
+            summary.sample_count
+        )
     })
 }
 

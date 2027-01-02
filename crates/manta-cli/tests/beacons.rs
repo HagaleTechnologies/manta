@@ -314,3 +314,57 @@ fn decode_still_spots_nothing_on_the_beacon_fixture() {
         r["spots"]
     );
 }
+
+/// MAN-625 (AC10): an unfinished recording (partial sidecar, no end record,
+/// a ragged payload tail and a gap past its payload) gets the same beacon
+/// report, apart from its path, as a finalized copy of the same prefix with
+/// the same in-range gap.
+#[test]
+fn beacons_reads_the_unfinished_recording_timeline() {
+    use manta_input::recording_format::MetadataRecord;
+    let (f20, _) = fixtures();
+    let dir = tempfile::tempdir().unwrap();
+    let text = std::fs::read_to_string(manta_input::metadata_path(f20)).unwrap();
+    let header = text.lines().next().unwrap();
+    let payload = std::fs::read(f20).unwrap();
+    let count = payload.len() as u64 / 8;
+    let gap = MetadataRecord::Gap {
+        before_sample: 24_000,
+        missing_samples: 2_400,
+        spliced: true,
+    }
+    .to_line();
+    let control = dir.path().join("control.cf32");
+    std::fs::write(&control, &payload).unwrap();
+    let end = MetadataRecord::End {
+        sample_count: count,
+        reason: manta_input::EndReason::Stopped,
+    }
+    .to_line();
+    std::fs::write(
+        manta_input::metadata_path(&control),
+        format!("{header}\n{gap}{end}"),
+    )
+    .unwrap();
+    let crash = dir.path().join("crash.cf32");
+    let mut ragged = payload.clone();
+    ragged.extend_from_slice(&[1, 2, 3]);
+    std::fs::write(&crash, ragged).unwrap();
+    let ahead = MetadataRecord::Gap {
+        before_sample: count + 100,
+        missing_samples: 48_000,
+        spliced: false,
+    }
+    .to_line();
+    std::fs::write(
+        manta_input::partial_metadata_path(&crash),
+        format!("{header}\n{gap}{ahead}"),
+    )
+    .unwrap();
+    let mut a = json(&crash);
+    let mut b = json(&control);
+    for r in [&mut a, &mut b] {
+        r.as_object_mut().unwrap().remove("path");
+    }
+    assert_eq!(a, b);
+}

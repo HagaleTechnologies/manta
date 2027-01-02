@@ -320,11 +320,28 @@ impl LiveSourceSpec {
     /// therefore also starts a fresh decimator, with no filter state carried
     /// across the outage. A reopen runs on `ReconnectingSource`'s reopen
     /// thread (MAN-252), so everything this builds must be `Send`.
+    ///
+    /// Use `open_with_replay_nonce` on the initial open when a native
+    /// recording's replay nonce must describe the source's snapshot.
     pub(crate) fn open(
         &self,
         capture_rate_hz: Option<f64>,
         dial_freq_hz: Option<f64>,
     ) -> Result<reconnect::SendSource> {
+        Ok(self
+            .open_with_replay_nonce(capture_rate_hz, dial_freq_hz, false)?
+            .0)
+    }
+
+    /// Optionally computes the nonce of a native recording from its first
+    /// replay snapshot, before the source is wrapped or starts reading.
+    pub(crate) fn open_with_replay_nonce(
+        &self,
+        capture_rate_hz: Option<f64>,
+        dial_freq_hz: Option<f64>,
+        need_nonce: bool,
+    ) -> Result<(reconnect::SendSource, Option<u128>)> {
+        let mut replay_nonce = None;
         // How far radiod has moved the channel since the first open; only
         // ka9q sets it (MAN-140 D13).
         let mut retune_hz = 0.0;
@@ -467,15 +484,25 @@ impl LiveSourceSpec {
                 source_iq: true,
                 raw,
             } => {
-                let src = open_iq_source_file(path, *raw, dial_freq_hz)?;
-                refuse_gapped_decimation(path, src.sample_rate(), capture_rate_hz)?;
+                let opts = iq_file_options(*raw, dial_freq_hz)?;
+                let (src, nonce) =
+                    manta_input::open_iq_file_inspecting_recording(path, opts, |metadata| {
+                        refuse_gapped_decimation(metadata.summary(), capture_rate_hz)?;
+                        need_nonce
+                            .then(|| {
+                                crate::session_epoch::session_nonce_for_recording(path, metadata)
+                            })
+                            .transpose()
+                    })?;
+                replay_nonce = nonce.flatten();
                 src
             }
             LiveSourceSpec::File { path, .. } => {
                 open_audio_source(None, Some(path.clone()), false, None)?
             }
         };
-        transform_source(src, capture_rate_hz, dial_freq_hz.map(|hz| hz + retune_hz))
+        let src = transform_source(src, capture_rate_hz, dial_freq_hz.map(|hz| hz + retune_hz))?;
+        Ok((src, replay_nonce))
     }
 
     /// MAN-334: the centre and RF passband `open(capture_rate_hz,
@@ -663,7 +690,14 @@ pub(crate) fn open_iq_source_file(
     raw: Option<RawIq>,
     dial_freq_hz: Option<f64>,
 ) -> Result<reconnect::SendSource> {
-    let opts = match raw {
+    manta_input::open_iq_file(path, iq_file_options(raw, dial_freq_hz)?)
+}
+
+fn iq_file_options(
+    raw: Option<RawIq>,
+    dial_freq_hz: Option<f64>,
+) -> Result<manta_input::IqFileOptions> {
+    Ok(match raw {
         Some(raw) => manta_input::IqFileOptions {
             raw_format: Some(raw.format),
             sample_rate_hz: Some(raw.sample_rate_hz),
@@ -672,8 +706,7 @@ pub(crate) fn open_iq_source_file(
             })?),
         },
         None => manta_input::IqFileOptions::default(),
-    };
-    manta_input::open_iq_file(path, opts)
+    })
 }
 
 /// MAN-648: `src` with I and Q swapped when the input's `iq_swap` asks,
@@ -1066,12 +1099,13 @@ fn hpsdr_config(
 
 /// MAN-309: the decimator does not carry discontinuities, so a manta IQ
 /// recording with any gap record replays only at its recorded rate.
-fn refuse_gapped_decimation(path: &Path, fs: f64, capture_rate_hz: Option<f64>) -> Result<()> {
-    let rate_change = capture_rate_hz.is_some_and(|target| (target - fs).abs() > 1e-6);
-    if rate_change
-        && manta_input::is_native_recording(path)
-        && manta_input::read_recording_summary(path)?.has_gaps()
-    {
+fn refuse_gapped_decimation(
+    summary: &manta_input::RecordingSummary,
+    capture_rate_hz: Option<f64>,
+) -> Result<()> {
+    let rate_change =
+        capture_rate_hz.is_some_and(|target| (target - summary.header.sample_rate_hz).abs() > 1e-6);
+    if rate_change && summary.has_gaps() {
         bail!("cannot decimate an IQ recording with gaps; replay at its recorded sample rate");
     }
     Ok(())

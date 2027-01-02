@@ -2039,6 +2039,253 @@ fn record_required_without_a_destination_is_rejected_before_io() {
     );
 }
 
+/// MAN-625: `dir/v1.wav` rendered for `seconds`, with its manifest.
+fn v1_fixture_manifest(dir: &Path, seconds: f64) -> (PathBuf, manta_testkit::vectors::Manifest) {
+    std::fs::create_dir_all(dir).unwrap();
+    let spec = manta_testkit::vectors::VectorSpec {
+        duration_s: seconds,
+        ..manta_testkit::vectors::v1()
+    };
+    let manifest = manta_testkit::vectors::write_fixture_set(&spec, dir).unwrap();
+    (dir.join("v1.wav"), manifest)
+}
+
+/// MAN-625 (AC1, AC8): a recorder killed with SIGKILL leaves a partial
+/// sidecar whose header names the source's rate, centre and start, and
+/// `manta decode --json` reads the pair in place, warning once, to the same
+/// output as a finalized copy of the same complete frames.
+#[cfg(unix)]
+#[test]
+fn a_killed_recording_decodes_like_its_finalized_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wav, manifest) = v1_fixture_manifest(&dir.path().join("fixture"), 10.0);
+    let rec = dir.path().join("crash.cf32");
+    let mut child = manta()
+        .args([
+            "run".as_ref(),
+            "--source".as_ref(),
+            wav.as_os_str(),
+            "--source-iq".as_ref(),
+            "--loop".as_ref(),
+            "--json".as_ref(),
+            "--record-iq".as_ref(),
+            rec.as_os_str(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // One whole fixture's worth of payload, so the prefix decodes.
+    let want = (manifest.fs * manifest.duration_s) as u64 * 8;
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while std::fs::metadata(&rec).map_or(0, |m| m.len()) < want {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the recording never reached {want} bytes");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGKILL) }, 0);
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "{status:?}");
+    let partial = manta_input::partial_metadata_path(&rec);
+    assert!(!metadata_path(&rec).exists());
+    // The header was on disk before the kill.
+    let text = std::fs::read_to_string(&partial).unwrap();
+    let first = text.lines().next().expect("a header line");
+    let MetadataRecord::Header(h) = serde_json::from_str(first).unwrap() else {
+        panic!("{text}")
+    };
+    let mtime = std::fs::metadata(&wav).unwrap().modified().unwrap();
+    let start = mtime.duration_since(std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(h.sample_rate_hz, manifest.fs);
+    assert_eq!(h.center_freq_hz, manifest.center_freq_hz);
+    assert_eq!(
+        (h.start_unix_seconds, h.start_nanoseconds),
+        (start.as_secs() as i64, start.subsec_nanos())
+    );
+
+    // A finalized control of the same complete frames and gaps.
+    let payload = std::fs::read(&rec).unwrap();
+    let count = payload.len() as u64 / 8;
+    let control = dir.path().join("control.cf32");
+    std::fs::write(&control, &payload[..(count * 8) as usize]).unwrap();
+    let mut meta = String::new();
+    for line in text.lines().filter(|l| l.ends_with('}')) {
+        match serde_json::from_str::<MetadataRecord>(line) {
+            Ok(MetadataRecord::Gap { before_sample, .. }) if before_sample > count => {}
+            Ok(r) => meta += &r.to_line(),
+            Err(_) => {}
+        }
+    }
+    meta += &MetadataRecord::End {
+        sample_count: count,
+        reason: EndReason::Stopped,
+    }
+    .to_line();
+    std::fs::write(metadata_path(&control), meta).unwrap();
+
+    let decode = |p: &Path| {
+        manta()
+            .args(["decode".as_ref(), "--json".as_ref(), p.as_os_str()])
+            .output()
+            .unwrap()
+    };
+    let finalized = decode(&control);
+    assert!(
+        finalized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finalized.stderr)
+    );
+    let unfinished = decode(&rec);
+    let stderr = String::from_utf8_lossy(&unfinished.stderr);
+    assert!(unfinished.status.success(), "{stderr}");
+    let out = String::from_utf8_lossy(&finalized.stdout);
+    assert!(out.contains("W1AW"), "{out}");
+    let strip =
+        |o: &[u8], p: &Path| String::from_utf8_lossy(o).replace(&p.display().to_string(), "REC");
+    assert_eq!(
+        strip(&unfinished.stdout, &rec),
+        strip(&finalized.stdout, &control)
+    );
+    let warning = format!(
+        "warning: IQ recording {} has no end record. Reading {count} complete samples. The \
+         recorder may still be running.",
+        rec.display()
+    );
+    assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+    assert!(!String::from_utf8_lossy(&finalized.stderr).contains("no end record"));
+    // Read-only: both files keep their names and bytes.
+    assert_eq!(std::fs::read(&rec).unwrap(), payload);
+    assert_eq!(std::fs::read_to_string(&partial).unwrap(), text);
+    assert!(!metadata_path(&rec).exists());
+}
+
+/// MAN-625 (AC12): an empty partial sidecar (a recording made before
+/// MAN-625) points to headerless recovery, and a payload-only copy decodes
+/// with the guide's flags.
+#[test]
+fn an_empty_partial_points_to_headerless_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wav, manifest) = v1_fixture_manifest(&dir.path().join("fixture"), 10.0);
+    let legacy = dir.path().join("legacy.cf32");
+    std::fs::write(&legacy, cf32_bytes(&wav_samples(&wav))).unwrap();
+    std::fs::write(manta_input::partial_metadata_path(&legacy), "").unwrap();
+    let (code, stderr) = stderr_of(&["decode".as_ref(), legacy.as_os_str()]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "error: {} has no complete header record. See docs/GUIDES/iq-recording.md for \
+             headerless IQ recovery.",
+            manta_input::partial_metadata_path(&legacy).display()
+        )),
+        "{stderr}"
+    );
+    let detached = dir.path().join("detached.cf32");
+    std::fs::copy(&legacy, &detached).unwrap();
+    let rate = manifest.fs.to_string();
+    let centre = manifest.center_freq_hz.to_string();
+    let out = run_ok(&[
+        "decode".as_ref(),
+        detached.as_os_str(),
+        "--iq-format".as_ref(),
+        "cf32".as_ref(),
+        "--sample-rate-hz".as_ref(),
+        rate.as_ref(),
+        "--center-freq-hz".as_ref(),
+        centre.as_ref(),
+    ]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("W1AW"), "{text}");
+}
+
+/// MAN-625 (AC9): with the spot servers up, an unfinished recording (a
+/// partial sidecar with no end record, a ragged payload tail and a gap past
+/// its payload) replays with the same spot ids and timestamps as the
+/// finalized recording of the same prefix, and warns once.
+#[test]
+fn an_unfinished_recording_keeps_its_replay_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wav, _) = v1_fixture(dir.path());
+    let rec = dir.path().join("session.cf32");
+    run_ok(&[
+        "run".as_ref(),
+        "--source".as_ref(),
+        wav.as_os_str(),
+        "--source-iq".as_ref(),
+        "--json".as_ref(),
+        "--record-iq".as_ref(),
+        rec.as_os_str(),
+    ]);
+    let text = std::fs::read_to_string(metadata_path(&rec)).unwrap();
+    let count = match records(&rec).last() {
+        Some(MetadataRecord::End { sample_count, .. }) => *sample_count,
+        other => panic!("{other:?}"),
+    };
+    let body: String = text
+        .lines()
+        .filter(|l| !l.contains("\"type\":\"end\""))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let ahead = MetadataRecord::Gap {
+        before_sample: count + 1,
+        missing_samples: 4_800,
+        spliced: false,
+    }
+    .to_line();
+    let crash = dir.path().join("crash.cf32");
+    let mut payload = std::fs::read(&rec).unwrap();
+    payload.extend_from_slice(&[7; 3]);
+    std::fs::write(&crash, payload).unwrap();
+    std::fs::write(
+        manta_input::partial_metadata_path(&crash),
+        format!("{body}{ahead}{{\"type\":\"ga"),
+    )
+    .unwrap();
+    let served = |p: &Path| {
+        let cfg = dir.path().join("server.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\nstation_callsign = \"W1AW\"\nbind_addr = \"127.0.0.1\"\n\
+             telnet_port = 0\njson_port = 0\nmetrics_port = 0\n",
+        )
+        .unwrap();
+        let mut cmd = manta();
+        cmd.args(["run", "--config"])
+            .arg(&cfg)
+            .arg("--source")
+            .arg(p)
+            .args(["--source-iq", "--json"])
+            .stdout(Stdio::piped());
+        let mut daemon = spawn_daemon_reporting_ports(cmd, Duration::from_secs(60));
+        let stdout = daemon.child().stdout.take().unwrap();
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::BufReader::new(stdout), &mut out).unwrap();
+        let status = daemon.child().wait().unwrap();
+        let stderr = daemon.stderr_so_far();
+        assert!(status.success(), "manta run {p:?} failed: {stderr}");
+        (out, stderr)
+    };
+    let (finalized, finalized_err) = served(&rec);
+    let (unfinished, unfinished_err) = served(&crash);
+    // The served run's events, stamped from the recording's epoch, with
+    // its spot nonce (`an_unfinished_recording_hashes_only_its_replayable_prefix`).
+    let events = String::from_utf8_lossy(&finalized);
+    assert!(events.contains("W1AW"), "{events}");
+    assert_eq!(String::from_utf8_lossy(&unfinished), events);
+    let warning = format!(
+        "warning: IQ recording {} has no end record. Reading {count} complete samples.",
+        crash.display()
+    );
+    assert_eq!(
+        unfinished_err.matches(&warning).count(),
+        1,
+        "{unfinished_err}"
+    );
+    assert!(!finalized_err.contains("no end record"), "{finalized_err}");
+}
+
 /// MAN-805: `dir/<name>`, a 60 s signal-free manta IQ recording whose
 /// metadata declares `sample_rate_hz`, centred on 14 MHz and starting at
 /// 2026-10-19T00:00:00Z. `[-40, 40]` Hz lies inside +-fs/2 at 93.75 Hz.

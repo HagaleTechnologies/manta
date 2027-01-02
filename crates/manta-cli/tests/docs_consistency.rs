@@ -4362,9 +4362,48 @@ fn man591_shutdown_docs_bound_the_duplicate_and_forced_exit() {
     let guide = squash_whitespace(&doc("docs/GUIDES/iq-recording.md"));
     assert!(guide.contains("without waiting for finalization"));
     assert!(
-        guide.contains("a forced exit after publication leaves a complete, replayable recording")
+        guide.contains("A forced exit after publication leaves a complete, replayable recording")
     );
-    assert!(guide.contains("whose sidecar was never published"));
+    assert!(guide.contains("the partial can already contain an end record"));
+    assert!(guide.contains("there may be no complete header"));
+    assert!(!guide.contains("which replay refuses. To recover"));
+}
+
+/// MAN-625 (AC12): the recording guide describes replaying an unfinished
+/// recording (the warning, the complete-frame prefix) and recovering an
+/// older one with an empty `.partial` from a payload-only copy; the
+/// decision record is linked from the records it amends.
+#[test]
+fn man625_recording_docs_describe_prefix_and_legacy_replay() {
+    let guide = squash_whitespace(&doc("docs/GUIDES/iq-recording.md"));
+    assert!(guide.contains(concat!(
+        "`oracle` accept the same partial sidecar. `decode` and ",
+        "`run --source PATH --source-iq` print one warning per unfinished input"
+    )));
+    assert!(guide.contains(
+        "warning: IQ recording crash.cf32 has no end record. Reading 1048576 complete samples. \
+         The recorder may still be running."
+    ));
+    assert!(guide.contains("whole 8-byte frames the payload held when it was opened"));
+    assert!(guide.contains(
+        "has no complete header record. See docs/GUIDES/iq-recording.md for headerless IQ \
+         recovery."
+    ));
+    assert!(guide.contains("cp capture.cf32 detached.cf32"));
+    assert!(guide.contains(
+        "manta decode detached.cf32 --iq-format cf32 --sample-rate-hz 96000 \
+         --center-freq-hz 14000000"
+    ));
+    assert!(!guide.contains("incomplete IQ recording"));
+    let record = "2027-01-02-man625-crash-interrupted-iq-recordings.md";
+    assert!(doc(&format!("docs/DECISIONS/{record}")).contains("# MAN-625"));
+    for amended in [
+        "docs/DECISIONS/2026-10-19-man309-iq-recording-and-replay.md",
+        "docs/DECISIONS/2026-11-27-man591-duplicate-stop-signal.md",
+        "docs/DECISIONS/2026-12-17-man617-required-iq-recording.md",
+    ] {
+        assert!(doc(amended).contains(record), "{amended}");
+    }
 }
 
 #[test]

@@ -6,9 +6,7 @@
 //! Times are integer nanoseconds, so a header start with a non-zero
 //! nanosecond part is kept exactly.
 
-use anyhow::{Context, Result};
-use manta_input::recording_format::MetadataRecord;
-use std::io::BufRead;
+use anyhow::Result;
 use std::path::Path;
 
 const NS_PER_S: i128 = 1_000_000_000;
@@ -95,32 +93,22 @@ impl Timeline {
         }
     }
 
-    /// The timeline of the native recording at `path`: its header and
-    /// stored sample count from `read_recording_summary` (which validates
-    /// the metadata and refuses a `.partial` recording), and its gap
-    /// records re-read from the `.meta.jsonl`.
+    /// The timeline of the native recording at `path`: its header, stored
+    /// sample count and gap records from one validated metadata view
+    /// (MAN-625: for an unfinished recording, the whole frames present at
+    /// open and the gaps inside them).
     pub fn read(path: &Path) -> Result<Self> {
-        let summary = manta_input::read_recording_summary(path)?;
-        let meta = manta_input::metadata_path(path);
-        let file =
-            std::fs::File::open(&meta).with_context(|| format!("opening {}", meta.display()))?;
+        let mut view = manta_input::RecordingMetadata::open(path)?;
+        Self::from_metadata(&mut view)
+    }
+
+    /// Builds the timeline from an already opened metadata view.
+    pub fn from_metadata(view: &mut manta_input::RecordingMetadata) -> Result<Self> {
         let mut gaps = Vec::new();
-        for line in std::io::BufReader::new(file).lines() {
-            let line = line.with_context(|| format!("reading {}", meta.display()))?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let record: MetadataRecord = serde_json::from_str(&line)
-                .with_context(|| format!("parsing {}", meta.display()))?;
-            if let MetadataRecord::Gap {
-                before_sample,
-                missing_samples,
-                spliced,
-            } = record
-            {
-                gaps.push((before_sample, missing_samples, spliced));
-            }
+        while let Some(g) = view.next_gap()? {
+            gaps.push((g.before_sample, g.missing_samples, g.spliced));
         }
+        let summary = view.summary();
         Ok(Timeline::new(
             summary.header.sample_rate_hz,
             summary.header.start_unix_seconds,
