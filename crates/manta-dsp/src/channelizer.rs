@@ -175,6 +175,9 @@ impl Channelizer {
     /// `cfg`, run on every input sample right after the MAN-234 sample
     /// guard (SPEC §1.3 step 0a). With every stage off this is exactly
     /// `new`: no conditioner is built and no sample is touched.
+    /// A rate with fewer than 4 channels (93.75 or 187.5 Hz) is refused:
+    /// its hop `n / 4` is 0, so segment sizing divides by zero and
+    /// `process` never advances (MAN-805).
     pub fn with_conditioning(
         fs: f64,
         center_freq_hz: f64,
@@ -185,6 +188,12 @@ impl Channelizer {
         if (nf - n as f64).abs() > 1e-9 || !n.is_power_of_two() {
             return Err(format!(
                 "unsupported sample rate {fs}: fs/93.75 must be a power of two"
+            ));
+        }
+        if n < 4 {
+            return Err(format!(
+                "unsupported sample rate {fs}: fs/93.75 must be a power of two of at least 4 \
+                 (a channelizer with fewer than 4 channels has hop=0)"
             ));
         }
         let fwd = rustfft::FftPlanner::<f32>::new().plan_fft_forward(n);
@@ -688,6 +697,26 @@ mod tests {
         assert!(Channelizer::new(44_100.0, 0.0).is_err());
         assert!(Channelizer::new(96_000.0, 0.0).is_ok());
         assert!(Channelizer::new(192_000.0, 0.0).is_ok());
+    }
+
+    #[test]
+    fn rejects_fewer_than_four_channels() {
+        // MAN-805: N=1 and N=2 are powers of two but give hop = N/4 = 0.
+        for fs in [93.75, 187.5] {
+            let err = Channelizer::new(fs, 0.0)
+                .err()
+                .expect("N<4 must be refused");
+            assert!(err.contains("at least 4"), "{fs} Hz: {err}");
+        }
+        let ch = Channelizer::new(375.0, 0.0).unwrap();
+        assert_eq!(ch.n_channels(), 4);
+        assert_eq!(ch.hop(), 1);
+        // The off-table message that README.md and source_check.rs quote
+        // stays byte-identical.
+        assert_eq!(
+            Channelizer::new(44_100.0, 0.0).err().as_deref(),
+            Some("unsupported sample rate 44100: fs/93.75 must be a power of two")
+        );
     }
 
     #[test]

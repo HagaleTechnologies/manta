@@ -36,6 +36,7 @@
 //!   unless flags bit `0x80` is set (little-endian). Real captures were a
 //!   constant 2068 bytes (20-byte header + 512 complex pairs) every frame.
 
+use crate::deadline_stream::DeadlineStream;
 use crate::loss_marks::LossMarks;
 use crate::stall::{
     NoUsableSamples, StallEpisode, UsableSampleBudget, NO_USABLE_SAMPLES_AFTER, SOFT_STALL_AFTER,
@@ -293,18 +294,35 @@ fn connect_timeout(host: &str, port: u16) -> anyhow::Error {
     )
 }
 
+/// MAN-804: the named error for a handshake that outlived
+/// [`HANDSHAKE_TIMEOUT`] (or the test's shortened deadline).
+fn handshake_timed_out(host: &str, port: u16, timeout: Duration) -> String {
+    format!(
+        "KiwiSDR handshake timed out: {host}:{port} sent no sample_rate within {} s",
+        timeout.as_secs()
+    )
+}
+
 /// TCP read timeout: bounds how long a single `socket.read()` call blocks,
 /// keeping `read()` responsive to repeated calls (and, at the engine layer,
 /// to Ctrl-C) rather than blocking indefinitely on a stalled network.
+/// MAN-804: this is one slice per call even mid-frame. `read()` arms the
+/// [`DeadlineStream`] deadline at `now + READ_TIMEOUT` before each
+/// `socket.read()`, so a frame trickled one byte at a time ends the call
+/// at the slice like silence does, instead of holding it inside
+/// tungstenite's frame loop until the whole frame arrives.
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Bound on consecutive read timeouts (no data at all, no SND, no MSG)
+/// Bound on consecutive read slices that end without a complete frame
+/// (a whole WebSocket message: Kiwi's `SND`/`MSG` frame, or a ping)
 /// before `read()` gives up and returns a real `Err`. At 250 ms per
-/// timeout, 40 gives a ~10 s bound: long enough to ride out a single slow
+/// slice, 40 gives a ~10 s bound: long enough to ride out a single slow
 /// frame or a burst of keepalive-only traffic, short enough that a truly
 /// dead connection surfaces an error instead of hanging the caller forever.
 /// MAN-489: this is also the hard bound (as 40 x 250 ms of elapsed time)
 /// the soft stall report must precede; see `max_consecutive_timeouts`.
+/// MAN-804: silence, a trickled frame and a fragmented message count the
+/// same way, because the slice holds even mid-frame (see [`READ_TIMEOUT`]).
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 40;
 
 /// MAN-600: the read timeout while the WebSocket upgrade is in flight. A
@@ -313,8 +331,37 @@ const MAX_CONSECUTIVE_TIMEOUTS: u32 = 40;
 /// cannot use [`READ_TIMEOUT`]: a receiver more than 250 ms from its reply
 /// would stop `manta run` at startup. Each upgrade read instead waits up to
 /// the same 40 x 250 ms = 10 s the `sample_rate` loop after it allows. It
-/// bounds each read, not the upgrade as a whole.
+/// bounds each read; MAN-804's [`HANDSHAKE_TIMEOUT`] caps the upgrade and
+/// the `sample_rate` wait as a whole.
 const UPGRADE_READ_TIMEOUT: Duration = READ_TIMEOUT.saturating_mul(MAX_CONSECUTIVE_TIMEOUTS);
+
+/// MAN-804: the overall bound from TCP connect to `MSG sample_rate=`,
+/// covering the WebSocket upgrade and the `sample_rate` wait together.
+/// Before it, any received frame reset the handshake's timeout count, so a
+/// receiver that pinged every few seconds and never sent `sample_rate`
+/// held `connect` (and, at startup, every input and the listeners) for
+/// ever. It starts once `resolve_and_connect` returns, which has its own
+/// [`OVERALL_CONNECT_TIMEOUT`], so one attempt is bounded at 30 s + 20 s.
+/// 20 s is today's two per-phase bounds added together (10 s per upgrade
+/// read, then 10 s of silence), so a receiver that connected before with
+/// one slow phase still connects. The 40-timeout silence check stays and
+/// still ends a silent handshake at 10 s.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// MAN-804: the socket write timeout (`SO_SNDTIMEO`), set before the
+/// upgrade. The client sends about 40 bytes a second, so a send blocks
+/// only when the peer has stopped reading for minutes or is flooding the
+/// client with `audio_rate` messages or pings whose acks and pongs fill
+/// the send buffer. Before it, such a write blocked for ever, and the
+/// stall report, the reconnect and the stop flag waited with it. 2 s is
+/// shorter than the 10 s hard read bound, so the reconnect layer hears of
+/// it sooner. A timed-out write can leave a partial frame on the wire, so
+/// it ends the connection; every send's `?` already does that. On Windows
+/// a timed-out write is `TimedOut`, which tungstenite does not swallow
+/// from the pong flush inside `read` (it swallows only `WouldBlock`), so
+/// there it counts as one read slice and the next keepalive send ends the
+/// connection (not run on Windows).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often `SET keepalive` must be resent or the server stops streaming
 /// `SND` frames (confirmed live: an initial send is not enough).
@@ -331,7 +378,7 @@ const MAX_PLAUSIBLE_SEQ_JUMP: u32 = 65_536;
 
 /// A KiwiSDR receiver (network SDR) as an `IqSource`. ARCHITECTURE §3.
 pub struct KiwiIqSource {
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<DeadlineStream>,
     fs: f64,
     /// MAN-758: the rate the resampler outputs (one of `STREAM_RATES_HZ`),
     /// `fs` as an integer for the loss-clock arithmetic.
@@ -379,7 +426,10 @@ pub struct KiwiIqSource {
     /// the source so the soft stall's `Ok(0)` return cannot restart the
     /// hard budget mid-outage (a permanently silent connection must
     /// still fail after the original 40 x 250 ms, not 4.5 s + another
-    /// 10 s). Any WebSocket frame resets it, as before.
+    /// 10 s). Any complete WebSocket frame resets it, as before. MAN-804:
+    /// one count is one [`READ_TIMEOUT`] slice that ended without a
+    /// complete frame; the slice holds even mid-frame, so a trickled frame
+    /// counts like silence.
     consecutive_timeouts: u32,
     /// The consecutive-timeout bound: `MAX_CONSECUTIVE_TIMEOUTS` in
     /// production, a private knob so a test can shorten the hard budget.
@@ -404,6 +454,27 @@ impl KiwiIqSource {
         password: &str,
         stream_rate_hz: u32,
     ) -> Result<Self> {
+        Self::connect_within(
+            host,
+            port,
+            center_freq_hz,
+            password,
+            stream_rate_hz,
+            HANDSHAKE_TIMEOUT,
+        )
+    }
+
+    /// [`KiwiIqSource::connect`] with the overall handshake deadline
+    /// (MAN-804, [`HANDSHAKE_TIMEOUT`] in production) as a parameter, so a
+    /// test can shorten it.
+    fn connect_within(
+        host: &str,
+        port: u16,
+        center_freq_hz: f64,
+        password: &str,
+        stream_rate_hz: u32,
+        handshake_timeout: Duration,
+    ) -> Result<Self> {
         if !STREAM_RATES_HZ.contains(&stream_rate_hz) {
             bail!(
                 "unsupported KiwiSDR stream rate {stream_rate_hz} Hz; \
@@ -412,10 +483,26 @@ impl KiwiIqSource {
         }
         let entered = Instant::now();
         let tcp = resolve_and_connect(host, port, center_freq_hz)?;
+        // MAN-804: from here to `sample_rate`, one overall deadline; every
+        // send, the upgrade request included, is bounded by the write
+        // timeout.
+        let handshake_deadline = Instant::now() + handshake_timeout;
+        tcp.set_write_timeout(Some(WRITE_TIMEOUT))
+            .context("set TCP write timeout")?;
         // MAN-600: each upgrade read waits up to 10 s; the streaming poll
         // timeout is set once the upgrade has completed.
-        tcp.set_read_timeout(Some(UPGRADE_READ_TIMEOUT))
-            .context("set TCP read timeout")?;
+        let mut tcp =
+            DeadlineStream::new(tcp, UPGRADE_READ_TIMEOUT).context("set TCP read timeout")?;
+        tcp.set_deadline(Some(handshake_deadline));
+        // MAN-804: a handshake failure at or after the deadline is named
+        // for it, with the failure it caused kept in the chain.
+        let timed_out = |e: anyhow::Error| {
+            if Instant::now() >= handshake_deadline {
+                e.context(handshake_timed_out(host, port, handshake_timeout))
+            } else {
+                e
+            }
+        };
 
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -427,11 +514,9 @@ impl KiwiIqSource {
             .max_frame_size(Some(MAX_WS_FRAME_BYTES));
         let (mut socket, _resp) =
             tungstenite::client::client_with_config(url, tcp, Some(ws_config))
-                .context("KiwiSDR WebSocket handshake")?;
-        socket
-            .get_ref()
-            .set_read_timeout(Some(READ_TIMEOUT))
-            .context("set TCP read timeout")?;
+                .context("KiwiSDR WebSocket handshake")
+                .map_err(timed_out)?;
+        socket.get_mut().set_poll(READ_TIMEOUT);
 
         socket
             .send(Message::Text(
@@ -457,8 +542,18 @@ impl KiwiIqSource {
         // timeout as a hard error: ordinary network jitter during the
         // handshake shouldn't be fatal on a real node with higher latency
         // than the ones this was tested against.
+        //
+        // MAN-804: the handshake also has an overall deadline,
+        // [`HANDSHAKE_TIMEOUT`] from TCP connect, still armed on the
+        // stream. Frames reset the silence count below but no longer
+        // extend the handshake: a receiver that pings and never sends
+        // `sample_rate`, or trickles a frame one byte at a time, fails
+        // with the named error once the deadline passes.
         let mut consecutive_timeouts = 0u32;
         let rate_in_hz = loop {
+            if Instant::now() >= handshake_deadline {
+                bail!(handshake_timed_out(host, port, handshake_timeout));
+            }
             let msg = match socket.read() {
                 Ok(m) => {
                     consecutive_timeouts = 0;
@@ -468,6 +563,11 @@ impl KiwiIqSource {
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
+                    if Instant::now() >= handshake_deadline {
+                        return Err(anyhow::Error::new(e)
+                            .context("read during KiwiSDR handshake")
+                            .context(handshake_timed_out(host, port, handshake_timeout)));
+                    }
                     consecutive_timeouts += 1;
                     if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
                         bail!(
@@ -477,7 +577,11 @@ impl KiwiIqSource {
                     }
                     continue;
                 }
-                Err(e) => return Err(e).context("read during KiwiSDR handshake"),
+                Err(e) => {
+                    return Err(e)
+                        .context("read during KiwiSDR handshake")
+                        .map_err(timed_out)
+                }
             };
             let Message::Binary(b) = msg else {
                 continue;
@@ -497,6 +601,8 @@ impl KiwiIqSource {
                 break rate.round() as usize;
             }
         };
+        // MAN-804: streaming reads arm their own slices.
+        socket.get_mut().set_deadline(None);
 
         // NOTE: order deliberately differs from the design spec (which has
         // all four SET commands sent up front, before waiting on
@@ -689,6 +795,8 @@ impl KiwiIqSource {
         self.health.record_lost(lost);
     }
 
+    /// MAN-804: a send that hits [`WRITE_TIMEOUT`] ends the connection,
+    /// because a partial frame may be on the wire.
     fn send_keepalive_if_due(&mut self) -> Result<()> {
         if self.last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
             self.socket
@@ -758,7 +866,11 @@ fn lost_frame_mark(
 /// and `handle_msg` (after): if `text` carries `audio_rate=`, reply with the
 /// `SET AR OK` ack the server requires before it will ever start streaming
 /// `SND` frames (see module docs). No-op if `audio_rate=` isn't present.
-fn ack_audio_rate_if_present(socket: &mut WebSocket<TcpStream>, text: &str) -> Result<()> {
+/// MAN-804: every `audio_rate` is still acknowledged; a receiver that
+/// stops reading and floods them makes this send hit [`WRITE_TIMEOUT`],
+/// and that error ends the connection, because a partial frame may be on
+/// the wire.
+fn ack_audio_rate_if_present(socket: &mut WebSocket<DeadlineStream>, text: &str) -> Result<()> {
     if let Some(rate) = parse_kv_f64(text, "audio_rate") {
         let cmd = format!("SET AR OK in={} out={AR_OK_OUT_RATE_HZ}", rate as i64);
         socket
@@ -997,6 +1109,10 @@ impl IqSource for KiwiIqSource {
             let iteration = Instant::now();
             self.send_keepalive_if_due()?;
 
+            // MAN-804: one READ_TIMEOUT slice per call, even mid-frame.
+            self.socket
+                .get_mut()
+                .set_deadline(Some(Instant::now() + READ_TIMEOUT));
             match self.socket.read() {
                 Ok(msg) => {
                     self.consecutive_timeouts = 0;
@@ -1008,10 +1124,11 @@ impl IqSource for KiwiIqSource {
                 {
                     self.consecutive_timeouts += 1;
                     if self.consecutive_timeouts >= self.max_consecutive_timeouts {
-                        // MAN-533 D4: silence is "no usable samples" too,
-                        // with its text unchanged.
+                        // MAN-533 D4: silence is "no usable samples" too.
+                        // MAN-804: so is a trickled frame, which is not
+                        // silence, hence "no complete frame".
                         return Err(NoUsableSamples::new(format!(
-                            "KiwiSDR connection stalled: no data for {} consecutive read timeouts",
+                            "KiwiSDR connection stalled: no complete frame for {} consecutive read timeouts",
                             self.max_consecutive_timeouts
                         ))
                         .into());
@@ -2212,11 +2329,11 @@ mod tests {
         // ORIGINAL budget, not soft + a restarted budget.
         let err = src.read(&mut buf).unwrap_err();
         let total = started.elapsed();
-        // MAN-533 D4: silence carries the shared type, text unchanged.
+        // MAN-533 D4: silence carries the shared type; MAN-804 reworded it.
         assert!(crate::is_no_usable_samples(&err), "{err:#}");
         let err = err.to_string();
         assert!(
-            err.contains("no data for 8 consecutive read timeouts"),
+            err.contains("no complete frame for 8 consecutive read timeouts"),
             "{err}"
         );
         assert!(
@@ -2546,6 +2663,548 @@ mod tests {
         assert!(
             steady_max_norm > 1e-4,
             "expected non-trivial real RF amplitude past the startup transient, got {steady_max_norm}"
+        );
+    }
+
+    /// MAN-804 AC5: a streaming source whose receiver starts trickling a
+    /// 64 KiB frame one byte every 200 ms reports the soft stall, then ends
+    /// the read as a lost connection at the stall bound. Before MAN-804 the
+    /// 250 ms timeout applied to each receive, so the one frame held
+    /// `socket.read()` inside tungstenite's frame loop for hours.
+    /// Self-contained (MAN-523): no shared helper is edited.
+    #[test]
+    fn a_frame_trickled_one_byte_at_a_time_ends_the_read_at_the_stall_bound() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let (start_tx, start_rx) = mpsc::channel::<Instant>();
+        let server = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read(); // SET auth
+                ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()))
+                    .unwrap();
+                for seq in 0..40 {
+                    ws.send(snd_frame(seq, 512)).unwrap();
+                }
+                let tcp = ws.get_mut();
+                tcp.set_nodelay(true).unwrap();
+                // FIN, binary, 64-bit length 65,536, unmasked.
+                tcp.write_all(&[0x82, 0x7F, 0, 0, 0, 0, 0, 1, 0, 0])
+                    .unwrap();
+                let _ = start_tx.send(Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    if tcp.write_all(&[0]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        };
+        let (ev_tx, ev_rx) = mpsc::channel::<(Instant, std::result::Result<bool, anyhow::Error>)>();
+        let client = std::thread::spawn(move || {
+            let mut src =
+                KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                    .unwrap();
+            src.stall = StallEpisode::new(Duration::from_secs(1));
+            src.max_consecutive_timeouts = 8;
+            let mut buf = vec![Complex32::default(); 1024];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = ev_tx.send((Instant::now(), Ok(src.take_stalled())));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = ev_tx.send((Instant::now(), Err(e)));
+                        return;
+                    }
+                }
+            }
+        });
+        let trickle_started = start_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the fake receiver never started the trickle");
+        let wait_until = Instant::now() + Duration::from_secs(15);
+        let mut stalled_first = false;
+        let (err_at, err) = loop {
+            match ev_rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+                Ok((_, Ok(stalled))) => stalled_first |= stalled,
+                Ok((at, Err(e))) => break (at, e),
+                Err(_) => panic!("read() did not end within 15 s of a trickled frame"),
+            }
+        };
+        done.store(true, Ordering::Relaxed);
+        client.join().unwrap();
+        server.join().unwrap();
+        assert!(stalled_first, "the soft stall must come before the error");
+        assert!(crate::is_no_usable_samples(&err), "{err:#}");
+        let text = err.to_string();
+        assert!(
+            text.contains("no complete frame for 8 consecutive read timeouts"),
+            "{text}"
+        );
+        let after = err_at.duration_since(trickle_started);
+        assert!(
+            after >= Duration::from_millis(1_900) && after <= Duration::from_millis(3_500),
+            "the read ended {after:?} after the trickle began"
+        );
+    }
+
+    /// MAN-804 AC6: AC5 with the trickle sent as one message of 1-byte
+    /// continuation fragments, one every 200 ms. Each fragment is a whole
+    /// frame but not a whole message, so it must not hold the read either.
+    #[test]
+    fn a_message_trickled_as_one_byte_fragments_ends_the_read_at_the_stall_bound() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let (start_tx, start_rx) = mpsc::channel::<Instant>();
+        let server = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read(); // SET auth
+                ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()))
+                    .unwrap();
+                for seq in 0..40 {
+                    ws.send(snd_frame(seq, 512)).unwrap();
+                }
+                let tcp = ws.get_mut();
+                tcp.set_nodelay(true).unwrap();
+                // Binary start, FIN clear, 3-byte payload "SND".
+                tcp.write_all(&[0x02, 0x03, b'S', b'N', b'D']).unwrap();
+                let _ = start_tx.send(Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    // A 1-byte continuation fragment, FIN clear.
+                    if tcp.write_all(&[0x00, 0x01, 0x00]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        };
+        let (ev_tx, ev_rx) = mpsc::channel::<(Instant, std::result::Result<bool, anyhow::Error>)>();
+        let client = std::thread::spawn(move || {
+            let mut src =
+                KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                    .unwrap();
+            src.stall = StallEpisode::new(Duration::from_secs(1));
+            src.max_consecutive_timeouts = 8;
+            let mut buf = vec![Complex32::default(); 1024];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = ev_tx.send((Instant::now(), Ok(src.take_stalled())));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = ev_tx.send((Instant::now(), Err(e)));
+                        return;
+                    }
+                }
+            }
+        });
+        let trickle_started = start_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the fake receiver never started the trickle");
+        let wait_until = Instant::now() + Duration::from_secs(15);
+        let mut stalled_first = false;
+        let (err_at, err) = loop {
+            match ev_rx.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+                Ok((_, Ok(stalled))) => stalled_first |= stalled,
+                Ok((at, Err(e))) => break (at, e),
+                Err(_) => panic!("read() did not end within 15 s of a fragment trickle"),
+            }
+        };
+        done.store(true, Ordering::Relaxed);
+        client.join().unwrap();
+        server.join().unwrap();
+        assert!(stalled_first, "the soft stall must come before the error");
+        assert!(crate::is_no_usable_samples(&err), "{err:#}");
+        let text = err.to_string();
+        assert!(
+            text.contains("no complete frame for 8 consecutive read timeouts"),
+            "{text}"
+        );
+        let after = err_at.duration_since(trickle_started);
+        assert!(
+            after >= Duration::from_millis(1_900) && after <= Duration::from_millis(3_500),
+            "the read ended {after:?} after the trickle began"
+        );
+    }
+
+    /// MAN-804 AC1: a receiver that upgrades, pings every 500 ms and never
+    /// sends `sample_rate` fails `connect` on the overall handshake
+    /// deadline (shortened to 2 s), with the named error. Before MAN-804
+    /// every frame reset the timeout count, so `connect` never returned.
+    #[test]
+    fn a_handshake_that_only_pings_fails_on_the_overall_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let server = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read(); // SET auth
+                while !done.load(Ordering::Relaxed) {
+                    if ws.send(Message::Ping(Vec::new().into())).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel::<(Duration, std::result::Result<(), String>)>();
+        let client = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = KiwiIqSource::connect_within(
+                "127.0.0.1",
+                port,
+                14_025_000.0,
+                "",
+                DEFAULT_STREAM_RATE_HZ,
+                Duration::from_secs(2),
+            )
+            .map(drop)
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send((started.elapsed(), result));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        done.store(true, Ordering::Relaxed);
+        let (elapsed, result) = outcome.expect("connect did not return within 10 s");
+        client.join().unwrap();
+        server.join().unwrap();
+        let err = match result {
+            Ok(()) => panic!("a handshake with no sample_rate must not connect"),
+            Err(e) => e,
+        };
+        assert!(err.contains("KiwiSDR handshake timed out"), "{err}");
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed <= Duration::from_millis(3_500),
+            "connect failed after {elapsed:?}: {err}"
+        );
+    }
+
+    /// MAN-804 AC3: the overall handshake deadline also ends an upgrade
+    /// whose reply is trickled one byte every 300 ms. Each upgrade read
+    /// gets its byte well inside its own 10 s timeout, so only the overall
+    /// deadline can end it.
+    #[test]
+    fn a_trickled_upgrade_reply_fails_on_the_overall_deadline() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let server = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                stream.set_nodelay(true).unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf); // the upgrade request
+                let reply = b"HTTP/1.1 101 Switching Protocols\r\n";
+                // Never finish the headers: after the status line, keep
+                // trickling one header name.
+                let mut bytes = reply.iter().copied().chain(std::iter::repeat(b'x'));
+                while !done.load(Ordering::Relaxed) {
+                    let b = bytes.next().unwrap_or(b'x');
+                    if stream.write_all(&[b]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel::<(Duration, std::result::Result<(), String>)>();
+        let client = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = KiwiIqSource::connect_within(
+                "127.0.0.1",
+                port,
+                14_025_000.0,
+                "",
+                DEFAULT_STREAM_RATE_HZ,
+                Duration::from_secs(2),
+            )
+            .map(drop)
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send((started.elapsed(), result));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        done.store(true, Ordering::Relaxed);
+        let (elapsed, result) = outcome.expect("connect did not return within 10 s");
+        client.join().unwrap();
+        server.join().unwrap();
+        let err = match result {
+            Ok(()) => panic!("a trickled upgrade reply must not connect"),
+            Err(e) => e,
+        };
+        assert!(err.contains("KiwiSDR handshake timed out"), "{err}");
+        assert!(err.contains("KiwiSDR WebSocket handshake"), "{err}");
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed <= Duration::from_millis(3_500),
+            "connect failed after {elapsed:?}: {err}"
+        );
+    }
+
+    /// MAN-804 AC3: the overall handshake deadline also ends a connect
+    /// whose first post-upgrade frame is trickled one byte every 200 ms
+    /// before any `sample_rate`.
+    #[test]
+    fn a_frame_trickled_before_the_sample_rate_fails_on_the_overall_deadline() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let server = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read(); // SET auth
+                let tcp = ws.get_mut();
+                tcp.set_nodelay(true).unwrap();
+                // FIN, binary, 64-bit length 65,536, unmasked.
+                let _ = tcp.write_all(&[0x82, 0x7F, 0, 0, 0, 0, 0, 1, 0, 0]);
+                while !done.load(Ordering::Relaxed) {
+                    if tcp.write_all(&[0]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel::<(Duration, std::result::Result<(), String>)>();
+        let client = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = KiwiIqSource::connect_within(
+                "127.0.0.1",
+                port,
+                14_025_000.0,
+                "",
+                DEFAULT_STREAM_RATE_HZ,
+                Duration::from_secs(2),
+            )
+            .map(drop)
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send((started.elapsed(), result));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        done.store(true, Ordering::Relaxed);
+        let (elapsed, result) = outcome.expect("connect did not return within 10 s");
+        client.join().unwrap();
+        server.join().unwrap();
+        let err = match result {
+            Ok(()) => panic!("a handshake with no sample_rate must not connect"),
+            Err(e) => e,
+        };
+        assert!(err.contains("KiwiSDR handshake timed out"), "{err}");
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed <= Duration::from_millis(3_500),
+            "connect failed after {elapsed:?}: {err}"
+        );
+    }
+
+    /// MAN-804 AC8: a receiver that stops reading after `sample_rate` and
+    /// floods `MSG audio_rate=12000` fills the client's send buffer with
+    /// `SET AR OK` acks. The ack's write times out and ends the read as a
+    /// lost connection, not as `NoUsableSamples`. Before MAN-804 no write
+    /// timeout was set, so the send blocked for ever.
+    #[test]
+    fn a_receiver_that_stops_reading_fails_the_audio_rate_ack() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        // Accepted streams inherit the small receive buffer. 4096 rather
+        // than 1, so macOS accepts it.
+        sock.set_recv_buffer_size(4096).unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        sock.bind(&addr.into()).unwrap();
+        sock.listen(1).unwrap();
+        let listener: std::net::TcpListener = sock.into();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let (start_tx, start_rx) = mpsc::channel::<Instant>();
+        let server = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read(); // SET auth
+                ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()))
+                    .unwrap();
+                // Never read again; flood until told to stop.
+                let _ = start_tx.send(Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    match ws.send(Message::binary(b"MSG audio_rate=12000".to_vec())) {
+                        Ok(()) => {}
+                        Err(tungstenite::Error::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel::<(Instant, String, bool)>();
+        let client = std::thread::spawn(move || {
+            let mut src =
+                KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                    .unwrap();
+            let mut buf = vec![Complex32::default(); 1024];
+            loop {
+                if let Err(e) = src.read(&mut buf) {
+                    let _ = tx.send((
+                        Instant::now(),
+                        format!("{e:#}"),
+                        crate::is_no_usable_samples(&e),
+                    ));
+                    return;
+                }
+            }
+        });
+        let flood_started = start_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the fake receiver never started the flood");
+        let outcome = rx.recv_timeout(
+            (flood_started + Duration::from_secs(20)).saturating_duration_since(Instant::now()),
+        );
+        done.store(true, Ordering::Relaxed);
+        let (err_at, text, no_usable) =
+            outcome.expect("read() did not fail within 20 s of the flood start");
+        // Dropping the source resets the connection, which frees the
+        // fake's blocked send.
+        client.join().unwrap();
+        server.join().unwrap();
+        assert!(text.contains("send SET"), "{text}");
+        assert!(!no_usable, "a blocked write is not NoUsableSamples: {text}");
+        assert!(
+            err_at.duration_since(flood_started) <= Duration::from_secs(20),
+            "{text}"
+        );
+    }
+
+    /// MAN-804 AC9: AC8 with a flood of 125-byte pings, so the blocked
+    /// write is tungstenite's automatic pong and no ack is involved. The
+    /// write timeout still ends the connection.
+    #[test]
+    fn a_receiver_that_stops_reading_and_pings_fails_a_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        // Accepted streams inherit the small receive buffer. 4096 rather
+        // than 1, so macOS accepts it.
+        sock.set_recv_buffer_size(4096).unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        sock.bind(&addr.into()).unwrap();
+        sock.listen(1).unwrap();
+        let listener: std::net::TcpListener = sock.into();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let (start_tx, start_rx) = mpsc::channel::<Instant>();
+        let server = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let _ = ws.read(); // SET auth
+                ws.send(Message::binary(b"MSG sample_rate=12000".to_vec()))
+                    .unwrap();
+                // Never read again; flood until told to stop.
+                let _ = start_tx.send(Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    match ws.send(Message::Ping(vec![7u8; 125].into())) {
+                        Ok(()) => {}
+                        Err(tungstenite::Error::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel::<(Instant, String, bool)>();
+        let client = std::thread::spawn(move || {
+            let mut src =
+                KiwiIqSource::connect("127.0.0.1", port, 14_025_000.0, "", DEFAULT_STREAM_RATE_HZ)
+                    .unwrap();
+            let mut buf = vec![Complex32::default(); 1024];
+            loop {
+                if let Err(e) = src.read(&mut buf) {
+                    let _ = tx.send((
+                        Instant::now(),
+                        format!("{e:#}"),
+                        crate::is_no_usable_samples(&e),
+                    ));
+                    return;
+                }
+            }
+        });
+        let flood_started = start_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the fake receiver never started the flood");
+        let outcome = rx.recv_timeout(
+            (flood_started + Duration::from_secs(20)).saturating_duration_since(Instant::now()),
+        );
+        done.store(true, Ordering::Relaxed);
+        let (err_at, text, no_usable) =
+            outcome.expect("read() did not fail within 20 s of the flood start");
+        // Dropping the source resets the connection, which frees the
+        // fake's blocked send.
+        client.join().unwrap();
+        server.join().unwrap();
+        assert!(text.contains("send SET"), "{text}");
+        assert!(!no_usable, "a blocked write is not NoUsableSamples: {text}");
+        assert!(
+            err_at.duration_since(flood_started) <= Duration::from_secs(20),
+            "{text}"
         );
     }
 }

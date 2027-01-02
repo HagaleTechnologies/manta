@@ -2039,6 +2039,7 @@ fn record_required_without_a_destination_is_rejected_before_io() {
     );
 }
 
+<<<<<<< HEAD
 /// MAN-625: `dir/v1.wav` rendered for `seconds`, with its manifest.
 fn v1_fixture_manifest(dir: &Path, seconds: f64) -> (PathBuf, manta_testkit::vectors::Manifest) {
     std::fs::create_dir_all(dir).unwrap();
@@ -2284,4 +2285,139 @@ fn an_unfinished_recording_keeps_its_replay_identity() {
         "{unfinished_err}"
     );
     assert!(!finalized_err.contains("no end record"), "{finalized_err}");
+=======
+/// MAN-805: `dir/<name>`, a 60 s signal-free manta IQ recording whose
+/// metadata declares `sample_rate_hz`, centred on 14 MHz and starting at
+/// 2026-10-19T00:00:00Z. `[-40, 40]` Hz lies inside +-fs/2 at 93.75 Hz.
+fn low_rate_recording(dir: &Path, name: &str, sample_rate_hz: f64) -> PathBuf {
+    let path = dir.join(name);
+    let samples = vec![Complex32::new(0.01, 0.0); (sample_rate_hz * 60.0) as usize];
+    manta_testkit::beacon::write_recording(
+        &path,
+        &samples,
+        &manta_testkit::beacon::RecordingSpec {
+            sample_rate_hz,
+            center_freq_hz: 14_000_000.0,
+            start_unix_seconds: 1_792_368_000,
+            start_nanoseconds: 0,
+            rf_passband_hz: [-40.0, 40.0],
+            trusted_band_hz: None,
+        },
+        &[],
+    )
+    .unwrap();
+    path
+}
+
+/// MAN-805: runs `manta args`, waiting at most 20 s; a command that does
+/// not stop by then is killed and the test fails by name instead of
+/// hanging the suite. Returns the exit code and all of stderr.
+fn stderr_within_20s(args: &[&std::ffi::OsStr]) -> (i32, String) {
+    use std::io::Read;
+    let mut child = manta()
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        let _ = stderr.read_to_string(&mut all);
+        all
+    });
+    let Some(status) = common::wait_bounded(&mut child, Duration::from_secs(20)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "manta {args:?} did not stop within 20 s: {}",
+            reader.join().unwrap()
+        );
+    };
+    (status.code().unwrap_or(-1), reader.join().unwrap())
+}
+
+/// MAN-805 (AC1): `decode` refuses a recording declaring 93.75 Hz, and
+/// headerless cf32 given `--sample-rate-hz 93.75`, with the file error
+/// naming the 375 Hz floor. Before, the channelizer was built with one
+/// channel and a hop of 0 and the decode panicked dividing by it.
+#[test]
+fn decode_refuses_iq_declaring_a_rate_below_375_hz() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = low_rate_recording(dir.path(), "low.cf32", 93.75);
+    let raw = dir.path().join("raw.cf32");
+    std::fs::write(&raw, [0u8; 800]).unwrap();
+    for args in [
+        vec!["decode".as_ref(), rec.as_os_str()],
+        vec![
+            "decode".as_ref(),
+            raw.as_os_str(),
+            "--iq-format".as_ref(),
+            "cf32".as_ref(),
+            "--sample-rate-hz".as_ref(),
+            "93.75".as_ref(),
+            "--center-freq-hz".as_ref(),
+            "14000000".as_ref(),
+        ],
+    ] {
+        let (code, stderr) = stderr_of(&args);
+        assert_eq!(code, 1, "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("a sample rate of 93.75 Hz"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("at least 375 Hz"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
+/// MAN-805 (AC2): `oracle` refuses a recording declaring 187.5 Hz at open.
+/// Before, the channelizer's hop of 0 kept its loop from advancing, so the
+/// command never returned and allocated without bound.
+#[test]
+fn oracle_refuses_a_recording_below_375_hz_instead_of_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = low_rate_recording(dir.path(), "low.cf32", 187.5);
+    let csv = dir.path().join("rbn.csv");
+    std::fs::write(
+        &csv,
+        "callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx_mode\n\
+         K5TR,K,NA,14000.0,20m,W1AW,K,NA,CW,25,2026-10-19 00:00:25,20,CQ\n",
+    )
+    .unwrap();
+    let (code, stderr) = stderr_within_20s(&[
+        "oracle".as_ref(),
+        rec.as_os_str(),
+        csv.as_os_str(),
+        "--spotter".as_ref(),
+        "K5TR".as_ref(),
+        "--capture-start".as_ref(),
+        "2026-10-19T00:00:00Z".as_ref(),
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("a sample rate of 187.5 Hz"), "{stderr}");
+    assert!(stderr.contains("at least 375 Hz"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// MAN-805 (AC3): `run` replaying a recording declaring 93.75 Hz refuses
+/// it at open. Before, the listen path's segment sizing divided by the
+/// channelizer's hop of 0 and panicked.
+#[test]
+fn run_refuses_a_recording_below_375_hz_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = low_rate_recording(dir.path(), "low.cf32", 93.75);
+    let (code, stderr) = stderr_within_20s(&[
+        "run".as_ref(),
+        "--source".as_ref(),
+        rec.as_os_str(),
+        "--source-iq".as_ref(),
+        "--dial-freq-hz".as_ref(),
+        "14000000".as_ref(),
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("a sample rate of 93.75 Hz"), "{stderr}");
+    assert!(stderr.contains("at least 375 Hz"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+>>>>>>> 21888a007425e0f8be0d6107fd4b4028cfb36632
 }

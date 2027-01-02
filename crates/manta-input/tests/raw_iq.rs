@@ -103,12 +103,29 @@ fn invalid_rate_and_centre_are_rejected_before_reading() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("x.cf32");
     write(&path, &[0u8; 8]);
-    for fs in [0.0, -1.0, f64::NAN, f64::INFINITY, 10_000_001.0] {
+    for fs in [
+        0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        10_000_001.0,
+        // MAN-805: below 375 Hz the channelizer's hop is 0.
+        93.75,
+        187.5,
+        374.9,
+    ] {
         assert!(
             RawIqSource::open(&path, RawIqFormat::Cf32, fs, 0.0).is_err(),
             "{fs}"
         );
     }
+    let err = match RawIqSource::open(&path, RawIqFormat::Cf32, 93.75, 0.0) {
+        Ok(_) => panic!("93.75 Hz opened"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains("93.75 Hz"), "{err}");
+    assert!(err.contains("at least 375 Hz"), "{err}");
+    assert!(RawIqSource::open(&path, RawIqFormat::Cf32, 375.0, 0.0).is_ok());
     assert!(RawIqSource::open(&path, RawIqFormat::Cf32, 10_000_000.0, 0.0).is_ok());
     for c in [-1.0, f64::NAN, f64::INFINITY] {
         assert!(RawIqSource::open(&path, RawIqFormat::Cf32, 48_000.0, c).is_err());

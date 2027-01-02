@@ -54,6 +54,8 @@ pub use recording::{
 
 mod overflow;
 
+mod deadline_stream;
+
 mod loss_marks;
 
 mod stall;
@@ -473,6 +475,15 @@ pub fn read_sidecar(wav: &Path) -> Result<Option<Sidecar>> {
 /// replay peaked at 163 MiB RSS. See
 /// docs/DECISIONS/2026-10-10-man269-paced-looping-replay.md.
 pub const MAX_IQ_WAV_RATE_HZ: f64 = 10_000_000.0;
+
+/// The lowest sample rate an IQ file (recording or headerless) may declare:
+/// four channels of [`manta_dsp::channelizer::CHANNEL_SPACING_HZ`], 375 Hz.
+/// Below it the channelizer has one or two channels and a hop of `n / 4 = 0`,
+/// so the engine's segment sizing divides by zero and `Channelizer::process`
+/// never advances (MAN-805, security scan findings F10, F59 and F76).
+/// `check_iq_file_rate` applies it at open. See
+/// docs/DECISIONS/2027-01-02-man805-iq-file-rate-floor.md.
+pub const MIN_IQ_FILE_RATE_HZ: f64 = 4.0 * manta_dsp::channelizer::CHANNEL_SPACING_HZ;
 
 type WavFile = std::io::BufReader<std::fs::File>;
 

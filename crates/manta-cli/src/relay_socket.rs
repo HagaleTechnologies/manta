@@ -115,6 +115,67 @@ mod tests {
         );
     }
 
+    /// MAN-514: the bind-only tests above never read a datagram. This one sends to the
+    /// group beside a WSJT-X-shaped peer (wildcard, `SO_REUSEADDR` only) and checks that
+    /// both sockets receive every send. Ignored: loopback multicast is unreliable on CI
+    /// runners. On a Mac, run `cargo test -p manta-cli --locked --bin manta relay_socket
+    /// -- --include-ignored --nocapture`; the procedure and pass rules are in
+    /// docs/DECISIONS/2027-01-01-man514-macos-multicast-relay-delivery.md.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "loopback multicast is unreliable on CI runners; run by hand on a Mac (MAN-514)"]
+    fn bind_wsjtx_socket_receives_group_datagrams_beside_a_reuse_enabled_peer() {
+        const SENDS: usize = 5;
+        let group = Ipv4Addr::new(224, 0, 0, 1);
+
+        // The WSJT-X-shaped peer: address reuse only, wildcard bind, joined.
+        let peer = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        peer.set_reuse_address(true).unwrap();
+        peer.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
+            .unwrap();
+        peer.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED)
+            .unwrap();
+        let peer = UdpSocket::from(peer);
+        let port = peer.local_addr().unwrap().port();
+
+        let relay = bind_wsjtx_socket(SocketAddrV4::new(group, port).into()).unwrap();
+        relay.set_nonblocking(false).unwrap();
+        let timeout = Some(std::time::Duration::from_secs(2));
+        relay.set_read_timeout(timeout).unwrap();
+        peer.set_read_timeout(timeout).unwrap();
+
+        // No IP_MULTICAST_IF: the kernel's default interface, the one the
+        // relay joined on (Ipv4Addr::UNSPECIFIED).
+        let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+        sender.set_multicast_loop_v4(true).unwrap();
+        for i in 0..SENDS {
+            sender
+                .send_to(format!("man514 {i}").as_bytes(), (group, port))
+                .unwrap();
+        }
+
+        let count = |s: &UdpSocket| {
+            let mut buf = [0u8; 64];
+            let mut n = 0;
+            while n < SENDS {
+                match s.recv_from(&mut buf) {
+                    Ok((len, _)) if buf[..len].starts_with(b"man514 ") => n += 1,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            n
+        };
+        let relay_n = count(&relay);
+        let peer_n = count(&peer);
+        println!(
+            "MAN-514: relay bound {} received {relay_n}/{SENDS}; peer bound {} received {peer_n}/{SENDS}",
+            relay.local_addr().unwrap(),
+            peer.local_addr().unwrap()
+        );
+        assert_eq!((relay_n, peer_n), (SENDS, SENDS));
+    }
+
     #[test]
     fn a_taken_unicast_port_names_the_relay() {
         let first = UdpSocket::bind("127.0.0.1:0").unwrap();
