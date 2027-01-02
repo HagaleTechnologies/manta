@@ -260,6 +260,12 @@ fn malformed_metadata_is_rejected() {
             "sample rate",
         ),
         (
+            // MAN-805: checked before the band, so the 48 kHz passband
+            // does not mask it.
+            good.replace("\"sample_rate_hz\":48000.0", "\"sample_rate_hz\":93.75"),
+            "at least 375 Hz",
+        ),
+        (
             good.replace("\"analytic_guard_hz\":0.0", "\"analytic_guard_hz\":-1.0"),
             "analytic_guard_hz",
         ),
