@@ -269,7 +269,7 @@ impl RefineConfig {
         // MAN-645: the three learned keys, in the same single-choke-point
         // style. `<origin>` is appended by the CLI's
         // `validate_decode_config`, as for every message above.
-        if self.learned == LearnedMode::Apply && self.learned_weights.is_none() {
+        if self.learned != LearnedMode::Off && self.learned_weights.is_none() {
             return Err(format!(
                 "learned = \"{}\" needs learned_weights, the path of a .mlw weights file",
                 self.learned.key()
@@ -3120,15 +3120,21 @@ mod tests {
     #[test]
     fn refine_validate_checks_the_learned_keys() {
         assert_eq!(RefineConfig::default().validate(), Ok(()));
-        // apply without weights.
-        let apply = RefineConfig {
-            learned: LearnedMode::Apply,
-            ..RefineConfig::default()
-        };
-        assert_eq!(
-            apply.validate().unwrap_err(),
-            "learned = \"apply\" needs learned_weights, the path of a .mlw weights file"
-        );
+        // both live modes need a weights file, so a run/listen config
+        // cannot ask for the reader and silently get none.
+        for mode in [LearnedMode::Observe, LearnedMode::Apply] {
+            let no_weights = RefineConfig {
+                learned: mode,
+                ..RefineConfig::default()
+            };
+            assert_eq!(
+                no_weights.validate().unwrap_err(),
+                format!(
+                    "learned = \"{}\" needs learned_weights, the path of a .mlw weights file",
+                    mode.key()
+                )
+            );
+        }
         // observe and apply both need classical refinement on, with a
         // lookback deep enough for the reader's run-up.
         for mode in [LearnedMode::Observe, LearnedMode::Apply] {
@@ -3198,7 +3204,7 @@ mod tests {
         assert!(base.same_settings(&DecodeConfig::default()));
 
         type Edit = fn(&mut DecodeConfig);
-        let edits: [(&str, Edit); 23] = [
+        let edits: [(&str, Edit); 24] = [
             ("prior_enabled", |c| c.prior_enabled = true),
             ("prior_weight", |c| c.prior_weight += 1.0),
             ("reading_margin", |c| c.reading_margin += 1.0),
@@ -3227,6 +3233,15 @@ mod tests {
                 }
             }),
             ("speed_bank", |c| c.speed_bank.width += 1),
+            // MAN-645: a loaded reader against none differs, like the
+            // prior above.
+            ("learned_reader", |c| {
+                let weights =
+                    crate::learned::seeded_weights(crate::learned::CwnShape::S, 0x006d_616e_7461);
+                c.learned_reader = crate::learned::Model::from_weights(&weights)
+                    .ok()
+                    .map(|m| std::sync::Arc::new(m) as std::sync::Arc<dyn crate::learned::Reader>);
+            }),
         ];
         for (field, edit) in edits {
             let mut other = DecodeConfig::default();

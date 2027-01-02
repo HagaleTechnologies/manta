@@ -2745,11 +2745,11 @@ fn every_flag_key_is_accepted_by_the_loader() {
             ),
             ("decode.engine", "[decode]\nengine = \"legacy\"\n"),
             ("decode.prior", "[decode]\nprior = \"on\"\n"),
-            // MAN-645: `observe` needs no weights; a path with the mode
-            // off is the loader-legal shape.
+            // MAN-645: both live modes name their weights, so the
+            // loader-legal shape pairs the mode with a path.
             (
                 "decode.refine.learned",
-                "[decode.refine]\nlearned = \"observe\"\n",
+                "[decode.refine]\nlearned = \"observe\"\nlearned_weights = \"cwn-b1.mlw\"\n",
             ),
             (
                 "decode.refine.learned_weights",

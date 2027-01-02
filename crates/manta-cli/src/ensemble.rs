@@ -145,6 +145,13 @@ pub(crate) fn attach(
     let mut members = Vec::with_capacity(profiles.len());
     // Each built prior, keyed by its member's `[decode]` without the prior.
     let mut built: Vec<(DecodeConfig, DecodeConfig)> = Vec::new();
+    // MAN-645: each learned reader a member loaded, keyed by its weights
+    // path, so members naming one file share one reader.
+    type Readers = Vec<(
+        Option<std::path::PathBuf>,
+        std::sync::Arc<dyn manta_decode::learned::Reader>,
+    )>;
+    let mut readers: Readers = Vec::new();
     for profile in profiles {
         let mut decode = profile.decode;
         decode.emit_key_transitions = cfg.decode.emit_key_transitions;
@@ -176,6 +183,38 @@ pub(crate) fn attach(
                 })?;
                 decode.prior = own.decode.prior;
                 built.push((key, decode.clone()));
+            }
+        }
+        // MAN-645: a member's own `[decode.refine] learned` gets its
+        // reader here, beside its prior, so no member's scheduler runs a
+        // learned mode with no reader. The main config's reader, or an
+        // earlier member's, is shared when the weights file is the same,
+        // so equal settings still share a decoder group (`same_settings`
+        // compares the reader by pointer).
+        decode.learned_reader = None;
+        if decode.refine.learned != manta_decode::decoder::LearnedMode::Off {
+            let path = decode.refine.learned_weights.clone();
+            let shared = if cfg.decode.learned_reader.is_some()
+                && cfg.decode.refine.learned_weights == path
+            {
+                cfg.decode.learned_reader.clone()
+            } else {
+                readers
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, r)| r.clone())
+            };
+            match shared {
+                Some(reader) => decode.learned_reader = Some(reader),
+                None => {
+                    let origin =
+                        format!("[[ensemble.member]] {}", crate::fmt::quoted(&profile.name));
+                    crate::attach_learned_reader(&mut decode, &origin)
+                        .with_context(|| origin.clone())?;
+                    if let Some(reader) = &decode.learned_reader {
+                        readers.push((path, reader.clone()));
+                    }
+                }
             }
         }
         members.push(EnsembleMember {
@@ -589,5 +628,76 @@ mod tests {
             "ensemble: agree=2 freq_hz=150 window_s=120 \
              members=primary,v10dw(v10dw.toml),v11dw(v11dw.toml) decoder_groups=2"
         );
+    }
+
+    /// MAN-645 code review: a member whose own profile sets
+    /// `[decode.refine] learned` gets a reader, so its scheduler never
+    /// runs the mode with none. A member naming the main config's weights
+    /// shares the main reader (one decoder group); members naming another
+    /// file share one reader loaded once; a missing file names the member.
+    #[test]
+    fn members_with_a_learned_mode_get_a_reader() {
+        use manta_decode::decoder::LearnedMode;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = manta_decode::learned::seeded_weights(
+            manta_decode::learned::CwnShape::S,
+            0x006d_616e_7461,
+        )
+        .to_bytes();
+        let main_path = dir.path().join("main.mlw");
+        let other_path = dir.path().join("other.mlw");
+        std::fs::write(&main_path, &bytes).unwrap();
+        std::fs::write(&other_path, &bytes).unwrap();
+        let (mut cfg, spot) = main_config(false);
+        cfg.decode.refine.learned = LearnedMode::Observe;
+        cfg.decode.refine.learned_weights = Some(main_path.clone());
+        crate::attach_learned_reader(&mut cfg.decode, "test").unwrap();
+        let main_reader = cfg.decode.learned_reader.clone().expect("main reader");
+        let mut same = cfg.decode.clone();
+        same.learned_reader = None;
+        let mut other = same.clone();
+        other.refine.learned_weights = Some(other_path.clone());
+        let mut off = same.clone();
+        off.refine.learned = LearnedMode::Off;
+        let profiles = vec![
+            profile("same", same.clone(), &cfg),
+            profile("other", other.clone(), &cfg),
+            profile("other2", other, &cfg),
+            profile("off", off, &cfg),
+        ];
+        let mut attached = cfg.clone();
+        attach(
+            &mut attached,
+            &file(&["same", "other", "other2", "off"]),
+            profiles,
+            &spot,
+            None,
+        )
+        .unwrap();
+        let members = &attached.ensemble.as_ref().unwrap().members;
+        assert!(std::sync::Arc::ptr_eq(
+            members[0].decode.learned_reader.as_ref().unwrap(),
+            &main_reader
+        ));
+        let other_reader = members[1].decode.learned_reader.as_ref().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(other_reader, &main_reader));
+        assert!(std::sync::Arc::ptr_eq(
+            members[2].decode.learned_reader.as_ref().unwrap(),
+            other_reader
+        ));
+        assert!(members[3].decode.learned_reader.is_none());
+        assert_eq!(
+            manta_engine::ensemble::decoder_groups(&attached),
+            vec![0, 0, 1, 1, 2]
+        );
+
+        // A member naming a missing file fails, with the member named.
+        let mut missing = same;
+        missing.refine.learned_weights = Some(dir.path().join("missing.mlw"));
+        let gone = vec![profile("gone", missing, &cfg)];
+        let err = attach(&mut cfg, &file(&["gone"]), gone, &spot, None).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("[[ensemble.member]] \"gone\""), "{text}");
+        assert!(text.contains("missing.mlw"), "{text}");
     }
 }

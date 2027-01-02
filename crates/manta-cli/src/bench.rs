@@ -485,6 +485,9 @@ pub(crate) fn pipeline_config(
         &crate::config::SpotFile::default(),
     );
     crate::attach_language_prior(&mut cfg, &spot, None)?;
+    // MAN-645: the reader loads wherever the prior attaches, so the
+    // bench decodes honor `[decode.refine] learned`.
+    let _ = crate::attach_learned_reader(&mut cfg.decode, &loaded.origin)?;
     Ok((cfg, settings, note))
 }
 

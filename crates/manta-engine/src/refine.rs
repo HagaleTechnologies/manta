@@ -542,7 +542,18 @@ impl RefineScheduler {
                 decode_cfg.refine.learned_admit_below,
                 fs,
             )),
-            (_, None) => None,
+            // Every CLI path attaches a reader for a non-off mode, and
+            // `RefineConfig::validate` demands the weights, so only a
+            // library caller that skipped the attach lands here: say so
+            // rather than run without the reader in silence.
+            (mode, None) => {
+                tracing::warn!(
+                    "[decode.refine] learned = \"{}\" has no reader attached; \
+                     the learned pass does not run",
+                    mode.key()
+                );
+                None
+            }
         };
         RefineScheduler {
             active: None,
