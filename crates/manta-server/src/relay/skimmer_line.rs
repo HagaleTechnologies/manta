@@ -278,4 +278,60 @@ mod tests {
             assert_eq!(parse(line), RelayLine::NotSpot, "{line:?}");
         }
     }
+    #[test]
+    fn parse_never_panics_on_arbitrary_lines() {
+        let mut state: u64 = 0x736b_696d_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let slots: [&[&str]; 9] = [
+            &["14011.90", "7.0", "NaN", "inf", "-1", "0", "1e999", "x"],
+            &[
+                "N8II",
+                "VK9/W3XYZ/QRP1A",
+                "ABCDEFGHIJKLMNO",
+                "ABCDEFGHIJKLMN\u{e9}",
+                "ABCDEFGHIJKLMN\u{e9}CW",
+                "VK9/W3XYZ/QRP1ACW",
+                "\u{e9}",
+            ],
+            &["CW", "RTTY", "FT8", "cw", "21"],
+            &["21", "-3", "x", "99999999999", "CW"],
+            &["dB", "db", "WPM"],
+            &["25", "-1", "x", "99999999999", "4294967296"],
+            &["WPM", "BPS", "wpm"],
+            &["CQ", "DE", "BEACON", "NCDXF B", "DX", ""],
+            &["0236Z", "2436Z", "02360", "Z", ""],
+        ];
+        let pieces = [
+            "DX de ", "S53A-#", ":", " ", "\t", "14011.90", "N8II", "CW", "21", "dB", "25", "WPM",
+            "CQ", "0236Z", "\u{e9}", "\u{0}",
+        ];
+        for i in 0..10_000 {
+            let mut line = String::new();
+            if i % 2 == 0 {
+                // Half the lines are a `DX de` spot built slot by slot, with
+                // slots dropped, doubled or wrong, so every field reader runs.
+                line.push_str(
+                    ["DX de S53A-#:", "DX de w1abc-2-#:", "DX de X:"][next() as usize % 3],
+                );
+                for slot in &slots {
+                    match next() % 8 {
+                        0 => continue,
+                        1 => line.push_str(&format!(" {}", slot[next() as usize % slot.len()])),
+                        _ => {}
+                    }
+                    line.push_str(&format!(" {}", slot[next() as usize % slot.len()]));
+                }
+            } else {
+                for _ in 0..next() % 16 {
+                    line.push_str(pieces[next() as usize % pieces.len()]);
+                }
+            }
+            let _ = parse(&line);
+        }
+    }
 }

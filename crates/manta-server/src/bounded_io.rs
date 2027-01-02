@@ -975,4 +975,80 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(filter.utf8.is_empty());
     }
+    #[test]
+    fn push_utf8_never_panics_on_arbitrary_chunks() {
+        let mut state: u64 = 0x6269_6f31_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        // Lead and continuation bytes of 2-, 3- and 4-byte characters.
+        let special = [
+            0xc3u8, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0xff, 0x80, b'a',
+        ];
+        for _ in 0..10_000 {
+            let mut buf = String::new();
+            let mut tail = Utf8Tail::default();
+            for _ in 0..4 {
+                let chunk: Vec<u8> = (0..next() % 8)
+                    .map(|_| {
+                        if next() % 4 == 0 {
+                            next() as u8
+                        } else {
+                            special[next() as usize % special.len()]
+                        }
+                    })
+                    .collect();
+                let _ = push_utf8(&mut buf, &mut tail, &chunk, next() % 4 == 0);
+                assert!(tail.len() <= 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn line_readers_never_panic_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6269_6f32_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let special = [
+            255u8, 251, 253, 250, 240, 241, 0, 13, 10, 0xc3, 0xa9, 0xe2, b'a',
+        ];
+        for _ in 0..2_000 {
+            let bytes: Vec<u8> = (0..next() % 200)
+                .map(|_| {
+                    if next() % 2 == 0 {
+                        special[next() as usize % special.len()]
+                    } else {
+                        next() as u8
+                    }
+                })
+                .collect();
+            // A tiny buffer, so chunks split sequences and characters.
+            let capacity = 1 + (next() % 16) as usize;
+            let mut reader = tokio::io::BufReader::with_capacity(capacity, &bytes[..]);
+            let mut filter = IacFilter::new();
+            let mut buf = String::new();
+            while let Ok(n) = read_line_bounded_telnet(&mut reader, &mut buf, &mut filter).await {
+                buf.clear();
+                if n == 0 {
+                    break;
+                }
+            }
+            let mut reader = tokio::io::BufReader::with_capacity(capacity, &bytes[..]);
+            let mut tail = Utf8Tail::default();
+            let mut buf = String::new();
+            while let Ok(n) = read_line_bounded(&mut reader, &mut buf, &mut tail).await {
+                buf.clear();
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    }
 }

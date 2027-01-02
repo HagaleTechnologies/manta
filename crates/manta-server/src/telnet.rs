@@ -2301,4 +2301,24 @@ mod tests {
             54
         }
     }
+    #[test]
+    fn sanitize_login_never_panics_on_arbitrary_text() {
+        let mut state: u64 = 0x746c_6e31_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let pieces = [
+            "W", "1", "A", "B", "C", "/", "-", "2", " ", "\r", "\n", "\u{0}", "\u{e9}", "\u{3000}",
+            "N0CALL", "GB3LER/B", "!",
+        ];
+        for _ in 0..10_000 {
+            let text: String = (0..next() % 24)
+                .map(|_| pieces[next() as usize % pieces.len()])
+                .collect();
+            let _ = sanitize_login(&text);
+        }
+    }
 }

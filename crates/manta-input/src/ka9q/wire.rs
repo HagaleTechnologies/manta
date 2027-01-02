@@ -949,4 +949,134 @@ mod tests {
         assert_eq!(t.observe(4000), SeqObservation::Resync);
         assert_eq!(t.observe(4001), SeqObservation::InOrder);
     }
+    #[test]
+    fn parse_status_packet_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6b61_3971_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        // Every tag the parser decodes.
+        let tags = [
+            17u8, 18, 20, 33, 39, 40, 49, 50, 56, 62, 25, 26, 27, 68, 97, 98, 99, 105, 107,
+        ];
+        for i in 0..10_000 {
+            let bytes: Vec<u8> = if i % 2 == 0 {
+                // Half the inputs are a status packet of known tags with
+                // hostile lengths, so every field decoder runs.
+                let mut b = vec![PKT_STATUS];
+                for _ in 0..next() % 12 {
+                    b.push(tags[next() as usize % tags.len()]);
+                    if next() % 8 == 0 {
+                        let n = next() % 6;
+                        b.push(0x80 | n as u8);
+                        b.extend((0..n).map(|_| next() as u8));
+                    } else {
+                        b.push((next() % 20) as u8);
+                    }
+                    b.extend((0..next() % 20).map(|_| next() as u8));
+                }
+                if next() % 2 == 0 {
+                    b.push(tag::EOL);
+                }
+                b.truncate(next() as usize % (b.len() + 8));
+                b
+            } else {
+                (0..next() % 96).map(|_| next() as u8).collect()
+            };
+            let _ = parse_status_packet(&bytes);
+        }
+    }
+
+    #[test]
+    fn parse_rtp_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6b61_3972_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            let len = if i % 2 == 0 {
+                12 + (next() % 80) as usize
+            } else {
+                (next() % 96) as usize
+            };
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Half the inputs are RTP version 2, so the CSRC, extension and
+            // padding readers run.
+            if i % 2 == 0 {
+                bytes[0] = 0x80 | (bytes[0] & 0x3f);
+            }
+            let _ = parse_rtp(&bytes);
+        }
+    }
+
+    #[test]
+    fn decode_iq_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x6b61_3973_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let encodings = [
+            Encoding::S16Le,
+            Encoding::S16Be,
+            Encoding::F16Le,
+            Encoding::F16Be,
+            Encoding::F32Le,
+            Encoding::F32Be,
+        ];
+        for i in 0..10_000 {
+            let enc = encodings[(i / 2) % encodings.len()];
+            // Half the inputs are a whole number of IQ pairs, so the sample
+            // decoders run.
+            let len = if i % 2 == 0 {
+                2 * enc.bytes_per_component() * (next() % 12) as usize
+            } else {
+                (next() % 64) as usize
+            };
+            let payload: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut out = VecDeque::new();
+            match decode_iq(enc, &payload, &mut out) {
+                Ok(n) => assert_eq!(out.len(), n),
+                Err(_) => assert!(out.is_empty()),
+            }
+        }
+    }
+
+    #[test]
+    fn seq_tracker_never_panics_on_arbitrary_sequence_numbers() {
+        let mut state: u64 = 0x6b61_3974_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        // The window is clamped, so the extremes a config could give are
+        // as safe as the usual one.
+        for max_jump in [0u16, 1, 2, 1000, 32_767, u16::MAX] {
+            let mut tracker = SeqTracker::new(max_jump);
+            let mut seq = 0u16;
+            for _ in 0..2_500 {
+                // Mostly near the last value (in order, a small gap, a
+                // repeat, a late packet), sometimes anywhere, so every
+                // branch and the wrap run.
+                seq = match next() % 4 {
+                    0 => next() as u16,
+                    1 => seq.wrapping_sub((next() % 200) as u16),
+                    _ => seq.wrapping_add((next() % 4) as u16),
+                };
+                if let SeqObservation::Gap { missing } = tracker.observe(seq) {
+                    assert!(missing >= 1 && missing < max_jump.clamp(2, 32_767));
+                }
+            }
+        }
+    }
 }

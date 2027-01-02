@@ -1477,4 +1477,37 @@ mod tests {
         // byte for byte, not a re-rendering against the swapped table.
         assert_eq!(ctx.render(&replayed), first_line);
     }
+    #[test]
+    fn parse_resume_query_never_panics_on_arbitrary_queries() {
+        let mut state: u64 = 0x6a73_6f31_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let pieces = [
+            "since",
+            "session",
+            "=",
+            "&",
+            "&&",
+            "0",
+            "17",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-1",
+            "+1",
+            "%20",
+            "\u{e9}",
+            "\u{0}",
+            "abc",
+        ];
+        for i in 0..10_000 {
+            let query: String = (0..next() % 10)
+                .map(|_| pieces[next() as usize % pieces.len()])
+                .collect();
+            let _ = parse_resume_query(if i % 16 == 0 { None } else { Some(&query) });
+        }
+    }
 }

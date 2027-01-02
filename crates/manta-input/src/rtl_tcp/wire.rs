@@ -389,4 +389,50 @@ mod tests {
         assert_eq!(DirectSampling::Q.label(), "Q");
         assert_eq!(DirectSampling::Q.as_str(), "q");
     }
+    #[test]
+    fn parse_header_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x7274_6c31_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for i in 0..10_000 {
+            let mut bytes = [0u8; HEADER_LEN];
+            bytes.iter_mut().for_each(|b| *b = next() as u8);
+            if i % 2 == 0 {
+                bytes[..4].copy_from_slice(&MAGIC);
+            }
+            match parse_header(&bytes) {
+                Ok(_) => {}
+                // The refusal text escapes whatever four bytes came.
+                Err(e) => assert!(!e.to_string().is_empty()),
+            }
+        }
+    }
+
+    #[test]
+    fn cu8_decoder_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0x7274_6c32_5eed_0001;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        let mut decoder = Cu8Decoder::default();
+        let mut out = Vec::new();
+        for _ in 0..10_000 {
+            // Odd and empty chunks, and discards, in any order: the carried
+            // byte and the skip flag must never index an empty slice.
+            if next() % 4 == 0 {
+                decoder.discard((next() % 9) as usize);
+            } else {
+                let chunk: Vec<u8> = (0..next() % 9).map(|_| next() as u8).collect();
+                decoder.decode(&chunk, &mut out);
+            }
+            out.clear();
+        }
+    }
 }
