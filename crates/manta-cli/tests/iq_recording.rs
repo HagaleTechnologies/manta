@@ -2039,7 +2039,6 @@ fn record_required_without_a_destination_is_rejected_before_io() {
     );
 }
 
-<<<<<<< HEAD
 /// MAN-625: `dir/v1.wav` rendered for `seconds`, with its manifest.
 fn v1_fixture_manifest(dir: &Path, seconds: f64) -> (PathBuf, manta_testkit::vectors::Manifest) {
     std::fs::create_dir_all(dir).unwrap();
@@ -2285,7 +2284,8 @@ fn an_unfinished_recording_keeps_its_replay_identity() {
         "{unfinished_err}"
     );
     assert!(!finalized_err.contains("no end record"), "{finalized_err}");
-=======
+}
+
 /// MAN-805: `dir/<name>`, a 60 s signal-free manta IQ recording whose
 /// metadata declares `sample_rate_hz`, centred on 14 MHz and starting at
 /// 2026-10-19T00:00:00Z. `[-40, 40]` Hz lies inside +-fs/2 at 93.75 Hz.
@@ -2419,5 +2419,4 @@ fn run_refuses_a_recording_below_375_hz_at_open() {
     assert!(stderr.contains("a sample rate of 93.75 Hz"), "{stderr}");
     assert!(stderr.contains("at least 375 Hz"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
->>>>>>> 21888a007425e0f8be0d6107fd4b4028cfb36632
 }
